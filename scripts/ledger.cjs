@@ -324,7 +324,7 @@ function compute(lines, leadPrefix = 'lead-') {
   const done = new Map();
   for (const l of lines) if (l.kind === 'done' && l.agentId) done.set(l.agentId, l);
   const calls = lines
-    .filter((l) => !['verdict', 'done', 'session', 'sessionEnd'].includes(l.kind))
+    .filter((l) => !['verdict', 'done', 'session', 'sessionEnd', 'unattended'].includes(l.kind))
     .map((c) => {
       if (c.kind !== 'launch' && !c.agentId) return c;
       // background (launch) or synchronous call with an agentId: totals come from the done line, else the transcript

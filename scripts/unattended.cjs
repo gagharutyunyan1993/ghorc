@@ -1,0 +1,97 @@
+'use strict';
+// node scripts/unattended.cjs <run|status|add> [options] [--cwd <dir>]
+const fs = require('node:fs');
+const path = require('node:path');
+const { load, projectRoot } = require('./lib/config.cjs');
+const unattended = require('./lib/unattended.cjs');
+
+const USAGE = unattended.USAGE;
+const HELP = [
+  USAGE,
+  'Unattended work (unattended in .claude/ghorc.json): a runner takes the tasks of .claude/unattended/queue.json one at a time,',
+  'has a headless worker session do each in a clone, takes the result into the branch ghorc/q-<id>, runs the fast check, has a',
+  'read-only reviewer session on another model judge it, and writes a report under .claude/unattended/reports/. It never pushes,',
+  'tags or merges. The root is the project root of --cwd (default: the current directory).',
+  'run      works through the queue (queued, paused and interrupted tasks) until it is empty or a bound ends the run.',
+  'status   shows the queue, the pause, the lock and the last report; reads files only.',
+  'add      appends a queued task: --id (a-z, 0-9, "-"; at most 18), --title (one line), --text or --file (UTF-8), --from <rev>.',
+  'Exit code: 0 done (also: nothing to do, paused), 1 refused or stopped by a problem, 2 usage, 3 stopped at a usage limit or an',
+  'interrupted session.',
+].join('\n');
+
+const args = process.argv.slice(2);
+if (args.includes('--help')) {
+  console.log(HELP);
+  process.exit(0);
+}
+
+const VALUE = ['--id', '--title', '--text', '--file', '--from', '--cwd'];
+const FLAG = [];
+// One entry per command; a later package adds its own commands here (name -> allowed options, handler).
+const COMMANDS = {
+  run: { allowed: ['--cwd'], handle: (ctx) => unattended.run(ctx.root, ctx.cfg, { onLine: (l) => console.log(l), signals: true }) },
+  status: { allowed: ['--cwd'], handle: (ctx) => unattended.status(ctx.root, ctx.cfg) },
+  add: {
+    allowed: ['--id', '--title', '--text', '--file', '--from', '--cwd'],
+    check: (opt) => {
+      if (!opt['--id']) return '--id is needed';
+      if (!opt['--title']) return '--title is needed';
+      if ((opt['--text'] === undefined) === (opt['--file'] === undefined)) return 'give exactly one of --text and --file';
+      return null;
+    },
+    handle: (ctx) => {
+      const opt = ctx.opt;
+      let text = opt['--text'];
+      if (opt['--file'] !== undefined) {
+        try {
+          text = fs.readFileSync(path.resolve(ctx.cwd, opt['--file']), 'utf8').trim();
+        } catch (e) {
+          return { code: 1, lines: [`unattended: ${opt['--file']} could not be read (${String(e.message).split('\n')[0]})`] };
+        }
+      }
+      const input = { id: opt['--id'], title: opt['--title'], text };
+      if (opt['--from'] !== undefined) input.from = opt['--from'];
+      return unattended.add(ctx.root, ctx.cfg, input);
+    },
+  },
+};
+
+function usage(why) {
+  console.error(`${USAGE}${why ? `\n${why}` : ''}`);
+  process.exit(2);
+}
+
+const cmd = args[0];
+if (!cmd || !Object.prototype.hasOwnProperty.call(COMMANDS, cmd)) usage(cmd ? `unknown command ${cmd}` : '');
+const spec = COMMANDS[cmd];
+const opt = {};
+for (let i = 1; i < args.length; i++) {
+  const a = args[i];
+  if (!spec.allowed.includes(a)) usage(`unexpected ${a}`);
+  if (FLAG.includes(a)) {
+    opt[a] = true;
+  } else if (VALUE.includes(a)) {
+    const v = args[i + 1];
+    if (v === undefined || v === '' || VALUE.includes(v)) usage(`${a} needs a value`);
+    if (opt[a] !== undefined) usage(`${a} is given twice`);
+    opt[a] = v;
+    i++;
+  }
+}
+const bad = spec.check ? spec.check(opt) : null;
+if (bad) usage(bad);
+
+const cwd = opt['--cwd'] ? path.resolve(opt['--cwd']) : process.cwd();
+const root = projectRoot(cwd);
+const cfg = load(cwd);
+
+Promise.resolve(spec.handle({ root, cfg, cwd, opt }))
+  .then((res) => {
+    // `run` prints its lines as they happen (onLine); the other commands return them
+    if (cmd !== 'run') for (const l of res.lines) console.log(l);
+    process.exitCode = res.code === 99 ? 1 : res.code;
+  })
+  .catch((e) => {
+    console.error(`unattended: internal error: ${String((e && e.message) || e).split('\n')[0]}`);
+    process.exitCode = 1;
+  });

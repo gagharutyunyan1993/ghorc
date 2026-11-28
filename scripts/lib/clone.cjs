@@ -178,6 +178,17 @@ function sensitiveGlobs(cfg) {
 }
 const baseMatch = (name, list) => list.some((b) => (b.includes('*') ? globRe(b).test(name) : b === name));
 
+// One glob against one relative path with the rules of isolation.cloneSensitive (the same cleaning and matching as
+// configPathReason): case-insensitive; a glob with "/" matches the whole path, one without matches any path component; a glob
+// with a ".." component matches nothing. -> boolean
+function globMatch(relPath, glob) {
+  const g = fwd(String(glob).trim()).replace(/^\.\//, '');
+  if (!g || g.split('/').includes('..')) return false;
+  const rel = fwd(relPath);
+  const re = globRe(g);
+  return g.includes('/') ? re.test(rel) : rel.toLowerCase().split('/').some((c) => re.test(c));
+}
+
 // hooksRel: the real repository's core.hooksPath when it is a relative path inside the project, else null.
 // -> 'session config' | 'sensitive (isolation.cloneSensitive)' | null
 function configPathReason(p, cfg, hooksRel) {
@@ -1034,7 +1045,8 @@ function takeRun(root, cfg, opts = {}) {
   if (!checkCloneDir(root, name)) return refuse(C[20](Df, name));
 
   const pre = [];
-  const live = liveRow(root, name);
+  // opts.noLiveCheck (the unattended runner: its worker is a headless session, there is no tab to look at) skips the tab list
+  const live = opts.noLiveCheck === true ? { row: null } : liveRow(root, name);
   if (live.row && String(live.row.status).toLowerCase() === 'working') return refuse(C[12](name));
   if (live.unreadable) pre.push(`note: the tab list could not be read; take only after ${name}'s report line.`);
 
@@ -1170,7 +1182,7 @@ function dropRun(root, cfg, opts = {}) {
   const D = clonesDir(root);
   const Df = fwd(D);
   const pre = [];
-  const live = liveRow(root, name);
+  const live = opts.noLiveCheck === true ? { row: null } : liveRow(root, name);
   if (live.row) return refuse(C[22](name));
   if (live.unreadable) pre.push(`note: the tab list could not be read; drop only after ${name}'s tab is closed.`);
 
@@ -1235,6 +1247,40 @@ function dropRun(root, cfg, opts = {}) {
   };
 }
 
+// The paths of the clone that differ from its base and are session config (the `session config` entries of compute's not-taken
+// list: what a new session started in the clone would load). Read-only: compute runs in its own mkdtemp, nothing is staged or
+// recorded. -> { paths: [sorted paths] } | { problem: <C text> }
+function configDrift(root, cfg, name) {
+  const e = readEntry(root, name);
+  if (!e) return { problem: C[10](name) };
+  const gate = enter(root, name, false);
+  if (gate.line) return { problem: gate.line };
+  let W = null;
+  try {
+    const o = openEntry(root, name);
+    if (o.line) return { problem: o.line };
+    if (o.entry.state === 'preparing') return { problem: C[11](name) };
+    if (cfg && cfg.invalid) return { problem: C[2](cfg.invalid) };
+    const ver = gitVersion();
+    if (!gitVersionOk(ver)) return { problem: C[4](versionNumber(ver.replace(/^git version\s*/i, ''))) };
+    W = fs.mkdtempSync(path.join(metaDir(root), `${name}.take-`));
+    const c = compute(root, cfg, o.entry, W);
+    if (!c.ok) return { problem: c.line };
+    return { paths: c.notTaken.filter((x) => x.reason === SESSION_CONFIG).map((x) => x.path).sort() };
+  } catch (err) {
+    return { problem: C[21]('configDrift', { err: oneLine(err && err.message) }) };
+  } finally {
+    if (W) {
+      try {
+        fs.rmSync(W, { recursive: true, force: true });
+      } catch {
+        /* a leftover work directory is harmless */
+      }
+    }
+    gate.release();
+  }
+}
+
 function list(root) {
   const { entries, orphans } = listEntries(root);
   const D = fwd(clonesDir(root));
@@ -1260,6 +1306,8 @@ module.exports = {
   listEntries,
   configPathReason,
   portableProblem,
+  globMatch,
+  configDrift,
   gitVersionOk,
   gitEnv,
   prepare,

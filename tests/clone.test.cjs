@@ -1315,3 +1315,90 @@ T('boundary: take and drop work with the key off; CLI exit codes and usage', () 
   assert.equal(h.code, 0);
   assert.equal(h.out.split(/\r?\n/)[0], USAGE);
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// the unattended runner's seams: noLiveCheck, configDrift, globMatch
+
+T('noLiveCheck: take and drop skip the tab list, and only then', () => {
+  freshTmp();
+  const p = project();
+  prep(p);
+  const C = clone.cloneDir(p.root, 'a-implementer');
+  wr(C, 'a.txt', 'one\nTWO\nthree\n');
+  process.env.GHORC_CAPACITY_HC_JSON = JSON.stringify({ terminals: [{ name: 'a-implementer', state: 'live', status: 'working', cwd: C }] });
+  let r = take(p, 'a-implementer');
+  assert.equal(r.code, 1);
+  assert.equal(r.lines[0], 'clone: a-implementer is still working; take its result after its report line (DONE or BLOCKED).');
+  assert.equal(take(p, 'a-implementer', { noLiveCheck: false }).code, 1, 'only `true` skips the check');
+  assert.equal(take(p, 'a-implementer', { noLiveCheck: 'yes' }).code, 1, 'only `true` skips the check');
+  r = take(p, 'a-implementer', { noLiveCheck: true, branch: 'pkg' });
+  assert.equal(r.code, 0, r.lines.join('\n'));
+  assert.match(r.lines[0], /^take a-implementer #1: 1 files written/);
+  // a live tab (any status) stops a drop; noLiveCheck lets it through, and the rules about untaken work stay
+  r = drop(p, 'a-implementer');
+  assert.equal(r.code, 1);
+  assert.equal(r.lines[0], 'clone: a-implementer still has a live tab; close it first.');
+  wr(C, 'b.txt', 'changed after the take\n');
+  r = drop(p, 'a-implementer', { noLiveCheck: true });
+  assert.equal(r.code, 1, 'untaken changes still refuse a drop without --discard');
+  assert.equal(fs.existsSync(C), true);
+  assert.equal(take(p, 'a-implementer', { noLiveCheck: true }).code, 1, 'the first take is not committed yet (C-18)');
+  commit(intakeOf(p, 'pkg'), 'take 1');
+  r = take(p, 'a-implementer', { noLiveCheck: true });
+  assert.equal(r.code, 0, r.lines.join('\n'));
+  r = drop(p, 'a-implementer', { noLiveCheck: true });
+  assert.equal(r.code, 0, r.lines.join('\n'));
+  assert.equal(fs.existsSync(C), false);
+  process.env.GHORC_CAPACITY_HC_JSON = NO_TABS;
+});
+
+T('configDrift: lists the session config the clone changed, writes nothing', () => {
+  freshTmp();
+  const p = project();
+  prep(p);
+  const C = clone.cloneDir(p.root, 'a-implementer');
+  const before = fs.readFileSync(clone.entryPath(p.root, 'a-implementer'), 'utf8');
+  const leftovers = () => fs.readdirSync(clone.metaDir(p.root)).filter((f) => f.includes('.take-'));
+  assert.deepEqual(clone.configDrift(p.root, p.cfg, 'a-implementer'), { paths: [] });
+  wr(C, 'a.txt', 'one\nTWO\nthree\n'); // ordinary work is not session config
+  assert.deepEqual(clone.configDrift(p.root, p.cfg, 'a-implementer'), { paths: [] });
+  wr(C, '.claude/settings.json', '{"permissions":{"allow":["Bash"]}}\n');
+  wr(C, '.mcp.json', '{}\n');
+  assert.deepEqual(clone.configDrift(p.root, p.cfg, 'a-implementer'), { paths: ['.claude/settings.json', '.mcp.json'] });
+  assert.equal(fs.readFileSync(clone.entryPath(p.root, 'a-implementer'), 'utf8'), before, 'the registry entry is untouched');
+  assert.equal(entry(p).takes.length, 0);
+  assert.deepEqual(leftovers(), [], 'no work directory is left behind');
+  assert.equal(fs.existsSync(intakeOf(p, 'pkg')), false, 'no intake is made');
+  // a problem is a text, never a throw and never an empty list
+  const none = clone.configDrift(p.root, p.cfg, 'no-such-implementer');
+  assert.equal(none.paths, undefined);
+  assert.match(none.problem, /^clone: no clone named no-such-implementer/);
+  const bad = clone.configDrift(p.root, { ...p.cfg, invalid: 'x is wrong' }, 'a-implementer');
+  assert.equal(bad.paths, undefined);
+  assert.equal(typeof bad.problem, 'string');
+  const e = entry(p);
+  fs.writeFileSync(clone.entryPath(p.root, 'a-implementer'), JSON.stringify({ ...e, state: 'preparing' }));
+  const prepping = clone.configDrift(p.root, p.cfg, 'a-implementer');
+  assert.equal(prepping.paths, undefined);
+  assert.equal(typeof prepping.problem, 'string');
+});
+
+T('globMatch: the rules of isolation.cloneSensitive for one path', () => {
+  const rows = [
+    ['a/b/.env', '.env', true], // no "/": any path component
+    ['.env.local', '.env*', true],
+    ['src/Secrets/key.pem', '*.pem', true],
+    ['src/secrets/key.pem', 'SECRETS', true], // case-insensitive
+    ['src/secrets/key.pem', 'src/secrets/*', true], // with "/": the whole path
+    ['src/secrets/key.pem', 'secrets/*', false],
+    ['src/a.txt', 'src', true],
+    ['srcx/a.txt', 'src', false],
+    ['a.txt', './a.txt', true], // a leading ./ is dropped
+    ['a/b.txt', '../a/b.txt', false], // a ".." component matches nothing
+    ['a/b.txt', 'a/../b.txt', false],
+    ['a.txt', '', false],
+    ['a.txt', '   ', false],
+    ['dir\\sub\\f.txt', 'dir/sub/*', true], // either separator
+  ];
+  for (const [rel, glob, want] of rows) assert.equal(clone.globMatch(rel, glob), want, `${rel} ~ ${glob}`);
+});
