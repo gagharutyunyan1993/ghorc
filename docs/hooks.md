@@ -289,7 +289,8 @@ directory, a `.claude` directory (except `ghorc-out` and `worktrees`) or `.mcp.j
 reach outside or through a link, and shell commands that are not on `isolation.commands` (then the segments of
 `checks.fast`) or that use variables, substitutions, backticks, outside path words or glob words next to a link, a git
 path word that is a glob, starts with `:` or names a directory holding `.git`, `.claude` or `.mcp.json`, `grep -R`,
-`ls -LR`, `find -L`, `wc --files0-from`, and (Windows) an NTFS stream type or a colon name that cuts down to a protected
+`ls -LR`, `find -L`, `rg -L`, `find -delete`, a `find -exec` program that is not listed, an option that reads file names from a file (`--files0-from`, `--files-from`, `tar -T`),
+a git subcommand that changes files the command does not name (`apply`, `am`, `config` that writes), and (Windows) an NTFS stream type or a colon name that cuts down to a protected
 file. The judging of a shell command runs in a worker thread and is cut off at 3 s after the hook process started: the
 call is then denied (`the command could not be judged in time`). Once a session has seen the key on, it keeps what it
 read, so deleting or editing `.claude/ghorc.json` does not switch confinement off in that session. In a profiled worker
@@ -427,7 +428,15 @@ that binds every session (lead, subagent, worker) is the dev-command rule below.
   names (hc: `env -u NAME` or `-i`; herdr: `--env NAME=value` and `--env NAME=` on the tab); an assignment that contradicts
   a profile word is denied (the words include `GHORC_ROLE=worker`, `GHORC_PROFILE=1` and `GHORC_OUTBOX=<outbox>`). A
   variable or substitution in a worker start is denied, the `--cwd` of `hc run` included (the `$HERDR_WORKSPACE_ID` value
-  of `--workspace` and the quoted task text are exempt). An `hc run` under a worker name must run the word `claude`
+  of `--workspace` and the quoted task text are exempt). The `--cwd` of a profiled `hc run` must be inside the project,
+  like that of `herdr tab create`, as a real path (a link or junction on the way, and a directory inside `.git` or
+  `.claude` other than a worktree under `.claude/worktrees`, are denied; without `--cwd` the session's directory is
+  judged the same way), and a start directory other than the project root must hold a `.claude/settings.json`
+  with the same hash as the root's (the file the pre-start check ran with); a `herdr agent start` under a worker name is
+  judged as a worker start whatever else it lacks, and so is one into a pane of another worker's tab. Text that starts
+  `claude`, typed with `herdr pane run`, `send-text`, `send-keys` or `hc keys`, is denied; the options of `env` in
+  front of the client other than `-i`, `-u` and `--unset` are denied as environment words. The deadline of the guard's
+  reads is `GHORC_DECISION_MS`, read as at most 6000 unless `GHORC_TEST` is set. An `hc run` under a worker name must run the word `claude`
   (`claude.exe` on Windows) or exactly the program the pre-start check ran. The environment words are a closed list: the
   profile's own names only, also in front of `hc` or `herdr` (`FOO=1 hc run`, `export`, PowerShell `$env:FOO = ...`);
   `MSYS_NO_PATHCONV=1` in front of the client in Bash is the one exception. The start must be the first command of its

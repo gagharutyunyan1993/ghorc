@@ -226,7 +226,9 @@ a fatal config error.
   directory inside the project (the `--cwd` of `hc run` is judged like that of `herdr tab create`; a start directory other
   than the project root must hold a `.claude/settings.json` with the same content as the root's). It also
   refuses starts while the project's `.claude/settings.json` holds keys that widen the profile (`permissions.allow`, an
-  `env` entry such as `PATH`, `NODE_OPTIONS` or `GHORC_*`, and others; they move to `.claude/settings.local.json`). Costs on the hooks
+  any `env` entry except a short list of harmless names (`LANG`, `LC_*`, `TZ`, `TERM`, `NODE_ENV`, `CI` and the like; the
+  list is in [isolation.md](isolation.md#worker-profile)); move those keys to `.claude/settings.local.json` before a
+  profiled worker starts, and know that the worker does not get them). Costs on the hooks
   (measured, Windows): [hooks.md](hooks.md). Fatal while `worker.permissionArgs` is not
   `[]`: `isolation.workerProfile: worker.permissionArgs must be [] while the worker profile is on (the profile sets the
   permission mode)`.

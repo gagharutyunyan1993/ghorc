@@ -43,20 +43,34 @@
   list; one reader of here-documents (Bash rules: the tag is everything up to a blank or one of `; & | ( ) < >`, quote
   state followed across lines) now serves the command list, the word check and the heavy and tabs guards, and where it is
   not sure what is a body every line is judged as a command (a command that an unquoted body runs through `$( )` is a
-  command line of its own). `git apply`, `am`, `update-index`, `read-tree`, `checkout-index`, `filter-branch`,
+  command line of its own; a document opened inside `$( )`, `( )` or backticks that has a line of the tag followed by `)`
+  or a backtick before its terminator is not sure either). `git apply`, `am`, `update-index`, `read-tree`, `checkout-index`, `filter-branch`,
   `submodule`, `replace` and every writing form of `git config` are refused even when listed (`git <subcommand> changes
   files or settings that the command does not name ...`); `git config --get` and `--list` pass when listed. `git clean`,
   `stash`, `checkout`, `switch`, `reset` and `worktree` are judged on every word that is not an option, and with `-s`
   or a revision `git restore` and `git checkout` take existing files only (a directory, `.` or a missing path is refused
-  with the git path text). Any option named `--files0-from` or `--files-from` or abbreviated to `--files` or longer, and
-  `tar -T`, are refused for every program (`... reads the names of the files to read from a file ...`); `rg -L` and
-  `--follow` join the link-following refusals. `grep --files-with-matches` and `rg --files` pass. A hook run for a role
+  with the git path text); `-s` inside a short bundle (`-WsHEAD~1`) sets the revision. For `wc`, `du` and `sort` every
+  abbreviation of `--files0-from` from `--f` on is refused; for other programs an option named `--files0-from` or
+  `--files-from`, or a prefix of one of them at least `--files` long (`rg --files` passes), and `tar -T` in any short
+  bundle or in the first word without a dash (which also refuses the harmless `tar -fTest.tar`), are refused
+  (`... reads the names of the files to read from a file ...`); `rg -L` and
+  `--follow` join the link-following refusals. `find -delete` is refused (`find -delete removes every match below its start
+  directories, ... delete named files with rm.`), `find -files0-from` like the other file-list options, and the program
+  behind `find -exec`, `-execdir`, `-ok` or `-okdir` must be on the command list (a quoted `';'` ended form passed
+  unjudged before). A git subcommand outside `clean`, `stash push`, `checkout`, `reset`, `worktree add`, `mv`, `rm` and
+  `restore` names no path whatever follows `--` (`git merge -- x`, `git branch -f -- a b`; also `git grep` and `git blame`
+  with `--`, a known false refusal), and a missing path of those subcommands is refused. `grep --files-with-matches` and `rg --files` pass. A hook run for a role
   written `Worker` or ` worker ` is a profiled worker like `worker`. The `isolation.subagents is "off"` hint of the
   internal-error refusal now says that it takes effect in a new session. A path inside a `-o.claude/x` or `CLAUDE~1/...`
   word is refused with the text of the protected name (it named "outside the project" before); on Windows the 8.3 short
   names of `.claude`, `.mcp.json` and `.git` are refused like the names.
-- Subagent confinement, fewer false refusals: a letter, a colon and a blank (`grep "a: b" src`) is text on Windows
-  (`x:y` is still read as a drive); a quoted pattern operand of `find` (`-name`, `-iname`, `-path`, `-ipath`,
+- Subagent confinement, fewer false refusals: a letter, a colon and white space (`a: b`) is text on Windows only in a
+  text position (the pattern of `grep`, `egrep`, `fgrep` and `rg`, the values of git `--grep`, `-S` and `-G`, the operands
+  of `echo` and `printf`), and when a `grep` or `rg` option the guard does not know stands in front of the pattern no
+  word is text; elsewhere it is read as a drive (`grep -n "a: b" src/config.ts` and `grep -m 5 "a: b" src` pass, `cat "a: b"`
+  and `grep --colour=always "a: b" src` are refused). A long option counts as known only by its exact name (the valued ones such as `--max-count`, `--context`, `--include`, `--glob`
+  and `--color` of grep leave the pattern located), and the git
+  text rule holds for `log`, `show`, `diff`, `whatchanged` and `rev-list` only; a quoted pattern operand of `find` (`-name`, `-iname`, `-path`, `-ipath`,
   `-wholename`, `-regex`) and a quoted `grep --include=`, `--exclude=` or `--exclude-dir=` value is no path
   (`find src -name "*.ts" -not -path "*/node_modules/*"` passes; the unquoted form is judged as before); `git config
   --get`, `--list` and the like pass when `git config` is listed (they were refused as pathless).
@@ -76,8 +90,9 @@
   Code 2.1.332 it makes the session start in `default` permission mode, which the pre-start check refuses. Other
   credentials in the lead's environment reach a worker's commands unless named in `isolation.dropEnv`. A project's own
   `.claude/settings.json` that holds widening keys (`permissions.allow`, `permissions.additionalDirectories`,
-  `permissions.defaultMode`, `sandbox`, `enableAllProjectMcpServers`, `enabledMcpjsonServers`, an `env` entry named
-  `PATH`, `CLAUDE_CONFIG_DIR`, `NODE_OPTIONS`, `GHORC_*` or `CLAUDE_CODE_*`) refuses a start (state `project-settings`: move them to
+  `permissions.defaultMode`, `sandbox`, `enableAllProjectMcpServers`, `enabledMcpjsonServers`, any `env` key except
+  `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TERM`, `COLORTERM`, `NO_COLOR`, `FORCE_COLOR`, `NODE_ENV`, `CI` and the git author and
+  committer name, email and date keys) refuses a start (state `project-settings`: move them to
   `.claude/settings.local.json`); `hooks`, `enabledPlugins` and `apiKeyHelper` are not named by that scan. A tmp
   directory or outbox that is a link or not private refuses a start (`unsafe-tmp`). `checks.fast` gets one permission
   rule per segment (`npm test && npm run lint` gives two rules; a compound command with a rule for each part ran live);
@@ -90,11 +105,17 @@
   contradicting one refused (hc `env` words, herdr `--env` on the tab create); no variable or substitution in a worker
   start, the `--cwd` of `hc run` included (except `$HERDR_WORKSPACE_ID` as the `--workspace` value; the quoted task text
   is not judged); the `--cwd` of a profiled `hc run`, like that of `herdr tab create`, lies inside the project (a worktree
-  under `.claude/worktrees` counts), and a start directory other than the project root (also an `hc run` without
+  under `.claude/worktrees` counts) as a real path (a link or junction on the way is refused, and so is a directory inside
+  `.git` or `.claude` with `--cwd <value> is inside <.git or .claude> of the project, which holds the settings and hooks
+  that steer sessions; ...`; an `hc run` without `--cwd` is judged by the session's directory), and a start directory other than the project root (also an `hc run` without
   `--cwd` run from a session that sits in a worktree) must hold a `.claude/settings.json` with the content of the root's
   file that the pre-start check ran with (`... is not the file the pre-start check ran with ...`); an `hc run` under a
   worker name runs the word `claude` or the exact program the pre-start check ran; the environment words are a closed
-  list of the profile's own names, also in front of `hc` or `herdr` (`FOO=1 hc run`, `export`, PowerShell
+  list of the profile's own names, also in front of `hc` or `herdr`, and the options of `env` in front of the client are
+  limited to `-i`, `--ignore-environment`, `-`, `-u` and `--unset` (any other option is refused as an environment word);
+  text that starts `claude` and is typed into a pane (`herdr pane run`, `send-text`, `send-keys`, `hc keys`) and an agent
+  start into a pane of another worker's tab are refused with the text about a tab this lead created; `herdr agent prompt`
+  text is not judged; `GHORC_DECISION_MS` is read as at most 6000 outside a test run (`FOO=1 hc run`, `export`, PowerShell
   `$env:FOO = ...`, and the options of `env` such as `env -i FOO=1`), except `MSYS_NO_PATHCONV=1` in front of the client
   in Bash; the start is the first command of its call, with the bash capture of a tab create exempt; worker starts are
   refused when `.claude/ghorc.json` had the profile on earlier in the session and is now missing or unreadable; on herdr
@@ -153,7 +174,7 @@ every `isolation` key absent):
   content-writing git commands even when listed; `git clean`, `stash`, `checkout`, `switch`, `reset`, `worktree` with a
   glob, a `:` pathspec or a directory that holds a protected name, or with no path after `--`; `git restore -s <rev>` and
   `git checkout <rev> -- <path>` with a directory, `.` or a missing file; any `--files...` option that reads a file list
-  and `tar -T`; `rg -L` and `--follow`; an unquoted glob pattern operand of `find` or `grep --include`; a here-document
+  and `tar -T`; `rg -L` and `--follow`; a letter, a colon and white space outside a text position; an unquoted glob pattern operand of `find` or `grep --include`; a here-document
   the reader is not sure about (every line is judged as a command). A command that earlier passed because the tag of a
   here-document hid it from the command list is now refused by name.
 
@@ -161,13 +182,13 @@ every `isolation` key absent):
 - On native Windows there is no sandbox: the command list and the blocked paths are a seat belt against mistakes, not a
   boundary against a worker that tries to get out; an allowed program (`npm test`, `git commit`) runs project code with
   your full rights.
-- A hook that crashes or runs out of time lets the call through (Claude Code's rule for a failing hook), except the
-  cases that now refuse: a profiled worker's hook that cannot run, and a confined command whose judging takes more than
+- A hook that crashes, whose own files cannot be loaded (a broken installation) or that runs out of time lets the call
+  through (Claude Code's rule for a failing hook), except the cases that now refuse: a profiled worker's hook that cannot run, and a confined command whose judging takes more than
   3 seconds. Under heavy machine load the hook can run past Claude Code's 5 s timeout (the `timeout` of its entry in
   `hooks/hooks.json`) and the call goes through, a profiled worker's too; the 3 s count starts with the hook process, not
   before it. Each entry of `isolation.commands` allows every argument of that program; hard links are not detected.
-- `cd <dir> && ...` and `git -C <dir>` are refused rather than followed; a one-letter name in front of a colon with no
-  blank after it on Windows, the PowerShell provider words, an unquoted pattern operand, an 8.3 short name of a protected
+- `cd <dir> && ...` and `git -C <dir>` are refused rather than followed; a letter, a colon and white
+  space outside a text position on Windows, `tar -fTest.tar`, the PowerShell provider words, an unquoted pattern operand, an 8.3 short name of a protected
   name, `git restore -s <rev> -- <a file deleted since>` and every git subcommand outside the plain set with no path are
   refused although harmless; the git path walk stops at 3000 directory reads and then refuses.
 - Owner-listed git subcommands outside the named sets (`merge`, `pull`, `rebase`, ...) are judged on the words after
@@ -177,12 +198,17 @@ every `isolation` key absent):
   the refused-start record on (in the ghorc tmp directory) can be deleted by the lead; the comparison of the start
   directory's settings file reads that one file, not parent directories, `.claude/settings.local.json` or the scripts a
   hook runs.
+- Some read-only forms are refused: `git grep` and `git blame` with `--`, `git status -- .claude`, `git checkout HEAD~1
+  src/a.js` without `--`, and any `env` key of the project's `.claude/settings.json` outside the harmless list (the keys
+  move to `.claude/settings.local.json`, and a profiled worker does not get them).
 - `CLAUDE.md`, `.vscode`, `.husky` and similar files are outside the protected set; the outbox is shared between
   profiled workers.
 - `hooks`, `enabledPlugins` and `apiKeyHelper` of the project's `.claude/settings.json` are not named by the scan; the
   pre-start check does not load that file, and only the fingerprint hashes it.
 - Other programs with a link-following switch (`du -L`, `cp -rL`, `tar -h`) are not looked at when an owner
-  lists them; a start hidden in a quoted string, typed into a pane or made without `hc` or `herdr` is not seen; with
+  lists them; other programs that read file names from a file (`xargs -a`, `md5sum -c`, `file -f`, `cpio`, `zip -@`, `7z @listfile`,
+  `rsync --include-from`) and abbreviations of the file-list options shorter than `--files` (other than for `wc`, `du`,
+  `sort`, `tar`) are not judged; the known-option lists of `grep` and `rg` decide where the pattern is; a start hidden in a quoted string, typed into a pane or made without `hc` or `herdr` is not seen; with
   `tabs.enabled: false` the whole tabs guard stands aside. The full list of holes and of false refusals is in
   `docs/isolation.md#limits`.
 

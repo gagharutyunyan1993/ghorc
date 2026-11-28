@@ -269,7 +269,9 @@ Known limits:
   exception: an invalid `.claude/ghorc.json` makes the heavy guard deny heavy commands for everyone until the file is
   fixed. The isolation checks are off by default; read [docs/isolation.md](docs/isolation.md#limits) before relying on
   them (on native Windows there is no sandbox: the checks are a seat belt against mistakes, not a boundary). A hook
-  that runs out of Claude Code's 5 second timeout under heavy machine load lets the call through there too.
+  that runs out of Claude Code's 5 second timeout under heavy machine load lets the call through there too, and so does
+  a guard hook whose own files cannot be loaded (a broken installation), except a profiled worker's confinement hook,
+  which refuses.
 
 ## ❓ FAQ
 
