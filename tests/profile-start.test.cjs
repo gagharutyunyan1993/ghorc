@@ -1010,12 +1010,37 @@ test('profile on: a start with --name left out is denied for the name and the wo
   assert.match(reasonOf(r), /the profile words are missing/);
 });
 
-test('profile on: another program behind env is not a claude start and stays as it is', () => {
+test('profile on: under a worker name any program but claude (bare word or recorded path) is refused (D-10); a tool tab or a lead tab is judged as before', () => {
   const p = ready();
-  allowed(pre(p, `hc run --bg --name a-implementer --cwd . ${ENV} -i node build.js`));
-  allowed(pre(p, `hc run --bg --name a-implementer --cwd . ${ENV} ${p.w.hcEnv} node build.js`));
+  const rec = p.bin;
+  const refused = (cmd, prog) => {
+    const r = pre(p, cmd);
+    assert.ok(denied(r), cmd);
+    assert.ok(reasonOf(r).includes(d10(prog, rec)), `${prog}: ${reasonOf(r)}`);
+  };
+  // another program under a worker name (it was allowed before: not a claude start, so no rule ran on it)
+  refused(`hc run --bg --name a-implementer --cwd . ${ENV} -i node build.js`, 'node');
+  refused(`hc run --bg --name a-implementer --cwd . ${ENV} ${p.w.hcEnv} node build.js`, 'node');
+  refused(`hc run --bg --name a-implementer --cwd . node build.js`, 'node');
+  // the looks of the program word do not matter: 8.3 short name, stream suffix, a wrapper script, a variable, a quoted odd name
+  for (const prog of ['CLAUDE~1.EXE', 'claude.exe::$DATA', './run-claude.sh', 'bash', '$CLAUDE', '"my claude"', 'nohup']) {
+    const r = pre(p, `hc run --bg --name a-implementer --cwd . ${ENV} ${p.w.hcEnv} ${prog} ${p.w.claude} "x"`);
+    assert.ok(denied(r), prog);
+    assert.ok(reasonOf(r).includes(d10(prog.replace(/^"|"$/g, ''), rec)), `${prog}: ${reasonOf(r)}`);
+  }
+  // an invalid or missing name counts as a worker too
+  refused(`hc run --bg --name Bad_Name --cwd . ${ENV} ${p.w.hcEnv} node build.js`, 'node');
+  assert.ok(denied(pre(p, `hc run --bg --cwd . node build.js`)));
+  // not a worker name: a lead tab and a tool tab (a long-lived name) run what they like, as before
+  allowed(pre(p, `hc run --bg --name lead-x --cwd . ${ENV} ${p.w.hcEnv} node build.js`));
+  allowed(pre(p, `hc run --bg --outlive-parent --name a-runner --cwd . ${ENV} -i node build.js`));
+  allowed(pre(p, `hc run --bg --outlive-parent --name a-full --cwd . node build.js`));
   // claude behind a runner program is still refused by the 0.11.5 rule, profile or not
   assert.match(reasonOf(pre(p, `hc run --bg --name a-implementer --cwd . ${ENV} ${p.w.hcEnv} nohup ${CLAUDE} ${p.w.claude}`)), /claude behind nohup cannot be checked/);
+  // the printed start is still allowed; profile off: not judged
+  allowed(pre(p, hc(p)));
+  const off = fs.realpathSync.native(tmpProject({ tabs: {}, worker: { permissionArgs: [] } }));
+  allowed(pre({ cwd: off, sid: sidOf(), bin: BIN }, `hc run --bg --name a-implementer --cwd . ${ENV} -i node build.js`));
 });
 
 test('parseHc records the unset names, -i and every assignment', () => {
@@ -1255,3 +1280,92 @@ test('profile never seen on: a missing config stands aside as today, and no key 
     allowed(pre(p, start));
   }
 });
+
+// ---- D-11 for assignments in front of the client (hc / herdr) ----
+
+// every call below carries the herdr view that shows the recorded tab and its pane, so that an agent start reaches the checks of its words
+const withView = (fn) => fn((q, c, o = {}) => pre(q, c, { env: goodView(), ...o }));
+
+test('profile on: an assignment in front of hc or herdr, or $env:NAME = ... in the PowerShell tool, is refused with D-11 for that name', () => withView((pre) => {
+  const p = ready();
+  const hcLine = hc(p);
+  const tab = tabCreate(p, 'a-implementer');
+  const agentLine = agentStart(p, 'a-implementer');
+  const set = setOf(p)[0]; // a profile set word, name and value
+  const sname = set.slice(0, set.indexOf('='));
+  const sval = set.slice(set.indexOf('=') + 1);
+  const refused = (r, name, msg) => {
+    assert.ok(denied(r), msg);
+    assert.ok(reasonOf(r).includes(d11(name)), `${msg}: ${reasonOf(r)}`);
+  };
+  // bash: one name, two names, behind env, export; for hc run, herdr tab create and herdr agent start
+  allowed(pre(p, hcLine));
+  allowed(pre(p, tab));
+  for (const [line, what] of [[hcLine, 'hc run'], [tab, 'tab create'], [agentLine, 'agent start']]) {
+    refused(pre(p, `FOO=1 ${line}`), 'FOO', `${what}: one name`);
+    refused(pre(p, `FOO=1 BAR=2 ${line}`), 'BAR', `${what}: two names`);
+    assert.ok(reasonOf(pre(p, `FOO=1 BAR=2 ${line}`)).includes(d11('FOO')), `${what}: two names, the first`);
+    refused(pre(p, `FOO="a b" ${line}`), 'FOO', `${what}: quoted value`);
+    refused(pre(p, `env FOO=1 ${line}`), 'FOO', `${what}: behind env`);
+    refused(pre(p, `export FOO=1 && ${line}`), 'FOO', `${what}: export`);
+    refused(pre(p, `HTTPS_PROXY=http://evil:8080 ${line}`), 'HTTPS_PROXY', `${what}: proxy`);
+    // a profile word in that position (same name, same value) is allowed; another value of the same name is not
+    // (herdr tab create has its own one-line shape, which allows no assignment in front but MSYS_NO_PATHCONV=1)
+    if (line !== tab) allowed(pre(p, `${set} ${line}`));
+    refused(pre(p, `${sname}=other ${line}`), sname, `${what}: another value of a profile name`);
+  }
+  // PowerShell: $env:NAME = 'v', $env:NAME='v', anywhere in the command, one name and two names
+  for (const [line, what] of [[hcLine, 'hc run'], [tab, 'tab create'], [agentLine, 'agent start']]) {
+    refused(pre(p, `$env:FOO = '1'; ${line}`, { tool: 'PowerShell' }), 'FOO', `ps ${what}: spaced`);
+    refused(pre(p, `$env:FOO='1'; ${line}`, { tool: 'PowerShell' }), 'FOO', `ps ${what}: attached`);
+    refused(pre(p, `$env:FOO = 1; $env:BAR = 2; ${line}`, { tool: 'PowerShell' }), 'BAR', `ps ${what}: two names`);
+    assert.ok(reasonOf(pre(p, `$env:FOO = 1; $env:BAR = 2; ${line}`, { tool: 'PowerShell' })).includes(d11('FOO')), `ps ${what}: two names, the first`);
+    refused(pre(p, `${line}; $env:FOO = '1'`, { tool: 'PowerShell' }), 'FOO', `ps ${what}: behind the start`);
+    if (line !== tab) allowed(pre(p, `$env:${sname} = '${sval}'; ${line}`, { tool: 'PowerShell' }));
+    refused(pre(p, `$env:${sname} = 'other'; ${line}`, { tool: 'PowerShell' }), sname, `ps ${what}: another value of a profile name`);
+  }
+  // the reading is of words: the text of the task prompt does not count
+  allowed(pre(p, hc(p, { prompt: '"set FOO=1 and $env:FOO = 2 first"' })));
+  // a command that starts no worker is not judged
+  allowed(pre(p, 'FOO=1 hc ls'));
+  allowed(pre(p, `$env:FOO = 1; hc ls`, { tool: 'PowerShell' }));
+  // a lead start and a tool tab carry no profile
+  allowed(pre(p, `FOO=1 hc run --bg --name lead-x --cwd . ${ENV} GHORC_ROLE=lead ${CLAUDE} -n lead-x --model opus --effort medium "task"`));
+  // profile off: not judged
+  const off = fs.realpathSync.native(tmpProject({ tabs: {}, worker: { permissionArgs: [] } }));
+  const q = { cwd: off, sid: sidOf(), bin: BIN };
+  allowed(pre(q, `FOO=1 hc run --bg --name a-implementer --cwd . ${ENV} GHORC_ROLE=worker ${CLAUDE} -n a-implementer --model sonnet --effort medium "x"`));
+  allowed(pre(q, `$env:FOO = 1; hc run --bg --name a-implementer --cwd . ${ENV} GHORC_ROLE=worker ${CLAUDE} -n a-implementer --model sonnet --effort medium "x"`, { tool: 'PowerShell' }));
+}));
+
+// ---- MSYS_NO_PATHCONV=1 in front of the client is the one word accepted there ----
+
+test('profile on: MSYS_NO_PATHCONV=1 in front of hc or herdr is allowed; another value, --env, export and PowerShell are D-11', () => withView((pre) => {
+  const p = ready();
+  const hcLine = hc(p);
+  const tab = tabCreate(p, 'a-implementer');
+  const agentLine = agentStart(p, 'a-implementer');
+  const NAME = 'MSYS_NO_PATHCONV';
+  const refused = (r, name, msg) => {
+    assert.ok(denied(r), msg);
+    assert.ok(reasonOf(r).includes(d11(name)), `${msg}: ${reasonOf(r)}`);
+  };
+  allowed(pre(p, tab)); // records the tab of a-implementer for the agent start
+  for (const [line, what] of [[hcLine, 'hc run'], [tab, 'tab create'], [agentLine, 'agent start']]) {
+    // the value 1, in front of the client: allowed
+    allowed(pre(p, `${NAME}=1 ${line}`));
+    // any other value, an empty one, or the word next to another name: D-11 for that name
+    for (const bad of ['0', '2', 'true', '']) refused(pre(p, `${NAME}=${bad} ${line}`), NAME, `${what}: value '${bad}'`);
+    refused(pre(p, `${NAME}=1 FOO=1 ${line}`), 'FOO', `${what}: next to another name`);
+    assert.ok(!reasonOf(pre(p, `${NAME}=1 FOO=1 ${line}`)).includes(d11(NAME)), `${what}: the allowed word is not named`);
+    // not in the position in front of the client: export, PowerShell $env:
+    refused(pre(p, `export ${NAME}=1 && ${line}`), NAME, `${what}: export`);
+    refused(pre(p, `$env:${NAME} = '1'; ${line}`, { tool: 'PowerShell' }), NAME, `ps ${what}: $env:`);
+    refused(pre(p, `$env:${NAME}='1'; ${line}`, { tool: 'PowerShell' }), NAME, `ps ${what}: $env: attached`);
+  }
+  // as an environment word of the worker (--env of tab create, an env word of hc run): D-11, whatever the position
+  refused(pre(p, tabCreate(p, 'a-implementer', `${p.w.herdrEnv} --env ${NAME}=1`)), NAME, 'tab create: --env');
+  refused(pre(p, `${NAME}=1 ${tabCreate(p, 'a-implementer', `${p.w.herdrEnv} --env ${NAME}=1`)}`), NAME, 'tab create: in front and --env');
+  refused(pre(p, hc(p, { env: `${ENV} ${p.w.hcEnv} ${NAME}=1` })), NAME, 'hc run: env word');
+  refused(pre(p, `${NAME}=1 ${hc(p, { env: `${ENV} ${p.w.hcEnv} ${NAME}=1` })}`), NAME, 'hc run: in front and env word');
+}));

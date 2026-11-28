@@ -1472,6 +1472,63 @@ const D10 = (prog, recorded) => `worker profile: ${prog} is not the claude progr
 // docs/isolation.md, docs/workflow.md, docs/with-herdr.md, worker-profile.cjs --args) carries the profile's words only.
 const PROFILE_ENV_ALLOW = [];
 const D11 = (name, plugin) => `worker profile: ${name} is an environment word the profile does not set; a profiled worker starts with the profile's words only (node "${plugin}/scripts/worker-profile.cjs" --args prints them).`;
+// The NAME=value words that the shell puts into the environment of the hc / herdr client itself, which the guard cannot tell from the
+// worker's own environment words: bash `FOO=1 hc run ...` (also behind `env`) and `export FOO=1`, PowerShell `$env:FOO = '1'` anywhere in
+// the command. Values are read decoded (quotes removed). A word whose value cannot be read stays as `NAME=`.
+function clientAssignments(command, powershell) {
+  const out = [];
+  let segs = [];
+  try {
+    const raw = rawSegments(command, powershell);
+    segs = powershell ? splitAmp(raw) : raw;
+  } catch {
+    return out;
+  }
+  const ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
+  for (const words of segs) {
+    if (powershell) {
+      words.forEach((w, k) => {
+        const m = /^\$env:([A-Za-z_]\w*)(=.*)?$/i.exec(w);
+        if (!m) return;
+        let rest = m[2];
+        if (rest === undefined) {
+          const nx = words[k + 1];
+          if (nx === undefined || !nx.startsWith('=') || nx.startsWith('==')) return;
+          rest = nx === '=' ? `=${words[k + 2] === undefined ? '' : words[k + 2]}` : nx;
+        }
+        out.push({ w: `${m[1]}${rest}`, front: false });
+      });
+      continue;
+    }
+    if (progBase(words[0] || '') === 'export') {
+      for (const w of words.slice(1)) if (ASSIGN.test(w)) out.push({ w, front: false });
+      continue;
+    }
+    const got = [];
+    let i = 0;
+    while (i < words.length && (ASSIGN.test(words[i]) || /^env(?:\.exe)?$/.test(progBase(words[i])))) {
+      if (ASSIGN.test(words[i])) got.push(words[i]);
+      i++;
+    }
+    if (got.length && /^(?:hc|herdr)(?:\.exe)?$/.test(progBase(words[i] || ''))) out.push(...got.map((w) => ({ w, front: true })));
+  }
+  return out;
+}
+// The one word allowed in front of the client, only in that position (not as `export`, not as a PowerShell `$env:` assignment, not as an
+// environment word of the worker or a `--env` value): bash MSYS_NO_PATHCONV=1, the form the herdr tab create shape rule allows too.
+const CLIENT_FRONT_ALLOW = ['MSYS_NO_PATHCONV=1'];
+// D-11 for the assignments in front of the client: refused for each name unless the name and value are one of the profile's own set words
+function clientEnvNames(command, powershell, e) {
+  const out = [];
+  for (const { w, front } of clientAssignments(command, powershell)) {
+    const n = nameOfWord(w);
+    const val = w.slice(n.length + 1);
+    if (e.set.some((s) => sameVar(nameOfWord(s), n) && s.slice(nameOfWord(s).length + 1) === val)) continue;
+    if (front && CLIENT_FRONT_ALLOW.some((a) => sameVar(nameOfWord(a), n) && a.slice(nameOfWord(a).length + 1) === val)) continue;
+    if (!out.some((o) => sameVar(o, n))) out.push(n);
+  }
+  return out;
+}
 function foreignEnvNames(names, e) {
   const own = [...e.set.map(nameOfWord), ...e.unset, ...PROFILE_ENV_ALLOW];
   const out = [];
@@ -1630,6 +1687,12 @@ function checkProfile(p, ctx, v, fixedArgs, name) {
       const recorded = recordedClaude(ctx.root, lib);
       if (!hasVar(prog, ctx.powershell) && !programOk(prog, recorded)) v.push(D10(prog, recorded));
     }
+  }
+  // D-11: an assignment in front of the client (FOO=1 hc run ..., PowerShell $env:FOO = ...) reaches the client's environment, which the
+  // guard cannot tell from the worker's: refused for each name, unless it is one of the profile's own set words (name and value)
+  for (const n of clientEnvNames(ctx.command || '', ctx.powershell, e)) {
+    const text = D11(n, lib.pluginRoot());
+    if (!v.includes(text)) v.push(text);
   }
   if (p.type !== 'tab-create') {
     // D-8: a variable or substitution among the environment words and the claude arguments (the quoted task prompt is not judged)
@@ -1884,9 +1947,14 @@ function checkParsed(p, ctx) {
       // env followed by a word that is no program (a variable could expand to NAME=value words or to claude itself): when claude stands
       // further on, the words in front of it are judged by D-8 all the same
       for (const w of variableWords(ctx.command || '', ctx.powershell, p.tokens[p.tokens.length - 1] === '""', 'start')) v.push(D8(w));
-      // Windows reads `claude.exe ` and `claude.exe.` as claude.exe, but the word is no claude program to the parse above: refused (D-10)
+      // D-10 for every program under a worker name, whatever the word looks like (an 8.3 short name, a stream suffix, `claude.exe `
+      // that Windows reads as claude.exe, a wrapper script, another program): only the bare word claude or the recorded path may run
+      // there. A tool tab (a long-lived name such as <pkg>-runner) and a lead tab are not judged here.
       const prog = String(((decodedPartner(p, ctx) || p).tokens || [])[p.progIdx] || '');
-      if (CLAUDE.test(prog.replace(/[\s.]+$/, ''))) v.push(D10(prog, recordedClaude(ctx.root, profileLib())));
+      if (prog !== '' && !p.envBad) {
+        const recorded = recordedClaude(ctx.root, profileLib());
+        if (!programOk(prog, recorded)) v.push(D10(prog, recorded));
+      }
     }
     if (v.length && !p.envBad) { // with an env option that cannot be read a corrected form would only echo it
       let head = tk.slice(0, p.progIdx);
