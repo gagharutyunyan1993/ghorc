@@ -187,6 +187,7 @@ Full cycle: [docs/workflow.md](docs/workflow.md).
 | Any heavy command while `.claude/ghorc.json` is invalid | The lead runs the full check once, in the background |
 | With `isolation.subagents` on: a subagent's tool, path or command outside the project | |
 | With `isolation.workerProfile` on: a worker start without the profile words or a passing pre-start check | |
+| With `isolation.workerProfile` on: a profiled worker's tool, path or command outside its project | |
 
 Denied for subagents: `claude -p`, `herdr agent start|prompt|send-keys`, `herdr pane run|send-keys|send-text`,
 `hc run|exec|keys|interrupt` (and `hc send`, except a worker to its own parent).
