@@ -5,7 +5,7 @@
 // the report file reads, the state file and the optional notification.
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const { segments, matches, compile, stripHeredocs, stdinScripts, encodedScripts } = require('./cmd.cjs');
 const backend = require('./backend.cjs');
 const { tmpDir, atomicWrite } = require('./tmp.cjs');
@@ -1412,7 +1412,13 @@ function judgedWords(words, quotedLast, kind) {
     const j = lc.findIndex((b, k) => k > hc + 1 && /^claude(?:\.(?:exe|cmd|bat|ps1))?$/.test(b));
     if (j < 0) return null;
     const e = lc.findIndex((b, k) => k > hc + 1 && k < j && /^env(?:\.exe)?$/.test(b));
-    return cut(words.slice(e >= 0 ? e : j));
+    // the value of --cwd (in front of the environment words) is judged like every word after it
+    const cwd = [];
+    for (let k = hc + 2; k < (e >= 0 ? e : j); k++) {
+      if (words[k] === '--cwd' && k + 1 < words.length) cwd.push(words[k + 1]);
+      else if (words[k].startsWith('--cwd=')) cwd.push(words[k].slice(6));
+    }
+    return [...cwd, ...cut(words.slice(e >= 0 ? e : j))];
   }
   const ag = lc.findIndex((b, k) => /^herdr(?:\.exe)?$/.test(b) && words[k + 1] === 'agent' && words[k + 2] === 'start');
   if (ag >= 0) {
@@ -1440,16 +1446,48 @@ function variableWords(command, powershell, quotedLast, kind) {
 }
 const D8 = (w) => `worker profile: ${w} is a variable or substitution in a worker start; while isolation.workerProfile is on the guard must see every word as it will run. Write the value out.`;
 
+// D-10: the program of a profiled hc worker start. The pre-start verdict was earned by one claude program (its recorded id), so the
+// start runs the bare word `claude` (`claude.exe` on win32, which is how the lead skill prints it) or exactly that path (compared as the
+// file system does: slashes alike, case-insensitive on win32). Another directory, claude.cmd, claude.ps1 or a relative path is refused.
+const normPath = (x) => (process.platform === 'win32' ? String(x).replace(/\\/g, '/').toLowerCase() : String(x).replace(/\\/g, '/'));
+function recordedClaude(root, lib) {
+  try {
+    const v = lib.readVerdict(root);
+    if (v && v.claude && typeof v.claude.id === 'string' && v.claude.id) return v.claude.id;
+  } catch {
+    /* the live lookup below */
+  }
+  try {
+    const c = lib.findClaude(process.env);
+    if (c && typeof c.id === 'string') return c.id;
+  } catch {
+    /* none recorded */
+  }
+  return '';
+}
+const programOk = (prog, recorded) => (process.platform === 'win32' ? /^claude(?:\.exe)?$/i : /^claude$/).test(prog) || (recorded !== '' && normPath(prog) === normPath(recorded));
+const D10 = (prog, recorded) => `worker profile: ${prog} is not the claude program the pre-start check ran (${recorded || 'none recorded'}); start the worker with the word claude or with that exact path.`;
+// D-11: the environment words of a profiled worker start are a closed list: the profile's own set and unset names (a contradicting value
+// of such a name has its own text, D-4 / D-5) and the names on this small allow-list. It is empty: every documented start (skills/lead,
+// docs/isolation.md, docs/workflow.md, docs/with-herdr.md, worker-profile.cjs --args) carries the profile's words only.
+const PROFILE_ENV_ALLOW = [];
+const D11 = (name, plugin) => `worker profile: ${name} is an environment word the profile does not set; a profiled worker starts with the profile's words only (node "${plugin}/scripts/worker-profile.cjs" --args prints them).`;
+function foreignEnvNames(names, e) {
+  const own = [...e.set.map(nameOfWord), ...e.unset, ...PROFILE_ENV_ALLOW];
+  const out = [];
+  for (const n of names) if (!own.some((a) => sameVar(a, n)) && !out.some((o) => sameVar(o, n))) out.push(n);
+  return out;
+}
+
 // The text of `herdr pane list` or `herdr tab list` (noun 'pane' | 'tab'), or null when it cannot be had: a failed, timed-out or missing
 // program. The seams GHORC_HERDR_PANES_JSON / GHORC_HERDR_TABS_JSON hold the answer (no process is started then). Bounded by listMs
 // like the agent list read, HERDR_BIN_PATH tried as in lib/backend.cjs when herdr is not on PATH.
 function readHerdrView(env, noun) {
-  const seam = env[noun === 'pane' ? 'GHORC_HERDR_PANES_JSON' : 'GHORC_HERDR_TABS_JSON'];
-  if (seam !== undefined) return String(seam);
+  const seam = env[noun === 'pane' ? 'GHORC_HERDR_PANES_JSON' : 'GHORC_HERDR_TABS_JSON'];  if (seam !== undefined) return String(seam);
   try {
-    let r = backend.runTool(backend.herdrSpec(env), [noun, 'list'], undefined, listMs(env));
+    let r = backend.runTool(backend.herdrSpec(env), [noun, 'list'], bounded(), listMs(env));
     const alt = String(env.HERDR_BIN_PATH || '').trim();
-    if (r.missing && alt && !String(env.GHORC_HERDR_BIN || '').trim()) r = backend.runTool([alt], [noun, 'list'], undefined, listMs(env));
+    if (r.missing && alt && !String(env.GHORC_HERDR_BIN || '').trim()) r = backend.runTool([alt], [noun, 'list'], bounded(), listMs(env));
     return r.missing || r.status !== 0 ? null : r.stdout;
   } catch {
     return null;
@@ -1522,6 +1560,8 @@ function checkProfile(p, ctx, v, fixedArgs, name) {
     };
     for (const w of e.set) check(w, nameOfWord(w));
     for (const n of e.unset) check(`${n}=`, n);
+    // D-11: no --env name but the profile's own (a variable value is judged by D-8)
+    for (const n of foreignEnvNames(vals.filter((x) => typeof x === 'string' && !hasVar(x, ctx.powershell)).map(nameOfWord), e)) v.push(D11(n, lib.pluginRoot()));
     // D-8: every word but the value of --workspace when that is the own-workspace variable (the decoded words of the one-line shape)
     if (c) {
       const dd = c.words.indexOf('--');
@@ -1581,6 +1621,14 @@ function checkProfile(p, ctx, v, fixedArgs, name) {
         if (!exact) add.push(w);
       }
       out.env = add;
+      // D-11: no environment word but the profile's own (-u names and NAME=value words; a variable is judged by D-8)
+      const named = [...p.allAssigns.map((a) => a.t), ...p.unsets].filter((x) => !hasVar(x, ctx.powershell)).map(nameOfWord);
+      for (const n of foreignEnvNames(named, e)) v.push(D11(n, lib.pluginRoot()));
+      // D-10: the program is the bare word or the recorded path (the decoded reading, so a quoted path counts as written)
+      const r = q || p;
+      const prog = String(r.tokens[r.progIdx] || '');
+      const recorded = recordedClaude(ctx.root, lib);
+      if (!hasVar(prog, ctx.powershell) && !programOk(prog, recorded)) v.push(D10(prog, recorded));
     }
   }
   if (p.type !== 'tab-create') {
@@ -1836,6 +1884,9 @@ function checkParsed(p, ctx) {
       // env followed by a word that is no program (a variable could expand to NAME=value words or to claude itself): when claude stands
       // further on, the words in front of it are judged by D-8 all the same
       for (const w of variableWords(ctx.command || '', ctx.powershell, p.tokens[p.tokens.length - 1] === '""', 'start')) v.push(D8(w));
+      // Windows reads `claude.exe ` and `claude.exe.` as claude.exe, but the word is no claude program to the parse above: refused (D-10)
+      const prog = String(((decodedPartner(p, ctx) || p).tokens || [])[p.progIdx] || '');
+      if (CLAUDE.test(prog.replace(/[\s.]+$/, ''))) v.push(D10(prog, recordedClaude(ctx.root, profileLib())));
     }
     if (v.length && !p.envBad) { // with an env option that cannot be read a corrected form would only echo it
       let head = tk.slice(0, p.progIdx);
@@ -1980,12 +2031,28 @@ const listMs = (env = process.env) => {
   return Number.isFinite(n) && n > 0 ? n : 2500;
 };
 
+// One deadline for every read of a hook run (herdr agent list, tab list, pane list, hc ls): the guard prints its decision no later than
+// DECISION_MS after the hook process started, because a hook that Claude Code stops at its own timeout lets the command through. The hook
+// script sets it (setDeadline); without it (library use, tests of single functions) nothing is clamped. A read that has no time left is
+// not started and counts as failed, which the callers already treat as "unreadable" (a profiled agent start is then refused by D-9).
+const DECISION_MS = 6000;
+let DEADLINE_AT = null;
+function setDeadline(at = Date.now() - process.uptime() * 1000 + DECISION_MS) {
+  DEADLINE_AT = at;
+}
+const bounded = (run = execFileSync) => (file, args, o = {}) => {
+  if (DEADLINE_AT === null) return run(file, args, o);
+  const left = Math.floor(DEADLINE_AT - Date.now()); // execFileSync wants an unsigned integer
+  if (left <= 0) throw new Error('the time for this decision is used up');
+  return run(file, args, { ...o, timeout: Math.min(Number(o.timeout) > 0 ? Math.floor(Number(o.timeout)) : left, left) });
+};
+
 // The terminal backend of this session, 'hc' | 'herdr' | 'none' (the test seams count as a backend); asked only after a match.
 function backendKind(env = process.env, cwd, session) {
   try {
     if (env.GHORC_CAPACITY_HC_JSON !== undefined) return 'hc';
     if (env.GHORC_CAPACITY_HERDR_JSON !== undefined) return 'herdr';
-    return backend.detect({ env, cwd, timeoutMs: listMs(env), session, verdictOnly: true }).backend;
+    return backend.detect({ env, cwd, timeoutMs: listMs(env), session, verdictOnly: true, exec: bounded() }).backend;
   } catch {
     return 'none';
   }
@@ -2055,9 +2122,9 @@ function readLive(env = process.env, cwd, prefer, session) {
       if (r) return r.entries ? r : null;
     }
     // the verdict may come from the 30 s cache, the list never does: the probe below is a fresh `herdr agent list`
-    const d = backend.detect({ env, cwd, prefer, timeoutMs: listMs(env), session });
+    const d = backend.detect({ env, cwd, prefer, timeoutMs: listMs(env), session, exec: bounded() });
     if (d.backend === 'hc') {
-      const raw = backend.hcText(env);
+      const raw = backend.hcText(env, bounded());
       const entries = raw === null ? null : parseHcList(raw);
       return entries ? { kind: 'hc', entries, self: d.terminal } : null;
     }
@@ -2224,6 +2291,18 @@ function recordProfileTabs(session, names, now = Date.now()) {
   writeTabState(session, st, now);
 }
 
+// D-12: the state of this session keeps one more key, `profSeen` (the time the guard first saw isolation.workerProfile on in this
+// session). markProfileSeen writes it once; profileWasSeen tells a later hook run that the profile has been on, so a config that is gone
+// or unreadable now does not read as "never opted in".
+function markProfileSeen(session, now = Date.now()) {
+  const st = readTabState(session);
+  if (typeof st.profSeen === 'number') return;
+  st.profSeen = now;
+  writeTabState(session, st, now);
+}
+const profileWasSeen = (session) => typeof readTabState(session).profSeen === 'number';
+const D12 = 'worker profile: .claude/ghorc.json had isolation.workerProfile on earlier in this session and is now missing or unreadable; restore it before starting a worker.';
+
 // Records the names of an hc close in the state of this session, for the CLOSE? check of the next report.
 function recordClose(session, names, now = Date.now()) {
   if (!names.length) return;
@@ -2319,6 +2398,7 @@ function evaluate(live, prevState, now, { root, s, workspace = '', session = '' 
       state.profTabs = { ...(state.profTabs || {}), [key]: at };
     }
   }
+  if (typeof prevState.profSeen === 'number') state.profSeen = prevState.profSeen; // D-12: the profile was seen on in this session
   const agentCount = rows.filter((r) => !r.long).length;
   const lines = [];
   const blocked = [];
@@ -2447,6 +2527,10 @@ module.exports = {
   readHerdrView,
   viewRows,
   paneInTabOf,
+  setDeadline,
+  markProfileSeen,
+  profileWasSeen,
+  D12,
   NORESULT_GRACE_MS,
   parseHerdrList,
   parseHcList,
