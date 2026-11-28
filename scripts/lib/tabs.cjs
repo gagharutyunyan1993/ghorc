@@ -4,6 +4,7 @@
 // Used by scripts/tabs-guard.cjs. Pure functions where possible; the only I/O is the list call (hc ls / herdr agent list),
 // the report file reads, the state file and the optional notification.
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { spawn, execFileSync } = require('node:child_process');
 const { segments, matches, compile, stripHeredocs, stdinScripts, encodedScripts } = require('./cmd.cjs');
@@ -1786,6 +1787,21 @@ function clonesKey(root, s) {
     const k = projectKey(d);
     if (k && !keys.includes(k)) keys.push(k);
   }
+  // the system temp directory in the same forms (K-4 treats it and the directories down to the clones directory as naming it); one
+  // more realpath, kept on the array so the hook run does it once
+  const tmpKeys = [];
+  const sys = os.tmpdir();
+  let sysReal = sys;
+  try {
+    sysReal = fs.realpathSync.native(sys);
+  } catch {
+    /* the raw form stays */
+  }
+  for (const d of [sysReal, sys]) {
+    const k = fsKey(d).toLowerCase();
+    if (k && !tmpKeys.includes(k)) tmpKeys.push(k);
+  }
+  keys.tmp = tmpKeys;
   return keys;
 }
 
@@ -1846,46 +1862,174 @@ function touchWords(words, ctx) {
 }
 
 const GLOB_CHAR = /[*?[{]/;
-// A word with a glob character names the clones directory by a path rule, not by the shape of the glob: its fixed part (the text before
-// the first glob character, cut back to the last separator) is resolved like other path words (a relative one against the command's cwd,
-// . and .. folded, the drive forms normalised), and the word names a clone when the clones directory is that directory, lies under it,
-// or it lies under the clones directory. A fixed part that cannot be resolved (no cwd, a variable in it) names a clone when the text
-// of the command also holds `clone` (any case).
-function globNames(word, keys, cwd, textHasClone) {
-  const at = String(word).search(GLOB_CHAR);
-  if (at < 0) return false;
-  const fixed = slashes(String(word).slice(0, at));
-  const cut = fixed.slice(0, fixed.lastIndexOf('/') + 1);
-  const absolute = /^(?:[A-Za-z]:|\/)/.test(cut);
-  if (/[$%~`]/.test(cut) || (!absolute && !cwd)) return textHasClone;
-  const f = fsKey(absolute ? cut : `${slashes(cwd)}/${cut}`).toLowerCase();
-  const base = f.endsWith('/') ? f : `${f}/`;
-  return keys.some((d) => d === f || d.startsWith(base) || f.startsWith(`${d}/`));
+// The shape of a glob over the clones directory's name: `clones` and a glob character, `clone` + glob + `s-`, or a glob where the hash is
+const CLONES_SHAPE = /clones[*?[{]|clone[*?[{]s?-|clones-[0-9a-f-]*[*?[{]/;
+const BRACE_CAP = 64;
+const UNSURE = Symbol('brace expansion not certain');
+
+// The alternatives of a `{a..c}` / `{1..5}` / `{01..10..2}` range body, or null when the body is no range (then the braces are ordinary text)
+function rangeAlts(body) {
+  const out = [];
+  let m = /^(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?$/.exec(body);
+  if (m) {
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    const step = Math.abs(Number(m[3] === undefined ? 1 : m[3])) || 1;
+    if (!Number.isFinite(a) || !Number.isFinite(b) || Math.floor(Math.abs(b - a) / step) + 1 > BRACE_CAP) throw UNSURE;
+    const width = /^-?0\d/.test(m[1]) || /^-?0\d/.test(m[2]) ? Math.max(m[1].length, m[2].length) : 0;
+    for (let n = a; a <= b ? n <= b : n >= b; n += a <= b ? step : -step) out.push(width ? String(n).padStart(width, '0') : String(n));
+    return out;
+  }
+  m = /^([A-Za-z])\.\.([A-Za-z])(?:\.\.(-?\d+))?$/.exec(body);
+  if (m) {
+    const a = m[1].charCodeAt(0);
+    const b = m[2].charCodeAt(0);
+    const step = Math.abs(Number(m[3] === undefined ? 1 : m[3])) || 1;
+    for (let n = a; a <= b ? n <= b : n >= b; n += a <= b ? step : -step) out.push(String.fromCharCode(n));
+    return out;
+  }
+  return null;
+}
+// A word the way bash expands its braces (nested too): `{a,b}` and ranges. -> the list of words, or null when the expansion is not
+// certain (more than BRACE_CAP alternatives, an absurd length). A `{` without a top-level `,` and without a range stays ordinary text, and
+// so does a word with white space (it was quoted, and bash expands no braces in a quoted word).
+function braceAlts(word) {
+  if (!word.includes('{') || /\s/.test(word)) return [word];
+  if (word.length > 4096) return null;
+  const walk = (s) => {
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] !== '{') continue;
+      let depth = 0;
+      let j = i;
+      const commas = [];
+      for (; j < s.length; j++) {
+        if (s[j] === '{') depth++;
+        else if (s[j] === '}') {
+          depth--;
+          if (depth === 0) break;
+        } else if (s[j] === ',' && depth === 1) commas.push(j);
+      }
+      if (j >= s.length) continue; // never closed: ordinary text
+      let alts = null;
+      if (commas.length) {
+        alts = [];
+        let from = i + 1;
+        for (const c of commas) {
+          alts.push(s.slice(from, c));
+          from = c + 1;
+        }
+        alts.push(s.slice(from, j));
+      } else alts = rangeAlts(s.slice(i + 1, j));
+      if (!alts) continue; // ordinary braces: the ones inside are looked at on the next turns
+      if (alts.length > BRACE_CAP) throw UNSURE;
+      const out = [];
+      for (const a of alts) {
+        for (const r of walk(s.slice(0, i) + a + s.slice(j + 1))) {
+          out.push(r);
+          if (out.length > BRACE_CAP) throw UNSURE;
+        }
+      }
+      return out;
+    }
+    return [s];
+  };
+  try {
+    return walk(word);
+  } catch (e) {
+    if (e === UNSURE) return null;
+    throw e;
+  }
+}
+
+// A path word as a comparable key (the form of fsKey, lower case): a relative one against the command's cwd, with . and .. folded and the
+// drive forms (c:/, /c/, /mnt/c/, /cygdrive/c/) normalised. On win32 /tmp is the system temp directory (the MSYS alias). -> { key } or
+// { why }: 'variable' ($, %, ` or a ~ home), 'cwd' (relative and no cwd known), 'rooted' (win32: a rooted path that is no drive form and no
+// /tmp: Git Bash's own tree, which this guard cannot place).
+const VARIABLE = /[$%`]|(?:^|\/)~/;
+const ROOTED_DRIVE = /^\/(?:(?:cygdrive|mnt)\/)?[A-Za-z](?:\/|$)/;
+function resolveWord(w, cwd) {
+  const win = process.platform === 'win32';
+  if (VARIABLE.test(w)) return { why: 'variable' };
+  let t = slashes(w);
+  if (win && /^\/tmp(?:\/|$)/i.test(t)) t = slashes(os.tmpdir()) + t.slice(4);
+  if (/^[A-Za-z]:/.test(t) || ROOTED_DRIVE.test(t)) return { key: fsKey(t).toLowerCase() };
+  if (t.startsWith('/')) return win ? { why: 'rooted' } : { key: fsKey(t).toLowerCase() };
+  if (!cwd) return { why: 'cwd' };
+  return { key: fsKey(`${slashes(cwd)}/${t}`).toLowerCase() };
+}
+const underKey = (f, d) => f === d || f.startsWith(`${d}/`);
+const aboveKey = (f, d) => d.startsWith(f.endsWith('/') ? f : `${f}/`); // f is a proper ancestor of d
+
+// A plain word (no glob) names the clones directory when it resolves to it or to a place under it, or to the system temp directory or a
+// directory between that and the clones directory (the ghorc temp directory included). A place below those that is not under the clones
+// directory (a state file, another tool's directory) does not.
+function plainNames(f, keys) {
+  if (keys.some((d) => underKey(f, d))) return true;
+  const tmp = keys.tmp || [];
+  return keys.some((d) => aboveKey(f, d) && (f === d.slice(0, d.lastIndexOf('/')) || tmp.some((t) => underKey(f, t))));
+}
+
+// A word with a glob character names the clones directory by a path rule: its fixed part (the text before the first glob character, cut
+// back to the last separator) is resolved like other path words, and the word names a clone when the clones directory is that
+// directory, lies under it, or it lies under the clones directory. A fixed part that cannot be placed names a clone when it is a rooted
+// win32 path, or (a variable, no cwd) when the text of the command also holds `clone`. And the shape rule next to it: a word of the g2
+// shape (CLONES_SHAPE) names a clone wherever it points, unless its fixed part resolves inside the project and no other path word of the
+// segment points outside the project (`ls clones-*` in the project is the project's own, `find <elsewhere> -name 'clones-*'` is not).
+function globNames(w, at, ctx, seg, hasClone) {
+  const keys = ctx.clones;
+  const fixed = slashes(w.slice(0, at));
+  const r = resolveWord(fixed.slice(0, fixed.lastIndexOf('/') + 1), ctx.cwd);
+  const shape = CLONES_SHAPE.test(lowSlash(w));
+  if (r.why) return r.why === 'rooted' || shape || hasClone;
+  const f = r.key;
+  if (keys.some((d) => d === f || aboveKey(f, d) || underKey(f, d))) return true;
+  if (!shape) return false;
+  if (!(ctx.root && inside(f, ctx.root))) return true;
+  return seg.some((x) => {
+    if (x === w) return false;
+    const v = String(x).replace(/^--?[\w-]+=/, '');
+    if (!/[\\/]|^[~$%]|^[A-Za-z]:/.test(v)) return false;
+    const o = resolveWord(v, ctx.cwd);
+    return Boolean(o.why) || !inside(o.key, ctx.root);
+  });
 }
 
 // K-4: -> the deny reason, or null. The lead's command (not GHORC_ROLE=worker) whose text names the clones directory: one lower-case
 // substring test (and one test for a glob character); the segments are split only on a hit. A word names it by the key of the directory
 // (either spelling), by its bare name clones-<hash> (also behind a variable: %TEMP%/ghorc-x/clones-..), or by a glob that can match it
-// (globNames). A path reached through a variable, an earlier cd or a link inside the project is a stated limit.
-// ctx: { clones: clonesKey, powershell, starts, cwd }.
+// (globNames), by a plain word that resolves to the clones directory or to the temp directories above it (plainNames), or by braces that
+// expand to such words (braceAlts; more than BRACE_CAP alternatives or braces not expandable with certainty name a clone). A path reached
+// through a variable, an earlier cd or a link inside the project is a stated limit; so is a relative word when the text has no name to
+// judge (the pre-test is a text test).
+// ctx: { clones: clonesKey, powershell, starts, cwd, root }.
 function cloneTouch(command, ctx) {
   const keys = Array.isArray(ctx && ctx.clones) ? ctx.clones : [];
   if (!keys.length || typeof command !== 'string') return null;
   const needles = [...keys, keys[0].slice(keys[0].lastIndexOf('/') + 1)];
   const low = lowSlash(command);
-  if (!needles.some((k) => low.includes(k)) && !GLOB_CHAR.test(command)) return null;
-  const textHasClone = /clone/i.test(command);
-  const named = (t) => {
-    const l = lowSlash(t);
-    return needles.some((k) => l.includes(k)) || globNames(t, keys, ctx.cwd, textHasClone);
+  const win = process.platform === 'win32';
+  // the cheap pre-test: the clones directory (key or bare name), the system temp directory, a glob or brace character, the MSYS /tmp
+  if (!needles.some((k) => low.includes(k)) && !(keys.tmp || []).some((k) => low.includes(k)) && !GLOB_CHAR.test(command) && !(win && low.includes('/tmp'))) return null;
+  const hasClone = /clone/i.test(command);
+  const judgeOne = (a, seg) => {
+    const l = lowSlash(a);
+    if (needles.some((k) => l.includes(k))) return true;
+    const at = a.search(GLOB_CHAR);
+    if (at >= 0) return globNames(a, at, { clones: keys, cwd: ctx.cwd, root: ctx.root }, seg, hasClone);
+    const r = resolveWord(a, ctx.cwd);
+    return !r.why && plainNames(r.key, keys);
+  };
+  // a word is judged as every alternative of its braces; braces that cannot be expanded with certainty name a clone
+  const named = (w, seg) => {
+    const alts = braceAlts(w);
+    return alts === null || alts.some((a) => judgeOne(a, seg));
   };
   const ps = Boolean(ctx.powershell);
   // two readings: the decoded words, and the words of the text with `\` as `/` (bash drops the backslashes of an unquoted path)
   for (const text of [command, command.replace(/\\/g, '/')]) {
     for (const words of rawSegments(text, ps)) {
-      if (!words.some((w) => named(w))) continue;
-      const rest = touchWords(words, ctx);
-      const hit = rest.find((w) => named(w));
+      if (!words.some((w) => named(w, words))) continue;
+      const hit = touchWords(words, ctx).find((w) => named(w, words));
       if (hit !== undefined) return touchReason(hit, needles);
     }
   }
@@ -2312,7 +2456,7 @@ const UNREADABLE = 'the guard could not parse this command (nesting too deep or 
 function checkCommand(command, { powershell = false, s, list, root, cwd, self, session, workspace = '', envWorkspace = '', clones = [] }) {
   try {
     // K-4: the lead's command that names a clone (the hook calls cloneTouch itself for every command; here for direct callers)
-    const touched = clones.length ? cloneTouch(command, { clones, powershell, starts: true, cwd }) : null;
+    const touched = clones.length ? cloneTouch(command, { clones, powershell, starts: true, cwd, root }) : null;
     if (touched) return touched;
     if (!HC_HERDR_WORD.test(command)) return null;
     const cmds = parseCommand(command, powershell);

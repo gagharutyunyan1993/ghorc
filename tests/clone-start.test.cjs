@@ -617,7 +617,7 @@ function k4Fixture() {
   const hash = tmp.rootHash(root);
   const D = fwd(path.join(tmp.tmpDir(), `clones-${hash}`));
   const C = `${D}/a-implementer`;
-  const touch = (cmd, o = {}) => tabs.cloneTouch(cmd, { clones: keys, powershell: false, starts: true, cwd: root, ...o });
+  const touch = (cmd, o = {}) => tabs.cloneTouch(cmd, { clones: keys, powershell: false, starts: true, cwd: root, root, ...o });
   return { root, keys, hash, D, C, touch };
 }
 const isK4 = (why) => Boolean(why && why.startsWith('tabs-guard: clone: the lead runs nothing in or on a clone ('));
@@ -731,7 +731,9 @@ test('K-4: the bare clones directory name and a glob of it name the clones direc
   deny(`ls ${T0}/clones-${hash.slice(0, 3)}?${hash.slice(4)}`);
   deny(`ls ${T0}/clone?-${hash}`);
   deny(`ls ${T0}/clones*`);
-  deny(`ls ${T0}/clones-{a,b}`);
+  pass(`ls ${T0}/clones-{a,b}`); // bash expands it to clones-a and clones-b: neither is this project's directory
+  deny(`ls ${T0}/clones-{a,${hash}}`);
+  deny(`ls ${T0}/clones-{a,b}*`);
   deny(`rm -rf ${T0}/clones-[0-9]*`);
   deny(`ls ${T0}/cl*nes-*`);
   deny(`ls ${T0}/c[l]ones-*`);
@@ -787,6 +789,163 @@ test('K-4: the bare clones directory name and a glob of it name the clones direc
   pass('ls clones-zzzzzzzz');
   pass('git log --grep="a|b" -- "*.md"');
   pass('echo "{\\"a\\": [1, 2]}"');
+});
+
+test('K-4: braces are expanded the way bash does before a word is judged', () => {
+  const { root, C, D, touch } = k4Fixture();
+  const T0 = fwd(path.dirname(D));
+  const deny = (cmd, o) => assert.ok(isK4(touch(cmd, o)), cmd);
+  const pass = (cmd, o) => assert.equal(touch(cmd, o), null, cmd);
+  const n = (k) => Array.from({ length: k }, (_, i) => `x${i}`).join(',');
+  // every alternative is a word of its own (plain or glob)
+  deny(`ls {src,${C}/x-implementer}/a.js`);
+  deny(`ls {src,${C}}/a.js`);
+  deny(`cat ${T0}/{ghorc,x}/clones-*/y`);
+  deny(`ls {a,{src,${C}}}/z`); // nested
+  deny(`ls {a,b{c,${C}}}/z`);
+  deny(`ls {src,${T0}/*}`);
+  deny(`ls {${C},x}`);
+  deny(`ls {x,y}{a,${C}}`); // two groups
+  deny(`ls ${T0}/clones-{a,b}*`);
+  // more than 64 alternatives, or a range that long: not certain, so a clone
+  deny(`echo {${n(65)}}`);
+  deny('echo {1..65}');
+  deny('echo {1..1000}');
+  deny(`echo {a,b}{c,d}{${n(20)}}`); // the product (80) counts, not each group
+  pass(`echo {a,b}{c,d}{${n(10)}}`);
+  pass(`echo {${n(64)}}`);
+  pass('echo {1..64}');
+  pass('echo {a..c}/x {01..03}');
+  pass('echo {10..1..3}');
+  // ordinary text: no comma or range inside, unclosed, a variable, JSON-like words
+  pass('echo {a,b}');
+  pass('echo {x}');
+  pass('echo {');
+  pass('echo {a,b');
+  pass('echo ${HOME} ${X:-y}');
+  pass('echo {foo..bar}');
+  pass('echo {"a":1,"b":[1,2]}');
+  pass('echo {"a":{"b":1}}');
+  pass('echo "{a, b}" "{x,y z}"');
+  pass(`ls ${fwd(root)}/{src,lib}/*.js`);
+  pass('git log --format="%h {%s}"');
+});
+
+test('K-4: the MSYS /tmp alias, rooted paths that cannot be placed', () => {
+  const { D, touch } = k4Fixture();
+  const deny = (cmd, o) => assert.ok(isK4(touch(cmd, o)), cmd);
+  const pass = (cmd, o) => assert.equal(touch(cmd, o), null, cmd);
+  const sys = fwd(os.tmpdir());
+  const below = D.toLowerCase().startsWith(`${sys.toLowerCase()}/`) ? D.slice(sys.length) : null; // the clones directory below the temp directory
+  if (WIN) {
+    // /tmp is the system temp directory: for plain words and the fixed part of globs
+    deny('ls /tmp');
+    deny('ls /tmp/');
+    deny('ls /tmp/gh*/cl*/x-implementer/a.js');
+    deny('ls /tmp/*');
+    if (below) {
+      deny(`cat /tmp${below}/x-implementer/a.js`);
+      deny(`git -C /tmp${below} log`);
+      deny(`ls /tmp${below.slice(0, below.lastIndexOf('/'))}`);
+    }
+    pass('cat /tmp/other-tool/x.txt');
+    pass('ls /tmp/other-tool/*.log');
+    // a rooted path that is no drive form cannot be placed: a glob over it names a clone
+    deny('ls /var/x/*');
+    deny('rm /usr/bin/x*');
+    deny('ls /*');
+    pass('ls /var/x/file.txt'); // a plain word of that kind is not judged
+    pass('ls /c/Projects/other/*');
+    pass('ls /mnt/c/Projects/other/*');
+    pass('ls /cygdrive/c/Projects/other/*');
+  } else {
+    pass('ls /var/x/*'); // elsewhere a rooted path is a real path and is not above the clones directory
+    pass('ls /c/Projects/other/*');
+  }
+  // the drive forms of the temp directory itself
+  if (/^[A-Za-z]:/.test(sys)) {
+    deny(`ls /${sys[0].toLowerCase()}${sys.slice(2)}`);
+    deny(`ls /mnt/${sys[0].toLowerCase()}${sys.slice(2)}/*`);
+  }
+});
+
+test('K-4: the shape of a glob over the clones directory name names a clone wherever it points, but not inside the project', () => {
+  const { root, D, touch } = k4Fixture();
+  const deny = (cmd, o) => assert.ok(isK4(touch(cmd, o)), cmd);
+  const pass = (cmd, o) => assert.equal(touch(cmd, o), null, cmd);
+  const R = fwd(root);
+  const elsewhere = `${fwd(path.dirname(path.dirname(D)))}/zz-elsewhere`; // not the project and not above the clones directory
+  const other = `${fwd(path.dirname(root))}/other-project`;
+  // inside the project: the project's own files
+  pass('ls clones-*');
+  pass('ls ./clones-*');
+  pass(`ls ${R}/clones-*`);
+  pass(`ls ${R}/src/clones-*.js`);
+  pass('ls clone?-x');
+  pass('rm clones-*.log');
+  pass('cp clones-*.txt src/');
+  pass('find . -name "clones-*"');
+  // anywhere else
+  deny(`ls ${elsewhere}/clones-*`);
+  deny(`ls ${other}/clones-*`);
+  deny(`ls ${other}/clone?-x`);
+  deny(`ls ${other}/clones[a-f]*`);
+  deny('ls clones-*', { cwd: elsewhere });
+  deny('rm clones-*.log', { cwd: elsewhere });
+  deny('ls clone*-x', { cwd: elsewhere });
+  deny('ls clones-*', { cwd: undefined });
+  deny('ls $HOME/clones-*');
+  deny('ls ~/clones-*');
+  deny(`find ${elsewhere} -name 'clones-*'`);
+  deny(`find ${other} -name clones-?`);
+  deny('find ../x -name "clones-*"');
+  deny('ls clones-* ../x');
+  deny('ls clones-* $HOME');
+  deny('ls clones-* ~/x');
+  deny('ls --tmp=/zz/y clones-*'); // a companion path word outside the project
+  // near misses stay allowed
+  pass('ls src/*.js');
+  pass('cat clones.md');
+  pass('ls clone*');
+  pass('ls clones-notes.txt');
+});
+
+test('K-4: a plain word above the clones directory, from the system temp directory down, names it', () => {
+  const { root, D, touch } = k4Fixture();
+  const deny = (cmd, o) => assert.ok(isK4(touch(cmd, o)), cmd);
+  const pass = (cmd, o) => assert.equal(touch(cmd, o), null, cmd);
+  const sys = fwd(os.tmpdir());
+  const G = fwd(path.dirname(D)); // the ghorc temp directory
+  if (!G.toLowerCase().startsWith(sys.toLowerCase())) return; // the clones directory is not below the system temp directory here
+  // the chain from the temp directory down to the clones directory
+  const chain = [];
+  for (let x = G; x.length >= sys.length && x.toLowerCase().startsWith(sys.toLowerCase()); x = x.slice(0, x.lastIndexOf('/'))) chain.push(x);
+  assert.ok(chain.includes(G));
+  assert.equal(chain[chain.length - 1].toLowerCase(), sys.toLowerCase());
+  for (const x of chain) {
+    deny(`find ${x} -name x`);
+    deny(`grep -r x ${x}`);
+    deny(`ls ${x}`);
+    deny(`ls ${x}/`);
+    deny(`ls -la ${x}/.`);
+    deny(`ls ${x}/../${x.slice(x.lastIndexOf('/') + 1)}`);
+  }
+  // relative words are placed by the cwd once the text has a reason to be judged (the pre-test is a text test: `ls .` alone is not looked at)
+  deny(`ls . ${sys}/other-tool/x`, { cwd: G });
+  deny(`ls .. ${sys}/other-tool/x`, { cwd: D });
+  deny(`ls ../.. ${sys}/other-tool/x`, { cwd: `${D}/a-implementer` });
+  pass(`ls x ${sys}/other-tool/x`, { cwd: G });
+  // below those, not under the clones directory: not the clones
+  pass(`cat ${G}/tabs-abc.json`);
+  pass(`cat ${G}/worker-out-x/a-implementer-brief.md`);
+  pass(`ls ${sys}/other-tool/x`);
+  pass(`ls ${sys}/other-tool`);
+  pass(`find ${sys}/scratch-lead -name x`);
+  pass(`ls ${fwd(root)}`);
+  // above the system temp directory is not judged
+  pass(`ls ${fwd(path.dirname(sys))}`);
+  pass(`ls . ${sys}/x`, { cwd: path.dirname(sys) });
+  pass(`ls .. ${sys}/x`, { cwd: path.dirname(sys) });
 });
 
 T('K-4 hardening through the hook: a subagent has no start exemption, a glob and a bare name are denied', () => {
