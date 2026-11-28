@@ -808,10 +808,10 @@ T('boundary: a nested repository in the clone is never entered (gitlink in the b
 
 T('configPathReason: hook-runner files', () => {
   const r = (f) => clone.configPathReason(f, {}, null);
-  for (const f of ['.lintstagedrc', '.lintstagedrc.json', 'app/.LintStagedRC.yml', 'lint-staged.config.js', 'lint-staged.config.mjs', '.simple-git-hooks', '.simple-git-hooks.json', 'simple-git-hooks.js', 'commitlint.config.js', 'commitlint.config.cjs', '.commitlintrc', '.commitlintrc.json', '.czrc', '.huskyrc', '.huskyrc.json', 'husky.config.js', '.overcommit.yml', 'a/b/.overcommit.yml']) {
+  for (const f of ['.lintstagedrc', '.lintstagedrc.json', 'app/.LintStagedRC.yml', 'lint-staged.config.js', 'lint-staged.config.mjs', '.simple-git-hooks', '.simple-git-hooks.json', 'simple-git-hooks.js', 'commitlint.config.js', 'commitlint.config.cjs', '.commitlintrc', '.commitlintrc.json', '.czrc', '.huskyrc', '.huskyrc.json', 'husky.config.js', '.overcommit.yml', 'a/b/.overcommit.yml', '.pnpmfile.cjs', 'pnpmfile.js', 'app/.pnpmfile.cjs', '.pnp.cjs', '.pnp.loader.mjs', 'bunfig.toml', 'Bunfig.TOML', '.npmrc', '.yarnrc', '.yarnrc.yml', '.yarn/releases/yarn-4.0.0.cjs', '.yarn/plugins/x.cjs', 'pkg/.Yarn/cache/x.zip']) {
     assert.equal(r(f), 'session config', f);
   }
-  for (const f of ['package.json', 'lint-staged.js', 'commitlint.md', 'overcommit.yml', 'czrc', 'husky.js']) {
+  for (const f of ['package.json', 'lint-staged.js', 'commitlint.md', 'overcommit.yml', 'czrc', 'husky.js', 'yarn.lock', 'pnpm-lock.yaml', 'package-lock.json', 'src/npmrc.js', 'src/yarn/x.js', 'pnpmfile.json', 'bunfig.js']) {
     assert.equal(r(f), null, f);
   }
 });
@@ -996,6 +996,14 @@ T('configPathReason', () => {
   assert.equal(r('x/.npmrc'), 'session config');
   assert.equal(r('lefthook-local.yaml'), 'session config');
   assert.equal(r('.vscode/settings.json'), 'session config');
+  assert.equal(r('.pnpmfile.cjs'), 'session config');
+  assert.equal(r('x/.PNP.cjs'), 'session config');
+  assert.equal(r('.yarn/releases/yarn.cjs'), 'session config');
+  assert.equal(r('a/.Yarn/x'), 'session config');
+  assert.equal(r('yarn.lock'), null);
+  assert.equal(r('pnpm-lock.yaml'), null);
+  assert.equal(r('package-lock.json'), null);
+  assert.equal(r('src/npmrc.js'), null);
   assert.equal(r('src/environment.ts'), null);
   assert.equal(r('src/a.js'), null);
   assert.equal(r('envfile'), null);

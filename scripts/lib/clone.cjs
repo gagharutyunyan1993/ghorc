@@ -15,7 +15,7 @@ const { canonPath } = require('./root.cjs');
 
 const CLONE_ROLE_CHOICES = ['implementer', 'reviewer', 'reviewer-critical', 'scout', 'consult', 'media', 'log-reader'];
 const DEFAULT_ROLES = ['implementer', 'reviewer', 'reviewer-critical', 'scout'];
-const CONFIG_COMPONENTS = ['.claude', '.husky', '.githooks', '.vscode', '.idea', '.devcontainer'];
+const CONFIG_COMPONENTS = ['.claude', '.husky', '.githooks', '.vscode', '.idea', '.devcontainer', '.yarn'];
 const CONFIG_BASENAMES = [
   'claude.md', 'claude.local.md', '.mcp.json', '.gitattributes', '.gitmodules', '.lfsconfig', '.envrc', '.env', '.env.*', '.npmrc',
   '.yarnrc', '.yarnrc.yml', '.pre-commit-config.yaml', '.pre-commit-hooks.yaml', 'lefthook.yml', 'lefthook.yaml', '.lefthook.yml',
@@ -23,6 +23,8 @@ const CONFIG_BASENAMES = [
   // programs that run at the next commit or install (hook runners and their config)
   '.lintstagedrc*', 'lint-staged.config.*', '.simple-git-hooks*', 'simple-git-hooks.*', 'commitlint.config.*', '.commitlintrc*', '.czrc',
   '.huskyrc*', 'husky.config.*', '.overcommit.yml',
+  // package-manager files that steer the manager or run at install (.npmrc, .yarnrc and .yarnrc.yml are listed above)
+  '.pnpmfile.cjs', 'pnpmfile.js', '.pnp.cjs', '.pnp.loader.mjs', 'bunfig.toml',
 ];
 const TAKE_REF_PREFIX = 'refs/ghorc/takes/';
 const SESSION_CONFIG = 'session config';
