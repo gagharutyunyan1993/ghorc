@@ -196,28 +196,36 @@ a fatal config error.
 - `subagents` (`"off"`): `"on"` confines a subagent's tool calls to the project ([isolation.md](isolation.md#subagent-confinement)).
   Fail-closed while on: an internal error or an invalid config refuses the call, and every value except absent,
   `"off"`, `false` and `null` counts as on (so `true` or `"maybe"` confine, and are fatal config errors). A config that
-  exists but cannot be read confines too. A profiled worker session is confined whatever this key says. Fatal:
-  `isolation.subagents: expected "off" or "on", got <v>`.
+  exists but cannot be read confines too. A session that has seen the key on keeps confining when the file is later
+  deleted or the key set to `"off"` (a new session reads the file again). A profiled worker session is confined whatever
+  this key says. Fatal: `isolation.subagents: expected "off" or "on", got <v>`.
 - `extraDirs` (`[]`): absolute directories a confined subagent may also read and write. Fatal:
   `isolation.extraDirs[<i>]: not an absolute path`.
-- `allowTools` (`[]`): regexes of tool names a confined subagent may use besides the built-in list. Fatal:
+- `allowTools` (`[]`): regexes of tool names a confined subagent may use besides the built-in list. Each pattern is
+  anchored: it must match the whole tool name, so `mcp__docs__` admits only a tool of exactly that name and
+  `mcp__docs__.*` admits every tool of the server (a behaviour change for a partial pattern written earlier). Fatal:
   `isolation.allowTools[<i>]: <RegExp error message>`.
 - `commands`: the commands a confined subagent and a profiled worker may run. Default: `git status`, `git diff`,
   `git log`, `git show`, `git add`, `git commit`, `git restore`, `git mv`, `git rm`, `git rev-parse`, `git ls-files`,
   `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `pdftotext`, `pdftoppm`, `hc send` (20 entries; `rg`, `sort`, `uniq`,
   `git grep` and `git -c` are not on it). A project list replaces the default; `checks.fast`, when it is a non-empty
-  string, is added split into its `&&` / `;` segments (`npm test && npm run lint` adds both), and the same list is the
-  allow list (`Bash(<entry>:*)`) of a profiled worker's settings file. Each entry allows every argument of that program.
+  string, is added split into its segments at `&&`, `||`, `;`, `|` and line breaks (`npm test && npm run lint` adds
+  both), and the same list is the allow list of a profiled worker's settings file, one `Bash(<entry>:*)` rule per entry
+  (a `checks.fast` that gives no usable segment adds no rule, and `worker-profile.cjs --args` and `--status` print a
+  note; list its commands here). Each entry allows every argument of that program.
   The list keeps
   a worker or subagent from reaching for other programs; it is not a barrier against one that deliberately uses an
   allowed program to run code (the test command, git hooks, an option such as `--output`). Fatal:
   `isolation.commands[<i>]: must be a non-empty command without ( ) or a line break`.
 - `workerProfile` (`false`): `true` makes every worker tab start carry the profile words that
   `node "<plugin>/scripts/worker-profile.cjs" --args` prints, and refuses starts until the pre-start check
-  (`--canary`: two Haiku sessions, one per layer; a single session took about 16 s and 0.002-0.004 USD live) has passed
-  ([isolation.md](isolation.md#pre-start-check)). It also refuses starts while the project's `.claude/settings.json`
-  holds keys that widen the profile (`permissions.allow` and others; they move to `.claude/settings.local.json`). Costs
-  on the hooks (measured, Windows): [hooks.md](hooks.md). Fatal while `worker.permissionArgs` is not
+  (`--canary`: two Haiku sessions, one per layer; two live runs cost 0.004839 and 0.004418 USD) has passed
+  ([isolation.md](isolation.md#pre-start-check)); the verdict also depends on the content of the project's
+  `.claude/settings.json`, and a verdict stored by an older ghorc reads as stale once. A worker start must run `claude`
+  (or the checked path), carry the profile's environment words only and be the first command of its call. It also
+  refuses starts while the project's `.claude/settings.json` holds keys that widen the profile (`permissions.allow`, an
+  `env` entry such as `PATH` or `GHORC_*`, and others; they move to `.claude/settings.local.json`). Costs on the hooks
+  (measured, Windows): [hooks.md](hooks.md). Fatal while `worker.permissionArgs` is not
   `[]`: `isolation.workerProfile: worker.permissionArgs must be [] while the worker profile is on (the profile sets the
   permission mode)`.
 - `workerTools` (`["Read","Glob","Grep","Edit","Write","Bash"]`): the tools of a profiled worker (`--tools`). Fatal:

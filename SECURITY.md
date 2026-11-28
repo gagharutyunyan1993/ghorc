@@ -35,10 +35,14 @@ inside two layers: Claude Code's permission rules from a generated settings file
 path word of a command (an allowed command such as `git mv` or `pdftotext` takes paths the permission rules do not
 judge). The pre-start check proves the second layer is active before a worker may start. Both are seat belts that judge
 tool calls and command text; they are not a sandbox, and the page lists what they do not see (a start hidden in
-`bash -c`, typed into a pane or made without `hc` or `herdr`; project code run by an allowed command). On native Windows
-there is no sandbox: an allowed command such as `npm test` or `git commit` runs project code (tests, git hooks) with
-your full rights, and that code can read and write anything you can. The Linux sandbox block of the profile was never run
-live.
+`bash -c`, typed into a pane or made without `hc` or `herdr`; project code run by an allowed command; files such as
+`CLAUDE.md`, `.vscode` and `.husky`, which are outside the protected set; the `hooks`, `enabledPlugins` and
+`apiKeyHelper` keys of the project's settings). On native Windows there is no sandbox: the command list and the blocked
+paths are a seat belt against mistakes, not a boundary against a worker that tries to get out, and an allowed command
+such as `npm test` or `git commit` runs project code (tests, git hooks) with your full rights, and that code can read
+and write anything you can. A hook that crashes or runs out of time lets a call through, except a profiled worker's
+hook that cannot run and a confined command whose judging takes more than 3 seconds. The Linux sandbox block of the
+profile was never run live.
 
 ## What the hooks cannot do
 
@@ -54,9 +58,10 @@ On an internal error (bad stdin, unreadable state, exception) the guard hooks fa
 one exception is an invalid `.claude/ghorc.json` (bad JSON, wrong type, broken regex): then the heavy-command guard
 denies heavy commands with the reason until the file is fixed. The opt-in isolation checks are the exception the other
 way: while `isolation.subagents` is `"on"` an internal error or an invalid config refuses a subagent's call (the key
-counts as on for every value except absent, `"off"`, `false` and `null`), a profiled worker session is confined the same
-way whatever that key says, and with `isolation.workerProfile` on a worker start is refused until the config is valid
-and the pre-start check has passed.
+counts as on for every value except absent, `"off"`, `false` and `null`; a command not judged within 3 seconds is
+refused too), a profiled worker session is confined the same way whatever that key says (and its call is refused when
+the hook cannot run), and with `isolation.workerProfile` on a worker start is refused until the config is valid and the
+pre-start check has passed, and also when the config that had the profile on has gone missing during the session.
 
 ## Where state lives
 

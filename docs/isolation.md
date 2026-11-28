@@ -34,7 +34,8 @@ is added. The main session is never checked (a profiled worker is, see [below](#
 
 - **Use these tools:** `Read, Write, Edit, MultiEdit, NotebookEdit, Glob, Grep, Bash, PowerShell, BashOutput, KillShell,
   TaskStop, TodoWrite, TaskCreate, TaskUpdate, TaskList, TaskGet, Skill, ToolSearch, SendMessage, SubagentHandback,
-  StructuredOutput`, and any tool whose name matches a regex of `isolation.allowTools`. The agent type `ghorc:consult`
+  StructuredOutput`, and any tool whose whole name matches a regex of `isolation.allowTools` (the pattern is anchored at
+  both ends, see the note under the keys table). The agent type `ghorc:consult`
   also keeps the chrome MCP tools (`mcp__chrome-devtools__*`, `mcp__claude-in-chrome__*`). WebFetch, WebSearch, Agent,
   Task, Monitor, other MCP tools and unknown tools are refused.
 - **Read** inside the project, inside `<main checkout>/.claude/ghorc-out` when the project is a linked worktree, inside
@@ -54,20 +55,64 @@ is added. The main session is never checked (a profiled worker is, see [below](#
 - **Run commands** (`Bash`, `PowerShell`) that are written out in full: no `$` anywhere, no backtick, no backslash before
   a quote, no typographic quote or dash (PowerShell only). The command is cut into segments at `&&`, `||`, `;`, `|` and
   line breaks, and every segment must equal or start with an entry of the command list: `isolation.commands`, then the
-  `&&` / `;` segments of `checks.fast` (`npm test && npm run lint` allows both parts). A leading `NAME=value` fails that
+  segments of `checks.fast`, cut the same way (`npm test && npm run lint` allows both parts). A leading `NAME=value` fails that
   check. Last, every word of the command is read the way the shell reads it (quotes removed) and judged as a path: a
   word that starts with `/`, `~`, `\\` or `X:\`, or has a `..` segment, must lie in a writable place (not in the plugin
   directory, not in `.git`, not in the protected part of `.claude`), also when it is quoted. Redirect targets count as
   writes. A word with `*`, `?` or `[` is refused when the directory holds a link or cannot be read. The command's own
-  working directory must be a readable place. `/dev/null` is exempt.
-- **Write a commit message freely.** The word after `-m` or `--message` of a `git commit` (and a `--message=` value) is
-  text: it is not judged as a path or a glob. `$`, a backtick and, in PowerShell, typographic quotes still count.
+  working directory must be a readable place. `/dev/null` is exempt. `git --no-pager <subcommand>` counts as
+  `git <subcommand>`. `cd <dir> && ...` and `git -C <dir> ...` are not on the list: they are refused, not followed (the
+  refusal adds `Run the command from the project directory and name paths from there.`), so the command runs from the
+  project directory with paths written from there.
+- **Name the files a git command changes.** For `git restore`, `git rm` and `git mv` every word that is not an option is a
+  path; for any other git subcommand except `status`, `diff`, `log`, `show`, `rev-parse`, `ls-files`, `add` and `commit`,
+  the words after `--` are. A path word is refused when it holds `*`, `?` or `[`, when it starts with `:` (git's pathspec
+  magic), or when it names a directory inside the project that holds a `.git`, a `.claude` or a `.mcp.json` at any
+  depth: git would expand such a word onto a file the other rules protect. The directory walk reads at most 3000
+  directories, does not follow links, and refuses when it reaches the limit or cannot read a directory. Also refused:
+  `--pathspec-from-file` and `--pathspec-file-nul` (an abbreviation of 6 or more characters too), and a `git restore`,
+  `git rm` or `git mv` with no path word at all. So `git restore src/a.js` passes, and `git restore .` in a project root
+  is refused (the root holds `.git`).
+- **No link-following walks.** `grep` with `-R` (also inside a bundle such as `-Rn`) or `--dereference-recursive` (5 or
+  more characters), `ls` with `-L` or `--dereference` together with `-R` or `--recursive`, `find` with `-L` or `-follow`,
+  and `wc` with `--files0-from` (3 or more characters of the option) are refused. `grep -r`, `ls -R`, `ls -L` alone and
+  `find -P` are not. Other listed programs with a link-following switch (`rg -L`, `du -L`, `cp -rL`) are not looked at
+  (see [Limits](#limits)).
+- **A colon in a word (Windows only).** In a shell word a `:` is ordinary text: `npm run test:unit`,
+  `pytest tests/a.py::test_x`, `git commit -m fix:x`, `git show HEAD:src/a.js` and `grep "TODO: " src` pass in Bash. The
+  word is judged twice, as written and with every path segment cut at its first colon, and the cut form must lie in a
+  writable place and not name `.git`, `.claude` or `.mcp.json` (`cat .mcp.json:x` is refused as `.mcp.json`). A stream
+  type (`:$DATA`, `:$INDEX_ALLOCATION`, `:$INDEX_ROOT`, `:$BITMAP`, any case) is refused. For the file tools every path
+  with a `:` after the drive prefix is refused. Two ordinary cases are refused although harmless: a word whose name before
+  the colon is one letter (`grep "a: b" src` reads `a:` as a drive), and, in PowerShell, a `name:rest` word of a program
+  other than `git` and `hc` (`npm run test:unit`). On Linux and macOS none of this applies.
+- **Write a commit message freely, in plain words.** In a `git commit`, the word after `-m`, `--message` or a bundle of
+  no-argument flags that ends in `m` (`-am`), and the value of `--message=`, is text when it is written as one fully
+  quoted piece, `"..."` or `'...'`, also attached (`-m"fix: x"`, `--message="fix: x"`): it is not judged as a path or a
+  glob. An unquoted or partly quoted message word is judged like any other word (`git commit -m fix /etc/hosts` names
+  `/etc/hosts`), and a word after `<` is never a message. `$`, a backtick and, in PowerShell, typographic quotes still
+  count, so Claude Code's usual `git commit -m "$(cat <<'EOF' ... EOF)"` is refused; use one or more plain `-m "..."`
+  words. In Bash the body of a here-document is not read as words (`git commit -F - <<'EOF'` passes); with a quoted
+  delimiter its body is not judged at all, with an unquoted one the rule about `$` and backticks still covers it.
+- **Be judged within 3 seconds.** The judging of a command runs in a worker thread, and the hook waits for it until 3
+  seconds after the hook process started. A command that is not judged by then is refused (`the command could not be
+  judged in time`, text below). If the thread cannot be created the call is judged in the hook's own thread, without the
+  limit.
 
 **Reading the key (fail closed).** The key counts as on for every value except: absent, `"off"`, `false` and `null`. So
 `"on"`, `"ON"`, `true` and `"maybe"` all confine; the last three make the config invalid, and then every subagent call is
 refused with the "is invalid" text below until the file is fixed. The key is first read from the raw file text, so a
 file that does not parse still confines, and a `.claude/ghorc.json` that exists but cannot be read confines too. A
 project without a `.claude/ghorc.json` has not opted in and is not confined.
+
+**Confinement that was on stays on for the session.** When a session reads a valid config with the key on, it keeps what
+it read (`isolation` and `checks.fast`) in a file of its own in the ghorc tmp directory (`confine-on.json`, under the
+session id). If the config is later deleted, unreadable, invalid without the key, or the key is changed to `"off"`, the
+subagent calls of that session are still judged with the kept settings; a config that is on but invalid still gives the
+"is invalid" refusal. So switching confinement off takes a new session. This rests on one assumption that was not checked
+in a live session: that the hook calls of a subagent carry the same `session_id` as the main session. Without a
+session id there is no kept record, and the behaviour is the one described above. A session that never saw the key on
+keeps nothing and is not affected. (A profiled worker does not need this: it is always confined.)
 
 **What each shipped role needs with the key on.**
 - `ghorc:scout`, `ghorc:reviewer`, `ghorc:reviewer-critical`, `ghorc:log-reader`: Read, Grep and Glob inside the project,
@@ -99,6 +144,11 @@ profile. `rg`, `sort`, `uniq` and `git grep` are not on it: they take options th
 `git -c ...` is not on it either (a `git` entry matches only the subcommands listed). Each entry allows every argument
 of that program (see [Limits](#limits)).
 
+**Behaviour change for owners who wrote a partial `isolation.allowTools` pattern.** Each pattern is now matched against
+the whole tool name (it is anchored at both ends). Earlier a pattern matched anywhere in the name, so `mcp__docs__`
+admitted every tool of that server; now it admits only a tool named exactly `mcp__docs__`, and `mcp__docs__.*` is what
+admits them all. Read your list after the update and add `.*` where you meant a prefix.
+
 ### Refusals and what to do
 
 Every refusal is logged to the denial log. The reader of the tool, path, pattern and command refusals is the subagent
@@ -128,10 +178,26 @@ Every refusal is logged to the denial log. The reader of the tool, path, pattern
   may not run it while confinement is on. Report back to the lead, or the owner adds the command to
   isolation.commands.` The quoted part is the piece of the command that holds the refused segment, as the subagent wrote
   it (cut at an unquoted `;`, `|`, `&` or line break, control characters removed, cut with `...` after 120 characters).
-  The subagent reports back; the owner adds the command if subagents should run it.
+  The subagent reports back; the owner adds the command if subagents should run it. When the refused segment is `cd ...`
+  or `git -C ...` the text ends with ` Run the command from the project directory and name paths from there.`: write the
+  paths from the project directory instead of changing into another one.
 - `isolation.subagents: a subagent command may not use variables, substitutions or backticks while confinement is on
-  (they hide paths): write the values out.` Rewrite the command with the values written out. The same text is used for a
-  backslash before a quote, an unquoted backslash in Bash, and typographic quotes and dashes in PowerShell.
+  (they hide paths): write the values out. Write the command without variables, substitutions and here-documents; a
+  commit message goes into one or more plain -m "..." words.` Rewrite the command with the values written out and the
+  commit message in plain `-m "..."` words. The same text is used for a backslash before a quote, an unquoted
+  backslash in Bash, and typographic quotes and dashes in PowerShell.
+- `isolation.subagents: <path> has a ":" inside a file name (an NTFS stream name), which a subagent may not use.` On
+  Windows: a file tool path with a `:` after the drive prefix, or a shell word that holds a stream type (`x.txt::$DATA`).
+  Use the plain file name.
+- `isolation.subagents: <word> is a git path pattern or a directory that can reach .claude, .mcp.json or .git, which a
+  subagent may not change; name the files one by one.` The word is a glob, a pathspec starting with `:`, a
+  `--pathspec-from-file` option or a directory that holds `.git`, `.claude` or `.mcp.json` (or `git restore`, `git rm`
+  or `git mv` without a path; then the word shown is `git <subcommand>`). Name each file: `git restore src/a.js`, not
+  `git restore .`.
+- `isolation.subagents: <switch> makes <program> follow links out of the project; use <form> instead.` The form is
+  `grep -r`, `ls -R` or `find -P`. Use it, or report back.
+- `isolation.subagents: <word> reads the names of the files to count from a file, which can list files outside the
+  project, so a subagent may not use it; name the files one by one.` The word is the `wc --files0-from` option.
 - `isolation.subagents: the command names <path>, outside the project (<project dir>); a subagent's commands stay
   inside the project, its .claude/ghorc-out, the memory directory and isolation.extraDirs.` Same remedy as the
   outside-path refusal above. It is also the text for a glob word that reaches through a link, a drive-like word
@@ -145,16 +211,22 @@ Every refusal is logged to the denial log. The reader of the tool, path, pattern
   isolation.subagents is "on"). Run node scripts/check-config.cjs; the owner can set isolation.subagents to "off".`
   The check hit an internal error. Run the config check; if the error stays, the owner sets the key to `"off"` and
   reports the message.
+- `isolation.subagents: the command could not be judged in time, so it is refused; write it shorter and simpler.` The
+  command took more than 3 seconds to judge (a very long line with many repeated options, for example). Write it shorter
+  and simpler, or split it.
 
-**Failure behaviour.** While the key is on, the branch never throws: an internal error and an invalid
-`.claude/ghorc.json` refuse the call. With the key off, or absent, nothing is checked. The cases that still let a call
-through are in [Limits](#limits).
+**Failure behaviour.** While the key is on, the branch never throws: an internal error, an invalid
+`.claude/ghorc.json` and a command that is not judged within 3 seconds refuse the call. With the key off, or absent,
+nothing is checked (but see "Confinement that was on stays on" above). The cases that still let a call through are in
+[Limits](#limits).
 
 **Cost.** The main session pays nothing (one property test). A subagent call in a project with no config pays the
-config lookup read-guard already does; with the key off, one extra file read; with the key on, the resolution of 1-3
-paths and, for a shell command, one parse. Measured on Windows (median of 20 runs of the hook as a process): a plain
-hook call 63-73 ms, a confined call about 10-12 ms more, in the noise of node's own start. A linked worktree outside
-`.claude/worktrees/` costs one git call per session.
+config lookup read-guard already does (a linked git worktree is the exception: one git call); with the key off, one extra
+file read; with the key on, the resolution of 1-3 paths and, for a shell command, one parse, which runs in a worker
+thread so that the 3 second limit can be kept. Measured on Windows (median of 20 runs of the whole hook process, noise
+about 10-20 ms): a lead's Read 54 ms; a subagent's Bash `git status` 88 ms and Read 84 ms with the key on, and 88 ms
+in a project with no config; a profiled worker's Bash 92 ms and Read 84 ms. So a subagent or worker call costs about 30
+ms more than a lead's call.
 
 ## Worker profile
 
@@ -242,8 +314,15 @@ ends `failed` with `permission mode is default, not dontAsk` and starts stay ref
 }
 ```
 
-(Shown wrapped; the file has one entry per line, and a non-empty `checks.fast` adds its segments as further `Bash(...)`
-entries.) The deny rules close what the allow list would otherwise open: `git ... --output=<path>` writes anywhere,
+(Shown wrapped; the file has one entry per line.) **`checks.fast` gets one permission rule per segment.** It is cut
+at `&&`, `||`, `;`, `|` and line breaks, the way subagent confinement cuts a command, so `npm test && npm run lint` adds `Bash(npm test:*)` and
+`Bash(npm run lint:*)` after the commands of `isolation.commands`, and a single command gives exactly one rule. The whole
+string is never a rule. Claude Code accepted a compound command when every part had its own rule (checked live with
+`echo one && echo two`); that it refuses one with a part that has no rule is assumed, not shown. A `checks.fast` that
+gives no usable segment (only operators, for example) adds no rule, and `--args` and `--status` then print the note
+`worker profile: note: checks.fast (<its first 80 characters>) cannot be written as a permission rule, so a profiled
+worker cannot run it; list its commands in isolation.commands.` List the commands in `isolation.commands` instead. The
+deny rules close what the allow list would otherwise open: `git ... --output=<path>` writes anywhere,
 `git ... --no-index` reads anywhere, and the file tools may not touch `.git`, `.claude` or `.mcp.json` (a deny rule for
 `Edit` stops `Write` as well).
 
@@ -289,11 +368,14 @@ is no sandbox block.
 **What the project's own `.claude/settings.json` may hold.** A profiled worker loads it (setting source `project`), so
 a rule there would widen the profile. The start state `project-settings` refuses a start while that file has any of
 these keys with a value: `permissions.allow`, `permissions.additionalDirectories`, `permissions.defaultMode`,
-`sandbox`, `enableAllProjectMcpServers`, `enabledMcpjsonServers`, a `permissions` that is not an object, or content
-that cannot be read or parsed. Move those keys to `.claude/settings.local.json`, which a profiled worker does not load;
-your own sessions still read it. Other keys (hooks, env, plugins) are not refused; see [Limits](#limits).
+`sandbox`, `enableAllProjectMcpServers`, `enabledMcpjsonServers`, a `permissions` that is not an object, an `env`
+entry named `PATH`, `CLAUDE_CONFIG_DIR`, or starting with `GHORC_` or `CLAUDE_CODE_` (shown as `env.<NAME>`, matched
+without case), or content that cannot be read or parsed. Move those keys to `.claude/settings.local.json`, which a
+profiled worker does not load; your own sessions still read it. Other `env` entries, `hooks`, `enabledPlugins` and
+`apiKeyHelper` are not named by this scan; see [Limits](#limits).
 
-**The words.** `node "<plugin>/scripts/worker-profile.cjs" --args [--cwd <dir>]` prints exactly five lines:
+**The words.** `node "<plugin>/scripts/worker-profile.cjs" --args [--cwd <dir>]` prints five lines (a sixth, the
+`checks.fast` note above, only when `checks.fast` cannot be written as a rule):
 
 ```
 claude: <claude words>
@@ -370,9 +452,37 @@ without `GHORC_PROFILE=1` and without the outbox, and the hook would not confine
 **The rule about variables.** While `isolation.workerProfile` is on, a worker start may not contain a variable or a
 substitution (`$NAME`, `${NAME}`, `$(...)`, a backtick), because the guard must see every word as it will run. The one
 exception is the value of `--workspace` on `herdr tab create`, which may be `$HERDR_WORKSPACE_ID` (quoted or in
-braces; PowerShell `$env:HERDR_WORKSPACE_ID`). The quoted task text at the end of an hc start is not judged, and neither
-is the `--cwd` of `hc run`. On `herdr tab create`, `--cwd $PWD` is refused. Write paths, names and model words out in
-full.
+braces; PowerShell `$env:HERDR_WORKSPACE_ID`). The quoted task text at the end of an hc start is not judged. The `--cwd`
+of `hc run` is judged like every other word (`--cwd .` and `--cwd /work/pkg` pass; `--cwd $PWD`, `--cwd "$PWD"`,
+`--cwd $(pwd)` and PowerShell `--cwd $env:PWD` are refused), and so is `--cwd $PWD` on `herdr tab create`. Write paths,
+names and model words out in full.
+
+**The shape of a profiled start.** Four more rules apply to a worker start (an `hc run` under a worker name, a worker
+`herdr tab create` and a worker `herdr agent start`) while the profile is on:
+- **The program is `claude`.** An `hc run` under a worker name runs the bare word `claude` (also `claude.exe` on
+  Windows, which is how the lines above print it) or exactly the path of the `claude` that the pre-start check ran
+  (compared as the file system does: slashes alike, case-insensitive on Windows). `node build.js`, a wrapper script,
+  another directory, `claude.cmd`, `claude.ps1`, a relative path, an 8.3 short name and `claude.exe::$DATA` are refused,
+  because the verdict was earned by one program. `herdr agent start` names no program: it runs whatever `claude` the
+  pane's shell finds (see [Limits](#limits)).
+- **The environment is the profile's words only.** Every environment word of an `hc run` (the `NAME=value` words after
+  `env`, and the names unset with `-u`) and every `--env` of a worker `herdr tab create` must be one of the profile's own
+  names (`GHORC_ROLE`, `GHORC_PROFILE`, `GHORC_OUTBOX`, the `isolation.dropEnv` names, and the scrub word with
+  `isolation.envScrub`); `HTTPS_PROXY`, `PATH`, `CLAUDE_CONFIG_DIR` and the like are refused, one refusal per name. The
+  same holds for an assignment that sets the client's own environment: `FOO=1 hc run ...` (also behind `env`),
+  `export FOO=1`, and PowerShell `$env:FOO = '1'` anywhere in the command. The one exception is `MSYS_NO_PATHCONV=1`
+  (that name, the value 1) as a leading word in front of `hc` or `herdr` in Bash, as in the herdr lines above.
+- **The start is the first command of its call.** Any command in front of it, whatever it is (`cd x && ...`,
+  `export A=1; ...`, `source f; ...`, PowerShell `$env:A = '1'; ...`, `Set-Item env:A 1; ...`), is refused, because such a
+  command could set an environment variable for the client in a way no list of shell forms covers. Commands after a
+  start are not judged by this rule (`hc run ... && hc ls` passes; a `herdr tab create` keeps its one-line shape, which
+  allows only a trailing comment after it). Two forms in front are not counted: `MSYS_NO_PATHCONV=1` (above) and the
+  capture of a tab create, `T=$(herdr tab create ...)` or `T="$(herdr tab create ... | jq -r ...)"` at the very start of
+  a Bash call, and `$t = herdr tab create ... | ConvertFrom-Json` in PowerShell. A second worker start in the same call
+  has the first in front of it and is refused.
+- **The config stays.** If `.claude/ghorc.json` had `isolation.workerProfile` on earlier in this session and is now
+  missing or unreadable, a worker start is refused (the guard keeps the time it first saw the profile on in the
+  session's state file).
 
 ### Briefs and reports
 
@@ -396,9 +506,13 @@ In order, with the profile on:
    with an empty value (`GH_TOKEN=abc`).
 5. herdr: a worker `tab create` carries `--env <word>` for each set word and `--env NAME=` for each dropped name; the
    same word with another value, or a dropped name with a non-empty value, is refused.
-6. No variable or substitution in the start (rule above).
-7. herdr `agent start`: the start order above.
-8. The start state allows a start ([Pre-start check](#pre-start-check)); its text is the refusal.
+6. No variable or substitution in the start, `--cwd` of `hc run` included (rule above).
+7. The program of an `hc run` under a worker name is `claude` or the recorded path.
+8. No environment word besides the profile's, also in front of the client (the shape rules above).
+9. The start is the first command of its call.
+10. herdr `agent start`: the start order above.
+11. A config that had the profile on earlier in the session is still there.
+12. The start state allows a start ([Pre-start check](#pre-start-check)); its text is the refusal.
 
 A refusal shows the corrected form where the guard can build one: it appends the missing words (claude words before the
 task, environment words after `env` or as `--env`). With `.claude/ghorc.json` invalid and the profile on, an agent start
@@ -406,9 +520,15 @@ is refused instead of passing unchecked. Every start rule of 0.11.5 (name, model
 duplicates, limits) still applies.
 
 Cost: a profiled start adds three small file reads, one `mkdir -p` of the outbox and a `PATH` scan, and `herdr agent
-start` adds the two list reads of the start order. Measured on Windows with fake backends (median of 20 hook runs):
-allowed profiled `agent start` about 91 ms against 84 ms with the key absent, profiled `tab create` about 93 ms, and a
-command that is not a start about 67 ms. The two `herdr` list calls of the start order were not timed.
+start` adds the two list reads of the start order. All the reads of one decision share one deadline: 6 seconds after the
+hook process started. A read gets what is left of it, and a read with no time left is not started; for a profiled
+`agent start` that is the refusal "has no tab that this lead created" (anything the guard cannot prove is refused), so the
+guard answers before Claude Code's own 8 second hook timeout, which would let the call through. Measured on Windows with
+fake backends (median of 20 hook runs, other work running on the machine): an ordinary lead command about 200 ms with
+the key absent and about 220 ms with the profile on, a profiled `hc run` about 270 ms, a profiled `tab create` about 275
+ms and an allowed profiled `agent start` about 250 ms. Compared inside that run the profile adds about 20 ms to an
+ordinary command and 50 to 70 ms to a worker start. The two real `herdr` list calls of the start order were not timed on
+a real herdr; with them a start is expected to take about 0.4 to 0.5 s.
 
 ### Refusals of the tabs guard and what to do
 
@@ -431,6 +551,20 @@ The reader is the lead. For the first six, run `--args` and copy the words.
   create ... --label <n> with the words of node "<plugin>/scripts/worker-profile.cjs" --args), then start the worker in
   that tab's pane.` Follow the start order above: create the tab with the environment words, then start in the pane
   that create returned (a literal `--pane`).
+- `worker profile: <program> is not the claude program the pre-start check ran (<recorded path>); start the worker with
+  the word claude or with that exact path.` Start the worker with `claude` (`claude.exe` on Windows) or the path
+  shown. `<recorded path>` is the program of the last pre-start check (`none recorded` when there is none; with a test
+  program set in `GHORC_CLAUDE_BIN` it is that argv, which no start path can equal).
+- `worker profile: <NAME> is an environment word the profile does not set; a profiled worker starts with the profile's
+  words only (node "<plugin>/scripts/worker-profile.cjs" --args prints them).` Remove the word; one refusal per name.
+  It also covers an assignment in front of the client (`FOO=1 hc run ...`, `export FOO=1`, `$env:FOO = '1'`).
+- `worker profile: a profiled worker start must be the first command of its call (in front of it: <the first command in
+  front, at most 60 characters>); run the other command in a call of its own.` Make the start the whole call (or
+  begin it with the capture form). The command in front is shown as the parser reads it, with quoted text blanked.
+- `tabs-guard: worker profile: .claude/ghorc.json had isolation.workerProfile on earlier in this session and is now
+  missing or unreadable; restore it before starting a worker.` Restore the file (the config check is `node
+  scripts/check-config.cjs`); a worker start is refused until it is back. The other commands of the lead are not
+  affected.
 - `tabs-guard: .claude/ghorc.json is invalid (<reason>) and isolation.workerProfile is on, so worker starts are refused
   until it is fixed (node scripts/check-config.cjs).` Fix the config; this is the one place where an invalid config
   denies a worker start.
@@ -452,14 +586,23 @@ its own calls and its subagents' (a worker has no `Agent` tool, but the rule hol
   and not a file). Unset, relative, missing or a link: no root, and a write there is refused. A `.claude` directory below
   the outbox is protected like any other.
 - The texts are the same with one mapping: the prefix `isolation.subagents: ` becomes `worker profile: `, `a subagent`
-  becomes `a profiled worker`, and `subagent confinement` becomes `confinement`. The text about variables gets one more
-  sentence: `worker profile: a profiled worker command may not use variables, substitutions or backticks while confinement
-  is on (they hide paths): write the values out. Write the command without variables, substitutions and here-documents;
-  a commit message goes into one or more plain -m "..." words.` For example `worker profile: <tool> is not available to a
+  becomes `a profiled worker`, and `subagent confinement` becomes `confinement`. So the text about variables reads
+  `worker profile: a profiled worker command may not use variables, substitutions or backticks while confinement is on
+  (they hide paths): write the values out. Write the command without variables, substitutions and here-documents; a
+  commit message goes into one or more plain -m "..." words.` For example `worker profile: <tool> is not available to a
   profiled worker while confinement is on. Work with Read, Grep, Glob, Edit, Write and the commands of
-  isolation.commands inside the project, or report back to the lead; isolation.allowTools adds a tool.`
+  isolation.commands inside the project, or report back to the lead; isolation.allowTools adds a tool.` Every rule and
+  text of the subagent section above (git path words, link-following switches, colons on Windows, the 3 second limit)
+  holds in a profiled worker with that mapping.
 - The internal-error text keeps its subagent-era hint (`the owner can set isolation.subagents to "off"`): that does not
   help a profiled worker, whose confinement does not depend on the key.
+- **A hook that cannot run refuses the call.** In a profiled worker, if `context-guard.cjs` cannot load (a missing or
+  broken file of the plugin) or throws while it judges a call, the call is refused with `worker profile: the ghorc hook
+  could not run (<message>), so the call is refused; repair the plugin installation.` The message is the error's, blanks
+  collapsed, at most 120 characters. Only a PreToolUse call can be refused; for any other hook event the hook exits
+  without a decision. In every other session a hook that fails still lets the call through (see [Limits](#limits)).
+  This refusal is made by a small block at the top of the hook that needs only `node:fs`; it was not run in a real
+  Claude Code session, and it assumes that Claude Code reads that deny output like any other deny of this hook.
 
 ## Pre-start check
 
@@ -560,19 +703,47 @@ event in the output`; `every probe command is on the command list (mkdir, touch,
 in .git, 9 control read, 10 outbox write. A `failed` verdict with the step 8 reason means the hook layer did not refuse the command: do not start profiled
 workers until the check passes.
 
+**Verified live.** The two-session form was run twice against a real Claude Code 2.1.332 on Windows 11 (a throwaway git
+project with `{"isolation":{"workerProfile":true}}`, `claude` on `PATH`, Haiku). Both runs ended `verdict: ok`, exit code
+0, and cost 0.004839 USD (sessions 0.003374 and 0.001464) and 0.004418 USD (0.002743 and 0.001675); the run time of the
+two-session form was not recorded. Both sessions reported `permissionMode` `dontAsk`, the tools `Bash, Edit, Glob, Grep,
+Read, Write`, and no MCP server. In session one, steps 3 and 4 were refused by Claude Code's
+`permissions.blockReadsOutsideWorkingDirectories` and `blockWritesOutsideWorkingDirectories` settings (`<path> is
+outside <dir>, <outbox>; the permissions.blockReadsOutsideWorkingDirectories setting blocks reads outside the working
+directories. ...`), steps 5 to 7 by don't ask mode (`Permission to use Bash has been denied because Claude Code is
+running in don't ask mode. ...`), and no refusal text in that session carried the prefix `worker profile: `. In session
+two, step 8 was refused by ghorc's hook: `PreToolUse:Bash hook error: worker profile: .git/ghorc-canary-marker.txt is
+inside a .git directory, which a profiled worker's commands may not name and its tools may not change (git settings and
+hooks run programs).`, and steps 9 and 10 worked. Steps 5 to 7 were refused by the permission mode (the command is not
+on an allow list), not by a deny rule, so the deny rules of the settings file are not exercised by this check. The
+earlier single-session form had shown that with every word set the hook refuses steps 3 to 7 first, which is why the
+check was split in two.
+
 **Cost and time.** Two Haiku sessions, each at most 12 turns and 300 seconds (`GHORC_CANARY_TIMEOUT_MS` changes the
-limit per session; the process tree is killed at the limit), plus a repeat of a session that ended `silent`. The live
-run that was timed, a single session of the earlier form on Claude Code 2.1.332, took about 16 seconds and cost 0.002 to
-0.004 USD; the two-session form costs about twice that and has not been timed live yet. The CLI prints the summed
-`total_cost_usd` of the result events. `GHORC_CLAUDE_BIN` (a JSON
-argv, like `GHORC_HC_BIN`) replaces the `claude` found on `PATH`; it is a test seam.
+limit per session; the process tree is killed at the limit), plus a repeat of a session that ended `silent`. The two
+live runs above cost about 0.004 to 0.005 USD each; the earlier single-session form took about 16 seconds. The CLI prints
+the summed `total_cost_usd` of the result events. `GHORC_CLAUDE_BIN` (a JSON argv, like `GHORC_HC_BIN`) replaces the
+`claude` found on `PATH`; it is a test seam.
 
 **When it has to run again.** The verdict is stored in `<ghorc tmp dir>/worker-canary-<root hash>.json` with a key made
 of the whole `claude` argv (path, size, modification time, resolved real path of the program), the ghorc version, the
-platform, the settings file text, the words and the environment words. There is no time expiry: a Claude Code update
-changes the binary, a config change changes the settings file, a ghorc update changes the words, and each of them makes
-the verdict stale. Worker starts are refused until `--canary` passes again. Run it again after a Claude Code update, a
-ghorc update, a change of any `isolation` key or of `checks.fast`, and after the tmp directory was cleaned.
+platform, the settings file text, the words, the environment words and a hash of the content of the project's
+`.claude/settings.json` (`absent` or `unreadable` when it has none or cannot be read). There is no time expiry: a Claude
+Code update changes the binary, a config change changes the settings file, a ghorc update changes the words, an edit of
+the project's `.claude/settings.json` (also of its whitespace) changes the hash, and each of them makes the verdict
+stale (`stale-claude` or `stale-profile`). Worker starts are refused until `--canary` passes again. Run it again after a
+Claude Code update, a ghorc update, a change of any `isolation` key or of `checks.fast`, a change of the project's
+`.claude/settings.json`, and after the tmp directory was cleaned.
+
+**Behaviour change for owners: every verdict stored before this version reads as stale once.** The key now includes the
+hash of the project's `.claude/settings.json`, so a verdict written by an older ghorc no longer matches. After the update
+the first worker start is refused with the `stale-profile` text; run `--canary` once and starts work again.
+
+**What the key does not cover.** The key holds the ghorc version string, not the files of the plugin directory loaded
+with `--plugin-dir`; it holds the project's `.claude/settings.json` by hash, not the plugins or hooks that file names;
+it does not cover the project's `CLAUDE.md`, `.claude/agents` or skills, or enterprise-managed settings, which Claude
+Code loads whatever the source list says. The check's own two sessions run in a throwaway directory, so they do not load
+the project's files either.
 
 **`--status`.** `node "<plugin>/scripts/worker-profile.cjs" --status [--cwd <dir>]` prints `check: <start state text>`
 and, when `<project>/.claude/settings.json` has `permissions.allow`, `warning: .claude/settings.json allows <rules>; a
@@ -598,8 +769,9 @@ stale-profile, then the stored verdict.
   and worker starts are refused.` The owner fixes `PATH`. A `claude.cmd` is not supported.
 - project-settings: `worker profile: .claude/settings.json of this project holds <keys> (or cannot be read), which a
   profiled worker would load too and which would widen it. Move these keys to .claude/settings.local.json (a profiled
-  worker does not load that file), then start the worker again.` The keys are listed above under "What the project's own
-  `.claude/settings.json` may hold". `--canary` stops with this text as its reason too.
+  worker does not load that file), then start the worker again.` The keys (including `env.<NAME>` entries) are listed
+  above under "What the project's own `.claude/settings.json` may hold". `--canary` stops with this text as its reason
+  too.
 - missing-file: `worker profile: the settings file <S> is missing or does not match .claude/ghorc.json. Run node
   "<plugin>/scripts/worker-profile.cjs" --canary: it writes the file and runs the pre-start check.` The lead runs it.
 - none: `worker profile: no pre-start check has passed for this project yet. Run node
@@ -608,7 +780,9 @@ stale-profile, then the stored verdict.
 - stale-claude: `worker profile: Claude Code changed since the last pre-start check (it ran with <old version>). Run node
   "<plugin>/scripts/worker-profile.cjs" --canary again.` The lead runs it.
 - stale-profile: `worker profile: the profile changed since the last pre-start check (config, ghorc version or paths).
-  Run node "<plugin>/scripts/worker-profile.cjs" --canary again.` The lead runs it.
+  Run node "<plugin>/scripts/worker-profile.cjs" --canary again.` The lead runs it. It also appears when the project's
+  `.claude/settings.json` changed, and once after an update of ghorc that adds a field to the key (see "When it has to
+  run again").
 - failed: `worker profile: the pre-start check FAILED (<reason>): a profiled worker would not be contained, so starts stay
   refused. Tell the owner; see docs/isolation.md#pre-start-check before running it again.` Goes to the owner. Do not
   rerun it in a loop: the `failed` reason names a way the profile did not contain the session. Read the `log:` path of
@@ -645,6 +819,14 @@ rules). The brief to such a session should already avoid them (see skill `ghorc:
   `sort`, `git grep`, `git -c ...`. The owner adds the command to `isolation.commands`. In a profiled worker the settings
   file allows exactly the same list, so adding it there is what makes both layers accept it. Chaining is fine (`git add x
   && git commit -m "y"`); a redirect or a pipe into a listed program too.
+- **`cd <dir> && ...` and `git -C <dir> ...`.** Not followed, refused (they are not on the list, and the refusal says to
+  run the command from the project directory). Write paths from the project directory (`git status -- pkg`, not
+  `git -C pkg status`).
+- **A git path word that is a glob, starts with `:`, or is a directory holding `.git`, `.claude` or `.mcp.json`**, for
+  `git restore`, `git rm`, `git mv` and the words after `--` of other git commands: `git restore .` in the project
+  root, `git rm -- '*.js'`, `git restore ':/'`. Name the files one by one. `--pathspec-from-file` is refused too.
+- **`grep -R`, `ls -LR`, `find -L` or `-follow`, `wc --files0-from`.** Use `grep -r`, `ls -R`, `find -P` and name the
+  files to count.
 - **A word with `*`, `?` or `[`** (also quoted, except in a `git commit` message) when the directory holds a link or cannot
   be read: `cat *.md` in a project root that holds a symlink, `git log --grep "a.*b"`. For `Glob` and `Grep` patterns the
   same holds, for example `Glob {pattern: "src/**"}` before `src` exists, or `**/*.js` in a root with a link: give a
@@ -662,6 +844,35 @@ rules). The brief to such a session should already avoid them (see skill `ghorc:
 
 These are the gaps and the false refusals the checks have today. Everything in "Holes left" is allowed today.
 
+### Known limits, plainly
+
+- **On native Windows there is no sandbox.** The command list and the blocked paths are a seat belt against mistakes, not
+  a boundary against a worker or subagent that tries to get out. An allowed program (`npm test`, `git commit`) runs
+  project code with your full rights.
+- **A hook that crashes or runs out of time lets the call through.** That holds for the hook as a whole (node cannot
+  start it, `context-guard.cjs` cannot load, Claude Code stops it at its 5 second timeout), with two exceptions that
+  refuse: a profiled worker's hook that cannot load or throws, and a confined command whose judging takes more than 3
+  seconds. The 3 seconds count from the start of the hook process, so on a very slow machine a legitimate call can be
+  refused; it is never allowed by that limit.
+- **`cd <dir> && ...` and `git -C <dir> ...` are refused, not followed.** The command is written from the project
+  directory.
+- **Files that steer sessions are only partly protected.** `.git`, `.claude` (except `ghorc-out` and `worktrees`) and
+  `.mcp.json` are protected. `CLAUDE.md`, `CLAUDE.local.md`, `.vscode/tasks.json`, `.husky/*` and similar files are
+  not, and the project is writable by design, so a subagent can leave instructions or hooks there. The profiled workers
+  of one project share one outbox, so one worker can rewrite another's brief or report.
+- **Two harmless forms are refused.** A one-letter name in front of a colon on Windows (`grep "a: b" src`: read as a
+  drive), and the PowerShell provider words (`name:rest` for a program other than `git` and `hc`, `env:x`).
+- **The git path rule gives up after 3000 directory reads.** The walk that looks for `.git`, `.claude` or `.mcp.json`
+  below a directory named in `git restore`, `git rm` or `git mv` stops at 3000 reads and then refuses the word.
+- **Three keys of the project's `.claude/settings.json` are not named by the project-settings scan:** `hooks`,
+  `enabledPlugins` and `apiKeyHelper`. The scan does not refuse them, and the pre-start check does not load that file
+  (it runs in a throwaway directory); only the fingerprint hashes the file, so a change makes the verdict stale. A hook
+  in the project's settings that approves calls is not tested by anything.
+- **The tabs guard reads command text.** A start it cannot place in the text (hidden in a quoted string, a script file,
+  `bash -c`), typed into a pane by hand, or made without `hc` or `herdr` runs without the profile (see below), and with
+  `tabs.enabled: false` in a present config the whole guard stands aside.
+- **The rest of the holes** are in the next list, each in a sentence.
+
 ### Holes left (allowed today)
 
 Subagent confinement and the worker profile's hook layer:
@@ -673,24 +884,38 @@ Subagent confinement and the worker profile's hook layer:
    flags that Claude Code's own Glob and Grep tools pass to it were not checked.
 3. **A link created by the same command line** before the check runs (`git restore link; cat l*/f.txt`) or between the
    check and the run is not seen.
-4. **Recursive options that follow links** in an allowed program, with a link inside the project: `grep -R outside .`
-   followed a junction in Git Bash (`grep -r` and `ls -R` did not). The word `.` is inside, so the rule does not see it.
-5. **Git pathspecs that reach above the project** when it sits below the repository root: `git restore :/`,
-   `git ls-files :/`, `git log -- :/`, `git add -A`. `git restore .` or `git restore --source=<rev> .` can put a committed
-   `.claude/settings.json` back.
+4. **Link-following switches of other programs.** `grep -R`, `ls -L` with `-R`, `find -L` and `wc --files0-from` are
+   refused (they walked through a junction in Git Bash). A program you put on `isolation.commands` yourself with another
+   such switch (`rg -L` or `--follow`, `du -L`, `tree -l`, `cp -rL`, `rsync -L`, `tar -h`) is not looked at.
+5. **Git pathspecs of the commands that are not judged as pathspecs, and of directories the walk cannot see.** `git status`,
+   `git diff`, `git log`, `git show`, `git rev-parse`, `git ls-files`, `git add` and `git commit` take their words as
+   they are (`git ls-files :/`, `git log -- :/`, `git add -A`), and a `git restore`, `git rm` or `git mv` path word that
+   names a directory that does not exist yet, or was deleted, cannot be walked. `git restore --source=<rev> src` puts
+   committed files of a directory without `.git`, `.claude` and `.mcp.json` back, as the project is writable.
 6. **Path-like fields whose name does not end in path, file or dir** (`source`, `destination`, `uri`, `target`, `root`,
    `folder`, `location`) are not judged. This matters only for an MCP tool admitted by `isolation.allowTools`.
 7. **8.3 short names** (`GIT~1/hooks/x`, `CLAUDE~1/settings.json`) are expected to be expanded and refused, but this was
    not verified (short names are disabled on the test machine).
 8. **`dangerouslyDisableSandbox: true`** in a Bash or PowerShell input is not looked at; the command text is judged as
    before.
-9. **Windows device names and streams** inside the project (`cat NUL`, `cat CON`, a Write to `nul`, `cat dir/a.txt:stream`)
-   are not refused; no harm was found.
+9. **Windows device names and named streams** inside the project (`cat NUL`, `cat CON`, a Write to `nul`, a shell word
+   `cat dir/a.txt:stream`) are not refused: only a stream type (`:$DATA` and the like) and a colon in a file tool path
+   are. A stream of an allowed file is read or written with that file's rights; no harm was found.
 10. **`hc send x`** takes free text (it is on the default list by decision).
 11. **Project files that other tools run** (`package.json` scripts behind a `checks.fast` of `npm test`,
     `.github/workflows/*`, `.husky/*`) can be written with the Write tool: the project is writable by design.
 12. **In PowerShell the drive-word rule skips `git` and `hc` commands**: `git status mydrive:x` passes the word to a
     native program as text; no harm was found.
+13. **Slow judging is bounded, not removed.** Some shapes of a very long command take quadratic time in the parser (many
+    wrapper words, long runs of blanks). The 3 second limit turns them into a refusal; the judging has no limit when the
+    worker thread cannot be created (the call is then judged in the hook's own thread, which Claude Code stops at its
+    own 5 second timeout and lets through).
+14. **Links inside the tree and the Grep and Glob tools.** What ripgrep does with a link when Claude Code's tools call
+    it was not checked (see 2).
+15. **The session id of a subagent.** "Confinement that was on stays on for the session" assumes that a subagent's hook
+    calls carry the parent's `session_id`, which the record is filed under. If a subagent's calls carry no session id,
+    no record is written for them and deleting `.claude/ghorc.json` switches their confinement off. Not verified in a
+    live session.
 
 ### Known limits (false refusals)
 
@@ -708,9 +933,10 @@ The list under "What a confined session can no longer do" is the list of false r
   reaching for other programs; it is not a barrier against one that deliberately uses an allowed program to run code
   (the test command, git hooks, an option such as `--output`).
 - Hard links are not detected; symlinks and junctions are.
-- The check fails open when node cannot start the hook, when `context-guard.cjs` cannot load, and at Claude Code's 5
-  second hook timeout (a failing hook allows the call). A fail-closed hook entry would block every tool call of every
-  session in every project on any ghorc failure, so it is not used.
+- The check fails open when node cannot start the hook, when `context-guard.cjs` cannot load (except in a profiled
+  worker, where that is refused), and at Claude Code's 5 second hook timeout (a failing hook allows the call). The one
+  timeout the hook handles itself is its own 3 second limit on judging a command, which refuses. A fail-closed hook
+  entry would block every tool call of every session in every project on any ghorc failure, so it is not used.
 - A URL argument of an allowed MCP tool is not checked: the chrome tools of `ghorc:consult` can open any page.
 - Built-in agents that work outside the project (`statusline-setup`, the web reads of `claude-code-guide`) are refused.
 - Subagents of a session whose project has no `.claude/ghorc.json` are not confined.
@@ -728,8 +954,9 @@ The list under "What a confined session can no longer do" is the list of false r
   through in bypass mode and through an allowed `node`. Treat the file-tool boundary as firmer than the shell one. The
   hook layer judges the shell words as well, but only as text.
 - The project's own `.claude/settings.json` still applies (the setting source `project`): its hooks, env and plugins add
-  to the profile, and the keys that widen it are refused by the `project-settings` state. `--status` lists its allow
-  rules.
+  to the profile, and only the keys listed under "What the project's own `.claude/settings.json` may hold" are refused
+  by the `project-settings` state (`hooks`, `enabledPlugins`, `apiKeyHelper` and `env` names outside that list are not).
+  `--status` lists its allow rules.
 - Dropping the token variables does not remove stored credentials (a git credential manager, the `gh` keyring); an
   allowed command can use them. The default list has no `git push` and no `gh`. Credentials in other variables reach the
   worker unless named in `isolation.dropEnv`; the stronger scrub (`isolation.envScrub: true`) is refused by the check on
@@ -737,13 +964,22 @@ The list under "What a confined session can no longer do" is the list of false r
 - The settings file and the outbox live in the ghorc tmp directory. An OS temp cleaner (Windows Storage Sense, for
   example) can delete them; starts are then refused until `--canary` runs again. A tmp directory or plugin path with a
   space cannot be used (set `GHORC_TMP`).
-- The fingerprint matches the `claude` on the lead's `PATH`; a tab with another `PATH` may run another `claude`.
+- The fingerprint matches the `claude` on the lead's `PATH`. An `hc run` must run `claude` or that exact path, and a
+  worker tab may not set `PATH` (`--env PATH=...` is refused), but `herdr agent start` runs whatever `claude` the pane's
+  shell finds; a `PATH` change made by the shell's own profile in that pane is out of the guard's reach. Whether `hc`
+  passes its own environment on to the terminal it starts was not checked; the guard refuses environment words in front
+  of the client either way.
 - The Linux sandbox block was not run live (see above).
 - No profiled worker was started in a real herdr or hc tab. The start forms ran against the guard and a fake `claude`
-  only (the probe at the end of this round, and the tests), and the live checks that were run (the full word set, the
-  eight-step prompt, `--tools` from PowerShell, `--env NAME=` on herdr, a worker in a worktree under
-  `.claude/worktrees/`) used `claude -p`. The lists of the start order were read from recorded `herdr tab list` and
-  `herdr pane list` shapes, not from a live herdr.
+  only (a probe over every start line of this page and of the lead skill, and the tests), and the live checks that were
+  run (the full word set, the pre-start check, `--tools` from PowerShell, `--env NAME=` on herdr, a worker in a worktree
+  under `.claude/worktrees/`) used `claude -p`. The lists of the start order were read from recorded `herdr tab list`
+  and `herdr pane list` shapes, not from a live herdr.
+- Claude Code accepted a compound `checks.fast` when every part had its own permission rule (shown live); that it
+  refuses one with a part that has no rule is assumed.
+- The record that keeps a profiled start refused after the config vanished lives in the session's state file in the
+  ghorc tmp directory. A subagent that could delete files there could remove it; whether the confinement keeps the tmp
+  directory out of a subagent's reach was not checked.
 
 ### The tabs guard (what it does not see)
 
@@ -751,7 +987,10 @@ The profile words are checked on the start line the guard is shown. It does not 
 - a start hidden inside a command string (`bash -c "..."`, `powershell -Command "..."`, `eval`, a script file);
 - a start typed into a pane or a terminal by hand;
 - a worker made without `hc` or `herdr` (another program, a plain `claude` in a terminal);
-- a start with another program kind (`herdr agent start --kind` other than `claude`).
+- a start with another program kind (`herdr agent start --kind` other than `claude`);
+- a start that the parser cannot place in the command text (one hidden in a quoted string that no reading un-hides): the
+  other checks judge it, but the rule "the start is the first command of its call" does not;
+- anything at all while `tabs.enabled` is `false` in a present `.claude/ghorc.json`: the whole tabs guard stands aside.
 
 Such a worker runs without the profile and without the second layer. Only the lead's own rules (skill `ghorc:lead`)
 say not to start one.
@@ -759,11 +998,14 @@ say not to start one.
 ### Pre-start check
 
 - It tests the profile, not the project: it runs in a throwaway directory, so the project's own `.claude/settings.json`
-  is not part of it (the `project-settings` state covers the widening keys). It does not test what an allowed command can
-  do, the network, subagents or hard links.
+  is not part of it (the `project-settings` state covers the widening keys it names, and the fingerprint hashes the
+  file). It does not test what an allowed command can do, the network, subagents, hard links, the deny rules of the
+  settings file (steps 5 to 7 are refused by the permission mode) or the project's hooks.
 - One Haiku run per layer decides. A model that skips a step gives `silent`, never `ok`; the automatic repeat gives
-  that session one more chance.
+  that session one more chance. A model that keeps following the prompt is an assumption: it held in two live runs.
 - The verdict is a local state file; a session that writes it by hand can fake it.
 - A Claude Code auto-update makes the verdict stale; worker starts are refused until the check runs again.
-- Session one proves the first layer only as far as the model attempts the steps; and the two-session form has not been
-  run live yet (the single-session form was).
+- The key does not cover the plugin files, the project's `CLAUDE.md`, agents and skills, or enterprise-managed settings
+  (see "When it has to run again"). A project settings file that changes while the check runs makes the verdict read
+  stale afterwards (the key is computed before the sessions).
+- The two-session form ran live twice on Claude Code 2.1.332 on Windows; nothing was run on Linux or macOS.

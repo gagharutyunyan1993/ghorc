@@ -268,7 +268,7 @@ Known limits:
 - **Fail-open.** On an internal error the hooks let the call proceed, except the opt-in isolation checks. The one other
   exception: an invalid `.claude/ghorc.json` makes the heavy guard deny heavy commands for everyone until the file is
   fixed. The isolation checks are off by default; read [docs/isolation.md](docs/isolation.md#limits) before relying on
-  them (on native Windows there is no sandbox).
+  them (on native Windows there is no sandbox: the checks are a seat belt against mistakes, not a boundary).
 
 ## ❓ FAQ
 

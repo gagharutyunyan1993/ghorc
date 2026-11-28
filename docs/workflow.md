@@ -207,9 +207,12 @@ With `isolation.workerProfile` on, a tab worker's brief is written to, and its r
 that `node "<plugin>/scripts/worker-profile.cjs" --args` prints (`outbox:`): the brief is `<O>/<name>-brief.md` and the
 report `<O>/<name>.md`, with the result line last as usual; the tabs guard reads reports there too. Lead tabs keep
 `.claude/ghorc-out/` ([isolation.md](isolation.md#worker-profile)). On herdr the lead creates the tab first with the
-`herdr env:` words and starts the worker in the pane that create printed (the guard checks both); a profiled worker's
-commands are written without variables or here-documents, and a project's own `.claude/settings.json` must not hold
-rules that widen the profile (`permissions.allow` and others move to `.claude/settings.local.json`).
+`herdr env:` words and starts the worker in the pane that create printed (the guard checks both). A profiled start is
+the first command of its call, runs `claude` (or the path the pre-start check ran), carries the profile's environment
+words only, and holds no variable or substitution, its `--cwd` included. A profiled worker's own commands are written
+without variables, `cd` or `git -C`, and a commit message goes into plain `-m "..."` words. A project's own
+`.claude/settings.json` must not hold rules that widen the profile (`permissions.allow`, `env` entries such as `PATH`
+and others move to `.claude/settings.local.json`).
 
 The effort goes on the Agent call (`effort: "medium"`), not in the brief. A smaller, runnable example is
 [examples/demo/briefs/fix-slugify.md](../examples/demo/briefs/fix-slugify.md) with its
