@@ -139,6 +139,78 @@ action are in that page. The beginning of each text is quoted here exactly as th
 - **A start that bypassed the tabs guard** (typed into a pane, hidden in `bash -c`, made without `hc` or `herdr`) runs
   without the profile; the guard does not see it ([isolation.md](isolation.md#the-tabs-guard-what-it-does-not-see)).
 
+### Worker clones
+
+Only with `isolation.clone` on ([isolation.md](isolation.md#worker-clones); every text is listed there with its place in
+the flow). `<D>` is `<tmp>/ghorc-<user>/clones-<hash>`. Texts printed by `node "<plugin>/scripts/clone.cjs"` (exit code 1
+for a refusal):
+
+| text printed | cause and what to do |
+|---|---|
+| `clone: isolation.clone is off in .claude/ghorc.json, so worker clones are not used.` | `prepare` with the key off. The owner switches it on (`/ghorc:setup`, item `clone`), or the lead works in a worktree. |
+| `clone: .claude/ghorc.json is invalid (<reason>); fix it first (node scripts/check-config.cjs).` | The config does not load; `take` and `drop` need it too (`drop --discard` does not). Fix the file. |
+| `clone: <n> is not a worker name whose role is in isolation.cloneRoles (<roles>).` | The name is not `<pkg>-<role>` with a listed role. |
+| `clone: git <v> is older than 2.41; clones need git --attr-source, which keeps a worker's .gitattributes from choosing filters. Update git.` | `prepare` and `take` need git 2.41 or newer. Update git (the WSL2 of the test machine had 2.34). |
+| `clone: <n> already has a clone (<state>) at <D>/<n>; take its result, or drop it: node "<plugin>/scripts/clone.cjs" drop --name <n>.` | An entry of that name exists. `take`, then `drop`. |
+| `clone: <D>/<n> exists without a registry entry; remove it by hand, then prepare again.` | A directory without an entry (a failed removal or a hand-made one). Remove it. |
+| `clone: <rev> is not a commit in this repository (<message>).` | The revision does not resolve; `git fetch` first when it is a remote branch. |
+| `clone: <rev> and this checkout's HEAD differ in session config paths, which a worker in the clone would load: <paths>[ and <m> more]. Bring this checkout to that config first (the owner works with it here), or base the clone on a revision without these changes.` | The revision changes `.claude/`, `CLAUDE.md`, `.mcp.json`, hook or editor settings and similar paths against your HEAD. The owner brings the checkout to that config, or the lead picks another revision. |
+| `clone: seed <p> is not ignored by git in this checkout; only ignored paths (dependencies, build caches) can be seeded.` | A `cloneSeed` entry git does not ignore, or one that is absolute, holds `..` or is `.git`. The owner fixes `isolation.cloneSeed` or `.gitignore`. |
+| `clone: preparing <n> failed at <step>: <message>; the clone and its entry were removed.` | A step failed (`the clones directory`, `the registry entry`, `git init`, `the clone config`, `fetch`, `checkout`, `copying .claude/ghorc.json`, `copying the seeds`). Read `<message>` (disk space, permissions, a long path), run `prepare` again. |
+| `clone: no clone named <n> (node "<plugin>/scripts/clone.cjs" list shows them).` | `take` or `drop` of a name without an entry. Run `list`. |
+| `clone: <n> is not ready (state preparing: a prepare is running or failed); drop it and prepare again.` | `take` of an entry still `preparing`. `drop`, then `prepare`. |
+| `clone: <n> is still working; take its result after its report line (DONE or BLOCKED).` | `take` while the worker works. Wait for the report line. |
+| `clone: <k> changed files to take, more than isolation.cloneMaxFiles (<max>); nothing was taken. Generated files that belong in .gitignore are the usual cause; otherwise the owner raises the limit.` | Too many changed files. Add the generated files to `.gitignore`, or the owner raises the limit. |
+| `clone: <x> MB of changed files, more than isolation.cloneMaxTotalMb (<max>); nothing was taken.` | The total size is over the limit. The owner raises it, or the worker removes the large files. |
+| `clone: the first take of <n> needs --branch <new branch> (take makes a worktree at .claude/worktrees/<branch> from the base) or --into <an existing clean worktree>.` | A first take without either option. Give one. |
+| `clone: branch <b> <why>; pick another name, or use --into <its worktree>.` | `<why>` is `is not a valid branch name` or `already exists`. |
+| `clone: <dir> is not a worktree of this repository (git worktree list).` | `--into` or the recorded intake is not a worktree of this repository. Name a listed one. |
+| `clone: the intake <dir> has uncommitted changes; commit or discard the previous take first.` | The intake is not clean. Commit or discard, then `take` again. |
+| `clone: take #<k> of <n> conflicts with <branch> in <files>; the intake is back as it was. To apply it by hand: git -C <dir> cherry-pick --no-commit refs/ghorc/takes/<n>, resolve the conflicts, then commit.` | The take conflicts with the branch; nothing changed. Apply it by hand as the text says. |
+| `clone: <D>/<n> is no longer a plain directory; nothing was read.` | The clone directory was replaced by a link or a file. The owner looks at it; then `drop --name <n> --discard`. |
+| `clone: <step> failed: <message>; nothing was taken.` | A git call or stage failed (a cherry-pick without a conflict, a registry write). The intake is back as it was; read `<message>` and run again. |
+| `clone: <n> still has a live tab; close it first.` | `drop` while a tab of that name is listed. Close the tab. |
+| `clone: <n> has <k> changed files that were never taken and <m> paths listed as not taken; take them, or drop --discard once the owner has seen the list (<D>/.meta/<n>.not-taken.txt).` | `drop` would lose work. `take`, or show the owner the list and then `--discard`. |
+| `clone: could not remove <D>/<n> (<code>); close programs that use it and run drop again.` | A program holds a file in the clone (an editor, a test runner, a shell in it). Close it. |
+| `clone: the registry entry of <n> belongs to <other>; nothing was done.` | The entry names another project root. Not this project's clone. |
+| `clone: note: <p> changed in this take; its scripts and hook settings run on this machine at the next npm or commit command, so read that diff before running anything.` | A note, not a refusal: the take wrote or deleted a `package.json`. Read `git -C <intake> diff --cached -- <p>` first. |
+| `clone: <n> is in use by another clone command (pid <pid>, since <time>); wait for it to end, or remove <D>/.meta/<n>.lock if that process is gone.` | Another `prepare`, `take` or `drop` of that name holds the lock. Wait; remove the lock file only when that process is gone. |
+| `clone: <D>/.meta/nohooks is not an empty real directory; git is pointed at it for hooks, so it must hold nothing. Empty it and run the command again.` | The directory has content or is a link (a worker's allowed command can write there). Empty it and tell the owner. |
+
+Lines of a take that are not refusals: `take <n>: nothing new since <take #k | the base <sha7>>.`; `not taken (tell the owner;
+the files stay in <D>/<n> until drop): <m>` followed by `- <path>: <reason>` lines (the reasons are listed in
+[isolation.md](isolation.md#what-take-does-not-copy); the lead tells the owner and does not drop with `--discard` before
+the owner has seen them); `note: the tab list could not be read; take only after <n>'s report line.` and `note: the tab
+list could not be read; drop only after <n>'s tab is closed.` (the tab backend did not answer: check the worker's state
+yourself).
+
+Texts of the tabs guard (a worker start or a lead command is refused; they appear under a `tabs-guard:` header, with the
+profile texts above when both apply):
+
+| text printed | cause and what to do |
+|---|---|
+| `clone: <n> has no prepared clone; while isolation.clone is on a <kind> works in one: node "<plugin>/scripts/clone.cjs" prepare --name <n> --from <rev>, then start it with --cwd <the printed clone>.` | The start of a clone role without a registry entry of this project. Run `prepare`, then start with `--cwd <C>`. |
+| `clone: <n> starts only in its own clone: --cwd <C>.` | `--cwd` is missing, a variable, the project, inside a clone or another clone's, or a link to one. Use the corrected form. |
+| `clone: <n>'s clone is not ready (state preparing); drop it and prepare again.` | A `prepare` is running or failed. `drop --name <n>`, then `prepare`. |
+| `clone: the lead runs nothing in or on a clone (<p>): its files and .git are the worker's, and git config there runs programs (core.fsmonitor, core.pager, aliases). Read its files with the Read tool; take the result with node "<plugin>/scripts/clone.cjs" take --name <n>.` | A command names a clone (or the clones directory, or the system temp directory above it). Use the Read tool, or `take`. For a false hit see [K-4](isolation.md#k-4-what-counts-as-naming-a-clone). |
+| `clone: the clones directory could not be resolved (internal error), so the start is refused.` | The guard could not resolve the clones directory. Run `clone.cjs list`; report the message if it fails too. |
+| `clone: the clone registry could not be read (<message>), so the start is refused.` | Reading the registry entry failed. Report `<message>`. |
+| `clone: the time for this decision was used up before the clone registry could be read, so the start is refused.` | The hook's 6 s deadline ran out first. Run the same start again; if it repeats, the disk or the machine is slow. |
+
+**The tab guard keeps refusing a command that does not touch a clone.** It is probably a false hit of K-4: a word that
+looks like the system temp directory, the clones directory or a glob over them (`ls /tmp`, `rm clones-*.log` from outside the
+project, `echo {1..100}`, an unplaced `~/x*` with `clone` anywhere in the command). The list is in
+[isolation.md](isolation.md#k-4-what-counts-as-naming-a-clone). Write the command so it names none of them; a lead that
+needs a clone's files uses the Read tool.
+
+**Claude Code stops on a folder-trust question in a new clone.** Not known whether it asks (no clone worker was started in a
+live tab yet). `herdr agent start` then returns `agent_not_ready`: read the screen with `herdr agent read <name> --source
+recent-unwrapped` and tell the owner; do not start it again.
+
+**Clones fill the disk or vanish.** Clones are never deleted automatically (the tmp cleanup skips `clones-*`); list them with
+`clone.cjs list` and `drop` finished ones. On Linux `/tmp` may be emptied at boot: set `GHORC_TMP` to a persistent
+directory, or a clone and its registry go with it.
+
 ## Status line and ctx
 
 - **Status line empty.** `statusLine` is missing from settings, or `node` is not on `PATH`. Run `/ghorc:setup` and
@@ -216,6 +288,8 @@ action are in that page. The beginning of each text is quoted here exactly as th
 8-character hash) it keeps `watchdog-<hash>.log`, `.pid`, `.beat`, `.state.json` and `alerts-<hash>.log`; per session
 an alert offset file and read counters; for everyone `denials.log` and `config-valid.json`. The status line writes
 `<os tmp>/ghorc-<user>/ctx/<root hash>/ctx-<session_id>.json` (before 0.11 `<project>/.claude/ctx-*.json`; session start deletes those).
+With `isolation.clone` on, worker clones live in `<tmp>/ghorc-<user>/clones-<root hash>/<name>` with their registry in
+`.meta/` next to them; the cleanup leaves `clones-*` alone ([isolation.md](isolation.md#worker-clones)).
 
 ## Install scopes and updating
 

@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+### Added (worker clones)
+- Worker clones, opt-in (`isolation.clone`, default `false`; needs `isolation.workerProfile`). Tab workers whose role is
+  in `isolation.cloneRoles` (implementer, reviewer, reviewer-critical, scout) work in a clone outside the project, under
+  the ghorc tmp directory: made with `git init --template=` and a fetch of one commit, so it has no remote, no hooks and
+  no hard links into your object store. `node scripts/clone.cjs prepare --name <n> --from <rev>` makes it and refuses
+  when that revision's session config (`.claude/`, `CLAUDE.md`, `.mcp.json`, git hook and editor settings, `.env*`, hook
+  runners and package-manager files such as `.husky/`, `lefthook.yml`, `.npmrc`, `.pnpmfile.cjs`, and the like; the lists
+  are in `docs/isolation.md`) differs from your checkout's HEAD, because the worker would load it. One command of a name
+  runs at a time (a lock), and git is pointed at an empty hooks directory that must stay empty; both refuse with a text.
+- `node scripts/clone.cjs take --name <n>` copies the clone's changed files into a worktree of the project, staged and
+  uncommitted, for the lead to review and commit; the worker's own commits are never taken. Git runs against your
+  repository, never with the clone's config, and attributes come from the base commit; links, hard links, files over
+  `isolation.cloneMaxFileMb`, nested repositories, submodules, names Windows cannot check out (device names, `.git`,
+  8.3 short names) and case collisions are not copied; session-config paths and `isolation.cloneSensitive` are never
+  copied and every such path is listed with its reason for the owner. A changed `package.json` is copied with a note
+  (its scripts and hook settings run at your next npm or commit command). A take that conflicts with the branch changes
+  nothing. `drop` deletes a clone only when nothing in it is left untaken (or with `--discard`); clones are never deleted
+  automatically, and the tmp cleanup leaves them alone. `take`, `drop` and `list` work with the key off; `prepare` needs
+  it on. Needs git 2.41 or newer.
+- tabs guard: a worker in a clone counts as this project's worker on herdr and hc (limits, flags, NORESULT, GONE); a clone
+  role starts only with `--cwd` set to its prepared clone (also on `hc run`, where the guard judged no `--cwd` before),
+  and a clone start must also pass the profiled start rules; the lead's commands that name a clone are denied (K-4),
+  as a check of the command text and not a boundary: a variable, an earlier `cd`, a link inside the project or a script
+  reaches a clone unseen, and a few ordinary commands over the temp directory are false hits (listed in
+  `docs/isolation.md`); SessionStart lists the clones.
+- `/ghorc:setup` item `clone` (owner decision, asked once; `--apply all` never picks it).
+- Texts and keys: `docs/isolation.md` (section "Worker clones": what a clone keeps out and what not, every text with its
+  cause and next step, the lists, the start lines, known limits), `docs/configuration.md` (seven keys and
+  `GHORC_CLONE_GIT_TIMEOUT_MS`), `docs/hooks.md`, `docs/troubleshooting.md`, `docs/workflow.md`, the lead, brief and handoff
+  skills and `templates/STATE.md`.
+- A clone keeps a worker's file tools and its git away from your checkout; it does not contain the programs the worker
+  runs: on native Windows an allowed command still runs with your full rights, and the files a take copies are code that
+  your tests will run.
+
+### Not run against a live herdr, hc or Linux
+- No clone worker was started in a real herdr or hc tab; starts, attribution and the `clones:` line ran against the guard
+  with recorded lists. Whether Claude Code asks the folder-trust question in each new clone is not known.
+- The take pipeline did not run on Linux: WSL2 on the test machine has git 2.34, which lacks `--attr-source`; case
+  collisions were not tested on a case-sensitive file system.
+
 ### Added
 - Opt-in isolation (three features, all off by default; with every key absent ghorc behaves as in 0.11.5 and no hook
   entry is added; `docs/isolation.md` describes them, limits included).

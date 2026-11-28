@@ -84,6 +84,9 @@ Discrepancies: <none / list>
 ## Children at handoff
 Close finished children (workers whose result is accepted) before the candidate starts; live ones stay open and are listed in HANDOFF for the new lead. A live long-lived tab on `hc` must have been started with `--outlive-parent`, otherwise closing the old lead kills it.
 
+## Clones at handoff (only with `isolation.clone` on)
+A worker in a clone leaves its clone in the ghorc tmp directory when its tab closes. Before the candidate starts: for a finished worker whose result is accepted, run `node "${CLAUDE_PLUGIN_ROOT}/scripts/clone.cjs" take --name <n> ...` when there is time (relay every `not taken` line to the owner) and commit or leave the staged intake as STATE says. A clone not taken yet, and a live worker's clone, go into STATE `in_flight` as `clone: <name>, intake: <dir>` (the intake only after a take); `node "${CLAUDE_PLUGIN_ROOT}/scripts/clone.cjs" list` shows what exists, and the SessionStart line `clones: ...` of the new lead lists it too. Never `drop` a clone at a handoff: the new lead drops it after the merge, and `drop` refuses while files are untaken unless the owner has seen the list and `--discard` is used.
+
 ## Protection
 - One candidate per `handoff_id`; repeating the command returns the state of the existing handoff.
 - After 2 failed handoffs - stop and ask the owner.

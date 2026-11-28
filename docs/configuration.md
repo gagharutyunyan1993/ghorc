@@ -52,7 +52,14 @@ The project config is `<project>/.claude/ghorc.json`. `/ghorc:setup` copies a sh
     "dropEnv": ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"],
     "sandbox": "auto",
     "allowedDomains": [],
-    "denyRead": ["~/.ssh", "~/.aws", "~/.config/gh", "~/.claude", "~/.git-credentials", "~/.netrc", "~/.docker"]
+    "denyRead": ["~/.ssh", "~/.aws", "~/.config/gh", "~/.claude", "~/.git-credentials", "~/.netrc", "~/.docker"],
+    "clone": false,
+    "cloneRoles": ["implementer", "reviewer", "reviewer-critical", "scout"],
+    "cloneSeed": [],
+    "cloneSensitive": [],
+    "cloneMaxFileMb": 10,
+    "cloneMaxTotalMb": 200,
+    "cloneMaxFiles": 2000
   },
   "tabs": { "enabled": true, "maxWorkers": 3, "idleMin": 10, "overtimeMin": 45, "stopBlock": true, "notify": true },
   "criticalPaths": [],
@@ -235,6 +242,30 @@ a fatal config error.
 - `denyRead` (`~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.claude`, `~/.git-credentials`, `~/.netrc`, `~/.docker`): paths the
   sandbox hides. Fatal: `isolation.denyRead[<i>]: must be a non-empty path`.
 
+Worker clones ([isolation.md](isolation.md#worker-clones)): seven more keys. `/ghorc:setup` item `clone`
+(`--apply clone --clone <on|off>`) writes `clone`; it is an owner decision that `--apply all` never picks, and
+it needs the profile on first (`clone needs the worker profile: switch on item workerProfile first`).
+- `clone` (`false`): `true` makes a worker whose role is in `cloneRoles` work in a clone of the project that
+  `node "<plugin>/scripts/clone.cjs" prepare` makes, and switches on the clone side of the tabs guard. Only the value
+  `true` counts as on. Fatal: `isolation.clone: needs isolation.workerProfile true (without the profile a worker in a
+  clone can still read and write the real checkout)`.
+- `cloneRoles` (`["implementer", "reviewer", "reviewer-critical", "scout"]`): the worker kinds that work in a clone;
+  the allowed names are `implementer`, `reviewer`, `reviewer-critical`, `scout`, `consult`, `media`, `log-reader`
+  (`integrator` and `release` are not on the list of allowed names). Fatal:
+  `isolation.cloneRoles[<i>]: <v> cannot work in a clone (allowed: implementer, reviewer, reviewer-critical, scout, consult, media, log-reader)`.
+- `cloneSeed` (`[]`): relative paths inside the project that `prepare` copies into a new clone when git ignores them
+  (dependencies, build caches); links inside a seed are skipped. A seed that git does not ignore in the checkout is
+  refused (`clone: seed <p> is not ignored by git in this checkout; ...`). Fatal:
+  `isolation.cloneSeed[<i>]: must be a relative path inside the project without ".." or ".git"`.
+- `cloneSensitive` (`[]`): globs (relative, `/` or `\` separated) of paths that `take` never copies, besides the
+  built-in lists of [isolation.md](isolation.md#what-take-does-not-copy); a match is listed as
+  `sensitive (isolation.cloneSensitive)`. A glob without `/` matches a file or directory name anywhere. Fatal:
+  `isolation.cloneSensitive[<i>]: must be a non-empty relative glob without ".."`.
+- `cloneMaxFileMb` (`10`, 1 to 1024), `cloneMaxTotalMb` (`200`, 1 to 10240), `cloneMaxFiles` (`2000`, a whole number
+  from 1 to 100000): per file, in total and in count, for what one `take` copies. A file over the first is listed as
+  not taken (`too large (...)`); the other two refuse the whole take. Fatal: `isolation.<key>: expected a [whole ]number
+  from 1 to <hi>, got <v>`. A value that is not a number is not flagged by the check, and the default applies.
+
 ### tabs
 The tabs guard (`scripts/tabs-guard.cjs`, [hooks.md](hooks.md)) for the lead's terminal tabs on hc or herdr.
 `enabled` (true): off, the guard neither denies nor reports. `maxWorkers` (3, 1..20): agent tabs allowed at once
@@ -314,6 +345,9 @@ restart. The ledger is not protected from edits.
   `handoff.stickyOnCompact`. The value is trimmed and lowercased (`Worker` is `worker`).
 - `GHORC_TMP`: overrides the state directory `<tmp>/ghorc-<user>`. With the worker profile its path (and the plugin's)
   must have no space or quote.
+- `GHORC_CLONE_GIT_TIMEOUT_MS` (default 600000): the time limit of every git call of `clone.cjs`, in milliseconds
+  ([isolation.md](isolation.md#worker-clones)). Worker clones live in `<tmp>/ghorc-<user>/clones-<hash>/`, so
+  `GHORC_TMP` moves them too; on Linux set it to a persistent directory when `/tmp` is emptied at boot.
 - `GHORC_CLAUDE_BIN`, `GHORC_CANARY_TIMEOUT_MS` (default 300000): seams of the pre-start check
   ([isolation.md](isolation.md#pre-start-check)); with `GHORC_CLAUDE_BIN` set the verdict is about that program.
 - `GHORC_PROFILE=1` and `GHORC_OUTBOX=<outbox>`: set by the profile's start words (`hc env:` / `herdr env:` of
