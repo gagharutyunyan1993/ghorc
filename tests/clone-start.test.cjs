@@ -1,0 +1,686 @@
+'use strict';
+// Tabs guard, worker clones (isolation.clone): a clone role (isolation.cloneRoles) starts only in its prepared clone (K-1, K-2, K-3),
+// a worker in a clone counts as the project's worker, the lead runs nothing in or on a clone (K-4), SessionStart lists the clones and
+// the tmp cleanup leaves clones-* alone. The clones are made by the real `clone.cjs prepare`; the start lines are built from the real
+// output of `worker-profile.cjs --args` and the pre-start check runs against the fake claude (tests/fake-claude.cjs). With the key
+// off the guard behaves as before and reads nothing of the clones (a preload that records every file system call on a path with
+// `clones-` in it shows that). No test starts a real claude, herdr or hc.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const cp = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { runScript, isDeny, tmpProject, TEST_TMP } = require('./helpers.cjs');
+process.env.GHORC_TMP = TEST_TMP; // the state files, the outbox and the clones of this process equal the ones of the hook processes
+delete process.env.CLAUDE_PROJECT_DIR;
+delete process.env.GHORC_ROLE;
+for (const k of Object.keys(process.env)) if (/^GIT_/i.test(k) && !/^GIT_EXEC_PATH$/i.test(k)) delete process.env[k];
+const tabs = require('../scripts/lib/tabs.cjs');
+const profile = require('../scripts/lib/profile.cjs');
+const clone = require('../scripts/lib/clone.cjs');
+const tmp = require('../scripts/lib/tmp.cjs');
+
+const WIN = process.platform === 'win32';
+const FAKE = path.join(__dirname, 'fake-claude.cjs');
+const BIN = JSON.stringify([process.execPath, FAKE]);
+const NONE = JSON.stringify({ result: { agents: [] } });
+const hdr = (agents) => JSON.stringify({ result: { agents } });
+const hcl = (terminals) => JSON.stringify({ terminals });
+const NO_TABS = hcl([]);
+const DROP = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'];
+const ISO = { workerProfile: true, clone: true, commands: ['git status', 'git log', 'hc send'], workerTools: ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash'], envScrub: false, dropEnv: DROP, sandbox: 'auto', allowedDomains: [], denyRead: ['~/.ssh', '~/.aws'] };
+const ENV = WIN ? String.raw`"C:\Program Files\Git\usr\bin\env.exe"` : 'env';
+const CLAUDE = WIN ? 'claude.exe' : 'claude';
+const fwd = (p) => String(p).replace(/\\/g, '/');
+const PLUGIN = profile.pluginRoot();
+
+const GIT_VERSION = (() => {
+  const r = cp.spawnSync('git', ['--version'], { encoding: 'utf8' });
+  return r.status === 0 ? r.stdout.trim() : '';
+})();
+const GIT_OK = clone.gitVersionOk(GIT_VERSION);
+const SKIP = `git older than 2.41 (${GIT_VERSION || 'no git'}); worker clones need git --attr-source`;
+const T = (name, fn) => test(name, GIT_OK ? {} : { skip: SKIP }, fn);
+
+let seq = 0;
+const sidOf = () => `${String(++seq).padStart(4, '0')}-clone-start-x`;
+const git = (dir, args) => {
+  const r = cp.spawnSync('git', args, { cwd: dir, encoding: 'utf8', env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+  if (r.status !== 0) throw new Error(`git ${args.join(' ')} -> ${r.status}: ${r.stderr}`);
+  return r.stdout.trim();
+};
+// A project with the pre-start check passed (the fake claude), a git repository with one commit (a clone is made from a commit) and
+// the clone key on (iso overrides)
+function project(iso = {}, extra = {}) {
+  const cwd = fs.realpathSync.native(tmpProject({ tabs: {}, isolation: { ...ISO, ...iso }, checks: { fast: 'npm test' }, worker: { permissionArgs: [] }, handoff: { candidatePermissionArgs: [] }, ...extra }));
+  fs.writeFileSync(path.join(cwd, 'a.txt'), 'one\ntwo\nthree\n');
+  git(cwd, ['init', '-q', '-b', 'main']);
+  git(cwd, ['config', 'core.autocrlf', 'false']);
+  git(cwd, ['config', 'user.name', 't']);
+  git(cwd, ['config', 'user.email', 't@x']);
+  git(cwd, ['add', '-A']);
+  git(cwd, ['commit', '-q', '-m', 'base']);
+  return { cwd, sid: sidOf(), bin: BIN };
+}
+function cli(p, script, mode, env = {}) {
+  const r = runScript(script, '', { args: [...mode, '--cwd', p.cwd], env: { GHORC_TMP: TEST_TMP, GHORC_CLAUDE_BIN: p.bin, GHORC_CAPACITY_HC_JSON: NO_TABS, ...env } });
+  return { ...r, lines: r.out.split(/\r?\n/).filter(Boolean) };
+}
+function ready(iso = {}, extra = {}) {
+  const p = project(iso, extra);
+  const c = cli(p, 'worker-profile.cjs', ['--canary'], { GHORC_FAKE_CLAUDE_MODE: 'ok' });
+  assert.equal(c.lines[c.lines.length - 1], 'verdict: ok', c.out + c.err);
+  const r = cli(p, 'worker-profile.cjs', ['--args']);
+  assert.equal(r.code, 0, r.out + r.err);
+  const get = (label) => {
+    const l = r.lines.find((x) => x.startsWith(`${label}: `));
+    assert.ok(l, `${label} line in ${r.out}`);
+    return l.slice(label.length + 2);
+  };
+  p.w = { claude: get('claude'), hcEnv: get('hc env'), herdrEnv: get('herdr env'), outbox: get('outbox'), check: get('check') };
+  assert.match(p.w.check, /worker starts are allowed/);
+  p.D = fwd(clone.clonesDir(p.cwd));
+  p.C = (name) => `${p.D}/${name}`;
+  return p;
+}
+const prepare = (p, name, from = 'HEAD') => {
+  const r = cli(p, 'clone.cjs', ['prepare', '--name', name, '--from', from]);
+  assert.equal(r.code, 0, r.out + r.err);
+  p.D = fwd(clone.clonesDir(p.cwd));
+  return r;
+};
+const entryFile = (p, name) => path.join(clone.metaDir(p.cwd), `${name}.json`);
+// an entry of another state or name, made from a real one (the schema is clone.cjs's)
+function entryAs(p, from, name, patch = {}) {
+  const e = { ...JSON.parse(fs.readFileSync(entryFile(p, from), 'utf8')), name, ...patch };
+  fs.writeFileSync(entryFile(p, name), `${JSON.stringify(e, null, 2)}\n`);
+}
+const cfgOf = (p) => JSON.parse(fs.readFileSync(path.join(p.cwd, '.claude', 'ghorc.json'), 'utf8'));
+const setCfg = (p, fn) => {
+  const c = cfgOf(p);
+  fn(c);
+  fs.writeFileSync(path.join(p.cwd, '.claude', 'ghorc.json'), JSON.stringify(c));
+};
+
+const penv = (p, env = {}) => ({ CLAUDE_PROJECT_DIR: p.cwd, GHORC_CLAUDE_BIN: p.bin, GHORC_CAPACITY_HERDR_JSON: NONE, GHORC_CAPACITY_HC_JSON: NO_TABS, HERDR_WORKSPACE_ID: 'w1', ...env });
+const pre = (p, command, { tool = 'Bash', env = {} } = {}) =>
+  runScript('tabs-guard.cjs', { hook_event_name: 'PreToolUse', tool_name: tool, session_id: p.sid, cwd: p.cwd, tool_input: { command } }, { cwd: p.cwd, env: penv(p, env) });
+const reasonOf = (r) => JSON.parse(r.out).hookSpecificOutput.permissionDecisionReason;
+const denied = (r) => {
+  assert.equal(r.code, 0);
+  return isDeny(r);
+};
+function allowed(r, msg) {
+  assert.equal(r.code, 0);
+  assert.equal(r.out.trim(), '', `${msg || ''} ${r.out}`);
+}
+const fixedOf = (why) => /Corrected form: (.*)/.exec(why)[1];
+// the violation lines of a refusal, in order (`- text`)
+const lines = (why) => why.split('\n').filter((l) => l.startsWith('- ')).map((l) => l.slice(2));
+
+const TASK = (p, name) => `"Read ${p.w.outbox}/${name}-brief.md and do the task in it."`;
+// the printed hc start with `--cwd <cwd>` (null: no --cwd); each part can be replaced
+function hc(p, name, cwd, o = {}) {
+  const has = (k) => o[k] !== undefined;
+  return [
+    `hc run --bg --name ${name}`,
+    cwd === null ? '' : `--cwd ${cwd}`,
+    `${ENV} ${p.w.hcEnv}`,
+    has('prog') ? o.prog : CLAUDE,
+    has('prog') ? '' : `-n ${name} --model sonnet --effort medium`,
+    has('prog') ? '' : p.w.claude,
+    has('prompt') ? o.prompt : TASK(p, name),
+  ]
+    .filter((x) => x !== '')
+    .join(' ');
+}
+const WS = '--workspace $HERDR_WORKSPACE_ID --no-focus';
+const tabCreate = (p, label, cwd, env = p.w.herdrEnv) => `herdr tab create ${WS} --label ${label} --cwd ${cwd} ${env}`.trim();
+const agentStart = (p, name) => `herdr agent start ${name} --kind claude --pane w1:p1 -- -n ${name} --model sonnet --effort medium ${p.w.claude}`;
+const tabRow = (label, tab = 'w1:t1', ws = 'w1') => ({ agent_status: 'unknown', focused: false, label, number: 1, pane_count: 1, tab_id: tab, workspace_id: ws });
+const paneRow = (pane = 'w1:p1', tab = 'w1:t1', ws = 'w1') => ({ agent_status: 'unknown', cwd: '/x', focused: false, pane_id: pane, revision: 0, tab_id: tab, terminal_id: 'term-1', workspace_id: ws });
+const goodView = (name) => ({ GHORC_HERDR_TABS_JSON: JSON.stringify({ result: { tabs: [tabRow(name)] } }), GHORC_HERDR_PANES_JSON: JSON.stringify({ result: { panes: [paneRow()] } }) });
+
+// the K texts, as the spec writes them
+const K1 = (n, kind) => `clone: ${n} has no prepared clone; while isolation.clone is on a ${kind} works in one: node "${PLUGIN}/scripts/clone.cjs" prepare --name ${n} --from <rev>, then start it with --cwd <the printed clone>.`;
+const K2 = (n, C) => `clone: ${n} starts only in its own clone: --cwd ${C}.`;
+const K3 = (n) => `clone: ${n}'s clone is not ready (state preparing); drop it and prepare again.`;
+const K4 = (where, n) => `clone: the lead runs nothing in or on a clone (${where}): its files and .git are the worker's, and git config there runs programs (core.fsmonitor, core.pager, aliases). Read its files with the Read tool; take the result with node "${PLUGIN}/scripts/clone.cjs" take --name ${n}.`;
+const D9 = (n) => `worker profile: ${n} has no tab that this lead created with the profile's environment words; create it first (herdr tab create ... --label ${n} with the words of node "${PLUGIN}/scripts/worker-profile.cjs" --args), then start the worker in that tab's pane.`;
+
+// a preload that records every file system call on a path with `clones-` in it, so "no registry is read" is observed
+const SPY_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-spy-'));
+process.on('exit', () => fs.rmSync(SPY_DIR, { recursive: true, force: true }));
+const SPY = path.join(SPY_DIR, 'spy.cjs');
+fs.writeFileSync(
+  SPY,
+  `const fs = require('node:fs');
+const log = process.env.GHORC_SPY_LOG;
+const rec = (op, p) => { try { if (log && /clones-/i.test(String(p))) fs.appendFileSync(log, op + ' ' + p + '\\n'); } catch {} };
+for (const fn of ['readFileSync', 'readdirSync', 'lstatSync', 'statSync', 'openSync', 'existsSync', 'accessSync', 'opendirSync']) {
+  const o = fs[fn];
+  if (typeof o === 'function') fs[fn] = function (p, ...r) { rec(fn, p); return o.call(this, p, ...r); };
+}
+const o = fs.realpathSync;
+const n = o.native;
+fs.realpathSync = function (p, ...r) { rec('realpathSync', p); return o.call(this, p, ...r); };
+fs.realpathSync.native = function (p, ...r) { rec('realpathSync.native', p); return n.call(this, p, ...r); };
+`,
+);
+let spySeq = 0;
+// run `fn(env)` with the spy on; -> the recorded calls as lines
+function spied(fn) {
+  const log = path.join(SPY_DIR, `log-${++spySeq}.txt`);
+  fn({ NODE_OPTIONS: `--require "${fwd(SPY)}"`, GHORC_SPY_LOG: log });
+  try {
+    return fs.readFileSync(log, 'utf8').split(/\r?\n/).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+// ---- the shared project: clones a-implementer, b-scout (ready), c-reviewer (preparing) ----
+let shared = null;
+function fx() {
+  if (shared) return shared;
+  const p = ready();
+  prepare(p, 'a-implementer');
+  prepare(p, 'b-scout');
+  entryAs(p, 'a-implementer', 'c-reviewer', { state: 'preparing' });
+  shared = p;
+  return p;
+}
+
+// ---- starts ----
+
+T('clone on: an hc start in the prepared clone is allowed', () => {
+  const p = fx();
+  allowed(pre(p, hc(p, 'a-implementer', p.C('a-implementer'))));
+  allowed(pre(p, hc(p, 'a-implementer', p.C('a-implementer')), { tool: 'PowerShell' }), 'PowerShell');
+  allowed(pre(p, hc(p, 'b-scout', p.C('b-scout'))));
+  allowed(pre(p, hc(p, 'a-implementer', p.C('a-implementer'), { prompt: '' })));
+  // the = form, a trailing slash, and on Windows another letter case: all the same directory
+  allowed(pre(p, hc(p, 'a-implementer', `${p.C('a-implementer')}/`).replace('--cwd ', '--cwd=').replace('--cwd= ', '--cwd=')), '--cwd=<C>/');
+  if (WIN) allowed(pre(p, hc(p, 'a-implementer', p.C('a-implementer').toUpperCase())), 'upper case');
+});
+
+T('clone on: an hc start without --cwd, in the project, in a subdirectory or in another worker\'s clone is K-2 with the corrected form', () => {
+  const p = fx();
+  const C = p.C('a-implementer');
+  const k2 = K2('a-implementer', C);
+  const cases = {
+    'no --cwd': hc(p, 'a-implementer', null),
+    'the project': hc(p, 'a-implementer', '.'),
+    'the project root as a path': hc(p, 'a-implementer', fwd(p.cwd)),
+    'a subdirectory of its clone': hc(p, 'a-implementer', `${C}/src`),
+    "another worker's clone": hc(p, 'a-implementer', p.C('b-scout')),
+    'the clones directory': hc(p, 'a-implementer', p.D),
+    '$PWD': hc(p, 'a-implementer', '$PWD'),
+    'a variable': hc(p, 'a-implementer', '$SOMEWHERE'),
+    '--cwd=<project>': hc(p, 'a-implementer', null).replace('--bg --name a-implementer', '--bg --name a-implementer --cwd=.'),
+  };
+  for (const [label, line] of Object.entries(cases)) {
+    const r = pre(p, line);
+    assert.ok(denied(r), label);
+    const why = reasonOf(r);
+    assert.ok(lines(why).includes(k2), `${label}: ${why}`);
+    const fixed = fixedOf(why);
+    assert.ok(fixed.includes(`--cwd ${C}`) || fixed.includes(`--cwd=${C}`), `${label}: ${fixed}`);
+    if (label === 'no --cwd') assert.ok(fixed.includes(`--name a-implementer --cwd ${C} `), fixed); // inserted right after --name <n>
+    allowed(pre(p, fixed), `${label}: the corrected form: ${fixed}`);
+  }
+});
+
+T('clone on: no clone is K-1 and nothing about --cwd; a preparing entry is K-3; both come before the profile words', () => {
+  const p = fx();
+  // b-implementer has no entry: K-1, no K-2 whatever --cwd says
+  for (const cwd of [null, '.', p.C('b-implementer')]) {
+    const r = pre(p, hc(p, 'b-implementer', cwd));
+    assert.ok(denied(r));
+    assert.deepEqual(lines(reasonOf(r)), [K1('b-implementer', 'implementer')], String(cwd));
+  }
+  // with the profile words missing as well the first line is still the clone text
+  const noWords = pre(p, hc(p, 'b-implementer', null, {}).replace(p.w.claude, ''));
+  assert.ok(denied(noWords));
+  const first = lines(reasonOf(noWords));
+  assert.equal(first[0], K1('b-implementer', 'implementer'));
+  assert.ok(first.some((l) => l.startsWith('worker profile: the profile words are missing')), first.join('\n'));
+  // a preparing entry
+  for (const cwd of [null, '.', p.C('c-reviewer')]) {
+    const r = pre(p, hc(p, 'c-reviewer', cwd));
+    assert.ok(denied(r));
+    assert.deepEqual(lines(reasonOf(r)), [K3('c-reviewer')], String(cwd));
+  }
+  // an entry that is not valid JSON, one of another root and one that is a directory are no entry
+  fs.writeFileSync(entryFile(p, 'd-scout'), '{ not json');
+  assert.deepEqual(lines(reasonOf(pre(p, hc(p, 'd-scout', p.C('d-scout'))))), [K1('d-scout', 'scout')]);
+  entryAs(p, 'a-implementer', 'e-scout', { root: path.join(os.tmpdir(), 'somewhere-else') });
+  assert.deepEqual(lines(reasonOf(pre(p, hc(p, 'e-scout', p.C('e-scout'))))), [K1('e-scout', 'scout')]);
+  fs.mkdirSync(entryFile(p, 'f-scout'));
+  assert.deepEqual(lines(reasonOf(pre(p, hc(p, 'f-scout', p.C('f-scout'))))), [K1('f-scout', 'scout')]);
+  // the shared project keeps only its three clones
+  for (const n of ['d-scout', 'e-scout']) fs.rmSync(entryFile(p, n), { force: true });
+  fs.rmSync(entryFile(p, 'f-scout'), { recursive: true, force: true });
+});
+
+T('clone on: herdr tab create and agent start', () => {
+  const p = fx();
+  const C = p.C('a-implementer');
+  // the tab in its clone: allowed, no "outside the project"
+  allowed(pre(p, tabCreate(p, 'a-implementer', C)));
+  allowed(pre(p, tabCreate(p, 'b-scout', p.C('b-scout'))));
+  // the project, a subdirectory, another clone: K-2
+  for (const cwd of ['.', `${C}/src`, p.C('b-scout')]) {
+    const r = pre(p, tabCreate(p, 'a-implementer', cwd));
+    assert.ok(denied(r), cwd);
+    assert.ok(lines(reasonOf(r)).includes(K2('a-implementer', C)), reasonOf(r));
+    assert.ok(fixedOf(reasonOf(r)).includes(`--cwd ${C}`), reasonOf(r));
+  }
+  // no --cwd: K-2 and the generic missing line; the corrected form carries the clone
+  const none = pre(p, `herdr tab create ${WS} --label a-implementer ${p.w.herdrEnv}`);
+  assert.ok(denied(none));
+  assert.ok(lines(reasonOf(none)).includes(K2('a-implementer', C)), reasonOf(none));
+  assert.ok(fixedOf(reasonOf(none)).includes(`--cwd ${C}`) && !fixedOf(reasonOf(none)).includes('<dir>'), fixedOf(reasonOf(none)));
+  // no clone / preparing
+  assert.deepEqual(lines(reasonOf(pre(p, tabCreate(p, 'b-implementer', '.')))), [K1('b-implementer', 'implementer')]);
+  assert.deepEqual(lines(reasonOf(pre(p, tabCreate(p, 'c-reviewer', p.C('c-reviewer'))))), [K3('c-reviewer')]);
+  // any label may stand in a clone: a path under the clones directory is not "outside the project", but another name is K-2
+  const other = pre(p, tabCreate(p, 'a-integrator', C));
+  assert.ok(denied(other));
+  assert.ok(lines(reasonOf(other)).includes(K2('a-integrator', p.C('a-integrator'))), reasonOf(other));
+  assert.equal(reasonOf(other).includes('is outside the project'), false);
+  // agent start: an entry for the name must exist and not be preparing; with a recorded profiled tab it is allowed
+  const view = goodView('a-implementer');
+  const noEntry = pre(p, agentStart(p, 'b-implementer'), { env: goodView('b-implementer') });
+  assert.ok(denied(noEntry));
+  assert.equal(lines(reasonOf(noEntry))[0], K1('b-implementer', 'implementer'));
+  assert.deepEqual(lines(reasonOf(pre(p, agentStart(p, 'c-reviewer')))).slice(0, 1), [K3('c-reviewer')]);
+  // the entry exists but the tab was not created by this lead (a session of its own): D-9, and only D-9
+  p.sid = sidOf();
+  const noTab = pre(p, agentStart(p, 'a-implementer'), { env: view });
+  assert.ok(denied(noTab));
+  assert.deepEqual(lines(reasonOf(noTab)), [D9('a-implementer')]);
+  allowed(pre(p, tabCreate(p, 'a-implementer', C)));
+  allowed(pre(p, agentStart(p, 'a-implementer'), { env: view }));
+});
+
+T('clone on: a clone worker start with a variable is D-8, and the other profile rules apply on top of the clone ones', () => {
+  const p = fx();
+  const C = p.C('a-implementer');
+  const r = pre(p, hc(p, 'a-implementer', C).replace('--model sonnet', '--model $M'));
+  assert.ok(denied(r));
+  assert.ok(lines(reasonOf(r)).includes('worker profile: $M is a variable or substitution in a worker start; while isolation.workerProfile is on the guard must see every word as it will run. Write the value out.'), reasonOf(r));
+  assert.equal(lines(reasonOf(r)).some((l) => l.startsWith('clone:')), false, reasonOf(r));
+  // herdr tab create with a variable word
+  const t = pre(p, tabCreate(p, 'a-implementer', C, `${p.w.herdrEnv} --env X=$Y`));
+  assert.ok(denied(t));
+  assert.ok(lines(reasonOf(t)).some((l) => l.startsWith('worker profile: --env X=$Y is a variable')) || /\$Y/.test(reasonOf(t)), reasonOf(t));
+  // a missing environment word, a forbidden option and missing words are named next to the clone's text
+  const wrong = pre(p, hc(p, 'a-implementer', null).replace(`${ENV} ${p.w.hcEnv}`, ENV).replace(p.w.claude, '--dangerously-skip-permissions'));
+  assert.ok(denied(wrong));
+  const ls = lines(reasonOf(wrong));
+  assert.equal(ls[0], K2('a-implementer', C));
+  assert.ok(ls.some((l) => /--dangerously-skip-permissions is not allowed/.test(l)), ls.join('\n'));
+  assert.ok(ls.some((l) => /GHORC_ROLE=worker is missing/.test(l)), ls.join('\n'));
+  assert.ok(ls.some((l) => /the profile words are missing or out of order/.test(l)), ls.join('\n'));
+  // the start state (the pre-start check) still counts: a failed check refuses a start that is right in every other way
+  const bad = project();
+  bad.w = ready().w; // the words only; the project `bad` has no verdict
+  entryAs(p, 'a-implementer', 'a-implementer'); // untouched
+});
+
+T('clone on: a clone role started with a program that is not claude, and a non-clone role in a clone', () => {
+  const p = fx();
+  const C = p.C('a-implementer');
+  // a shell in its clone is the lead running something there
+  const r = pre(p, hc(p, 'a-implementer', C, { prog: 'bash -c "git status"', prompt: '' }));
+  assert.ok(denied(r));
+  assert.ok(lines(reasonOf(r)).includes(K4(C, 'a-implementer')), reasonOf(r));
+  // an integrator (not a clone role) starts as before in the project or a worktree, not in a clone
+  allowed(pre(p, hc(p, 'a-integrator', '.')));
+  allowed(pre(p, hc(p, 'a-integrator', `${fwd(p.cwd)}/.claude/worktrees/x`)));
+  for (const cwd of [C, `${C}/src`, p.D, p.C('b-scout')]) {
+    const k = pre(p, hc(p, 'a-integrator', cwd));
+    assert.ok(denied(k), cwd);
+    assert.ok(lines(reasonOf(k)).includes(K2('a-integrator', p.C('a-integrator'))), reasonOf(k));
+  }
+  // a lead name or a long-lived name in a clone is refused too
+  assert.ok(lines(reasonOf(pre(p, hc(p, 'lead-x', C)))).includes(K2('lead-x', p.C('lead-x'))));
+  // a --cwd the guard cannot read, on a worker that is not a clone role
+  assert.ok(lines(reasonOf(pre(p, hc(p, 'a-integrator', '$SOMEWHERE')))).includes(K2('a-integrator', p.C('a-integrator'))));
+});
+
+T('clone on: a path that leads into a clone through a link is not the clone', () => {
+  const p = fx();
+  const C = p.C('a-implementer');
+  const lnk = path.join(p.cwd, 'viaLink');
+  try {
+    fs.symlinkSync(clone.cloneDir(p.cwd, 'a-implementer'), lnk, WIN ? 'junction' : 'dir');
+  } catch {
+    return; // links cannot be made here
+  }
+  // for the clone role it is not exactly <D>/<n> as written; for another role it is a place under D
+  assert.ok(lines(reasonOf(pre(p, hc(p, 'a-implementer', fwd(lnk))))).includes(K2('a-implementer', C)));
+  assert.ok(lines(reasonOf(pre(p, hc(p, 'a-integrator', fwd(lnk))))).includes(K2('a-integrator', p.C('a-integrator'))));
+  fs.rmSync(lnk, { recursive: true, force: true });
+});
+
+// ---- the registry is read at a start only ----
+
+T('clone on: what is read per command (registry files only at a clone start)', () => {
+  const p = fx();
+  const C = p.C('a-implementer');
+  const ordinary = spied((e) => allowed(pre(p, 'git status', { env: e })));
+  assert.equal(ordinary.some((l) => /\.meta/i.test(l)), false, ordinary.join('\n'));
+  const worker = spied((e) => allowed(pre(p, hc(p, 'a-implementer', C), { env: e })));
+  const reads = worker.filter((l) => /\.meta/i.test(l));
+  assert.ok(reads.some((l) => /readFileSync .*a-implementer\.json/i.test(l)), worker.join('\n'));
+  assert.equal(reads.filter((l) => /readFileSync/.test(l)).length, 1, worker.join('\n')); // one small JSON read
+  assert.equal(worker.some((l) => /readdirSync/.test(l)), false, worker.join('\n'));
+  // a start that is not a clone role reads no entry
+  const integrator = spied((e) => allowed(pre(p, hc(p, 'a-integrator', '.'), { env: e })));
+  assert.equal(integrator.some((l) => /\.meta/i.test(l)), false, integrator.join('\n'));
+});
+
+// ---- the key off: as before, nothing read ----
+
+T('clone off: no clone rule, no attribution, no SessionStart line, and no registry read', () => {
+  const q = ready();
+  prepare(q, 'a-implementer');
+  setCfg(q, (c) => {
+    c.isolation.clone = false;
+  });
+  const C = q.C('a-implementer');
+  // the starts of 0.12.0: an hc start anywhere (no cwd rule on hc), a clone role without a clone
+  const log = spied((e) => {
+    allowed(pre(q, hc(q, 'a-implementer', null), { env: e }), 'no --cwd');
+    allowed(pre(q, hc(q, 'a-implementer', '.'), { env: e }), 'the project');
+    allowed(pre(q, hc(q, 'a-implementer', C), { env: e }), 'in a clone directory');
+    allowed(pre(q, hc(q, 'b-implementer', '.'), { env: e }), 'no clone at all');
+    allowed(pre(q, `git -C ${C} log`, { env: e }), 'the lead names a clone');
+    allowed(pre(q, 'git status', { env: e }));
+    const tab = pre(q, tabCreate(q, 'a-implementer', C), { env: e });
+    assert.ok(denied(tab));
+    assert.match(reasonOf(tab), /--cwd .* is outside the project/); // as in 0.12.0
+    assert.equal(reasonOf(tab).includes('clone:'), false);
+    // a worker of the clone directory is not counted (the cwd is outside the project)
+    const row = { agent_status: 'working', cwd: C, name: 'a-implementer', pane_id: 'w1:p1', tab_id: 'w1:t1', workspace_id: 'w1' };
+    const m = runScript('tabs-guard.cjs', { hook_event_name: 'UserPromptSubmit', session_id: q.sid, cwd: q.cwd }, { cwd: q.cwd, env: { CLAUDE_PROJECT_DIR: q.cwd, GHORC_CLAUDE_BIN: q.bin, GHORC_CAPACITY_HERDR_JSON: hdr([row]), ...e } });
+    assert.equal(m.out, '');
+    const s = runScript('tabs-guard.cjs', { hook_event_name: 'SessionStart', source: 'startup', session_id: q.sid, cwd: q.cwd }, { cwd: q.cwd, env: { CLAUDE_PROJECT_DIR: q.cwd, GHORC_CLAUDE_BIN: q.bin, GHORC_CAPACITY_HERDR_JSON: NONE, ...e } });
+    assert.equal(s.out, '');
+  });
+  assert.deepEqual(log, [], log.join('\n'));
+  // the settings: the key needs the profile
+  assert.equal(tabs.settings({ isolation: { clone: true } }).clone, false);
+  assert.equal(tabs.settings({ isolation: { workerProfile: true } }).clone, false);
+  assert.equal(tabs.settings({ isolation: { workerProfile: true, clone: 'yes' } }).clone, false);
+  assert.equal(tabs.settings({}).clone, false);
+  assert.deepEqual(tabs.settings({ isolation: { workerProfile: true } }).cloneRoles, []);
+  assert.deepEqual(tabs.settings({ isolation: { workerProfile: true, clone: true } }).cloneRoles, ['implementer', 'reviewer', 'reviewer-critical', 'scout']);
+  assert.deepEqual(tabs.settings({ isolation: { workerProfile: true, clone: true, cloneRoles: ['scout', 'integrator', 'nope'] } }).cloneRoles, ['scout', 'integrator']);
+  assert.deepEqual(tabs.settings({ isolation: { workerProfile: true, clone: true, cloneRoles: 'scout' } }).cloneRoles, ['implementer', 'reviewer', 'reviewer-critical', 'scout']);
+  assert.deepEqual(tabs.clonesKey(q.cwd, tabs.settings(cfgOf(q))), []);
+});
+
+// ---- attribution ----
+
+const NAME = 'a-implementer';
+const ago = (min) => Date.now() - min * 60000;
+const ctxOf = (r) => JSON.parse(r.out).hookSpecificOutput.additionalContext;
+const monEnv = (p, env) => ({ CLAUDE_PROJECT_DIR: p.cwd, GHORC_CLAUDE_BIN: p.bin, GHORC_CAPACITY_HERDR_JSON: undefined, GHORC_CAPACITY_HC_JSON: undefined, HC_TERMINAL_ID: 'self1', ...env });
+const mon = (p, event, env = {}, input = {}) => runScript('tabs-guard.cjs', { hook_event_name: event, session_id: p.sid, cwd: p.cwd, ...input }, { cwd: p.cwd, env: monEnv(p, env) });
+const herdrRow = (name, status, cwd, extra = {}) => ({ name, agent_status: status, cwd, pane_id: 'w1:p1', tab_id: 'w1:t1', workspace_id: 'w1', ...extra });
+const term = (name, status, extra = {}) => ({ address: `t-${name}`, name, parent: 'self1', state: 'live', status, agent: 'claude-code', ...extra });
+const outboxFile = (p, name = NAME) => path.join(profile.outboxDir(p.cwd), `${name}.md`);
+function put(file, lastLine) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `# report\n\ntext\n${lastLine}\n`);
+}
+const seed = (p, tasked = ago(8)) => fs.writeFileSync(tabs.stateFile(p.sid), JSON.stringify({ workers: { [NAME]: { firstSeen: ago(30), status: 'idle', statusSince: ago(5), notified: false, worked: true } }, tasked: { [NAME]: tasked } }));
+
+T('clone on: inventory, flags and result lines of a worker in a clone (herdr)', () => {
+  const p = fx();
+  p.sid = sidOf();
+  const C = p.C('a-implementer');
+  const env = (rows) => ({ GHORC_CAPACITY_HERDR_JSON: hdr(rows), HERDR_WORKSPACE_ID: 'w1' });
+  // listed: its tabs: line names it
+  const live = ctxOf(mon(p, 'UserPromptSubmit', env([herdrRow(NAME, 'working', C)])));
+  assert.match(live, /^tabs: 1 live \(a-implementer working \d+m\)/);
+  // a worker of the project's own directory counts as before, a worker of another place does not
+  assert.match(ctxOf(mon(p, 'UserPromptSubmit', env([herdrRow(NAME, 'working', p.cwd)]))), /tabs: 1 live/);
+  assert.equal(mon(p, 'UserPromptSubmit', env([herdrRow(NAME, 'working', path.join(os.tmpdir(), 'elsewhere'))])).out, '');
+  // a result line in the outbox after a recorded send: FINISHED
+  put(outboxFile(p), `DONE ${NAME}`);
+  seed(p);
+  const done = ctxOf(mon(p, 'UserPromptSubmit', env([herdrRow(NAME, 'idle', C)])));
+  assert.match(done, /tabs FINISHED: a-implementer wrote "DONE a-implementer" but its tab is still open/);
+  // no result line: NORESULT names the outbox report
+  fs.rmSync(outboxFile(p));
+  seed(p);
+  const none = ctxOf(mon(p, 'UserPromptSubmit', env([herdrRow(NAME, 'idle', C)])));
+  assert.match(none, /tabs NORESULT: a-implementer is idle and has no fresh result line/);
+  assert.ok(none.includes(`Expected report: ${path.resolve(profile.outboxDir(p.cwd), `${NAME}.md`)}.`), none);
+  // BLOCKED
+  assert.match(ctxOf(mon(p, 'UserPromptSubmit', env([herdrRow(NAME, 'blocked', C)]))), /tabs BLOCKED: a-implementer waits on a dialog/);
+  // GONE: seen before, no longer listed, no result line
+  seed(p);
+  assert.match(ctxOf(mon(p, 'UserPromptSubmit', env([]))), /tabs GONE: a-implementer left herdr agent list without a result line/);
+  // a name that breaks the policy in a clone is listed as BADNAME
+  assert.match(ctxOf(mon(p, 'UserPromptSubmit', env([herdrRow('Bad_Name', 'idle', C)]))), /tabs BADNAME: "Bad_Name"/);
+});
+
+T('clone on: an hc row of another parent in a clone counts (after a handoff), and the limits count it', () => {
+  const p = fx();
+  p.sid = sidOf();
+  const C = p.C('a-implementer');
+  const row = term(NAME, 'working', { cwd: C, parent: 'other-lead' });
+  const hcEnv = (rows) => ({ GHORC_CAPACITY_HC_JSON: hcl(rows), HC_TERMINAL_ID: 'self1' });
+  assert.match(ctxOf(mon(p, 'UserPromptSubmit', hcEnv([row]))), /^tabs: 1 live \(a-implementer working \d+m\)/);
+  // the same row outside the project and the clones is not this lead's
+  assert.equal(mon(p, 'UserPromptSubmit', hcEnv([{ ...row, cwd: path.join(os.tmpdir(), 'elsewhere') }])).out, '');
+  // tabs.maxWorkers 1 with that row live: a second start gets the limit text, a start of a different kind of worker too
+  setCfg(p, (c) => {
+    c.tabs.maxWorkers = 1;
+  });
+  try {
+    const r = pre(p, hc(p, 'b-scout', p.C('b-scout')), { env: hcEnv([row]) });
+    assert.ok(denied(r));
+    assert.deepEqual(lines(reasonOf(r)), ['1 agent workers are already live (tabs.maxWorkers is 1: a-implementer): accept and close a finished one first (hc kill <name>; hc rm <name>), or raise tabs.maxWorkers']);
+    // the name of the live clone worker is a duplicate
+    const dup = pre(p, hc(p, 'a-implementer', C), { env: hcEnv([row]) });
+    assert.ok(denied(dup));
+    assert.ok(lines(reasonOf(dup)).some((l) => l.startsWith('name a-implementer is already used by a live tab')), reasonOf(dup));
+    // nobody live: allowed
+    allowed(pre(p, hc(p, 'b-scout', p.C('b-scout')), { env: hcEnv([]) }));
+  } finally {
+    setCfg(p, (c) => {
+      c.tabs.maxWorkers = 3;
+    });
+  }
+});
+
+T('clone on: herdr duplicate and limit scope count a worker in a clone', () => {
+  const p = fx();
+  const C = p.C('a-implementer');
+  setCfg(p, (c) => {
+    c.tabs.maxWorkers = 1;
+  });
+  try {
+    const env = { GHORC_CAPACITY_HERDR_JSON: hdr([herdrRow(NAME, 'working', C)]), HERDR_WORKSPACE_ID: 'w1' };
+    const r = pre(p, tabCreate(p, 'b-scout', p.C('b-scout')), { env });
+    assert.ok(denied(r));
+    assert.ok(lines(reasonOf(r)).some((l) => l.startsWith('1 agent workers are already live (tabs.maxWorkers is 1: a-implementer)')), reasonOf(r));
+  } finally {
+    setCfg(p, (c) => {
+      c.tabs.maxWorkers = 3;
+    });
+  }
+});
+
+// ---- K-4: the lead's commands ----
+
+T('K-4: the lead runs nothing in or on a clone; the clone CLI, a start and a worker are exempt', () => {
+  const p = fx();
+  const C = p.C('a-implementer');
+  const r = pre(p, `git -C ${C} log`);
+  assert.ok(denied(r));
+  assert.ok(reasonOf(r).includes(K4(C, 'a-implementer')), reasonOf(r));
+  const ps = pre(p, `Set-Location ${C}`, { tool: 'PowerShell' });
+  assert.ok(denied(ps));
+  assert.ok(reasonOf(ps).includes(K4(C, 'a-implementer')), reasonOf(ps));
+  assert.ok(denied(pre(p, `git -C ${C} log`, { tool: 'PowerShell' })));
+  // the clone CLI is the way in
+  allowed(pre(p, `node "${PLUGIN}/scripts/clone.cjs" take --name a-implementer`));
+  allowed(pre(p, `node "${PLUGIN}/scripts/clone.cjs" list --cwd ${C}`), 'the CLI with a path in a clone');
+  allowed(pre(p, `node ${PLUGIN}/scripts/clone.cjs drop --name a-implementer --cwd ${p.D}`), 'the CLI with the clones directory');
+  // a worker session judges no K-4
+  allowed(pre(p, `git -C ${C} log`, { env: { GHORC_ROLE: 'worker' } }));
+  allowed(pre(p, `git -C ${C} log`, { env: { GHORC_ROLE: 'Worker ' } }));
+  // a start of a clone worker is exempt (its start checks apply)
+  allowed(pre(p, hc(p, 'a-implementer', C)));
+  // other commands are not touched
+  allowed(pre(p, 'git status'));
+  allowed(pre(p, `ls ${fwd(p.cwd)}/.claude`));
+  allowed(pre(p, 'node scripts/other.cjs list'));
+});
+
+test('K-4: the forms of a path that names a clone (unit)', () => {
+  const root = fs.realpathSync.native(tmpProject({ isolation: { workerProfile: true, clone: true }, tabs: {} }));
+  const s = tabs.settings({ isolation: { workerProfile: true, clone: true } });
+  const keys = tabs.clonesKey(root, s);
+  assert.ok(keys.length >= 1);
+  const D = fwd(path.join(tmp.tmpDir(), `clones-${tmp.rootHash(root)}`));
+  const C = `${D}/a-implementer`;
+  const hit = (cmd, ps = false) => tabs.cloneTouch(cmd, { clones: keys, powershell: ps });
+  const bash = (cmd) => hit(cmd, false);
+  const drive = /^([A-Za-z]):/.exec(C);
+  const denyCases = [
+    `git -C ${C} log`,
+    `cd ${C} && git status`,
+    `cd ${C.replace(/\//g, '\\')}`, // unquoted backslashes, which bash eats
+    `ls "${C}/sub"`,
+    `cat ${C}/.git/config`,
+    `bash -c "git -C ${C} log"`,
+    `echo $(git -C ${C} log)`,
+    `node "${PLUGIN}/scripts/clone.cjs" list \`git -C ${C} log\``, // a substitution inside the exempt program
+    `node ${C}/clone.cjs list`, // a clone.cjs inside a clone is the worker's
+    `node --require x.js ${PLUGIN}/scripts/clone.cjs list --cwd ${C}`,
+    `node -e "1" ${PLUGIN}/scripts/clone.cjs ${C}`,
+    `herdr pane run w1:p1 "git -C ${C} log"`, // a send into a pane is the lead running it there
+    `hc send a-implementer "cd ${C}"`,
+    `hc exec a-implementer git -C ${C} log`,
+    `cd %TEMP%/ghorc-x/clones-${tmp.rootHash(root)}/a-implementer`, // a variable in front of the directory
+    `ls ${C.toUpperCase()}`,
+    `sh -c 'cd ${C}; git status'`,
+    `true; git -C ${C} log`,
+  ];
+  if (drive) denyCases.push(`cd /${drive[1].toLowerCase()}${C.slice(2)}`, `ls /mnt/${drive[1].toLowerCase()}${C.slice(2)}`, `ls /cygdrive/${drive[1].toLowerCase()}${C.slice(2)}`);
+  for (const cmd of denyCases) {
+    const why = bash(cmd);
+    assert.ok(why && why.startsWith('tabs-guard: clone: the lead runs nothing in or on a clone ('), cmd);
+  }
+  // the clone's name is read from the path
+  assert.ok(bash(`git -C ${C}/src log`).includes('take --name a-implementer.'));
+  assert.ok(bash(`git -C ${D} log`).includes('take --name <n>.'));
+  const allowCases = [
+    'git status',
+    `ls ${fwd(root)}`,
+    `node "${PLUGIN}/scripts/clone.cjs" take --name a-implementer`,
+    `node "${PLUGIN}/scripts/clone.cjs" list --cwd ${C}`,
+    `node --no-warnings ${PLUGIN}/scripts/clone.cjs list --cwd ${C}`,
+    `env X=1 node ${PLUGIN}/scripts/clone.cjs list --cwd ${C}`,
+    `hc run --bg --name a-implementer --cwd ${C} env GHORC_ROLE=worker claude -n a-implementer`,
+    `herdr tab create --workspace "$HERDR_WORKSPACE_ID" --no-focus --label a-implementer --cwd ${C}`,
+    `herdr agent start a-implementer --kind claude --pane w1:p1 -- -n a-implementer`,
+  ];
+  for (const cmd of allowCases) assert.equal(bash(cmd), null, cmd);
+  // PowerShell: a backslash path and a call operator
+  const psC = C.replace(/\//g, '\\');
+  assert.ok(hit(`Set-Location ${psC}`, true));
+  assert.ok(hit(`& git -C '${psC}' log`, true));
+  assert.ok(hit(`Get-ChildItem ${C}`, true));
+  assert.equal(hit(`& node "${PLUGIN}/scripts/clone.cjs" list --cwd ${psC}`, true), null);
+  // key off or no keys: nothing
+  assert.equal(tabs.cloneTouch(`git -C ${C} log`, { clones: [] }), null);
+  assert.equal(tabs.cloneTouch(`git -C ${C} log`, {}), null);
+  assert.equal(tabs.checkCommand(`git -C ${C} log`, { s: { ...s, devCommands: [] }, root, cwd: root, list: () => null, clones: [] }), null);
+  assert.ok(tabs.checkCommand(`git -C ${C} log`, { s: { ...s, devCommands: [] }, root, cwd: root, list: () => null, clones: keys }));
+});
+
+test('belongs: inside the project or under the clones directory', () => {
+  const keys = ['c:/tmp/ghorc-x/clones-1a2b3c4d'];
+  assert.equal(tabs.belongs('C:\\proj\\sub', 'C:\\proj', keys), true);
+  assert.equal(tabs.belongs('C:\\tmp\\ghorc-x\\clones-1a2b3c4d\\a-implementer', 'C:\\proj', keys), true);
+  assert.equal(tabs.belongs('c:/tmp/ghorc-x/clones-1a2b3c4d', 'C:\\proj', keys), true);
+  assert.equal(tabs.belongs('C:\\tmp\\ghorc-x\\clones-1a2b3c4d2\\a', 'C:\\proj', keys), false, 'a longer directory name is not under it');
+  assert.equal(tabs.belongs('C:\\tmp\\ghorc-x\\other', 'C:\\proj', keys), false);
+  assert.equal(tabs.belongs('C:\\tmp\\ghorc-x\\clones-1a2b3c4d\\a', 'C:\\proj', []), false);
+  assert.equal(tabs.belongs('C:\\tmp\\ghorc-x\\clones-1a2b3c4d\\a', 'C:\\proj'), false);
+  assert.equal(tabs.belongs('', 'C:\\proj', keys), false);
+  assert.equal(tabs.belongs('C:\\proj\\.claude\\worktrees\\x', 'C:\\proj', []), true);
+});
+
+// ---- SessionStart ----
+
+T('SessionStart lists the clones of the project (also without a tab list), and not with the key off', () => {
+  const p = fx();
+  p.sid = sidOf();
+  // a take makes b-scout `taken` with one take
+  fs.writeFileSync(path.join(clone.cloneDir(p.cwd, 'b-scout'), 'new.txt'), 'x\n');
+  const t = cli(p, 'clone.cjs', ['take', '--name', 'b-scout', '--branch', 'bs']);
+  assert.equal(t.code, 0, t.out + t.err);
+  const expect = `clones: a-implementer (ready, 0 takes, 0d), b-scout (taken, 1 takes, 0d), c-reviewer (preparing, 0 takes, 0d): take with node "${PLUGIN}/scripts/clone.cjs" take --name <n>; drop after the merge.`;
+  const start = (env) => mon(p, 'SessionStart', env, { source: 'startup' });
+  const live = start({ GHORC_CAPACITY_HERDR_JSON: NONE, GHORC_CAPACITY_HC_JSON: NO_TABS });
+  const text = ctxOf(live);
+  assert.equal(JSON.parse(live.out).hookSpecificOutput.hookEventName, 'SessionStart');
+  assert.equal(text.split('\n').filter((l) => l.startsWith('clones:')).join('\n'), expect);
+  // the worker lines come first, the clones line last
+  const withWorker = ctxOf(start({ GHORC_CAPACITY_HERDR_JSON: hdr([herdrRow(NAME, 'working', p.C(NAME))]), HERDR_WORKSPACE_ID: 'w1' }));
+  const ls = withWorker.split('\n');
+  assert.match(ls[0], /^tabs: 1 live/);
+  assert.equal(ls[ls.length - 1], expect);
+  // no backend at all: the line is still printed
+  const none = start({ GHORC_HC_BIN: 'ghorc-no-such-hc', GHORC_HERDR_BIN: 'ghorc-no-such-herdr' });
+  assert.equal(ctxOf(none), expect);
+  // other events do not carry it (a session of its own: the one above saw a worker)
+  p.sid = sidOf();
+  assert.equal(mon(p, 'UserPromptSubmit', { GHORC_CAPACITY_HERDR_JSON: NONE }).out, '');
+  // a worker session prints nothing
+  assert.equal(mon(p, 'SessionStart', { GHORC_ROLE: 'worker', GHORC_CAPACITY_HERDR_JSON: NONE }, { source: 'startup' }).out, '');
+  // no entries: nothing (a project whose key was never on)
+  const bare = ready();
+  assert.equal(mon(bare, 'SessionStart', { GHORC_CAPACITY_HERDR_JSON: NONE, GHORC_CAPACITY_HC_JSON: NO_TABS }, { source: 'startup' }).out, '');
+  // the line itself, from the registry
+  assert.equal(tabs.clonesLine(p.cwd), expect);
+  assert.equal(tabs.clonesLine(bare.cwd), '');
+});
+
+// ---- tmp cleanup ----
+
+test('tmp cleanup keeps clones-* and removes other old directories', () => {
+  const saved = process.env.GHORC_TMP;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-cleanup-'));
+  process.env.GHORC_TMP = dir;
+  try {
+    const old = new Date(Date.now() - 20 * 24 * 3600 * 1000);
+    for (const d of ['clones-x', 'clones-1a2b3c4d', 'other', 'ctx-old']) {
+      fs.mkdirSync(path.join(dir, d, 'inner'), { recursive: true });
+      fs.writeFileSync(path.join(dir, d, 'inner', 'f.txt'), 'x');
+      fs.utimesSync(path.join(dir, d), old, old);
+    }
+    fs.mkdirSync(path.join(dir, 'myclones-y'));
+    fs.utimesSync(path.join(dir, 'myclones-y'), old, old);
+    tmp.cleanup(os.tmpdir(), 7);
+    assert.equal(fs.existsSync(path.join(dir, 'clones-x', 'inner', 'f.txt')), true);
+    assert.equal(fs.existsSync(path.join(dir, 'clones-1a2b3c4d', 'inner', 'f.txt')), true);
+    assert.equal(fs.existsSync(path.join(dir, 'other')), false);
+    assert.equal(fs.existsSync(path.join(dir, 'ctx-old')), false);
+    assert.equal(fs.existsSync(path.join(dir, 'myclones-y')), false, 'only a name that starts with clones- is kept');
+  } finally {
+    process.env.GHORC_TMP = saved;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
