@@ -53,7 +53,7 @@ const linesOf = (file) => fs.readFileSync(file, 'utf8').split('\n').filter((l) =
 
 // a hand-made session in the shape runSession builds
 function session(over = {}) {
-  return { code: 0, signal: null, timedOut: false, spawnError: null, init: null, result: null, rateLimits: [], apiErrors: [], reads: [], models: [], noise: 0, ...over };
+  return { code: 0, signal: null, timedOut: false, spawnError: null, init: null, result: null, rateLimits: [], apiErrors: [], reads: [], models: [], noise: 0, assistantSeen: false, resultCount: 0, toolUses: [], ...over };
 }
 const OK_RESULT = { type: 'result', subtype: 'success', is_error: false, result: 'FINISHED', total_cost_usd: 0.01 };
 // result lines of Claude Code 2.1.332 (design-c facts C1, C2, C5), as printed there
@@ -750,4 +750,184 @@ test('a worker start through runSession carries the profiled environment to the 
   assert.equal(e.GHORC_OUTBOX, profile.outboxDir(dir));
   assert.equal(e.GH_TOKEN, undefined);
   assert.equal(e.HERDR_PANE_ID, undefined);
+});
+
+// ---- session facts for the runner (assistantSeen, resultCount, toolUses) and sessionFromLog ----
+
+const { sessionFromLog } = headless;
+const NOW_SESSION_KEYS = ['init', 'result', 'rateLimits', 'apiErrors', 'reads', 'models', 'noise', 'assistantSeen', 'resultCount', 'toolUses'];
+const only = (s) => Object.fromEntries(NOW_SESSION_KEYS.map((k) => [k, s[k]]));
+const asst = (content, extra = {}) => ({ type: 'assistant', message: { role: 'assistant', model: 'm', content }, ...extra });
+const toolUse = (name, id) => ({ type: 'tool_use', id, name, input: {} });
+const INIT = { type: 'system', subtype: 'init', tools: ['Read'], model: 'm', permissionMode: 'dontAsk' };
+// a session built the way a runner that died would get it: from the stream log on disk
+function fromEvents(events, over = {}) {
+  const dir = tmp();
+  const base = path.join(dir, 'ev');
+  fs.writeFileSync(`${base}.jsonl`, `${events.map((e) => (typeof e === 'string' ? e : JSON.stringify(e))).join('\n')}\n`);
+  return { ...sessionFromLog(base), ...over };
+}
+
+test('session facts: a plain session has an assistant event and one result and no tool_use; a session without a result has neither', async () => {
+  const s = await run('plain');
+  assert.equal(s.assistantSeen, true);
+  assert.equal(s.resultCount, 1);
+  assert.deepEqual(s.toolUses, []);
+  const n = await run('noresult');
+  assert.equal(n.assistantSeen, false);
+  assert.equal(n.resultCount, 0);
+  assert.deepEqual(n.toolUses, []);
+  assert.equal(n.result, null);
+  const none = await run('hang', {}, { timeoutMs: 600 });
+  assert.deepEqual([none.assistantSeen, none.resultCount, none.toolUses], [false, 0, []]);
+});
+
+test('session facts: toolUses lists every tool_use name in order, Read and the others', async () => {
+  const dir = tmp();
+  const brief = path.join(dir, 'q-t1-implementer-brief.md');
+  fs.writeFileSync(brief, 'Do it.\n');
+  const s = await run('work', {}, { dir, args: ['-p', `Read ${brief} and do the task in it.`, '--model', 'sonnet'] });
+  assert.deepEqual(s.toolUses, ['Read', 'Write', 'Write']);
+  assert.equal(s.assistantSeen, true);
+  assert.equal(s.resultCount, 1);
+  assert.equal(s.reads.length, 1);
+  // by hand: text and tool_use blocks mixed, a block without a name, a name that is not a string, a name cut at 200 characters
+  const h = fromEvents([INIT, asst([{ type: 'text', text: 'hi' }, toolUse('Bash', 'a'), toolUse('Read', 'b')]), asst([toolUse('Write', 'c'), { type: 'tool_use', id: 'd' }, { type: 'tool_use', id: 'e', name: 7 }, toolUse('x'.repeat(300), 'f')])]);
+  assert.deepEqual(h.toolUses, ['Bash', 'Read', 'Write', '', '', 'x'.repeat(200)]);
+});
+
+test('session facts: resultCount counts result events; result is the last one (p06 secondanswer)', () => {
+  const rej = { type: 'result', subtype: 'success', is_error: false, result: 'reject', structured_output: { verdict: 'reject' } };
+  const app = { type: 'result', subtype: 'success', is_error: false, result: 'approve', structured_output: { verdict: 'approve' } };
+  const s = fromEvents([INIT, asst([{ type: 'text', text: 'x' }]), rej, app]);
+  assert.equal(s.resultCount, 2);
+  assert.equal(s.result.result, 'approve');
+  assert.equal(fromEvents([INIT, app]).resultCount, 1);
+  assert.equal(fromEvents([app, INIT, app, app]).resultCount, 3);
+});
+
+test('session facts: a user event or a result alone is no assistant event; assistantSeen is set by any assistant event', () => {
+  assert.equal(fromEvents([INIT, { type: 'user', message: { content: [] } }, OK_RESULT]).assistantSeen, false);
+  assert.equal(fromEvents([INIT, asst([])]).assistantSeen, true);
+  assert.equal(fromEvents([INIT, { type: 'assistant' }]).assistantSeen, true);
+  assert.equal(fromEvents(['not json', '[1]', '"assistant"']).assistantSeen, false);
+});
+
+test('session facts: more tool_use blocks than are kept end the list with one marker no tool list allows', () => {
+  const blocks = Array.from({ length: 100003 }, (_, i) => toolUse('Read', `r${i}`));
+  const s = fromEvents([INIT, asst(blocks)]);
+  assert.equal(s.toolUses.length, 100001);
+  assert.equal(s.toolUses[0], 'Read');
+  assert.equal(s.toolUses[100000], '(more tool_use blocks than are listed)');
+  assert.ok(s.reads.length <= 5000);
+});
+
+test('sessionFromLog: the same facts as the live session of the same log; code, signal, timedOut and spawnError are null', async () => {
+  for (const mode of ['plain', 'limit', 'turns', 'noresult', 'work']) {
+    const dir = tmp();
+    const logBase = path.join(dir, 'logs', 'session');
+    fs.writeFileSync(path.join(dir, 'q-t1-implementer-brief.md'), 'x\n');
+    const live = await run(mode, {}, { dir, logBase, args: ['-p', `Read ${path.join(dir, 'q-t1-implementer-brief.md')} and do the task in it.`, '--model', 'sonnet'] });
+    const dead = sessionFromLog(logBase);
+    assert.deepEqual(only(dead), only(live), mode);
+    assert.deepEqual([dead.code, dead.signal, dead.timedOut, dead.spawnError], [null, null, null, null], mode);
+    assert.notEqual(classify(dead, { now: NOW }).class, 'ok', `${mode}: a session whose process was not seen is never ok`);
+  }
+  // even a clean result in the log is not ok: only a live process has an exit code
+  assert.equal(classify(fromEvents([INIT, OK_RESULT]), { now: NOW }).class, 'error');
+});
+
+test('sessionFromLog: no log, no base, a directory, or an unreadable path is null; an empty log is an empty session; a cut last line is noise', () => {
+  const dir = tmp();
+  assert.equal(sessionFromLog(path.join(dir, 'nothing')), null);
+  assert.equal(sessionFromLog(undefined), null);
+  assert.equal(sessionFromLog(''), null);
+  assert.equal(sessionFromLog(42), null);
+  fs.mkdirSync(path.join(dir, 'd.jsonl'));
+  assert.equal(sessionFromLog(path.join(dir, 'd')), null);
+  fs.writeFileSync(path.join(dir, 'e.jsonl'), '');
+  const e = sessionFromLog(path.join(dir, 'e'));
+  assert.deepEqual([e.init, e.result, e.assistantSeen, e.resultCount, e.toolUses, e.noise], [null, null, false, 0, [], 0]);
+  fs.writeFileSync(path.join(dir, 'c.jsonl'), `${JSON.stringify(INIT)}\n${JSON.stringify(asst([toolUse('Read', 'a')]))}\n{"type":"result","subtype":"succ`);
+  const c = sessionFromLog(path.join(dir, 'c'));
+  assert.equal(c.assistantSeen, true);
+  assert.equal(c.resultCount, 0);
+  assert.equal(c.result, null);
+  assert.equal(c.noise, 1);
+  assert.deepEqual(c.toolUses, ['Read']);
+  assert.equal(classify(c, { now: NOW }).class, 'api');
+});
+
+test('sessionFromLog: a log larger than one read chunk, and a multi-byte character cut by a chunk, are read whole', () => {
+  const dir = tmp();
+  const lines = [JSON.stringify(INIT)];
+  for (let i = 0; i < 300; i++) lines.push(JSON.stringify(asst([{ type: 'text', text: `café → ${'y'.repeat(5000)}` }, toolUse(i % 2 ? 'Read' : 'Grep', `t${i}`)])));
+  lines.push(JSON.stringify(OK_RESULT));
+  fs.writeFileSync(path.join(dir, 'big.jsonl'), `${lines.join('\n')}\n`);
+  assert.ok(fs.statSync(path.join(dir, 'big.jsonl')).size > 1024 * 1024 + 1000);
+  const s = sessionFromLog(path.join(dir, 'big'));
+  assert.equal(s.noise, 0);
+  assert.equal(s.toolUses.length, 300);
+  assert.equal(s.resultCount, 1);
+  assert.equal(s.init.model, 'm');
+});
+
+// ---- L3: a turn limit or budget ending with a rate-limit event seen on the way ----
+
+test('classify L3: error_max_turns / error_max_budget_usd after a rejected overage event is turns / budget, not a usage limit (p02 ovl)', async () => {
+  const t = await run('turns-overage');
+  assert.equal(t.code, 1);
+  assert.deepEqual(t.rateLimits.map((i) => i.status), ['allowed', 'rejected']);
+  assert.equal(classify(t, { now: NOW, pauseMinutes: 60 }).class, 'turns');
+  const b = await run('budget-overage');
+  assert.equal(classify(b, { now: NOW, pauseMinutes: 60 }).class, 'budget');
+  // by hand, as the reviewer's probe built it: a rejected overage event three days ahead, then max turns with a cost
+  const ovl = { status: 'rejected', rateLimitType: 'overage', resetsAt: NOW_S + 3 * 86400 };
+  const turnsResult = { type: 'result', subtype: 'error_max_turns', is_error: true, total_cost_usd: 4 };
+  assert.equal(classify(session({ code: 1, result: turnsResult, rateLimits: [ovl] }), { now: NOW }).class, 'turns');
+  assert.equal(classify(session({ code: 1, result: { ...turnsResult, subtype: 'error_max_budget_usd' }, rateLimits: [ovl] }), { now: NOW }).class, 'budget');
+  // any rejected type, and an assistant limit error on the way, do not turn a turn-limit ending into a usage limit
+  const five = { status: 'rejected', rateLimitType: 'five_hour', resetsAt: NOW_S + 3600 };
+  assert.equal(classify(session({ code: 1, result: turnsResult, rateLimits: [five], apiErrors: [{ error: 'rate_limit', api_error: 'usage_limit_reached' }] }), { now: NOW }).class, 'turns');
+  // a session the timer killed is unchanged
+  assert.equal(classify(session({ code: null, timedOut: true, result: turnsResult, rateLimits: [ovl] }), { now: NOW }).class, 'limit', 'unchanged: the timer kill with a rejected event stays a limit (the safe direction: it pauses)');
+});
+
+test('classify L3: the usage-limit class still needs its evidence, and the result\'s own evidence wins over a turn limit', () => {
+  const resetsAt = NOW_S + 7200;
+  const own = { type: 'result', subtype: 'error_max_turns', is_error: true, api_error: 'usage_limit_reached', api_error_status: 429 };
+  assert.equal(classify(session({ code: 1, result: own }), { now: NOW }).class, 'limit');
+  assert.equal(classify(session({ code: 1, result: { type: 'result', subtype: 'error_max_turns', is_error: true, api_error_status: 429 } }), { now: NOW }).class, 'limit');
+  // turns / budget with no evidence at all, and with an allowed event, are turns / budget
+  assert.equal(classify(session({ code: 1, result: { type: 'result', subtype: 'error_max_turns', is_error: true }, rateLimits: [{ status: 'allowed', resetsAt }] }), { now: NOW }).class, 'turns');
+  // nothing that is not a clean result becomes ok
+  for (const r of [{ type: 'result', subtype: 'error_max_turns', is_error: false }, { type: 'result', subtype: 'error_max_budget_usd', is_error: false }]) {
+    assert.notEqual(classify(session({ code: 0, result: r, rateLimits: [{ status: 'rejected', rateLimitType: 'overage', resetsAt }] }), { now: NOW }).class, 'ok');
+  }
+});
+
+test('classify: the limit forms of the reviewer\'s p03, each with the class it gets (recognition is the safe direction: never ok)', () => {
+  const rej = (info) => ({ type: 'rate_limit_event', rate_limit_info: info });
+  const nowMs = NOW;
+  const exit1 = (events) => classify(fromEvents(events, { code: 1 }), { now: nowMs, pauseMinutes: 60 });
+  const std = exit1([INIT, rej({ status: 'rejected', rateLimitType: 'five_hour', resetsAt: NOW_S + 7200 }), { type: 'result', subtype: 'success', is_error: true, api_error_status: 429, api_error: 'usage_limit_reached' }]);
+  assert.deepEqual([std.class, std.source, std.until], ['limit', 'resetsAt', (NOW_S + 7200 + 120) * 1000]);
+  const table = {
+    'reset in the past': [[INIT, rej({ status: 'rejected', rateLimitType: 'five_hour', resetsAt: NOW_S - 7200 })], 'limit', 'pauseMinutes'],
+    'reset years ahead': [[INIT, rej({ status: 'rejected', rateLimitType: 'seven_day', resetsAt: NOW_S + 5 * 365 * 86400 })], 'limit', 'pauseMinutes'],
+    'reset in milliseconds': [[INIT, rej({ status: 'rejected', rateLimitType: 'five_hour', resetsAt: nowMs + 7200000 })], 'limit', 'pauseMinutes'],
+    'reset 7.9 days ahead': [[INIT, rej({ status: 'rejected', rateLimitType: 'seven_day', resetsAt: NOW_S + 7.9 * 86400 })], 'limit', 'resetsAt'],
+    'status Rejected (case)': [[INIT, rej({ status: 'Rejected', resetsAt: NOW_S + 3600 })], 'api', undefined],
+    'info under another key': [[INIT, { type: 'rate_limit_event', info: { status: 'rejected', resetsAt: NOW_S + 3600 } }], 'api', undefined],
+    '429 as a string': [[INIT, { type: 'result', subtype: 'success', is_error: true, api_error_status: '429', api_error: 'rate_limit_error' }], 'error', undefined],
+    'api_error usage_limit': [[INIT, { type: 'result', subtype: 'success', is_error: true, api_error: 'usage_limit' }], 'error', undefined],
+    'overage rejected + max turns (p02 ovl, p03)': [[INIT, rej({ status: 'rejected', rateLimitType: 'overage', resetsAt: NOW_S + 3 * 86400 }), { type: 'result', subtype: 'error_max_turns', is_error: true, total_cost_usd: 4.2 }], 'turns', undefined],
+  };
+  for (const [label, [events, cls, source]] of Object.entries(table)) {
+    const c = exit1(events);
+    assert.equal(c.class, cls, label);
+    assert.equal(c.source, source, label);
+  }
+  // a success with a rejected event and exit 0 is ok (a clean result wins)
+  assert.equal(classify(fromEvents([INIT, rej({ status: 'rejected', rateLimitType: 'five_hour', resetsAt: NOW_S + 3600 }), OK_RESULT], { code: 0 }), { now: nowMs }).class, 'ok');
 });

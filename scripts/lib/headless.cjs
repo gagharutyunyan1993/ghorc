@@ -14,6 +14,9 @@ const CLASSES = ['ok', 'limit', 'api', 'timeout', 'turns', 'budget', 'schema', '
 
 const MAX_LINE_BYTES = 32 * 1024 * 1024; // one stream line; a longer one is dropped and counted as noise
 const MAX_READS = 5000; // Read calls kept; dropping some can only lower the coverage a reviewer shows
+const MAX_TOOL_USES = 100000; // tool names kept; past this one marker is added, a name no tool list allows
+const TOOL_NAME_CHARS = 200;
+const TOOL_USES_CUT = '(more tool_use blocks than are listed)';
 const GRACE_MS = 3000; // a grandchild may hold the pipes open after the process ended or was killed
 const TAIL_LINES = 60;
 const TAIL_LINE_CHARS = 4000;
@@ -122,8 +125,8 @@ function launch(o) {
 }
 
 // What a session keeps from the stream: the init event, every distinct rate_limit_event info, the error fields of assistant
-// events, their model ids, the Read calls with the is_error of their results, the last result event; a line that is not a JSON
-// object is noise.
+// events, their model ids, the Read calls with the is_error of their results, the last result event and how many there were,
+// whether an assistant event arrived at all, the name of every tool_use block in order; a line that is not a JSON object is noise.
 function newSession() {
   return {
     code: null,
@@ -137,6 +140,9 @@ function newSession() {
     reads: [],
     models: [],
     noise: 0,
+    assistantSeen: false,
+    resultCount: 0,
+    toolUses: [],
   };
 }
 
@@ -162,6 +168,7 @@ function makeReader(s, maxLine) {
         return;
       }
       case 'assistant': {
+        s.assistantSeen = true;
         const msg = isObj(ev.message) ? ev.message : {};
         if (typeof msg.model === 'string' && msg.model && !s.models.includes(msg.model)) s.models.push(msg.model);
         const entry = {};
@@ -179,6 +186,10 @@ function makeReader(s, maxLine) {
           }
         }
         for (const c of Array.isArray(msg.content) ? msg.content : []) {
+          if (isObj(c) && c.type === 'tool_use') {
+            if (s.toolUses.length < MAX_TOOL_USES) s.toolUses.push(typeof c.name === 'string' ? c.name.slice(0, TOOL_NAME_CHARS) : '');
+            else if (s.toolUses[s.toolUses.length - 1] !== TOOL_USES_CUT) s.toolUses.push(TOOL_USES_CUT);
+          }
           if (isObj(c) && c.type === 'tool_use' && c.name === 'Read' && typeof c.id === 'string' && s.reads.length < MAX_READS) {
             const r = { id: c.id, input: isObj(c.input) ? c.input : {}, isError: null };
             s.reads.push(r);
@@ -196,6 +207,7 @@ function makeReader(s, maxLine) {
       }
       case 'result':
         s.result = ev;
+        s.resultCount += 1;
         return;
       default:
     }
@@ -252,7 +264,8 @@ function makeReader(s, maxLine) {
 
 // runSession({ argv, args, cwd, env, timeoutMs, logBase, maxLineBytes }) -> Promise<session>
 //   argv: the claude program and its leading words (profile.findClaude().argv); args: the words after them
-//   session: { code, signal, timedOut, spawnError, init, result, rateLimits, apiErrors, reads, models, noise }
+//   session: { code, signal, timedOut, spawnError, init, result, rateLimits, apiErrors, reads, models, noise, assistantSeen,
+//              resultCount, toolUses }
 //     code / signal: how the process ended (null when it did not start or was killed by a signal / by the timer)
 //     timedOut: the runner's timer killed it; spawnError: the message when it could not be started, else null
 //     init: the system/init event (first one) or null; result: the last result event or null
@@ -261,6 +274,8 @@ function makeReader(s, maxLine) {
 //     reads: [{ id, input, isError }] of assistant Read tool_use blocks; isError is false / true once the matching
 //            tool_result arrived, null while no result did
 //     models: the distinct assistant message.model values; noise: lines that were not a JSON object
+//     assistantSeen: at least one assistant event arrived; resultCount: how many result events arrived (result is the last);
+//     toolUses: the name of every assistant tool_use block, in order (names cut at 200 characters)
 async function runSession(o) {
   const opts = o || {};
   const s = newSession();
@@ -314,6 +329,40 @@ async function runSession(o) {
   return s;
 }
 
+// sessionFromLog(logBase) -> the session-shaped object of the stream log `<logBase>.jsonl` a session left on disk (for one whose
+// runner died), or null when there is no readable log. code, signal, timedOut and spawnError are null: only a live process has
+// them (so classify never calls such a session `ok`). Reads the file in chunks; never throws.
+function sessionFromLog(logBase) {
+  if (typeof logBase !== 'string' || !logBase) return null;
+  let fd;
+  try {
+    fd = fs.openSync(`${logBase}.jsonl`, 'r');
+  } catch {
+    return null;
+  }
+  const s = newSession();
+  s.timedOut = null;
+  const reader = makeReader(s, MAX_LINE_BYTES);
+  try {
+    const buf = Buffer.alloc(1024 * 1024);
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      reader.push(buf.subarray(0, n));
+    }
+    reader.end();
+  } catch {
+    return null;
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      /* closed */
+    }
+  }
+  return s;
+}
+
 // ---- classify ----
 
 const toMs = (now) => (now instanceof Date ? now.getTime() : typeof now === 'number' && Number.isFinite(now) ? now : Date.now());
@@ -350,6 +399,9 @@ function describe(s) {
 
 // classify(session, { now, pauseMinutes }) -> { class, detail, ...}, first match wins:
 //   ok       a result, subtype success, is_error false, exit code 0, not timed out
+//   turns / budget   (first of all that follow ok) a result error_max_turns / error_max_budget_usd that does not itself say
+//            usage limit (api_error usage_limit_reached, or is_error with api_error_status 429): a rate-limit event seen on
+//            the way (the overage one, rejected while the plan has room) does not make it a usage limit
 //   limit    a usage limit (see the rules in the code); adds until (ms since the epoch), untilIso, source ('resetsAt' |
 //            'pauseMinutes') and rateLimitType (a string or null)
 //   timeout  killed by the runner's timer
@@ -368,6 +420,12 @@ function classify(session, o) {
   if (r && r.subtype === 'success' && r.is_error === false && s.code === 0 && s.timedOut !== true && !s.spawnError) return done('ok');
 
   const list = (v) => (Array.isArray(v) ? v.filter(isObj) : []);
+  // A session that ended by its turn limit or its budget is that class: a rate-limit event seen on the way (the overage one that
+  // is rejected while the plan still has room) is no reason to pause for days. The usage-limit class needs its evidence in the
+  // result itself then.
+  const ownLimit = r && (r.api_error === 'usage_limit_reached' || (r.is_error === true && r.api_error_status === 429));
+  if (r && !ownLimit && r.subtype === 'error_max_turns' && s.timedOut !== true && !s.spawnError) return done('turns');
+  if (r && !ownLimit && r.subtype === 'error_max_budget_usd' && s.timedOut !== true && !s.spawnError) return done('budget');
   if (
     (r && r.api_error === 'usage_limit_reached') ||
     list(s.apiErrors).some((e) => e.api_error === 'usage_limit_reached' || e.error === 'rate_limit') ||
@@ -447,4 +505,4 @@ async function runCommand(o) {
   return res;
 }
 
-module.exports = { runSession, classify, runCommand, CLASSES };
+module.exports = { runSession, sessionFromLog, classify, runCommand, CLASSES };

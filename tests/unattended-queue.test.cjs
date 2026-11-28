@@ -367,32 +367,135 @@ test('queue change during a run: changed title, text or from holds the task; a t
   }
 });
 
-test('queue change during a run: an owner flip between queued and hold on a task the run does not own is held; run-written states are not compared', () => {
+test('queue change during a run: an owner flip between queued and hold on a task the run does not own is held; the run\'s own writes are not', () => {
   const root = project();
   put(root, doc(task('a'), task('b'), task('c', { state: 'done', runner: runner('c', { step: 'end' }) })));
-  const stale = q.readQueue(root).doc; // the run never refreshes `known`
+  const stale = q.readQueue(root).doc; // the run never refreshes `known` here
   put(root, doc(task('a', { state: 'hold' }), task('b'), task('c', { state: 'done', runner: runner('c', { step: 'end' }) })));
   const r = q.writeQueue(root, stale, { b: { state: 'running', runner: { v: 1, step: 'prepare', round: 1 } } }, { now: NOW });
   assert.deepEqual(r.held, ['a']);
-  // a task the run finished earlier (known still says queued) is not held for having a runner-written state
-  put(root, doc(r.doc.tasks[0], task('b', { state: 'done', runner: runner('b', { step: 'end' }) }), task('c', { state: 'done', runner: runner('c', { step: 'end' }) })));
-  const r2 = q.writeQueue(root, stale, { a: {} }, { now: NOW });
-  assert.deepEqual(r2.held, []); // a is owned (its state is the run's to decide); b and c carry states only the runner writes
-  // a task the run does not own is compared by its owner state: a stale `known` holds it again, the returned document does not
-  const r3 = q.writeQueue(root, stale, {}, { now: NOW });
+  assert.equal(r.doc.tasks[0].state, 'hold');
+  assert.equal(r.doc.tasks[0].runner.reason, H1);
+  // the run finishes b with the document the last write returned: nothing is held, c (done by an earlier run) is untouched
+  const r2 = q.writeQueue(root, r.doc, { b: { state: 'done', runner: runner('b', { step: 'end' }) } }, { now: NOW });
+  assert.deepEqual(r2.held, []);
+  assert.equal(r2.doc.tasks[1].state, 'done');
+  // the owner moves a back to queued while the run goes on: held again; the returned document is not held again
+  put(root, doc({ ...r2.doc.tasks[0], state: 'queued' }, r2.doc.tasks[1], r2.doc.tasks[2]));
+  const r3 = q.writeQueue(root, r2.doc, {}, { now: NOW });
   assert.deepEqual(r3.held, ['a']);
   assert.deepEqual(q.writeQueue(root, r3.doc, {}, { now: NOW }).held, []);
 });
 
-test('queue change during a run: a task of the update that the owner removed is a problem; nothing is written', () => {
+test('queue change during a run: a task the owner adds is kept and held; an owner move of a task to hold is kept as hold', () => {
+  const root = project();
+  put(root, doc(task('a'), task('b'), task('c')));
+  const known = q.readQueue(root).doc;
+  // the owner puts c on hold and adds d while the run works on a
+  put(root, doc(task('a'), task('b'), task('c', { state: 'hold' }), task('d')));
+  const r = q.writeQueue(root, known, { a: { state: 'running', runner: { v: 1, step: 'implement', round: 1 } } }, { now: NOW });
+  assert.deepEqual([...r.held].sort(), ['c', 'd']);
+  const after = q.readQueue(root).doc.tasks;
+  assert.deepEqual(after.map((t) => t.id), ['a', 'b', 'c', 'd'], 'nothing is removed');
+  assert.deepEqual(after.map((t) => t.state), ['running', 'queued', 'hold', 'hold']);
+  assert.deepEqual([after[2].title, after[3].text], ['Title c', 'Text of d'], 'the owner fields stay as the owner wrote them');
+  assert.deepEqual(r.held.entries.map((e) => e.id).sort(), ['c', 'd']);
+  assert.match(r.held.entries.find((e) => e.id === 'd').why, /added during the run/);
+  assert.match(r.held.entries.find((e) => e.id === 'c').why, /state changed to hold \(this run knew queued\)/);
+  assert.deepEqual(q.writeQueue(root, r.doc, {}, { now: NOW }).held, []);
+});
+
+const H2 = `removed while a run was active (${ISO}); put back on hold from what the run knew; check it and set state to queued`;
+
+test('queue change during a run: a task of known that is gone from the file (p05 delete) is put back on hold with H-2, in its place', () => {
+  const root = project();
+  put(root, doc(task('a'), task('b', { from: 'dev' }), task('c')));
+  const known = q.readQueue(root).doc;
+  put(root, doc(task('a'), task('c'))); // the check.js of a worker removed b
+  const r = q.writeQueue(root, known, { a: { state: 'running', runner: { v: 1, step: 'check', round: 1 } } }, { now: NOW });
+  assert.equal(r.problem, null);
+  assert.deepEqual(r.held, ['b']);
+  assert.match(r.held.entries[0].why, /removed from the queue file during the run/);
+  const t = q.readQueue(root).doc.tasks;
+  assert.deepEqual(t.map((x) => x.id), ['a', 'b', 'c']);
+  assert.deepEqual(t[1], { id: 'b', title: 'Title b', text: 'Text of b', from: 'dev', state: 'hold', runner: { v: 1, step: 'prepare', round: 1, reason: H2, updated: ISO } });
+  assert.deepEqual(t[2], task('c'));
+  // a removed task that had runner data comes back with that data (what the run knew), not with a fresh one
+  const second = q.writeQueue(root, r.doc, { c: { state: 'done', runner: runner('c', { step: 'end' }) } }, { now: NOW });
+  assert.deepEqual(second.held, []);
+  put(root, doc(second.doc.tasks[0], second.doc.tasks[1]));
+  const r2 = q.writeQueue(root, second.doc, {}, { now: NOW });
+  assert.deepEqual(r2.held, ['c']);
+  const c = r2.doc.tasks[2];
+  assert.equal(c.state, 'hold');
+  assert.deepEqual({ ...c.runner, reason: null }, { ...runner('c', { step: 'end' }), reason: null });
+  assert.equal(c.runner.reason, H2);
+});
+
+test('queue change during a run: the task the update is writing, removed from the file, is put back on hold too; a file emptied by a worker is restored', () => {
   const root = project();
   put(root, doc(task('a'), task('b')));
   const known = q.readQueue(root).doc;
   put(root, doc(task('b')));
-  const before = bytes(root);
-  const r = q.writeQueue(root, known, { a: { state: 'running' } }, { now: NOW });
-  assert.equal(r.problem, `tasks: a was removed from ${Q(root)} while the run was active`);
-  assert.ok(bytes(root).equals(before));
+  const r = q.writeQueue(root, known, { a: { state: 'running', runner: { v: 1, step: 'implement', round: 1 } } }, { now: NOW });
+  assert.equal(r.problem, null);
+  assert.deepEqual(r.held, ['a'], 'the task of the run itself: its work stops');
+  assert.deepEqual(r.doc.tasks.map((t) => [t.id, t.state, t.runner && t.runner.step]), [['a', 'hold', 'implement'], ['b', 'queued', undefined]]);
+  put(root, doc());
+  const r2 = q.writeQueue(root, r.doc, {}, { now: NOW });
+  assert.deepEqual([...r2.held].sort(), ['a', 'b']);
+  assert.deepEqual(q.readQueue(root).doc.tasks.map((t) => [t.id, t.state]), [['a', 'hold'], ['b', 'hold']]);
+});
+
+test('queue change during a run: a forged done or runner of another task (p05 forge, forge-impl) is undone and the task held', () => {
+  const root = project();
+  put(root, doc(task('a'), task('b'), task('p', { state: 'paused', runner: runner('p', { step: 'implement', head: null, check: null }) })));
+  const known = q.readQueue(root).doc;
+  const forgedRunner = { v: 1, step: 'end', round: 1, reason: 'committed on ghorc/q-b (abcdef0) in somewhere; review approve; check pass; waiting for the owner' };
+  // shape 1: b rewritten as done with a runner that says it was reviewed (state and runner at once)
+  put(root, doc(task('a'), task('b', { state: 'done', runner: forgedRunner }), known.tasks[2]));
+  const r = q.writeQueue(root, known, { a: { state: 'running', runner: { v: 1, step: 'review', round: 1 } } }, { now: NOW });
+  assert.deepEqual(r.held, ['b']);
+  assert.match(r.held.entries[0].why, /runner data changed; state changed to done \(this run knew queued\)/);
+  assert.deepEqual(r.doc.tasks[1], { id: 'b', title: 'Title b', text: 'Text of b', state: 'hold', runner: { v: 1, step: 'prepare', round: 1, reason: H1, updated: ISO } });
+  assert.equal(r.doc.tasks[0].state, 'running');
+  // shape 2: only the runner of the paused task p changes (its step moves to review with a head), the state stays
+  const known2 = r.doc;
+  const p2 = JSON.parse(JSON.stringify(known2.tasks[2]));
+  p2.runner.step = 'review';
+  p2.runner.head = 'b'.repeat(40);
+  put(root, doc(known2.tasks[0], known2.tasks[1], p2));
+  const r2 = q.writeQueue(root, known2, { a: { state: 'running', runner: { v: 1, step: 'review', round: 1 } } }, { now: NOW });
+  assert.deepEqual(r2.held, ['p']);
+  const pp = r2.doc.tasks[2];
+  assert.equal(pp.state, 'hold');
+  assert.equal(pp.runner.step, 'implement', 'the runner data the run knew, not the forged one');
+  assert.equal(pp.runner.head, null);
+  assert.equal(pp.runner.reason, H1);
+  // shape 3: only the state of b changes into a runner state, no runner data
+  put(root, doc(r2.doc.tasks[0], { ...r2.doc.tasks[1], state: 'merged' }, r2.doc.tasks[2]));
+  const r3 = q.writeQueue(root, r2.doc, {}, { now: NOW });
+  assert.deepEqual(r3.held, ['b']);
+  assert.equal(r3.doc.tasks[1].state, 'hold');
+  // the same forgery of the run's own task, in a part the update does not replace, is undone and the task held
+  put(root, doc({ ...r3.doc.tasks[0], state: 'done' }, r3.doc.tasks[1], r3.doc.tasks[2]));
+  const r4 = q.writeQueue(root, r3.doc, { a: { runner: { v: 1, step: 'review', round: 1 } } }, { now: NOW });
+  assert.deepEqual(r4.held, ['a']);
+  assert.equal(r4.doc.tasks[0].state, 'hold');
+  // a forgery of the part the update replaces is replaced by the run's own value, with nothing held
+  put(root, doc(r4.doc.tasks[0], { ...r4.doc.tasks[1], state: 'done' }, r4.doc.tasks[2]));
+  const r5 = q.writeQueue(root, r4.doc, { b: { state: 'running', runner: { v: 1, step: 'prepare', round: 1 } } }, { now: NOW });
+  assert.deepEqual(r5.held, []);
+  assert.equal(r5.doc.tasks[1].state, 'running');
+});
+
+test('queue write: the order of keys inside a runner is not a change', () => {
+  const root = project();
+  const rb = runner('b', { step: 'review' });
+  put(root, doc(task('a'), task('b', { state: 'paused', runner: rb })));
+  const known = q.readQueue(root).doc;
+  put(root, doc(task('a'), task('b', { state: 'paused', runner: Object.fromEntries(Object.entries(rb).reverse()) })));
+  assert.deepEqual(q.writeQueue(root, known, { a: { state: 'running' } }, { now: NOW }).held, []);
 });
 
 test('queue re-read invalid: a problem, the file is unchanged', () => {
@@ -529,20 +632,37 @@ test('lock: a dead pid is taken over', () => {
   assert.equal(JSON.parse(bytes(root, 'run.lock')).run, '20260102T030405Z');
 });
 
-test('lock: started more than maxRunMinutes + 30 minutes ago is stale, at the limit it is not', () => {
+test('lock: a live pid is never stale by age alone (p10); U-8 gets a sentence about the lock file once the lock is older than maxRunMinutes + 30', () => {
   const root = project();
   const ago = (min) => new Date(Date.now() - min * 60000).toISOString();
-  put(root, lockText({ started: ago(39) }), 'run.lock');
-  assert.equal(q.acquireLock(root, { maxRunMinutes: 10 }).ok, false);
+  const lockFile = path.join(U(root), 'run.lock');
+  const young = ago(39);
+  put(root, lockText({ started: young }), 'run.lock');
+  let r = q.acquireLock(root, { maxRunMinutes: 10 });
+  assert.equal(r.ok, false);
+  assert.equal(r.text, U8(process.pid, young), 'not older than the bound: the plain U-8');
+  assert.equal(q.lockState(root, { maxRunMinutes: 10 }).old, false);
+  // the reviewer's p10 shape: a live owner, a lock five hours old, the default bound: the second run is refused
+  const started = ago(5 * 60);
+  put(root, lockText({ started }), 'run.lock');
+  const st = q.lockState(root);
+  assert.equal(st.stale, false);
+  assert.equal(st.old, true);
+  r = q.acquireLock(root);
+  assert.equal(r.ok, false);
+  assert.equal(r.pid, process.pid);
+  assert.equal(r.text, `${U8(process.pid, started)} The lock file ${lockFile} is older than a run can last; if no run is active (a reused process id can keep it alive), delete it.`);
+  assert.equal(JSON.parse(bytes(root, 'run.lock')).started, started, 'the lock is untouched');
+  // the same with a short bound
   put(root, lockText({ started: ago(41) }), 'run.lock');
-  assert.equal(q.lockState(root, { maxRunMinutes: 10 }).stale, true);
-  assert.equal(q.acquireLock(root, { maxRunMinutes: 10 }).ok, true);
-  q.releaseLock(root);
-  // the default is the config default, 240 + 30
-  put(root, lockText({ started: ago(269) }), 'run.lock');
-  assert.equal(q.lockState(root).stale, false);
-  put(root, lockText({ started: ago(271) }), 'run.lock');
+  assert.equal(q.lockState(root, { maxRunMinutes: 10 }).stale, false);
+  assert.equal(q.acquireLock(root, { maxRunMinutes: 10 }).ok, false);
+  // `add` keeps U-11 for it
+  assert.equal(q.addTask(root, { id: 'a', title: 'T', text: 'x' }, { maxRunMinutes: 10 }).code, 'lock');
+  // a dead pid is stale at any age, and young
+  put(root, lockText({ pid: deadPid(), started: ago(1) }), 'run.lock');
   assert.equal(q.lockState(root).stale, true);
+  assert.equal(q.lockState(root).old, false);
 });
 
 test('lock: started before the last boot is stale even when the pid is alive (a pid reused after a reboot)', () => {
@@ -557,8 +677,16 @@ test('lock: started before the last boot is stale even when the pid is alive (a 
   assert.equal(q.lockState(root).stale, false);
 });
 
-test('lock: a lock from another host is never stale', () => {
+// age a file by `min` minutes (the lock rules read the file time)
+function age(file, min) {
+  const t = new Date(Date.now() - min * 60000);
+  fs.utimesSync(file, t, t);
+}
+const lockFileOf = (root) => path.join(U(root), 'run.lock');
+
+test('lock: a lock from another host is live while its file is young and stale when the file is older than maxRunMinutes + 30 (file time, not `started`)', () => {
   const root = project();
+  // `started` is ancient and the pid dead, but this host cannot tell: the file is what is judged
   put(root, lockText({ host: 'some-other-host', pid: deadPid(), started: '2000-01-01T00:00:00.000Z' }), 'run.lock');
   const st = q.lockState(root);
   assert.equal(st.stale, false);
@@ -567,11 +695,25 @@ test('lock: a lock from another host is never stale', () => {
   assert.equal(r.ok, false);
   assert.equal(r.text, U8(st.pid, '2000-01-01T00:00:00.000Z'));
   assert.equal(q.releaseLock(root), false); // not ours: left alone
-  assert.equal(fs.existsSync(path.join(U(root), 'run.lock')), true);
+  assert.equal(fs.existsSync(lockFileOf(root)), true);
+  age(lockFileOf(root), 269);
+  assert.equal(q.lockState(root).stale, false, 'just inside the default bound, 240 + 30 minutes');
+  age(lockFileOf(root), 271);
+  assert.equal(q.lockState(root).stale, true);
+  const taken = q.acquireLock(root, { run: '20260102T030405Z' });
+  assert.equal(taken.ok, true);
+  assert.equal(JSON.parse(bytes(root, 'run.lock')).host, os.hostname());
+  q.releaseLock(root);
+  // the bound follows maxRunMinutes
+  put(root, lockText({ host: 'some-other-host' }), 'run.lock');
+  age(lockFileOf(root), 39);
+  assert.equal(q.lockState(root, { maxRunMinutes: 10 }).stale, false);
+  age(lockFileOf(root), 41);
+  assert.equal(q.lockState(root, { maxRunMinutes: 10 }).stale, true);
 });
 
-test('lock: an unreadable lock file counts as live, U-8 with pid ?', () => {
-  for (const content of ['not json', '', '[]', '{"pid":"x"}', '{"pid":123,"started":"never","host":"h"}', '{"pid":0,"started":"2026-01-02T03:04:05.000Z","host":"h"}']) {
+test('lock: an unreadable lock file is live while it is young (U-8 with pid ?) and stale when the file is older than ten minutes', () => {
+  for (const content of ['not json', '', '[]', '{"pid":"x"}', '{"pid":"123","started":"2026-01-02T03:04:05.000Z","host":"h"}', '{"pid":123,"started":"never","host":"h"}', '{"pid":0,"started":"2026-01-02T03:04:05.000Z","host":"h"}']) {
     const root = project();
     put(root, content, 'run.lock');
     const r = q.acquireLock(root);
@@ -579,8 +721,120 @@ test('lock: an unreadable lock file counts as live, U-8 with pid ?', () => {
     assert.equal(r.text, U8('?', '?'));
     assert.equal(r.pid, '?');
     assert.equal(bytes(root, 'run.lock').toString(), content);
-    assert.equal(q.lockState(root).unreadable, true);
+    const st = q.lockState(root);
+    assert.equal(st.unreadable, true);
+    assert.equal(st.stale, false);
+    age(lockFileOf(root), 9);
+    assert.equal(q.lockState(root).stale, false, `9 minutes: ${JSON.stringify(content)}`);
+    age(lockFileOf(root), 11);
+    assert.equal(q.lockState(root).stale, true, `11 minutes: ${JSON.stringify(content)}`);
+    const taken = q.acquireLock(root, { run: '20260102T030405Z' });
+    assert.equal(taken.ok, true, JSON.stringify(content));
+    assert.equal(JSON.parse(bytes(root, 'run.lock')).pid, process.pid);
+    q.releaseLock(root);
   }
+  // `add` follows the same state: young unreadable = a run is active (U-11 with pid ?), old = the add goes on
+  const root = project();
+  put(root, '', 'run.lock');
+  assert.equal(q.addTask(root, { id: 'a', title: 'T', text: 'x' }).text, 'unattended: a run is active (pid ?, started ?); add the task after it ends.');
+  age(lockFileOf(root), 11);
+  assert.equal(q.addTask(root, { id: 'a', title: 'T', text: 'x' }).ok, true);
+});
+
+// --- the queue lock ---------------------------------------------------------------------------------------------------
+
+const queueLock = (root) => path.join(U(root), 'queue.lock');
+
+test('queue lock: a lock held by a live process is waited for and then a problem text, never a silent write; the file is untouched', () => {
+  const root = project();
+  put(root, doc(task('a')), 'queue.json');
+  const known = q.readQueue(root).doc;
+  const before = bytes(root);
+  fs.writeFileSync(queueLock(root), `${JSON.stringify({ pid: process.pid, started: new Date().toISOString(), host: os.hostname(), token: 'x' })}\n`);
+  const t0 = Date.now();
+  const w = q.writeQueue(root, known, { a: { state: 'running', runner: { v: 1, step: 'prepare', round: 1 } } }, { queueLockWaitMs: 300 });
+  assert.ok(Date.now() - t0 >= 250, 'it waited');
+  assert.equal(w.doc, null);
+  assert.deepEqual([...w.held], []);
+  assert.equal(w.problem, `${Q(root)}: the queue lock ${queueLock(root)} could not be taken within 1 seconds; nothing was written`);
+  assert.ok(bytes(root).equals(before));
+  const a = q.addTask(root, { id: 'b', title: 'T', text: 'x' }, { queueLockWaitMs: 300 });
+  assert.deepEqual(a, { ok: false, code: 'busy', text: `unattended: the queue lock ${queueLock(root)} could not be taken within 1 seconds; nothing was written; try again.` });
+  assert.ok(bytes(root).equals(before));
+  assert.equal(fs.existsSync(queueLock(root)), true, 'the other holder\'s lock is not ours to remove');
+});
+
+test('queue lock: a lock of a dead process is taken over at once, an old or unreadable one when its file is older than 30 seconds; the lock is gone afterwards', () => {
+  const root = project();
+  put(root, doc(task('a')), 'queue.json');
+  const known = q.readQueue(root).doc;
+  const run = { a: { state: 'running', runner: { v: 1, step: 'prepare', round: 1 } } };
+  fs.writeFileSync(queueLock(root), `${JSON.stringify({ pid: deadPid(), started: new Date().toISOString(), host: os.hostname(), token: 'x' })}\n`);
+  assert.equal(q.writeQueue(root, known, run, { queueLockWaitMs: 200 }).problem, null);
+  assert.equal(fs.existsSync(queueLock(root)), false);
+  for (const content of ['', 'garbage', JSON.stringify({ pid: process.pid, started: 'x', host: 'other-host', token: 'x' })]) {
+    const k2 = q.readQueue(root).doc;
+    fs.writeFileSync(queueLock(root), content);
+    const young = q.writeQueue(root, k2, {}, { queueLockWaitMs: 100 });
+    assert.match(young.problem, /could not be taken/, `young: ${JSON.stringify(content)}`);
+    age(queueLock(root), 31 / 60);
+    assert.equal(q.writeQueue(root, k2, {}, { queueLockWaitMs: 200 }).problem, null, `old: ${JSON.stringify(content)}`);
+    assert.equal(fs.existsSync(queueLock(root)), false);
+  }
+  assert.deepEqual(files(root), ['queue.json']);
+});
+
+const { spawn } = require('node:child_process');
+const QUEUE_LIB = path.join(__dirname, '..', 'scripts', 'lib', 'queue.cjs');
+
+function child(code, args) {
+  return new Promise((resolve) => {
+    const c = spawn(process.execPath, ['-e', code, ...args], { windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'] });
+    let out = '';
+    c.stdout.on('data', (d) => {
+      out += d;
+    });
+    c.on('close', (status) => resolve({ status, out: out.trim() }));
+  });
+}
+
+test('queue lock: 24 `add` calls at once (child processes) end with 24 tasks (M1, p05 addrace)', async () => {
+  const root = project();
+  const code = `const q=require(${JSON.stringify(QUEUE_LIB)});const r=q.addTask(process.argv[1],{id:process.argv[2],title:'Race '+process.argv[2],text:'x'},{queueLockWaitMs:60000});console.log(JSON.stringify(r));process.exit(r.ok?0:1);`;
+  const rs = await Promise.all(Array.from({ length: 24 }, (_, i) => child(code, [root, `r${i}`])));
+  const ok = rs.filter((r) => r.status === 0).length;
+  const inQueue = q.readQueue(root).doc.tasks.map((t) => t.id).sort();
+  assert.equal(inQueue.length, ok, `every add that said ok is in the queue; others: ${rs.filter((r) => r.status !== 0).map((r) => r.out).join(' | ')}`);
+  assert.equal(ok, 24, rs.filter((r) => r.status !== 0).map((r) => r.out).join(' | '));
+  assert.deepEqual(inQueue, Array.from({ length: 24 }, (_, i) => `r${i}`).sort());
+  assert.deepEqual(files(root), ['.gitignore', 'queue.json']);
+});
+
+test('queue lock: an `add` racing the runner\'s writes loses nothing and loses no write of the run (M1)', async () => {
+  const root = project();
+  put(root, doc(task('run')));
+  const code = `const q=require(${JSON.stringify(QUEUE_LIB)});let bad=0;for(let i=0;i<25;i++){const r=q.addTask(process.argv[1],{id:'n'+i,title:'N',text:'x'},{queueLockWaitMs:60000});if(!r.ok)bad++;}console.log(bad);`;
+  const kid = child(code, [root]);
+  let finished = false;
+  kid.then(() => {
+    finished = true;
+  });
+  let known = q.readQueue(root).doc;
+  let n = 0;
+  while (!finished) {
+    n += 1;
+    const w = q.writeQueue(root, known, { run: { state: 'running', runner: { v: 1, step: 'prepare', round: 1, cost: n / 100, reason: `write ${n}` } } }, { queueLockWaitMs: 60000 });
+    assert.equal(w.problem, null);
+    known = w.doc;
+    await new Promise((r) => setTimeout(r, 1));
+  }
+  assert.equal((await kid).out, '0');
+  const last = q.writeQueue(root, known, { run: { state: 'done', runner: { v: 1, step: 'end', round: 1, reason: 'last' } } }, { queueLockWaitMs: 60000 });
+  const tasks = q.readQueue(root).doc.tasks;
+  assert.equal(tasks.length, 26, 'the run task and 25 added tasks');
+  assert.equal(tasks[0].state, 'done');
+  assert.ok(tasks.slice(1).every((t) => t.state === 'hold' && t.runner.reason.startsWith('added or changed while a run was active')), 'tasks added during a run are kept and held (H-1)');
+  assert.ok(n >= 1 && last.problem === null);
 });
 
 test('lock: no file is free; acquire creates U and .gitignore', () => {

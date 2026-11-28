@@ -29,7 +29,8 @@
 //   reviewer (each reads the review brief, reads the diff in Read pages of 2000 lines, answers through StructuredOutput):
 //     approve   changes (a major finding)   reject (a blocker)   inject (injection true)   approve-noread (no read of the
 //     diff)   approve-half (one page only)   badanswer (verdict "yes")   schema-retries (error_max_structured_output_retries)
-//   either: limit (rejected rate_limit_event, assistant error rate_limit / usage_limit_reached, result success with is_error
+//   either: turns-overage / budget-overage (a rejected overage rate_limit_event, then error_max_turns / error_max_budget_usd),
+//     limit (rejected rate_limit_event, assistant error rate_limit / usage_limit_reached, result success with is_error
 //     429 usage_limit_reached, exit 1)   limit-bare (result is_error 429 only)   limit-event (rejected event, result
 //     error_during_execution)   noresult (init, exit 1)   turns   budget
 //   plain (init, one assistant text, success)   ok-rejected (success after a rejected rate_limit_event)   split (the result line
@@ -95,7 +96,7 @@ const UN_MODES = [
   'work', 'work-config', 'work-none', 'work-noline', 'work-edit-queue', 'work-brief', 'blocked',
   'approve', 'changes', 'reject', 'inject', 'approve-noread', 'approve-half', 'badanswer', 'schema-retries',
   'limit', 'limit-bare', 'limit-event', 'noresult', 'turns', 'budget',
-  'plain', 'ok-rejected', 'split', 'longline', 'stdout-close', 'hang-tree',
+  'plain', 'ok-rejected', 'split', 'longline', 'stdout-close', 'hang-tree', 'turns-overage', 'budget-overage',
 ];
 const briefFile = (/^Read (.+-implementer-brief\.md) and do the task/.exec(prompt) || [])[1];
 const reviewDir = (/^Read (.+?)[\\/]review-brief\.md with/.exec(prompt) || [])[1];
@@ -242,6 +243,13 @@ function unattended(m) {
       return failResult('success', { result: 'API Error: 429', api_error_status: 429 });
     case 'limit-event':
       return failResult('error_during_execution', { errors: ['the request was refused'] });
+    case 'turns-overage':
+    case 'budget-overage':
+      // an overage rate_limit_event that is rejected (the plan still has room) before the session ends by its turn limit or budget
+      rateEvent('rejected', 'overage');
+      return m === 'turns-overage'
+        ? failResult('error_max_turns', { stop_reason: 'tool_use', terminal_reason: 'max_turns', errors: [`Reached maximum number of turns (${opt('--max-turns') || '1'})`] })
+        : failResult('error_max_budget_usd', { terminal_reason: 'budget_exhausted', errors: [`Reached maximum budget ($${opt('--max-budget-usd') || '0.0001'})`] });
     case 'turns':
       return failResult('error_max_turns', { stop_reason: 'tool_use', terminal_reason: 'max_turns', errors: [`Reached maximum number of turns (${opt('--max-turns') || '1'})`] });
     case 'budget':

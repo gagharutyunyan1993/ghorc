@@ -1,9 +1,13 @@
 'use strict';
 // Unattended work, data layer: the queue file, the run lock and the pause file, all under <root>/.claude/unattended (U).
 // The queue is read with strict validation (Q-1..Q-12) and written only by the runner, which changes nothing but `state`
-// and `runner` of the tasks it owns, holds tasks it did not know (H-1) and never writes over a file that fails validation.
-// The lock is a file made with O_EXCL; a lock whose process is gone, that predates the last boot or that is older than a
-// run can last is taken over. Nothing here starts a process or touches git.
+// and `runner` of the tasks it owns, holds tasks it did not know (H-1), undoes what a worker (or code it got run) wrote into
+// the state or runner of another task or removed from the file, and never writes over a file that fails validation. The
+// read-modify-write of the queue (the runner's and `add`) runs under one short lock file next to it (queue.lock).
+// The run lock is a file made with O_EXCL; a lock whose process is gone or that predates the last boot is taken over, a lock
+// whose process is alive never is (by age alone); an unreadable lock or one of another host is taken over by the age of the
+// file. Nothing here starts a process or touches git.
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -23,6 +27,14 @@ const SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const MAX_TASKS = 500;
 const KEEP_RUNS = 30;
 const TEXT_MAX = 2000; // one stored line of a runner field
+// The queue lock (queue.lock) is held for one read-modify-write of a small file: milliseconds. A command waits for it up to
+// QUEUE_LOCK_WAIT_MS; a lock whose process is gone is taken over at once, any other one when its file is older than
+// QUEUE_LOCK_STALE_MS (far beyond a slow disk or a virus scan of a 20 KB file, short enough that a crashed holder blocks nobody for long).
+const QUEUE_LOCK_WAIT_MS = 5000;
+const QUEUE_LOCK_STALE_MS = 30000;
+// A run lock that cannot be parsed (a power cut between creating it and writing it) is taken over when its file is older than
+// this: writing it takes microseconds, so ten minutes is far beyond any writer that is still alive.
+const UNREADABLE_LOCK_MS = 10 * 60000;
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const show = (v) => (v === undefined ? 'undefined' : JSON.stringify(v));
@@ -212,8 +224,12 @@ function readQueue(root) {
 }
 
 const U_8 = (pid, started) => `unattended: another run is active (pid ${pid}, started ${started}); this run starts nothing.`;
+// Added to U-8 when the lock is older than a run can last and its process is alive (a reused process id is the case this is for).
+const U_8_OLD = (file) => `The lock file ${file} is older than a run can last; if no run is active (a reused process id can keep it alive), delete it.`;
 const U_11 = (pid, started) => `unattended: a run is active (pid ${pid}, started ${started}); add the task after it ends.`;
 const H_1 = (iso) => `added or changed while a run was active (${iso}); check it and set state to queued`;
+const H_2 = (iso) => `removed while a run was active (${iso}); put back on hold from what the run knew; check it and set state to queued`;
+const QL_BUSY = (lock, ms) => `the queue lock ${lock} could not be taken within ${Math.max(1, Math.round(ms / 1000))} seconds; nothing was written`;
 
 // The owner fields of a task differ from what the run knew: title, text, from, and (for a task the run does not own, whose
 // file state is one the owner may set) state.
@@ -236,11 +252,110 @@ function cleanRunner(r) {
   return out;
 }
 
-// The runner's write. Re-reads and re-validates the file, changes only `state` and `runner` of the tasks named in `updates`
-// ({ <id>: { state?, runner? } }; `runner` replaces the whole object), holds every task that is new or whose owner fields
-// changed since `known` (the queue document this run read, or the `doc` its last write returned) with state `hold` and reason
-// H-1, and writes atomically. A file that fails validation is left alone. A bad update is a bug of the caller and throws.
-// -> { held: [ids held by this call], problem: null | <Q-text>, doc: the document as written }
+// The queue lock: one short lock file next to the queue file (U/queue.lock, made with O_EXCL, {pid, started, host, token}).
+// The runner's write and `add` do their read-modify-write under it, so neither loses what the other wrote. A command retries for
+// up to QUEUE_LOCK_WAIT_MS; a lock whose process is gone (same host) is taken over at once, any other one when its file is older than
+// QUEUE_LOCK_STALE_MS. -> { file, token } | { problem: <text> }
+const queueLockPath = (root) => path.join(unattendedDir(root), 'queue.lock');
+const TRANSIENT = ['EPERM', 'EACCES', 'EBUSY'];
+
+// atomicWrite that tries again for a moment when Windows refuses the rename (the file is open in a scan or a reader).
+function writeFileRetry(file, data) {
+  for (let i = 0; ; i++) {
+    try {
+      atomicWrite(file, data);
+      return;
+    } catch (e) {
+      if (i >= 40 || !TRANSIENT.includes(e.code)) throw e;
+      sleepSync(5 + Math.floor(Math.random() * 20));
+    }
+  }
+}
+
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function takeQueueLock(root, opts = {}) {
+  const file = queueLockPath(root);
+  const wait = Number.isFinite(opts.queueLockWaitMs) && opts.queueLockWaitMs >= 0 ? opts.queueLockWaitMs : QUEUE_LOCK_WAIT_MS;
+  const stale = Number.isFinite(opts.queueLockStaleMs) && opts.queueLockStaleMs > 0 ? opts.queueLockStaleMs : QUEUE_LOCK_STALE_MS;
+  const token = `${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
+  const lock = { pid: process.pid, started: new Date().toISOString(), host: os.hostname(), token };
+  const deadline = Date.now() + wait;
+  for (;;) {
+    try {
+      if (tryCreate(file, lock)) return { file, token };
+    } catch (e) {
+      if (e.code === 'ENOENT') {
+        fs.mkdirSync(path.dirname(file), { recursive: true }); // the directory was removed under us (a failed first `add` cleans up)
+        continue;
+      }
+      // Windows: a file that another process has just removed refuses to be created for a moment (delete pending); the same
+      // while a virus scan holds it. That is the lock being busy, not a failure.
+      if (!TRANSIENT.includes(e.code)) return { problem: `the queue lock ${file} could not be created (${lineOf(e.message, 200)}); nothing was written` };
+      if (Date.now() >= deadline) return { problem: QL_BUSY(file, wait) };
+      sleepSync(5 + Math.floor(Math.random() * 20));
+      continue;
+    }
+    let raw = null;
+    let ageMs = 0;
+    try {
+      raw = fs.readFileSync(file, 'utf8');
+      ageMs = Date.now() - fs.statSync(file).mtimeMs;
+    } catch (e) {
+      if (e.code === 'ENOENT') continue; // released between the two calls
+    }
+    if (raw !== null) {
+      let holder = null;
+      try {
+        holder = JSON.parse(raw);
+      } catch {
+        /* unreadable: judged by the age of the file */
+      }
+      const gone = isObj(holder) && holder.host === os.hostname() && Number.isInteger(holder.pid) && holder.pid > 0 && !isAlive(holder.pid);
+      if (gone || ageMs > stale) {
+        // remove it only when it is still the lock that was judged stale
+        try {
+          if (fs.readFileSync(file, 'utf8') === raw) fs.rmSync(file, { force: true });
+        } catch {
+          /* gone already, or busy: the next round tries again */
+        }
+        continue;
+      }
+    }
+    if (Date.now() >= deadline) return { problem: QL_BUSY(file, wait) };
+    sleepSync(5 + Math.floor(Math.random() * 20));
+  }
+}
+
+function dropQueueLock(held) {
+  try {
+    if (fs.readFileSync(held.file, 'utf8').includes(held.token)) fs.rmSync(held.file, { force: true });
+  } catch {
+    /* gone, or taken over after this process stood still for longer than the stale bound */
+  }
+}
+
+// What `a` and `b` hold is the same, whatever the order of keys; absent and null are the same.
+function canon(v) {
+  if (Array.isArray(v)) return v.map(canon);
+  if (isObj(v)) return Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])]));
+  return v;
+}
+const sameJson = (a, b) => JSON.stringify(canon(a === undefined ? null : a)) === JSON.stringify(canon(b === undefined ? null : b));
+
+// The runner's write. Under the queue lock: re-reads and re-validates the file, changes only `state` and `runner` of the tasks
+// named in `updates` ({ <id>: { state?, runner? } }; `runner` replaces the whole object), and writes atomically. Everything
+// else is compared with `known` (the queue document this run read, or the `doc` its last write returned):
+//   - a task that is new, or whose owner fields (title, text, from) or owner state (queued, hold) changed, is held: state `hold`,
+//     reason H-1 (the owner may edit the file, but not a task a run is working with);
+//   - what only the runner writes is undone and the task held with H-1: a state that is not an owner state, any change of a
+//     `runner` object, and (for a task the update does not replace) the state and runner of the task itself;
+//   - a task of `known` that is gone from the file is put back from `known`, on hold, reason H-2.
+// A file that fails validation is left alone. A bad update is a bug of the caller and throws.
+// -> { held: [ids held or restored by this call], problem: null | <text>, doc: the document as written }
+//    `held` is an array of ids; `held.entries` (not enumerable) is [{ id, why }] with what was held or undone and why.
 function writeQueue(root, known, updates, opts = {}) {
   const file = queuePath(root);
   const knownTasks = Array.isArray(known) ? known : isObj(known) && Array.isArray(known.tasks) ? known.tasks : null;
@@ -256,54 +371,129 @@ function writeQueue(root, known, updates, opts = {}) {
     if (what) throw new TypeError(`writeQueue: the runner of ${id} is not in the runner's format (${what})`);
     clean[id] = { state: u.state, runner };
   }
+  if (!fs.existsSync(unattendedDir(root))) return { held: withEntries([], []), problem: `${file}: the queue file is missing`, doc: null };
+  const got = takeQueueLock(root, opts);
+  if (got.problem) return { held: withEntries([], []), problem: `${file}: ${got.problem}`, doc: null };
+  try {
+    return writeLocked(root, file, knownTasks, clean, opts);
+  } finally {
+    dropQueueLock(got);
+  }
+}
 
+function withEntries(ids, entries) {
+  Object.defineProperty(ids, 'entries', { value: entries, enumerable: false });
+  return ids;
+}
+
+function writeLocked(root, file, knownTasks, clean, opts) {
   const cur = readQueue(root);
-  if (cur.missing) return { held: [], problem: `${file}: the queue file is missing`, doc: null };
-  if (cur.problem) return { held: [], problem: cur.problem, doc: null };
+  if (cur.missing) return { held: withEntries([], []), problem: `${file}: the queue file is missing`, doc: null };
+  if (cur.problem) return { held: withEntries([], []), problem: cur.problem, doc: null };
   const doc = cur.doc;
   const before = JSON.stringify(doc);
   const nowMs = toMs(opts.now);
   const iso = new Date(nowMs).toISOString();
-  const knownById = new Map(knownTasks.filter(isObj).map((t) => [t.id, t]));
-  const present = new Set(doc.tasks.map((t) => t.id));
-  for (const id of Object.keys(clean)) {
-    if (!present.has(id)) return { held: [], problem: `tasks: ${id} was removed from ${file} while the run was active`, doc: null };
-  }
+  const knownList = knownTasks.filter(isObj);
+  const knownById = new Map(knownList.map((t) => [t.id, t]));
 
-  const held = [];
-  const hold = (t, runner) => {
+  const entries = [];
+  const hold = (t, runner, why, text = H_1(iso)) => {
     t.state = 'hold';
-    t.runner = { ...(runner || { v: 1, step: 'prepare', round: 1 }), reason: H_1(iso), updated: iso };
-    held.push(t.id);
+    t.runner = { ...(runner || { v: 1, step: 'prepare', round: 1 }), reason: text, updated: iso };
+    const e = entries.find((x) => x.id === t.id);
+    if (e) e.why = `${e.why}; ${why}`;
+    else entries.push({ id: t.id, why });
   };
+
+  // a task of `known` that is gone from the file comes back where it was, on hold
+  const present = new Set(doc.tasks.map((t) => t.id));
+  knownList.forEach((was, i) => {
+    if (present.has(was.id)) return;
+    const back = { id: was.id, title: was.title, text: was.text };
+    if ('from' in was) back.from = was.from;
+    back.state = was.state;
+    if (was.runner !== undefined) back.runner = JSON.parse(JSON.stringify(was.runner));
+    doc.tasks.splice(Math.min(i, doc.tasks.length), 0, back);
+    const own = clean[was.id];
+    hold(back, own && own.runner !== undefined ? own.runner : back.runner, 'removed from the queue file during the run', H_2(iso));
+  });
+
   for (const t of doc.tasks) {
-    const own = Object.prototype.hasOwnProperty.call(clean, t.id);
+    const upd = Object.prototype.hasOwnProperty.call(clean, t.id) ? clean[t.id] : null;
     const was = knownById.get(t.id);
     if (!was) {
-      hold(t, null); // a task nobody told this run about: its runner data, if any, is not trusted
-    } else if (ownerChanged(was, t, !own)) {
-      hold(t, own && clean[t.id].runner !== undefined ? clean[t.id].runner : t.runner);
-    } else if (own) {
-      if (clean[t.id].state !== undefined) t.state = clean[t.id].state;
-      if (clean[t.id].runner !== undefined) t.runner = clean[t.id].runner;
+      hold(t, null, 'added during the run'); // a task nobody told this run about: its runner data, if any, is not trusted
+      continue;
+    }
+    if (entries.some((e) => e.id === t.id)) continue; // restored above
+    const why = [];
+    // what only the runner writes: the file must still say what this run knows (the parts an update replaces are replaced below)
+    const runnerForged = !sameJson(was.runner, t.runner) && !(upd && upd.runner !== undefined);
+    if (runnerForged) {
+      why.push('runner data changed');
+      if (was.runner === undefined) delete t.runner;
+      else t.runner = JSON.parse(JSON.stringify(was.runner));
+    }
+    if (t.state !== was.state && !OWNER_STATES.includes(t.state) && !(upd && upd.state !== undefined)) {
+      why.push(`state changed to ${t.state} (this run knew ${was.state})`);
+      t.state = was.state;
+    }
+    if (was.title !== t.title || was.text !== t.text || (was.from ?? null) !== (t.from ?? null)) why.push('title, text or from changed');
+    else if (!upd && OWNER_STATES.includes(t.state) && was.state !== t.state) why.push(`state changed to ${t.state} (this run knew ${was.state})`);
+    if (why.length) {
+      hold(t, upd && upd.runner !== undefined ? upd.runner : t.runner, why.join('; '));
+    } else if (upd) {
+      if (upd.state !== undefined) t.state = upd.state;
+      if (upd.runner !== undefined) t.runner = upd.runner;
     }
   }
 
   const after = JSON.stringify(doc);
   const problem = validateQueue(JSON.parse(after), file);
   if (problem) throw new Error(`writeQueue: refused to write an invalid queue: ${problem}`);
-  if (after !== before) atomicWrite(file, `${JSON.stringify(doc, null, 2)}\n`);
-  return { held, problem: null, doc: JSON.parse(after) };
+  if (after !== before) writeFileRetry(file, `${JSON.stringify(doc, null, 2)}\n`);
+  return { held: withEntries(entries.map((e) => e.id), entries), problem: null, doc: JSON.parse(after) };
 }
 
-// `add`: appends {id, title, text, from?, state: "queued"} to the queue (made with U and U/.gitignore when missing).
+// `add`: appends {id, title, text, from?, state: "queued"} to the queue (made with U and U/.gitignore when missing), under the
+// queue lock.
 // -> { ok: true, id, queued, created, line } | { ok: false, code: 'lock' (text U-11) | 'queue' (the existing file is invalid:
-// text is its Q-text) | 'task' (the new entry fails Q-3..Q-7, Q-4 for a used id, Q-11: text is the Q-text), text }
+// text is its Q-text) | 'task' (the new entry fails Q-3..Q-7, Q-4 for a used id, Q-11: text is the Q-text) | 'busy' (the queue
+// lock could not be taken in time), text }
 // opts: { now, maxRunMinutes } (the lock's age rule).
 function addTask(root, input, opts = {}) {
   const file = queuePath(root);
   const lock = lockState(root, opts);
   if (!lock.free && !lock.stale) return { ok: false, code: 'lock', text: U_11(lock.pid, lock.started) };
+  // U is made for the queue lock; a refused add takes it away again when this call made it and nothing else is in it
+  const dir = unattendedDir(root);
+  const parent = path.dirname(dir);
+  const madeParent = !fs.existsSync(parent);
+  const madeDir = !fs.existsSync(dir);
+  fs.mkdirSync(dir, { recursive: true });
+  const got = takeQueueLock(root, opts);
+  let result;
+  try {
+    if (got.problem) result = { ok: false, code: 'busy', text: `unattended: ${got.problem}; try again.` };
+    else result = addLocked(root, file, input);
+  } finally {
+    if (!got.problem) dropQueueLock(got);
+  }
+  if (!result.ok) {
+    for (const [made, d] of [[madeDir, dir], [madeParent, parent]]) {
+      if (!made) continue;
+      try {
+        fs.rmdirSync(d);
+      } catch {
+        /* not empty: another command works there */
+      }
+    }
+  }
+  return result;
+}
+
+function addLocked(root, file, input) {
   const cur = readQueue(root);
   if (cur.problem) return { ok: false, code: 'queue', text: cur.problem };
   const doc = cur.doc || { v: 1, tasks: [] };
@@ -315,7 +505,7 @@ function addTask(root, input, opts = {}) {
   const problem = validateQueue(doc, file);
   if (problem) return { ok: false, code: 'task', text: problem };
   ensureDir(root);
-  atomicWrite(file, `${JSON.stringify(doc, null, 2)}\n`);
+  writeFileRetry(file, `${JSON.stringify(doc, null, 2)}\n`);
   const queued = doc.tasks.filter((t) => t.state === 'queued').length;
   return { ok: true, id: task.id, queued, created: Boolean(cur.missing), line: `added ${task.id} to ${file} (queued; ${queued} tasks queued)` };
 }
@@ -356,26 +546,32 @@ function parseLock(text) {
 }
 
 // The state of the lock file without taking it. opts: { now, maxRunMinutes (default 240) }.
-// -> { free: true } | { free: false, stale, unreadable, pid, started, host, run, raw }; pid and started are "?" when unreadable.
-// Stale: the process is gone, or `started` is before the last boot, or older than maxRunMinutes + 30 minutes; a lock from
-// another host is never stale; an unreadable lock counts as live.
+// -> { free: true } | { free: false, stale, unreadable, pid, started, host, run, raw, old }; pid and started are "?" when unreadable.
+// A lock of this host whose process is alive is never stale by age alone (a computer that slept inside a run is still in it):
+// it is stale when the process is gone or `started` is before the last boot. `old` is true for a live one older than
+// maxRunMinutes + 30 minutes (a reused process id is possible; U-8 says so). A lock that cannot be parsed or names another host
+// cannot be judged by its process: it is stale when the file is older than UNREADABLE_LOCK_MS (unreadable) or
+// maxRunMinutes + 30 minutes (another host: a run there ends by then), by the file time on the real clock, and live before that.
 function lockState(root, opts = {}) {
+  const file = lockPath(root);
+  const limit = ((Number(opts.maxRunMinutes) || 240) + 30) * 60000;
   let raw;
+  let ageMs = 0;
   try {
-    raw = fs.readFileSync(lockPath(root), 'utf8');
+    raw = fs.readFileSync(file, 'utf8');
+    ageMs = Date.now() - fs.statSync(file).mtimeMs;
   } catch (e) {
     if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return { free: true };
     return { free: false, stale: false, unreadable: true, pid: '?', started: '?', host: '?', run: null, raw: null };
   }
   const lock = parseLock(raw);
-  if (!lock) return { free: false, stale: false, unreadable: true, pid: '?', started: '?', host: '?', run: null, raw };
+  if (!lock) return { free: false, stale: ageMs > UNREADABLE_LOCK_MS, unreadable: true, pid: '?', started: '?', host: '?', run: null, raw };
   const info = { free: false, unreadable: false, pid: lock.pid, started: lock.started, host: lock.host, run: lock.run ?? null, raw };
-  if (lock.host !== os.hostname()) return { ...info, stale: false };
+  if (lock.host !== os.hostname()) return { ...info, stale: ageMs > limit };
   const startedMs = Date.parse(lock.started);
-  const limit = ((Number(opts.maxRunMinutes) || 240) + 30) * 60000;
   const bootMs = Date.now() - os.uptime() * 1000; // the real clock: `now` of a test says nothing about the machine's boot
-  const stale = !isAlive(lock.pid) || startedMs < bootMs || toMs(opts.now) - startedMs > limit;
-  return { ...info, stale };
+  const stale = !isAlive(lock.pid) || startedMs < bootMs;
+  return { ...info, stale, old: !stale && toMs(opts.now) - startedMs > limit };
 }
 
 function tryCreate(file, lock) {
@@ -409,7 +605,7 @@ function acquireLock(root, opts = {}) {
   const lock = { pid: process.pid, started: new Date(toMs(opts.now)).toISOString(), host: os.hostname(), run: opts.run ?? null };
   const refused = (st) => {
     const [pid, started] = st.free ? ['?', '?'] : [st.pid, st.started];
-    return { ok: false, text: U_8(pid, started), pid, started };
+    return { ok: false, text: st.old ? `${U_8(pid, started)} ${U_8_OLD(file)}` : U_8(pid, started), pid, started };
   };
   if (tryCreate(file, lock)) return { ok: true, lock };
   let st = lockState(root, opts);
