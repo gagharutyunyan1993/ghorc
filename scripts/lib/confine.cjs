@@ -76,6 +76,9 @@ const T_B12 = (w) =>
   'use it; name the files one by one.';
 const T_B13 = (sub) =>
   `${P}git ${sub} changes files or settings that the command does not name (a patch, a mailbox, a configuration key), which a subagent may not do.`;
+const T_B14 =
+  `${P}find -delete removes every match below its start directories, which can reach .claude, .mcp.json or .git, so a subagent may not use it; ` +
+  'delete named files with rm.';
 const HINT_DIR = ' Run the command from the project directory and name paths from there.';
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -754,14 +757,21 @@ function markText(prog, ws, out) {
   // (--exclude-from FILE), and then it cannot tell which word is the pattern: no word is text (all are paths).
   const rg = name === 'rg';
   const flags = rg ? 'iSsnNFwxvcloqHIuUazLhV' : 'EFGPiIvwxcLlonqsHhbTUuazZrRyV'; // letters that take no value
-  const valued = rg ? 'efgtTrmABCMjE' : 'efABCmdD'; // letters that take a value
-  const numeric = 'ABCmMj'; // the value of these is a number; another one is not read as valid
+  const valued = rg ? 'efgtTrmABCMjEd' : 'efABCmdD'; // letters that take a value
+  const numeric = rg ? 'ABCmMjd' : 'ABCm'; // the value of these is a number; another one is not read as valid
   const longFlags = rg
     ? ['hidden', 'no-ignore', 'files-with-matches', 'files-without-match', 'line-number', 'no-line-number', 'ignore-case', 'smart-case', 'fixed-strings', 'word-regexp', 'line-regexp', 'count', 'only-matching', 'quiet', 'no-follow', 'no-messages', 'heading', 'no-heading', 'with-filename', 'no-filename', 'text', 'invert-match', 'unrestricted', 'multiline', 'pcre2']
     : ['recursive', 'dereference-recursive', 'line-number', 'ignore-case', 'no-ignore-case', 'invert-match', 'word-regexp', 'line-regexp', 'count', 'files-with-matches', 'files-without-match', 'only-matching', 'quiet', 'silent', 'no-messages', 'with-filename', 'no-filename', 'null', 'text', 'extended-regexp', 'fixed-strings', 'basic-regexp', 'perl-regexp', 'byte-offset', 'initial-tab', 'unix-byte-offsets', 'null-data', 'binary', 'line-buffered'];
+  // Long options in daily use that take a value, checked against grep --help (GNU grep 3.0) and rg --help (ripgrep 14.1.1) of this
+  // machine: a value written with = is part of the word, a value written as the next word is skipped (it is no operand). grep's
+  // --color and --colour take an OPTIONAL value, which can only be attached with =: written alone they are no-value flags.
+  const valuedLong = rg
+    ? ['color', 'max-count', 'context', 'after-context', 'before-context', 'glob', 'type', 'type-not', 'max-depth']
+    : ['max-count', 'context', 'after-context', 'before-context', 'include', 'exclude', 'exclude-dir', 'binary-files'];
+  const optionalLong = rg ? [] : ['color', 'colour'];
   // names that exist but that this reader does not accept as known: they only make an abbreviation ambiguous
-  const others = rg ? ['regex-size-limit', 'replace', 'files', 'field-context-separator'] : ['after-context', 'before-context', 'binary-files', 'color', 'colour', 'context', 'devices', 'directories', 'exclude', 'exclude-from', 'exclude-dir', 'group-separator', 'include', 'label', 'max-count', 'no-group-separator'];
-  const names = [...longFlags, 'regexp', 'file', ...others];
+  const others = rg ? ['regex-size-limit', 'replace', 'files', 'field-context-separator'] : ['devices', 'directories', 'exclude-from', 'group-separator', 'label', 'no-group-separator'];
+  const names = [...longFlags, ...valuedLong, ...optionalLong, 'regexp', 'file', ...others];
   let patternGiven = false;
   let sure = true;
   let dashes = false;
@@ -775,7 +785,7 @@ function markText(prog, ws, out) {
       const eq = v.includes('=');
       const nm = v.slice(2).split('=')[0];
       let full = null; // the long option the word is: an exact known name, or an unambiguous abbreviation of --regexp or --file
-      if (longFlags.includes(nm) || nm === 'regexp' || nm === 'file') full = nm;
+      if (longFlags.includes(nm) || valuedLong.includes(nm) || optionalLong.includes(nm) || nm === 'regexp' || nm === 'file') full = nm;
       else {
         const c = names.filter((n) => n.startsWith(nm));
         if (c.length === 1 && (c[0] === 'regexp' || c[0] === 'file')) full = c[0];
@@ -791,6 +801,7 @@ function markText(prog, ws, out) {
         patternGiven = true;
         if (!eq) i++; // the next word is a file: a path
       } else if (full === null) sure = false;
+      else if (valuedLong.includes(full) && !eq) i++; // the next word is its value
     } else if (!dashes && v.startsWith('-') && v !== '-') {
       for (let j = 1; j < v.length; j++) {
         const ch = v[j];
@@ -833,6 +844,12 @@ function linkReason(prog, ws) {
   } else if (name === 'find') {
     const sw = vals.find((v) => v === '-L' || v === '-follow');
     if (sw !== undefined) return T_B11(sw, 'find', 'find -P');
+    // -delete removes every match below the start directories (find . -delete empties .claude and .git too); -files0-from FILE is
+    // find's own spelling (one dash, a separate value: find --help and a run of GNU find 4.11.0 on this machine; -files0-from=x
+    // is an unknown predicate there, refused here as well)
+    if (vals.includes('-delete')) return T_B14;
+    const list = vals.find((v) => v.split('=')[0] === '-files0-from');
+    if (list !== undefined) return T_B12(list);
   }
   // Every program: an option whose name is --files0-from or --files-from, or a prefix of one of them that is at least --files long
   // (getopt takes any unambiguous abbreviation: sort --files0, du --files0-f, rsync --files-fr). --files-with-matches and the like are
@@ -858,8 +875,12 @@ function linkReason(prog, ws) {
 const GIT_PLAIN = new Set(['status', 'diff', 'log', 'show', 'rev-parse', 'ls-files', 'add', 'commit']);
 const GIT_PATH_CMDS = new Set(['restore', 'rm', 'mv']);
 // Judged by the path rule on every word that is not an option (a branch name is judged too, but counts as no path): the commands that
-// change the work tree. The ones that change files or settings through content the command does not name are refused outright.
-const GIT_JUDGED = new Set(['clean', 'stash', 'checkout', 'switch', 'reset', 'worktree', 'mv', 'rm', 'restore']);
+// change the work tree AND take pathspecs after a `--` (git <cmd> -h of git 2.56.1: add, rm, mv, restore, checkout, reset, clean, commit,
+// stash push / save, worktree add <path>; add and commit are in GIT_PLAIN). Every other subcommand that is not plain is pathless
+// whatever follows `--` (merge, cherry-pick, rebase, revert, pull, switch, branch, stash pop, sparse-checkout, lfs ...): a word after
+// `--` there is a branch, a stash index or a name, not a path the command changes. The ones that change files or settings through
+// content the command does not name are refused outright.
+const GIT_JUDGED = new Set(['clean', 'stash', 'checkout', 'reset', 'worktree', 'mv', 'rm', 'restore']);
 const GIT_REFUSED = new Set(['apply', 'am', 'update-index', 'read-tree', 'checkout-index', 'filter-branch', 'submodule', 'replace']);
 const CONFIG_WRITE_OPTS = ['--add', '--unset', '--unset-all', '--replace-all', '--edit', '--rename-section', '--remove-section'];
 const CONFIG_READ_OPTS = ['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--get-color', '--get-colorbool', '--list'];
@@ -938,6 +959,36 @@ function fileOperand(word, cwd, roots) {
   });
 }
 
+// A path word that exists on disk as a file or a directory; when `creating`, one whose parent directory exists is enough. A word
+// outside the writable roots is true here: the word rules refuse it with their own text.
+function pathExists(word, cwd, roots, creating) {
+  const p = wordPath(word);
+  if (p === null) return true;
+  let vars;
+  try {
+    vars = readings(p, cwd);
+  } catch {
+    return false;
+  }
+  if (!within(vars, roots.write)) return true;
+  const there = (x) => {
+    try {
+      fs.statSync(x);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const dirThere = (x) => {
+    try {
+      return fs.statSync(x).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+  return vars.every((v) => there(v) || (creating && v !== INVALID && dirThere(path.dirname(v))));
+}
+
 function gitReason(ws, cwd, roots) {
   const first = ws.find((w) => w.pos === 1);
   if (!first) return null;
@@ -946,8 +997,15 @@ function gitReason(ws, cwd, roots) {
   if (!sub || GIT_PLAIN.has(sub.value)) return null;
   if (GIT_REFUSED.has(sub.value)) return T_B13(sub.value);
   if (sub.value === 'config') return configWrites(ws.filter((w) => w.pos > subPos).map((w) => w.value)) ? T_B13('config') : null;
+  if (!GIT_JUDGED.has(sub.value)) return T_B10(`git ${sub.value}`);
+  // stash: only push and save (or none: git stash -- <pathspec> is push) take pathspecs; worktree: only add creates a path
+  const action = ws.find((w) => w.pos > subPos && !w.value.startsWith('-'));
+  const beforeDashes = ws.findIndex((w) => w.value === '--');
+  const actionWord = action && (beforeDashes < 0 || ws.indexOf(action) < beforeDashes) ? action.value : undefined;
+  if (sub.value === 'stash' && actionWord !== undefined && actionWord !== 'push' && actionWord !== 'save') return T_B10(`git stash ${actionWord}`);
+  if (sub.value === 'worktree' && actionWord !== 'add') return T_B10(`git worktree${actionWord ? ` ${actionWord}` : ''}`);
+  const creating = sub.value === 'mv' || sub.value === 'worktree'; // the target may not exist yet
   const pathCmd = GIT_PATH_CMDS.has(sub.value);
-  const judged = GIT_JUDGED.has(sub.value);
   const restore = sub.value === 'restore';
   let dashes = false;
   let paths = 0;
@@ -989,10 +1047,12 @@ function gitReason(ws, cwd, roots) {
       continue;
     }
     const counts = pathCmd || dashes;
-    if (!judged && !counts) continue;
     if (counts) paths++;
     if (v.startsWith(':')) return T_B10(v);
     if (dirReason(v, cwd, roots)) return T_B10(v);
+    // a path the command changes must exist in the project (a missing word may be a branch, a stash index, or a directory that is
+    // gone from the disk and held a protected name in the index); mv and worktree add create their target below an existing directory
+    if (counts && !pathExists(v, cwd, roots, creating)) return wordReason(v, cwd, roots) || T_B10(v); // a protected name keeps its own text
     if (restore || (sub.value === 'checkout' && dashes)) operands.push(v);
     if (sub.value === 'checkout' && !dashes) revision = true;
   }
@@ -1026,6 +1086,45 @@ function dirReason(word, cwd, roots) {
     if (st.isDirectory() && holdsProtected(v)) return true;
   }
   return false;
+}
+
+// find -exec, -execdir, -ok and -okdir run a program on every match. The command-list rule does not see that program (cmd.segments
+// does not peel find, and it cuts a command at {} into pieces that are refused as unlisted anyway), so findInner judges it: the words
+// from the program to the terminator (; or +) must be on the command list as one command. Its {} operands are matches below the start
+// directories, which the word rules never see. So when the program is not one that only reads (FIND_READERS) and a start directory
+// holds .git, .claude or .mcp.json (dirReason, the rule of git clean), the command is refused. `ws` are the words after find; the
+// start directories are the words before the first expression word (none: the current directory). A doubt (a word that is no plain
+// start) is refused.
+const FIND_EXEC = new Set(['-exec', '-execdir', '-ok', '-okdir']);
+const FIND_READERS = new Set(['cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'ls', 'file', 'stat', 'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'pdftotext', 'pdftoppm', 'echo', 'printf']);
+function findInner(ws, listed) {
+  const vals = ws.map((w) => w.value);
+  for (let i = 0; i < vals.length; i++) {
+    if (!FIND_EXEC.has(vals[i])) continue;
+    let end = i + 1;
+    while (end < vals.length && vals[end] !== ';' && vals[end] !== '+') end++;
+    const line = vals.slice(i + 1, end).join(' ');
+    if (!line || !listed(line)) return T_B4(line || `find ${vals[i]}`);
+  }
+  return null;
+}
+function findReason(ws, cwd, roots) {
+  const vals = ws.map((w) => w.value);
+  const inner = [];
+  vals.forEach((v, i) => {
+    if (FIND_EXEC.has(v)) inner.push(vals[i + 1]);
+  });
+  if (!inner.length || inner.every((p) => p !== undefined && FIND_READERS.has(baseName(p)))) return null;
+  let k = 0;
+  while (k < vals.length && /^-[HLP]$|^-O\d?$/.test(vals[k])) k++;
+  if (vals[k] === '-D') k += 2;
+  const starts = [];
+  for (; k < vals.length; k++) {
+    if (/^[-!(\\]/.test(vals[k])) break;
+    starts.push(vals[k]);
+  }
+  for (const s of starts.length ? starts : ['.']) if (dirReason(s, cwd, roots)) return T_B10(s);
+  return null;
 }
 
 // null, or the deny text: expansion, the working directory, the command list, then the words.
@@ -1064,7 +1163,8 @@ function shellReason(command, powershell, roots, commands, cwd) {
   }
   const textWords = new Set(); // the words in a position that holds text and never a path
   for (const g of groups) {
-    const r = g.prog === 'git' ? gitReason(g.ws, cwd, roots) : linkReason(g.prog, g.ws);
+    const isFind = g.prog !== 'git' && baseName(g.prog) === 'find';
+    const r = g.prog === 'git' ? gitReason(g.ws, cwd, roots) : linkReason(g.prog, g.ws) || (isFind ? findInner(g.ws, listed) || findReason(g.ws, cwd, roots) : null);
     if (r) return r;
     markText(g.prog, g.ws, textWords);
   }

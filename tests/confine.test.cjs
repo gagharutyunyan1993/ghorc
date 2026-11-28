@@ -593,6 +593,9 @@ test('confine on: R10 an unreadable config confines, R11 checks.fast is split li
 
 test('confine on: R12 words that must stay allowed (the default config)', () => {
   const p = withConfig({});
+  // b12: a path after git restore must exist in the project (a missing one may be a gone directory), so the file is created here
+  fs.mkdirSync(path.join(p, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(p, 'src', 'a.js'), 'x');
   for (const c of [
     'git commit -m "fix: a/b and c"',
     'git log main..feature',
@@ -1447,6 +1450,190 @@ test('confine on: -s inside a short bundle of git restore sets the revision (T-B
   dOk(dBash(p, 'git restore -Us -- src'), 'the s after -U is the value of -U, not a revision');
 });
 
+// b12 step 1 (N-2): find -delete, find -files0-from, -fprint*, and the program of -exec / -execdir / -ok / -okdir
+const T_B14_TEXT = 'isolation.subagents: find -delete removes every match below its start directories, which can reach .claude, .mcp.json or .git, so a subagent may not use it; delete named files with rm.';
+test('confine on: find -delete and find -files0-from are refused (T-B14, T-B12); -fprint targets and -exec programs are judged (b12 step 1, N-2)', () => {
+  const p = withConfig({ commands: [...GIT_LIST, 'rm', 'git rm', 'xargs'] });
+  fs.mkdirSync(path.join(p, 'src'));
+  fs.writeFileSync(path.join(p, 'src', 'a.js'), 'x');
+  fs.writeFileSync(path.join(p, 'package.json'), '{}');
+  fs.mkdirSync(path.join(p, '.claude'), { recursive: true });
+  fs.mkdirSync(path.join(p, '.git'), { recursive: true });
+  const del = [
+    'find . -name settings.json -delete',
+    'find . -name "settings.json" -delete',
+    'find . -regex ".*settings.json" -delete',
+    'find . -path "./.claude/*" -delete',
+    'find src/.. -name "*.json" -delete',
+    'find . -delete',
+    'find -delete',
+    'find src -delete', // every form: also where the start directory is clean
+    'find src -type f -name "*.tmp" -delete',
+    'find src -name x -delete -print',
+    'find src "-delete"',
+  ];
+  for (const c of del) assert.equal(dBash(p, c), T_B14_TEXT, c);
+  assert.equal(T_B14_TEXT.startsWith('isolation.subagents: '), true);
+  for (const c of ['find -files0-from list0.bin -delete', 'find -files0-from list0.bin -print', 'find src -files0-from list0.bin -print', 'find -files0-from=list0.bin -print']) {
+    const r = dBash(p, c);
+    assert.ok(r !== null && /reads the names of the files to read from a file/.test(r) || r === T_B14_TEXT, `${c} -> ${r}`);
+  }
+  dNo(dBash(p, 'find src -files0-from list0.bin -print'), T_B12_RE('-files0-from'));
+  dNo(dBash(p, 'find -files0-from=list0.bin -print'), T_B12_RE('-files0-from=list0.bin'));
+  // the file-writing actions: their file operand is an ordinary word, judged by the path rules of a write (writable roots, no .git, no
+  // protected .claude); an ordinary project file is allowed
+  dNo(dBash(p, 'find . -name "settings.json" -fprint .claude/x'), /inside a \.claude directory/);
+  dNo(dBash(p, 'find src -fprint .git/x'), /inside a \.git directory/);
+  dNo(dBash(p, 'find src -fprint0 ../outside.txt'), /outside the project/);
+  dNo(dBash(p, 'find src -fprintf .claude/x "%p"'), /inside a \.claude directory/);
+  dNo(dBash(p, 'find src -fls .mcp.json'), /\.mcp\.json/);
+  for (const c of ['find src -fprint0 out.txt', 'find src -fprint out.txt', 'find src -fls out.txt']) dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+  // -exec: the command-list rule cuts a command at {} and at \; so every form with {} or a bare \; is refused today by the pieces
+  // (not on the list, or the backslash rule), not by a rule about find. What is judged on purpose is the program of the forms without
+  // {} that end in a quoted ';': findInner holds it to the command list, and findReason refuses a program that is not a reader when
+  // a start directory can reach .claude, .git or .mcp.json (T-B10)
+  const PIECES = /is not on isolation\.commands|variables, substitutions or backticks/;
+  for (const c of ['find src -exec cat {} \\;', 'find src -exec curl {} \\;', 'find src -exec node {} +', 'find . -exec rm {} \\;', 'find . -execdir rm {} +', 'find . -ok rm {} \\;', 'find -name x -exec rm {} ";"', 'find src/.. -name x -exec git rm -f {} \\;']) {
+    dNo(dBash(p, c), PIECES);
+  }
+  dNo(dBash(p, "find src -exec curl a.js ';'"), /^isolation\.subagents: "curl a\.js" is not on isolation\.commands/);
+  dNo(dBash(p, "find src -exec node a.js ';'"), /^isolation\.subagents: "node a\.js" is not on isolation\.commands/);
+  dNo(dBash(p, "find src -ok node a.js ';'"), /"node a\.js" is not on isolation\.commands/);
+  dNo(dBash(p, "find src -execdir node a.js ';'"), /"node a\.js" is not on isolation\.commands/);
+  dNo(dBash(p, "find src -exec cat a.js ';' -exec node b ';'"), /"node b" is not on isolation\.commands/); // every -exec is judged
+  dNo(dBash(p, "find src -exec ';'"), /"find -exec" is not on isolation\.commands/);
+  dNo(dBash(p, 'find src -exec'), /"find -exec" is not on isolation\.commands/);
+  dNo(dBash(p, "find . -exec rm a.js ';'"), PATHSPEC);
+  dNo(dBash(p, "find . -execdir rm a.js ';'"), PATHSPEC);
+  dNo(dBash(p, "find . -ok rm a.js ';'"), PATHSPEC);
+  dNo(dBash(p, "find -name x -exec rm a.js ';'"), PATHSPEC); // no start directory: the current one
+  dNo(dBash(p, "find src/.. -name x -exec rm a.js ';'"), PATHSPEC);
+  for (const c of ["find src -exec rm a.js ';'", "find src -exec cat a.js ';'", "find . -exec cat a.js ';'", "find . -name x -exec grep -l x a.js ';'", 'find src -name "*.ts"', 'find . -name "*.md" -print', 'find src -type f -newer package.json']) {
+    dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+  }
+});
+
+// b12 step 2 (N-4, N-6): the rule "the words after -- are the paths the command changes" holds only for subcommands that take pathspecs
+test('confine on: after -- only the pathspec subcommands name paths; any other git subcommand is pathless (T-B10) (b12 step 2, N-4, N-6)', () => {
+  const p = withConfig({ commands: ['git', 'ls', 'cat'] });
+  fs.mkdirSync(path.join(p, '.git'));
+  fs.mkdirSync(path.join(p, 'src'));
+  fs.writeFileSync(path.join(p, 'src', 'a.js'), 'x');
+  fs.writeFileSync(path.join(p, 'src', 'b.js'), 'x');
+  const refused = [
+    'git merge -- other',
+    'git cherry-pick -- other',
+    'git rebase -- other',
+    'git revert -- other',
+    'git pull -- origin main',
+    'git switch -- other',
+    'git stash pop -- 0',
+    'git stash apply -- 0',
+    'git stash drop -- 0',
+    'git stash branch -- x',
+    'git branch -f -- main other',
+    'git sparse-checkout set -- src',
+    'git lfs install -- x',
+    'git bisect start -- src',
+    'git merge -- src', // an existing name after -- changes nothing about the rule
+    'git switch -- src',
+    'git stash pop -- src',
+    'git stash pop src',
+    'git unknown-sub -- src',
+    'git archive -- src',
+    // the words after -- of a pathspec subcommand must exist (a stash index, a branch name)
+    'git stash push -- 0',
+    'git checkout -- other',
+    'git reset -- other',
+    'git restore -- other',
+    'git rm -- other',
+    'git clean -fd -- other',
+    'git mv -- src/a.js nodir/b.js', // the target needs an existing directory
+    'git worktree add -- nodir/wt',
+    'git worktree remove -- src', // worktree: only add
+    'git worktree prune',
+    'git stash push -m x -- missing.js',
+    'git stash -m x -- src', // the first word is no action
+    'git stash list -- src',
+  ];
+  for (const c of refused) dNo(dBash(p, c), PATHSPEC, c);
+  assert.match(dBash(p, 'git merge -- other'), /^isolation\.subagents: git merge is a git path pattern/);
+  assert.match(dBash(p, 'git stash pop -- 0'), /^isolation\.subagents: git stash pop is a git path pattern/);
+  assert.match(dBash(p, 'git checkout -- other'), /^isolation\.subagents: other is a git path pattern/);
+  for (const c of [
+    'git add -- src/a.js',
+    'git restore -- src/a.js',
+    'git restore --staged -- src/a.js',
+    'git stash push -m x -- src',
+    'git stash push -- src/a.js',
+    'git stash -- src',
+    'git stash save -- src',
+    'git rm -- src/a.js',
+    'git commit -m x -- src/a.js',
+    'git checkout -- src/a.js',
+    'git checkout HEAD -- src/a.js',
+    'git reset -- src/a.js',
+    'git reset HEAD -- src/a.js',
+    'git clean -fd -- src',
+    'git mv src/a.js src/c.js',
+    'git mv -- src/a.js src/c.js',
+    'git worktree add -- wt2',
+    'git worktree add -b nb -- wt2',
+    'git log -- src/a.js',
+    'git status -- src',
+    'git diff -- src',
+  ]) dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+});
+
+// b12 step 3: the long options of grep and rg that take a value are known, so the pattern is still located
+test('confine on (win32): the long options of grep and rg in daily use that take a value leave the pattern located (b12 step 3)', { skip: !WIN }, () => {
+  const p = withConfig({ commands: [...GIT_LIST, 'rg', 'egrep'] });
+  fs.mkdirSync(path.join(p, 'src'));
+  const allowed = [
+    'grep --color=auto "a: b" src',
+    'grep --colour=always "a: b" src',
+    'grep --color "a: b" src', // optional value, only attached: written alone it is no value
+    'grep --max-count=5 "a: b" src',
+    'grep --max-count 5 "a: b" src',
+    'grep --context=2 "a: b" src',
+    'grep --after-context 2 "a: b" src',
+    'grep --before-context=2 "a: b" src',
+    'grep --include="*.ts" "a: b" src',
+    'grep --include "*.ts" "a: b" src',
+    'grep --exclude="*.md" "a: b" src',
+    'grep --exclude-dir=node_modules "a: b" src',
+    'grep --binary-files=without-match "a: b" src',
+    'grep --binary-files without-match "a: b" src',
+    'rg --max-count=5 "a: b" src',
+    'rg --max-count 5 "a: b" src',
+    'rg --color=never "a: b" src',
+    'rg --context=2 "a: b" src',
+    'rg --after-context 2 "a: b" src',
+    'rg --before-context=2 "a: b" src',
+    'rg --glob "*.ts" "a: b" src',
+    'rg --glob=*.ts "a: b" src',
+    'rg --type ts "a: b" src',
+    'rg --type-not=md "a: b" src',
+    'rg --max-depth=2 "a: b" src',
+    'rg -d 2 "a: b" src',
+  ];
+  for (const c of allowed) dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+  const refused = [
+    'grep --exclude-from "C: \\p" x src', // not on the list: it reads a file, so the pattern cannot be located
+    'grep --max-count 5 x "C: \\Users\\x"', // the pattern is x, the next word a file
+    'grep --max-count=5 x "C: \\Users\\x"',
+    'grep --include="*.ts" x "C: \\Users\\x"',
+    'rg --glob "*.ts" x "C: \\Users\\x"',
+    'rg --max-depth 2 x "C: \\Users\\x"',
+    'grep --color=auto x "C: \\Users\\x"',
+    'grep --max=5 "a: b" src', // an abbreviation of a valued option is not mapped: not sure
+    'grep --con=2 "a: b" src',
+    'rg --glob "a: b" "C: \\x"', // the value of --glob is skipped, the first operand is the pattern, the second a file
+    'grep --max-count "C: \\Users\\x"', // the value is skipped: no pattern operand is left to be text, the path stays a path
+  ];
+  for (const c of refused) dNo(dBash(p, c), /./, c);
+});
+
 test('confine on: pattern operands of find and grep that are one quoted piece are no paths; the others are judged as before (b8 step 6)', () => {
   const p = withConfig({ commands: [...GIT_LIST, 'echo'] });
   fs.mkdirSync(path.join(p, 'src'));
@@ -1533,7 +1720,7 @@ test('confine on (win32): "a: b" is text only in a text position; elsewhere X: i
     // b11 step 1: a long option with = is known only by an exact name; an abbreviation is mapped only to --regexp or --file
     'grep --reg=x "C: \\Users\\x"', // --reg is --regexp: the pattern is given, the operand is a file
     'grep --regex x "C: \\Users\\x"',
-    'grep --colour=always "C: \\Users\\x" src', // colour is not an exact entry of the known list: not sure, no word is text
+    'grep --colour=always x "C: \\Users\\x"', // b12: --colour is a known option now; the pattern is x, the operand a file
     'grep --unknown=1 "a: b" src',
     'grep --fil=x "a: b" src', // --fil is ambiguous (--file, --files-with-matches, ...)
     'rg --reg=x "C: \\x"', // for rg --reg also fits --regex-size-limit: not sure
