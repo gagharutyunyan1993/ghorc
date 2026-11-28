@@ -10,6 +10,7 @@ const cg = require('./lib/ctxguard.cjs');
 const { isWorker, provenLead } = require('./lib/role.cjs');
 const { matches, AGENT_START } = require('./lib/cmd.cjs');
 const { unpushed, pending, originDefaultBranch } = require('./lib/unpushed.cjs');
+const confine = require('./lib/confine.cjs');
 
 if (process.argv.includes('--help')) {
   console.log(
@@ -35,7 +36,9 @@ if (process.argv.includes('--help')) {
       'reaches every main session that is not a worker. The reminder also goes to the model through the ' +
       'additionalContext of UserPromptSubmit. Without a ctx file, or with one older than 10 minutes, and without a ' +
       'flag, it only warns (fail-open). The transcript size and unread watchdog alerts are secondary signals ' +
-      '(watchdog.warnMiB); they never block. Any internal error allows the call.',
+      '(watchdog.warnMiB); they never block. Any internal error allows the call. ' +
+      'PreToolUse calls of a subagent (agent_id) are checked by subagent confinement when isolation.subagents is "on" ' +
+      '(lib/confine.cjs; fail-closed).',
   );
   process.exit(0);
 }
@@ -102,7 +105,10 @@ function pushGuardCheck(input, cwd, statePath) {
 }
 
 run((input) => {
-  if (input.agent_id) return;
+  if (input.agent_id) {
+    if (input.hook_event_name === 'PreToolUse') confine.guard(input);
+    return;
+  }
   const worker = isWorker(); // a non-lead session: reminder only, never a deny or a block
   const sid = input.session_id;
   const event = input.hook_event_name;
