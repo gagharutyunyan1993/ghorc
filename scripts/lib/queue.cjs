@@ -82,9 +82,10 @@ const toMs = (now) => {
   return now instanceof Date ? now.getTime() : Date.parse(now);
 };
 
-// UTF-8 that must decode without replacement characters; a byte order mark is not skipped (it fails JSON.parse: Q-1).
+// UTF-8 that must decode without replacement characters; one leading byte order mark (Windows editors write it) is skipped,
+// a second one is not (it fails JSON.parse: Q-1). Writes never add a mark.
 function decodeUtf8(buf) {
-  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf);
+  return new TextDecoder('utf-8', { fatal: true }).decode(buf);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

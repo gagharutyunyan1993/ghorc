@@ -119,7 +119,7 @@ const CASES = [
   // Q-1
   ['Q-1 not JSON', '{nope', (r) => `${Q(r)}: not JSON (${jsonMessage('{nope')})`],
   ['Q-1 empty file', '', (r) => `${Q(r)}: not JSON (${jsonMessage('')})`],
-  ['Q-1 a byte order mark', Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('{"v":1,"tasks":[]}')]), (r) => `${Q(r)}: not JSON (${jsonMessage('﻿{"v":1,"tasks":[]}')})`],
+  ['Q-1 two byte order marks', Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf]), Buffer.from('{"v":1,"tasks":[]}')]), (r) => `${Q(r)}: not JSON (${jsonMessage('﻿{"v":1,"tasks":[]}')})`],
   ['Q-1 invalid UTF-8', Buffer.from([0x7b, 0xff, 0x7d]), (r) => new RegExp(`^${Q(r).replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')}: not JSON \\(`)],
   // Q-2
   ['Q-2 an array', [], (r) => `${Q(r)}: expected {"v": 1, "tasks": [...]}`],
@@ -184,6 +184,45 @@ for (const [label, content, expected] of CASES) {
     assert.deepEqual(files(root), ['queue.json']);
   });
 }
+
+const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+
+test('readQueue skips one leading byte order mark; a write drops it and adds none', () => {
+  const root = project();
+  const text = JSON.stringify(doc(task('a'), task('b')));
+  put(root, Buffer.concat([BOM, Buffer.from(text)]));
+  const before = bytes(root);
+  assert.deepEqual(q.readQueue(root), { doc: doc(task('a'), task('b')) });
+  assert.ok(bytes(root).equals(before)); // reading does not write
+  assert.deepEqual(q.readQueue(root).doc, JSON.parse(text));
+  const r = q.writeQueue(root, q.readQueue(root).doc, { a: { state: 'running', runner: { v: 1, step: 'prepare', round: 1 } } }, { now: NOW });
+  assert.equal(r.problem, null);
+  assert.notDeepEqual(bytes(root).subarray(0, 3), BOM);
+  assert.equal(bytes(root)[0], 0x7b);
+  assert.equal(q.readQueue(root).doc.tasks[0].state, 'running');
+  // a mark before a bad file does not hide the problem
+  put(root, Buffer.concat([BOM, Buffer.from('{nope')]));
+  assert.match(q.readQueue(root).problem, /: not JSON \(/);
+  // addTask works on a file with a mark and writes it back without one
+  put(root, Buffer.concat([BOM, Buffer.from(text)]));
+  assert.equal(q.addTask(root, { id: 'c', title: 'C', text: 'x' }).ok, true);
+  assert.equal(bytes(root)[0], 0x7b);
+  assert.equal(q.readQueue(root).doc.tasks.length, 3);
+});
+
+test('readPause skips one leading byte order mark; two marks are a problem', () => {
+  const root = project();
+  const pause = { until: new Date(NOW + 60000).toISOString(), reason: 'usage limit', source: 'resetsAt', run: null, task: null, step: null };
+  put(root, Buffer.concat([BOM, Buffer.from(JSON.stringify(pause))]), 'pause.json');
+  const before = bytes(root, 'pause.json');
+  assert.deepEqual(q.readPause(root, { now: NOW }), { pause, active: true });
+  assert.ok(bytes(root, 'pause.json').equals(before));
+  put(root, Buffer.concat([BOM, BOM, Buffer.from(JSON.stringify(pause))]), 'pause.json');
+  assert.match(q.readPause(root, { now: NOW }).problem, /pause\.json: not JSON \(/);
+  // a write has no mark
+  q.writePause(root, { until: NOW + 1000, reason: 'x', source: 'pauseMinutes' });
+  assert.equal(bytes(root, 'pause.json')[0], 0x7b);
+});
 
 test('queue: 500 tasks are valid', () => {
   const root = project();
