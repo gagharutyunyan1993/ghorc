@@ -158,5 +158,23 @@
     "cloneMaxFileMb": 10,
     "cloneMaxTotalMb": 200,
     "cloneMaxFiles": 2000
+  },
+  "unattended": {
+    "enabled": false,
+    "base": "HEAD",
+    "implementerModel": "sonnet",
+    "reviewerModel": "opus",
+    "maxTasksPerRun": 5,
+    "maxRunMinutes": 240,
+    "sessionMinutes": 45,
+    "reviewMinutes": 15,
+    "checkMinutes": 15,
+    "maxTurns": 80,
+    "reviewMaxTurns": 40,
+    "taskBudgetUsd": 10,
+    "runBudgetUsd": 30,
+    "fixRounds": 1,
+    "reviewMaxDiffLines": 4000,
+    "pauseMinutes": 60
   }
 }

@@ -154,6 +154,61 @@ function checkIsolation(c, problems, data) {
   }
 }
 
+// unattended: values of the unattended-run keys, the cross-key rule of `enabled` and the rule that the two models differ.
+// Wrong types are reported by the generic check; all problems are fatal (none starts with "unknown key"). The cross-key
+// rules read the isolation values the merged config will hold: the project's own, else the defaults (tpl).
+const MODEL_NAME = /^[A-Za-z0-9.[\]-]+$/;
+const WHOLE_LIMITS = {
+  maxTasksPerRun: [1, 50],
+  maxRunMinutes: [10, 1440],
+  sessionMinutes: [5, 240],
+  reviewMinutes: [2, 120],
+  checkMinutes: [1, 120],
+  maxTurns: [5, 500],
+  reviewMaxTurns: [3, 200],
+  fixRounds: [0, 2],
+  reviewMaxDiffLines: [100, 50000],
+  pauseMinutes: [5, 1440],
+};
+const MONEY_LIMITS = { taskBudgetUsd: [0.1, 1000], runBudgetUsd: [0.1, 10000] };
+function checkUnattended(c, problems, data, tpl) {
+  const shown = (v) => (typeof v === 'string' ? JSON.stringify(v) : String(v));
+  if (typeof c.base === 'string' && (c.base === '' || /[\s\u0000-\u001f\u007f]/.test(c.base) || c.base.startsWith('-'))) {
+    problems.push(`unattended.base: expected a revision name without spaces, not starting with "-", got ${shown(c.base)}`);
+  }
+  for (const k of ['implementerModel', 'reviewerModel']) {
+    if (typeof c[k] === 'string' && (!MODEL_NAME.test(c[k]) || c[k].startsWith('-'))) {
+      problems.push(`unattended.${k}: expected a model name (letters, digits, ".", "-", "[", "]"), got ${shown(c[k])}`);
+    }
+  }
+  const tplU = isObj(tpl.unattended) ? tpl.unattended : {};
+  const model = (k) => (typeof c[k] === 'string' ? c[k] : tplU[k]);
+  const [impl, rev] = [model('implementerModel'), model('reviewerModel')];
+  if (typeof impl === 'string' && typeof rev === 'string' && impl.trim().toLowerCase() === rev.trim().toLowerCase()) {
+    problems.push('unattended.reviewerModel: must differ from unattended.implementerModel (the reviewer runs on another model)');
+  }
+  for (const [k, [lo, hi]] of Object.entries(WHOLE_LIMITS)) {
+    const v = c[k];
+    if (typeof v === 'number' && (!Number.isInteger(v) || v < lo || v > hi)) {
+      problems.push(`unattended.${k}: expected a whole number from ${lo} to ${hi}, got ${v}`);
+    }
+  }
+  for (const [k, [lo, hi]] of Object.entries(MONEY_LIMITS)) {
+    const v = c[k];
+    if (typeof v === 'number' && (!Number.isFinite(v) || v < lo || v > hi)) problems.push(`unattended.${k}: expected a number from ${lo} to ${hi}, got ${v}`);
+  }
+  if (c.enabled === true) {
+    const tplI = isObj(tpl.isolation) ? tpl.isolation : {};
+    const iso = (k) => (isObj(data.isolation) && k in data.isolation ? data.isolation[k] : tplI[k]);
+    const roles = iso('cloneRoles');
+    if (iso('workerProfile') !== true || iso('clone') !== true || !Array.isArray(roles) || !roles.includes('implementer')) {
+      problems.push(
+        'unattended.enabled: needs isolation.workerProfile and isolation.clone true and implementer in isolation.cloneRoles (an unattended worker runs only with the worker profile and in a clone)',
+      );
+    }
+  }
+}
+
 // Returns { path, problems: string[], fatal: string[] }. path=null means there is no file (not an error).
 // fatal = the problems that make the config unusable (everything except unknown keys).
 // (a bad element of tabs.devCommands is reported but does not make the config unusable: the guard drops that one pattern)
@@ -212,6 +267,7 @@ function checkFile(file) {
   if (isObj(data.git)) checkGit(data.git, problems);
   if (isObj(data.ciRetry)) checkCiRetry(data.ciRetry, problems);
   if (isObj(data.isolation)) checkIsolation(data.isolation, problems, data);
+  if (isObj(data.unattended)) checkUnattended(data.unattended, problems, data, tpl);
   if (Array.isArray(data.heavyCommands)) {
     data.heavyCommands.forEach((p, i) => {
       if (typeof p !== 'string') return problems.push(`heavyCommands[${i}]: not a string`);

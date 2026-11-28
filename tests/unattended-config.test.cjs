@@ -1,0 +1,202 @@
+'use strict';
+// Unattended work: the `unattended` config block (defaults.json and checkUnattended in validate.cjs).
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { runScript, tmpProject } = require('./helpers.cjs');
+const { checkFile } = require('../scripts/lib/validate.cjs');
+const config = require('../scripts/lib/config.cjs');
+
+const DEFAULTS = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'scripts', 'lib', 'defaults.json'), 'utf8'));
+
+function result(cfg) {
+  return checkFile(path.join(tmpProject(cfg), '.claude', 'ghorc.json'));
+}
+const fatal = (cfg) => result(cfg).fatal;
+const un = (o, extra = {}) => fatal({ unattended: o, ...extra });
+// the isolation block an enabled unattended run needs
+const READY = { isolation: { workerProfile: true, clone: true } };
+const ENABLED = 'unattended.enabled: needs isolation.workerProfile and isolation.clone true and implementer in isolation.cloneRoles (an unattended worker runs only with the worker profile and in a clone)';
+const MODEL = (k, v) => `unattended.${k}: expected a model name (letters, digits, ".", "-", "[", "]"), got ${JSON.stringify(v)}`;
+const SAME = 'unattended.reviewerModel: must differ from unattended.implementerModel (the reviewer runs on another model)';
+const BASE = (v) => `unattended.base: expected a revision name without spaces, not starting with "-", got ${JSON.stringify(v)}`;
+
+test('defaults: the unattended block equals the table', () => {
+  const table = {
+    enabled: false,
+    base: 'HEAD',
+    implementerModel: 'sonnet',
+    reviewerModel: 'opus',
+    maxTasksPerRun: 5,
+    maxRunMinutes: 240,
+    sessionMinutes: 45,
+    reviewMinutes: 15,
+    checkMinutes: 15,
+    maxTurns: 80,
+    reviewMaxTurns: 40,
+    taskBudgetUsd: 10,
+    runBudgetUsd: 30,
+    fixRounds: 1,
+    reviewMaxDiffLines: 4000,
+    pauseMinutes: 60,
+  };
+  // autoMerge and mergeInto belong to the merge package and are not asked about here
+  const own = Object.fromEntries(Object.entries(DEFAULTS.unattended).filter(([k]) => k !== 'autoMerge' && k !== 'mergeInto'));
+  assert.deepEqual(own, table);
+  assert.deepEqual(Object.keys(own), Object.keys(table)); // the order of the table
+});
+
+test('config absent: the merged config holds the defaults and there is no problem', () => {
+  const proj = tmpProject({});
+  const cfg = config.load(proj);
+  assert.equal(cfg.invalid, undefined);
+  assert.equal(cfg.unattended.enabled, false);
+  assert.deepEqual(cfg.unattended, DEFAULTS.unattended);
+  const r = result({});
+  assert.deepEqual(r.problems, []);
+  assert.deepEqual(r.fatal, []);
+  assert.deepEqual(result(DEFAULTS).problems, []); // the defaults are a valid project config
+});
+
+test('config: a partial block merges over the defaults', () => {
+  const cfg = config.load(tmpProject({ unattended: { maxTurns: 100, reviewerModel: 'haiku' } }));
+  assert.equal(cfg.unattended.maxTurns, 100);
+  assert.equal(cfg.unattended.reviewerModel, 'haiku');
+  assert.equal(cfg.unattended.implementerModel, 'sonnet');
+  assert.equal(cfg.unattended.base, 'HEAD');
+});
+
+test('validate: valid values have no problem', () => {
+  assert.deepEqual(result({ unattended: {} }).problems, []);
+  assert.deepEqual(
+    result({
+      ...READY,
+      unattended: {
+        enabled: true, base: 'origin/main', implementerModel: 'claude-sonnet-4.5', reviewerModel: 'opus[1m]', maxTasksPerRun: 50, maxRunMinutes: 1440,
+        sessionMinutes: 5, reviewMinutes: 120, checkMinutes: 1, maxTurns: 500, reviewMaxTurns: 3, taskBudgetUsd: 0.1, runBudgetUsd: 10000, fixRounds: 0,
+        reviewMaxDiffLines: 100, pauseMinutes: 1440,
+      },
+    }).problems,
+    [],
+  );
+  assert.deepEqual(un({ taskBudgetUsd: 1000, runBudgetUsd: 0.1, fixRounds: 2, reviewMaxDiffLines: 50000, maxTasksPerRun: 1, maxRunMinutes: 10 }), []);
+});
+
+test('cross-key: enabled needs the worker profile, clone and implementer in cloneRoles', () => {
+  assert.deepEqual(un({ enabled: true }), [ENABLED]);
+  assert.deepEqual(un({ enabled: true }, { isolation: { workerProfile: true } }), [ENABLED]);
+  assert.deepEqual(un({ enabled: true }, { isolation: { clone: true } }).includes(ENABLED), true); // also isolation.clone's own problem
+  assert.deepEqual(un({ enabled: true }, { isolation: { workerProfile: false, clone: true } }).includes(ENABLED), true);
+  assert.deepEqual(un({ enabled: true }, { isolation: { workerProfile: true, clone: false } }), [ENABLED]);
+  assert.deepEqual(un({ enabled: true }, { isolation: { workerProfile: true, clone: true, cloneRoles: ['reviewer', 'scout'] } }), [ENABLED]);
+  assert.deepEqual(un({ enabled: true }, { isolation: { workerProfile: true, clone: true, cloneRoles: [] } }), [ENABLED]);
+  assert.deepEqual(un({ enabled: true }, READY), []); // cloneRoles default holds implementer
+  assert.deepEqual(un({ enabled: true }, { isolation: { workerProfile: true, clone: true, cloneRoles: ['implementer'] } }), []);
+  assert.deepEqual(un({ enabled: true }, { isolation: { workerProfile: true, clone: true, cloneRoles: ['implementer', 'consult'] } }), []);
+  // off: nothing is asked of isolation
+  assert.deepEqual(un({ enabled: false }), []);
+  assert.deepEqual(un({}), []);
+  assert.deepEqual(fatal({ unattended: { enabled: false }, isolation: { clone: false } }), []);
+});
+
+test('cross-key: the two models differ (trimmed, case-insensitive, defaults count)', () => {
+  assert.deepEqual(un({ implementerModel: 'Sonnet', reviewerModel: 'sonnet' }), [SAME]);
+  assert.deepEqual(un({ implementerModel: 'opus', reviewerModel: 'OPUS' }), [SAME]);
+  assert.deepEqual(un({ implementerModel: 'opus' }), [SAME]); // the default reviewer is opus
+  assert.deepEqual(un({ reviewerModel: 'sonnet' }), [SAME]); // the default implementer is sonnet
+  assert.deepEqual(un({ implementerModel: 'haiku', reviewerModel: 'sonnet' }), []);
+  assert.deepEqual(un({ implementerModel: 'opus', reviewerModel: 'sonnet' }), []);
+  assert.deepEqual(un({ implementerModel: 'sonnet', reviewerModel: 'sonnet[1m]' }), []);
+  assert.deepEqual(un({ implementerModel: 'claude-sonnet-4-5', reviewerModel: 'claude-opus-4-5' }), []);
+});
+
+test('validate: unattended.base', () => {
+  for (const ok of ['HEAD', 'main', 'origin/main', 'HEAD~2', 'v1.0', 'a1b2c3d']) assert.deepEqual(un({ base: ok }), [], ok);
+  for (const bad of ['', 'a b', ' main', 'main ', 'a\tb', 'a\nb', '-x', '--help']) assert.deepEqual(un({ base: bad }), [BASE(bad)], JSON.stringify(bad));
+  assert.deepEqual(un({ base: 5 }), ['unattended.base: expected string, got number']);
+});
+
+test('validate: unattended.implementerModel and reviewerModel', () => {
+  for (const ok of ['sonnet', 'claude-sonnet-4.5', 'opus[1m]', 'Haiku', 'a.b-c']) {
+    assert.deepEqual(un({ implementerModel: ok, reviewerModel: 'zzz' }), [], ok);
+    assert.deepEqual(un({ reviewerModel: ok, implementerModel: 'zzz' }), [], ok);
+  }
+  for (const bad of ['', 'son net', 'a/b', 'sonnet:1', 'a,b', '-x', '$(x)', 'a\nb']) {
+    assert.deepEqual(un({ implementerModel: bad, reviewerModel: 'zzz' }), [MODEL('implementerModel', bad)], JSON.stringify(bad));
+    assert.deepEqual(un({ reviewerModel: bad, implementerModel: 'zzz' }), [MODEL('reviewerModel', bad)], JSON.stringify(bad));
+  }
+  assert.deepEqual(un({ implementerModel: 5 }), ['unattended.implementerModel: expected string, got number']);
+});
+
+const WHOLE = {
+  maxTasksPerRun: [1, 50],
+  maxRunMinutes: [10, 1440],
+  sessionMinutes: [5, 240],
+  reviewMinutes: [2, 120],
+  checkMinutes: [1, 120],
+  maxTurns: [5, 500],
+  reviewMaxTurns: [3, 200],
+  fixRounds: [0, 2],
+  reviewMaxDiffLines: [100, 50000],
+  pauseMinutes: [5, 1440],
+};
+for (const [key, [lo, hi]] of Object.entries(WHOLE)) {
+  test(`validate: unattended.${key} is a whole number from ${lo} to ${hi}`, () => {
+    const text = (v) => `unattended.${key}: expected a whole number from ${lo} to ${hi}, got ${v}`;
+    assert.deepEqual(un({ [key]: lo }), []);
+    assert.deepEqual(un({ [key]: hi }), []);
+    assert.deepEqual(un({ [key]: lo - 1 }), [text(lo - 1)]);
+    assert.deepEqual(un({ [key]: hi + 1 }), [text(hi + 1)]);
+    assert.deepEqual(un({ [key]: lo + 0.5 }), [text(lo + 0.5)]);
+    assert.deepEqual(un({ [key]: -1 }), [text(-1)]);
+    assert.deepEqual(un({ [key]: '5' }), [`unattended.${key}: expected number, got string`]);
+  });
+}
+
+test('validate: unattended.taskBudgetUsd and runBudgetUsd are numbers in range', () => {
+  const task = (v) => `unattended.taskBudgetUsd: expected a number from 0.1 to 1000, got ${v}`;
+  const run = (v) => `unattended.runBudgetUsd: expected a number from 0.1 to 10000, got ${v}`;
+  assert.deepEqual(un({ taskBudgetUsd: 0.1 }), []);
+  assert.deepEqual(un({ taskBudgetUsd: 2.5 }), []);
+  assert.deepEqual(un({ taskBudgetUsd: 1000 }), []);
+  assert.deepEqual(un({ taskBudgetUsd: 0.05 }), [task(0.05)]);
+  assert.deepEqual(un({ taskBudgetUsd: 0 }), [task(0)]);
+  assert.deepEqual(un({ taskBudgetUsd: -3 }), [task(-3)]);
+  assert.deepEqual(un({ taskBudgetUsd: 1000.5 }), [task(1000.5)]);
+  assert.deepEqual(un({ runBudgetUsd: 10000 }), []);
+  assert.deepEqual(un({ runBudgetUsd: 0.09 }), [run(0.09)]);
+  assert.deepEqual(un({ runBudgetUsd: 10001 }), [run(10001)]);
+  assert.deepEqual(un({ runBudgetUsd: '30' }), ['unattended.runBudgetUsd: expected number, got string']);
+});
+
+test('validate: wrong types get the template\'s type problem', () => {
+  assert.deepEqual(un({ enabled: 'yes' }), ['unattended.enabled: expected boolean, got string']);
+  assert.deepEqual(un({ enabled: 1 }), ['unattended.enabled: expected boolean, got number']);
+  assert.deepEqual(fatal({ unattended: [] }), ['unattended: expected object, got array']);
+  assert.deepEqual(fatal({ unattended: 'on' }), ['unattended: expected object, got string']);
+});
+
+test('validate: every problem is fatal; an unknown key is reported but not fatal', () => {
+  const r = result({ unattended: { enabled: true, base: '-x', implementerModel: 'sonnet', reviewerModel: 'Sonnet', maxTurns: 1, taskBudgetUsd: 0 } });
+  assert.equal(r.problems.length, 5);
+  assert.deepEqual(r.fatal, r.problems);
+  const u = result({ unattended: { nope: 1 } });
+  assert.deepEqual(u.problems, ['unknown key: unattended.nope']);
+  assert.deepEqual(u.fatal, []);
+});
+
+test('config: an invalid unattended block makes config.load report it', () => {
+  const cfg = config.load(tmpProject({ unattended: { maxTurns: 2 } }));
+  assert.equal(cfg.invalid, 'unattended.maxTurns: expected a whole number from 5 to 500, got 2');
+});
+
+test('check-config: a bad unattended value exits non-zero, a good one exits zero', () => {
+  const bad = tmpProject({ unattended: { fixRounds: 3 } });
+  const r = runScript('check-config.cjs', '', { args: ['--cwd', bad] });
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.out, /ERROR: unattended\.fixRounds: expected a whole number from 0 to 2, got 3/);
+  const good = tmpProject({ ...READY, unattended: { enabled: true } });
+  const g = runScript('check-config.cjs', '', { args: ['--cwd', good] });
+  assert.equal(g.code, 0, g.out + g.err);
+});
