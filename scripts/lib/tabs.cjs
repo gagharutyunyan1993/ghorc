@@ -1679,46 +1679,89 @@ function clonesKey(root, s) {
 const DRIVE_FORMS = /(^|[\s"'=(:,;&|<>])\/(?:(?:cygdrive|mnt)\/)?([a-z])(?=\/|$)/gi;
 const lowSlash = (t) => slashes(t).replace(DRIVE_FORMS, '$1$2:').toLowerCase();
 
-// Programs that start a tab (the start checks apply to them) or run the clone CLI are the only ones a lead may name a clone to.
+// A start of a tab (the start checks judge it) is exempt from K-4 only for the values of its own --cwd, --label and --name options;
+// every other word of it (the program, its arguments, the words after `--` of an agent start, the environment words, the task prompt)
+// is tested like any command. Where the start checks do not run for the session (ctx.starts false: a subagent) nothing is exempt.
+// The clone CLI is exempt as a whole: `node [flags] <the plugin's own scripts/clone.cjs>` with nothing in front of node.
 const START_TYPES = new Set(['tab-create', 'agent-start', 'hc-run']);
+const START_OPTS = new Set(['--cwd', '--label', '--name']);
 const NODE_FLAGS = new Set(['--no-warnings', '--no-deprecation', '--enable-source-maps']);
-function exemptFromTouch(words, keys) {
-  if (words.some((w) => String(w).includes('`'))) return false; // a backtick substitution runs another command inside this one
-  const p = parseSegment(words) || parseSegment(peelWrappers(words));
-  if (p && START_TYPES.has(p.type)) return true; // the start checks judge it
-  const w = peelWrappers(words[0] === '&' ? words.slice(1) : words);
-  if (!w.length || progName(w[0]) !== 'node') return false;
+// A file path as the file system compares it: `/` separators, a Git Bash, Cygwin or WSL drive as c:/, . and .. folded, no trailing /;
+// lower case on Windows only (elsewhere a different case is a different file, which keeps the comparison strict).
+const fsKey = (p) => {
+  const t = path.posix.normalize(slashes(p).replace(DRIVE_FORMS, '$1$2:')).replace(/(.)\/+$/, '$1');
+  return process.platform === 'win32' ? t.toLowerCase() : t;
+};
+// The script word of `node [flags] <script>` is exactly <plugin>/scripts/clone.cjs (relative words resolve against the command's cwd)
+function cloneCli(words, ctx) {
+  const w = words[0] === '&' ? words.slice(1) : words;
+  if (!w.length || progName(w[0]) !== 'node') return false; // an assignment or a wrapper in front of node (NODE_OPTIONS=...) is no exemption
   let i = 1;
   while (i < w.length && NODE_FLAGS.has(w[i])) i++;
   const script = w[i];
-  // the clone CLI of the plugin (a file named clone.cjs that is not itself inside a clone: the worker writes files there)
-  return typeof script === 'string' && /^clone\.cjs$/i.test(script.replace(/^.*[\\/]/, '')) && !keys.some((k) => lowSlash(script).includes(k));
+  if (typeof script !== 'string' || /[$%~`*?[{]/.test(script)) return false;
+  const absolute = /^(?:[A-Za-z]:|[\\/])/.test(script);
+  if (!absolute && !ctx.cwd) return false;
+  const abs = absolute ? script : `${slashes(ctx.cwd)}/${script}`;
+  const want = path.join(profileLib().pluginRoot(), 'scripts', 'clone.cjs');
+  const wants = [fsKey(want)];
+  try {
+    wants.push(fsKey(fs.realpathSync.native(want)));
+  } catch {
+    /* the plugin's own file is there; the raw form stays */
+  }
+  return wants.includes(fsKey(abs));
+}
+// The words of a segment that K-4 still tests
+function touchWords(words, ctx) {
+  if (words.some((w) => String(w).includes('`'))) return words; // a backtick substitution runs another command inside this one
+  if (cloneCli(words, ctx)) return [];
+  if (!ctx.starts) return words;
+  const p = parseSegment(words) || parseSegment(peelWrappers(words));
+  if (!p || !START_TYPES.has(p.type)) return words;
+  const off = words.length - p.tokens.length; // the parsed tokens are a tail of the words
+  if (off < 0 || p.tokens.some((t, i) => words[off + i] !== t)) return words;
+  const skip = new Set();
+  for (const o of p.opts) {
+    if (!START_OPTS.has(o.name)) continue;
+    skip.add(off + o.i);
+    if (!o.inline && o.value !== undefined) skip.add(off + o.i + 1);
+  }
+  return words.filter((_, i) => !skip.has(i));
 }
 
+// A word that holds `clones` and a glob character where the name continues, or a glob where the hash is (clones-*, clone?-x, clones-[a-f]*)
+const CLONES_GLOB = /clones[*?[{]|clone[*?[{]s?-|clones-[0-9a-f-]*[*?[{]/;
+
 // K-4: -> the deny reason, or null. The lead's command (not GHORC_ROLE=worker) whose text names the clones directory: one lower-case
-// substring test; the segments are split only on a hit. ctx: { clones: clonesKey, powershell }.
+// substring test; the segments are split only on a hit. A word names it by the key of the directory (either spelling), by its bare name
+// clones-<hash> (also behind a variable: %TEMP%/ghorc-x/clones-..), or by a glob of that name. A path reached through a variable, an
+// earlier cd or a link inside the project is a stated limit. ctx: { clones: clonesKey, powershell, starts, cwd }.
 function cloneTouch(command, ctx) {
   const keys = Array.isArray(ctx && ctx.clones) ? ctx.clones : [];
   if (!keys.length || typeof command !== 'string') return null;
-  // the key of the directory as typed, and the tail `/clones-<hash>` that a variable in front of it (%TEMP%/ghorc-x/clones-..) leaves
-  const needles = [...keys, keys[0].slice(keys[0].lastIndexOf('/'))];
-  const named = (t) => needles.some((k) => lowSlash(t).includes(k));
+  const needles = [...keys, keys[0].slice(keys[0].lastIndexOf('/') + 1)];
+  const named = (t) => {
+    const low = lowSlash(t);
+    return needles.some((k) => low.includes(k)) || (low.includes('clone') && CLONES_GLOB.test(low));
+  };
   if (!named(command)) return null;
   const ps = Boolean(ctx.powershell);
   // two readings: the decoded words, and the words of the text with `\` as `/` (bash drops the backslashes of an unquoted path)
   for (const text of [command, command.replace(/\\/g, '/')]) {
     for (const words of rawSegments(text, ps)) {
       if (!words.some((w) => named(w))) continue;
-      if (exemptFromTouch(words, needles)) continue;
-      return touchReason(words.find((w) => named(w)), keys);
+      const rest = touchWords(words, ctx);
+      const hit = rest.find((w) => named(w));
+      if (hit !== undefined) return touchReason(hit, needles);
     }
   }
   return null;
 }
-function touchReason(word, keys) {
+function touchReason(word, needles) {
   const low = lowSlash(word);
-  const k = keys.find((x) => low.includes(x)) || keys[0];
-  const rest = low.slice(low.indexOf(k) + k.length);
+  const k = needles.find((x) => low.includes(x));
+  const rest = k ? low.slice(low.indexOf(k) + k.length) : '';
   const m = /^\/([a-z0-9-]{1,32})(?=\/|$)/.exec(rest);
   return `tabs-guard: ${K4(slashes(word).slice(0, 200), m ? m[1] : '<n>', profileLib().pluginRoot())}`;
 }
@@ -2114,7 +2157,7 @@ const UNREADABLE = 'the guard could not parse this command (nesting too deep or 
 function checkCommand(command, { powershell = false, s, list, root, cwd, self, session, workspace = '', envWorkspace = '', clones = [] }) {
   try {
     // K-4: the lead's command that names a clone (the hook calls cloneTouch itself for every command; here for direct callers)
-    const touched = clones.length ? cloneTouch(command, { clones, powershell }) : null;
+    const touched = clones.length ? cloneTouch(command, { clones, powershell, starts: true, cwd }) : null;
     if (touched) return touched;
     if (!HC_HERDR_WORD.test(command)) return null;
     const cmds = parseCommand(command, powershell);

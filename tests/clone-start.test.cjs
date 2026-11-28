@@ -553,7 +553,7 @@ test('K-4: the forms of a path that names a clone (unit)', () => {
   assert.ok(keys.length >= 1);
   const D = fwd(path.join(tmp.tmpDir(), `clones-${tmp.rootHash(root)}`));
   const C = `${D}/a-implementer`;
-  const hit = (cmd, ps = false) => tabs.cloneTouch(cmd, { clones: keys, powershell: ps });
+  const hit = (cmd, ps = false, starts = true) => tabs.cloneTouch(cmd, { clones: keys, powershell: ps, starts, cwd: root });
   const bash = (cmd) => hit(cmd, false);
   const drive = /^([A-Za-z]):/.exec(C);
   const denyCases = [
@@ -590,7 +590,6 @@ test('K-4: the forms of a path that names a clone (unit)', () => {
     `node "${PLUGIN}/scripts/clone.cjs" take --name a-implementer`,
     `node "${PLUGIN}/scripts/clone.cjs" list --cwd ${C}`,
     `node --no-warnings ${PLUGIN}/scripts/clone.cjs list --cwd ${C}`,
-    `env X=1 node ${PLUGIN}/scripts/clone.cjs list --cwd ${C}`,
     `hc run --bg --name a-implementer --cwd ${C} env GHORC_ROLE=worker claude -n a-implementer`,
     `herdr tab create --workspace "$HERDR_WORKSPACE_ID" --no-focus --label a-implementer --cwd ${C}`,
     `herdr agent start a-implementer --kind claude --pane w1:p1 -- -n a-implementer`,
@@ -607,6 +606,178 @@ test('K-4: the forms of a path that names a clone (unit)', () => {
   assert.equal(tabs.cloneTouch(`git -C ${C} log`, {}), null);
   assert.equal(tabs.checkCommand(`git -C ${C} log`, { s: { ...s, devCommands: [] }, root, cwd: root, list: () => null, clones: [] }), null);
   assert.ok(tabs.checkCommand(`git -C ${C} log`, { s: { ...s, devCommands: [] }, root, cwd: root, list: () => null, clones: keys }));
+});
+
+// K-4 hardening: the start exemption covers only the --cwd, --label and --name values; the clone CLI is the plugin's own file; the
+// text match also sees the bare directory name and a glob of it
+function k4Fixture() {
+  const root = fs.realpathSync.native(tmpProject({ isolation: { workerProfile: true, clone: true }, tabs: {} }));
+  const s = tabs.settings({ isolation: { workerProfile: true, clone: true } });
+  const keys = tabs.clonesKey(root, s);
+  const hash = tmp.rootHash(root);
+  const D = fwd(path.join(tmp.tmpDir(), `clones-${hash}`));
+  const C = `${D}/a-implementer`;
+  const touch = (cmd, o = {}) => tabs.cloneTouch(cmd, { clones: keys, powershell: false, starts: true, cwd: root, ...o });
+  return { root, keys, hash, D, C, touch };
+}
+const isK4 = (why) => Boolean(why && why.startsWith('tabs-guard: clone: the lead runs nothing in or on a clone ('));
+
+test('K-4: a start is exempt only for the values of its --cwd, --label and --name', () => {
+  const { root, C, touch } = k4Fixture();
+  const deny = (cmd, o) => assert.ok(isK4(touch(cmd, o)), cmd);
+  const pass = (cmd, o) => assert.equal(touch(cmd, o), null, cmd);
+  const words = '--model sonnet --effort medium --permission-mode default';
+  pass(`hc run --bg --name a-implementer --cwd ${C} env GHORC_ROLE=worker claude -n a-implementer ${words} "Read brief.md and do it."`);
+  pass(`hc run --bg --name=a-implementer --cwd=${C} env GHORC_ROLE=worker claude -n a-implementer`);
+  pass(`herdr tab create --workspace "$HERDR_WORKSPACE_ID" --no-focus --label a-implementer --cwd ${C} --env GHORC_ROLE=worker`);
+  pass(`herdr tab create --workspace "$HERDR_WORKSPACE_ID" --no-focus --label a-implementer --cwd=${C}`);
+  pass(`herdr agent start a-implementer --kind claude --pane w1:p1 -- -n a-implementer ${words}`);
+  // every other word is tested: the program, its arguments, the words after `--`, environment words, the task prompt
+  deny(`hc run --bg --name tool --cwd ${fwd(root)} node ${C}/x.js`);
+  deny(`hc run --bg --name tool --cwd ${fwd(root)} node ${C}/x.js`, { starts: false });
+  deny(`hc run --bg --name a-implementer --cwd ${C} env GHORC_ROLE=worker claude -n a-implementer --add-dir ${C}`);
+  deny(`hc run --bg --name a-implementer --cwd ${C} env GHORC_ROLE=worker claude -n a-implementer ${words} --settings ${C}/.claude/settings.json`);
+  deny(`hc run --bg --name a-implementer --cwd ${C} env GHORC_ROLE=worker FOO=${C} claude -n a-implementer`);
+  deny(`hc run --bg --name a-implementer --cwd ${C} env GHORC_ROLE=worker claude -n a-implementer "Read ${C}/NOTES.md first."`);
+  deny(`hc run --bg --name a-implementer --cwd ${fwd(root)} bash ${C}/run.sh`);
+  deny(`herdr agent start n --pane w1:p1 -- --add-dir ${C}`);
+  deny(`herdr agent start n --pane w1:p1 --cwd ${C} -- -n n --add-dir ${C}`);
+  deny(`herdr tab create --workspace "$HERDR_WORKSPACE_ID" --no-focus --label a-implementer --cwd ${C} --env X=${C}/y`);
+  deny(`herdr tab create --workspace "$HERDR_WORKSPACE_ID" --no-focus --label a-implementer --cwd ${fwd(root)} --pane ${C}`);
+  // a word in front of the program (env wrapper, assignment) is tested too
+  deny(`NODE_OPTIONS=--require=${C}/x.js hc run --bg --name a-implementer --cwd ${C} claude -n a-implementer`);
+  // a chained command is its own segment
+  deny(`hc run --bg --name a-implementer --cwd ${C} claude -n a-implementer && git -C ${C} log`);
+  // no start exemption where the start checks do not run for the session (a subagent): its --cwd value names the clone
+  deny(`hc run --bg --name a-implementer --cwd ${C} env GHORC_ROLE=worker claude -n a-implementer`, { starts: false });
+  deny(`herdr tab create --workspace "$HERDR_WORKSPACE_ID" --no-focus --label a-implementer --cwd ${C}`, { starts: false });
+  deny(`hc run --bg --name a-implementer --cwd ${C} claude`, { starts: undefined });
+  // the PowerShell forms
+  const psC = C.replace(/\//g, '\\');
+  assert.equal(touch(`hc run --bg --name a-implementer --cwd ${psC} env GHORC_ROLE=worker claude -n a-implementer`, { powershell: true }), null);
+  assert.ok(isK4(touch(`hc run --bg --name tool --cwd . node ${psC}\\x.js`, { powershell: true })));
+});
+
+test('K-4: only the plugin\'s own clone.cjs is the clone CLI, with nothing in front of node', () => {
+  const { root, C, D, touch } = k4Fixture();
+  const own = `${fwd(PLUGIN)}/scripts/clone.cjs`;
+  const deny = (cmd, o) => assert.ok(isK4(touch(cmd, o)), cmd);
+  const pass = (cmd, o) => assert.equal(touch(cmd, o), null, cmd);
+  pass(`node ${own} take --name a-implementer`);
+  pass(`node "${own}" list --cwd ${C}`);
+  pass(`node --no-warnings --enable-source-maps ${own} drop --name a-implementer --cwd ${D}`);
+  pass(`node "${PLUGIN.replace(/\//g, '\\')}\\scripts\\clone.cjs" list --cwd ${C}`); // backward slashes
+  pass(`node ${own}`.replace('/scripts/', '/./scripts/') + ` list --cwd ${C}`); // a . segment folds
+  pass(`node "${own.replace(/\/scripts\/clone\.cjs$/, '/scripts/../scripts/clone.cjs')}" list --cwd ${C}`);
+  pass(`node scripts/clone.cjs list --cwd ${C}`, { cwd: PLUGIN }); // relative, resolved against the command's cwd
+  pass(`node ./scripts/clone.cjs list --cwd ${C}`, { cwd: PLUGIN });
+  pass(`& node "${own}" list --cwd ${C}`, { powershell: true });
+  if (WIN) pass(`node ${own.toUpperCase()} list --cwd ${C}`); // another case
+  if (WIN) pass(`node ${own.replace(/^([A-Za-z]):/, (m, d) => `/${d.toLowerCase()}`)} list --cwd ${C}`); // Git Bash /c/..
+  // any other clone.cjs is K-4 when it names a clone
+  deny(`node ${fwd(root)}/clone.cjs take --name a-implementer --cwd ${C}`);
+  deny(`node D:/x/clone.cjs take --name a --cwd ${C}`);
+  deny(`node ${C}/clone.cjs list`);
+  deny(`node scripts/clone.cjs list --cwd ${C}`, { cwd: root }); // relative to a directory that is not the plugin
+  deny(`node scripts/clone.cjs list --cwd ${C}`, { cwd: undefined }); // relative, no cwd to resolve it against
+  deny(`node $PLUGIN/scripts/clone.cjs list --cwd ${C}`);
+  deny(`node ~/scripts/clone.cjs list --cwd ${C}`);
+  deny(`node ${own.replace('clone.cjs', 'clone.cjs.js')} list --cwd ${C}`);
+  deny(`node ${own.replace('clone.cjs', 'xclone.cjs')} list --cwd ${C}`);
+  // something in front of node
+  deny(`NODE_OPTIONS=--require=x node ${own} list --cwd ${C}`);
+  deny(`env NODE_OPTIONS=--require=x node ${own} list --cwd ${C}`);
+  deny(`env X=1 node ${own} list --cwd ${C}`);
+  deny(`sudo node ${own} list --cwd ${C}`);
+  deny(`NODE_OPTIONS=--require=x node ${own} list --cwd ${C}`, { powershell: true });
+  // the closed list of node flags
+  deny(`node --require x.js ${own} list --cwd ${C}`);
+  deny(`node -r x.js ${own} list --cwd ${C}`);
+  deny(`node --import x.mjs ${own} list --cwd ${C}`);
+  // a substitution inside the CLI line
+  deny(`node ${own} list --cwd \`git -C ${C} log\``);
+  // the CLI line itself, joined to another command, is judged per segment
+  deny(`node ${own} list && git -C ${C} log`);
+});
+
+test('K-4: the bare clones directory name and a glob of it name the clones directory', () => {
+  const { D, hash, touch } = k4Fixture();
+  const deny = (cmd, o) => assert.ok(isK4(touch(cmd, o)), cmd);
+  const pass = (cmd, o) => assert.equal(touch(cmd, o), null, cmd);
+  // the bare name, without a leading slash
+  deny(`ls clones-${hash}`);
+  deny(`cd clones-${hash}/a-implementer`);
+  deny(`cd ../clones-${hash}`);
+  deny(`git -C clones-${hash}/a-implementer log`);
+  deny(`ls CLONES-${hash.toUpperCase()}`);
+  deny(`ls clones-${hash}`, { powershell: true });
+  assert.ok(touch(`cd clones-${hash}/a-implementer`).includes('take --name a-implementer.'));
+  // a glob where the hash is, or after `clones`, under any path
+  deny('ls clones-*');
+  deny('ls /tmp/x/clones-*/a-implementer');
+  deny('cat ~/clones-*/a-implementer/.git/config');
+  deny(`ls ${fwd(path.dirname(D))}/clones-?????????`);
+  deny(`ls ${fwd(path.dirname(D))}/clones-[a-f]*`);
+  deny(`ls ${fwd(path.dirname(D))}/clones-${hash.slice(0, 3)}*`);
+  deny(`ls ${fwd(path.dirname(D))}/clones-${hash.slice(0, 3)}?${hash.slice(4)}`);
+  deny(`ls ${fwd(path.dirname(D))}/clone?-${hash}`);
+  deny(`ls ${fwd(path.dirname(D))}/clone*-${hash}`);
+  deny(`ls ${fwd(path.dirname(D))}/clones*`);
+  deny(`ls ${fwd(path.dirname(D))}/clones?${hash}`);
+  deny('ls /tmp/x/clones-{a,b}');
+  deny('rm -rf clones-[0-9]*');
+  deny('ls clones-*', { starts: false });
+  // a start does not exempt a glob in a word that is not its --cwd, --label or --name value
+  deny('hc run --bg --name tool --cwd . ls clones-*');
+  // near misses stay allowed
+  pass('cat clones.md');
+  pass('ls src/clones-list.js');
+  pass('cat clones-notes.txt');
+  pass('cat docs/clones-notes.md');
+  pass('git log -- docs/clones-overview.md');
+  pass('ls clone*');
+  pass('ls scripts/clone.cjs scripts/clone*.cjs');
+  pass('node scripts/clone.cjs list', { cwd: PLUGIN });
+  pass('echo clone clones clone-x');
+  pass('ls clones-zzzzzzzz');
+});
+
+T('K-4 hardening through the hook: a subagent has no start exemption, a glob and a bare name are denied', () => {
+  const p = fx();
+  const C = p.C('a-implementer');
+  const base = (command, extra = {}, env = {}) => runScript('tabs-guard.cjs', { hook_event_name: 'PreToolUse', tool_name: 'Bash', session_id: p.sid, cwd: p.cwd, tool_input: { command }, ...extra }, { cwd: p.cwd, env: penv(p, env) });
+  const hash = path.basename(clone.clonesDir(p.cwd)).slice('clones-'.length);
+  // the lead: a start with a task prompt that names the clone is K-4, an ordinary one passes
+  allowed(base(hc(p, 'a-implementer', C)));
+  const named = base(hc(p, 'a-implementer', C, { prompt: `"Read ${C}/NOTES.md first."` }));
+  assert.ok(denied(named));
+  assert.ok(reasonOf(named).startsWith('tabs-guard: clone: the lead runs nothing in or on a clone ('), reasonOf(named));
+  assert.ok(denied(base(`hc run --bg --name tool --cwd . node ${C}/x.js`)));
+  assert.ok(denied(base(`herdr agent start n --pane w1:p1 -- --add-dir ${C}`)));
+  // a subagent (agent_id): the same start, with its --cwd naming the clone, is K-4 (its start checks do not run)
+  const sub = base(hc(p, 'a-implementer', C), { agent_id: 'sub-1' });
+  assert.ok(denied(sub));
+  assert.ok(reasonOf(sub).startsWith('tabs-guard: clone: the lead runs nothing in or on a clone ('), reasonOf(sub));
+  // the CLI of the plugin passes, another clone.cjs naming a clone does not
+  allowed(base(`node "${PLUGIN}/scripts/clone.cjs" take --name a-implementer`));
+  assert.ok(denied(base(`node ${fwd(p.cwd)}/clone.cjs take --name a-implementer --cwd ${C}`)));
+  assert.ok(denied(base(`NODE_OPTIONS=--require=x node "${PLUGIN}/scripts/clone.cjs" list --cwd ${C}`)));
+  // text forms
+  assert.ok(denied(base(`ls clones-${hash}`)));
+  assert.ok(denied(base('ls clones-*')));
+  assert.ok(denied(base('ls /tmp/x/clones-?/a')));
+  allowed(base('cat clones.md'));
+  allowed(base('ls src/clones-list.js'));
+  allowed(base('cat clones-notes.txt'));
+  // a worker session judges none of it
+  allowed(base('ls clones-*', {}, { GHORC_ROLE: 'worker' }));
+});
+
+test('K-4 hardening: key off, no clones key, no behaviour change (unit)', () => {
+  assert.equal(tabs.cloneTouch('ls clones-*', { clones: [], starts: true }), null);
+  assert.equal(tabs.cloneTouch('ls clones-*', {}), null);
+  assert.equal(tabs.cloneTouch('ls clones-*', undefined), null);
+  assert.equal(tabs.cloneTouch(5, { clones: ['c:/x/clones-1a2b3c4d'] }), null);
 });
 
 test('belongs: inside the project or under the clones directory', () => {

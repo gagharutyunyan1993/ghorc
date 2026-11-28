@@ -81,7 +81,8 @@ run((input) => {
     }
     // K-4: the lead's command (also a subagent's) that names a clone; one substring test per command, the segments are split on a hit
     if (clones.length) {
-      const touched = tabs.cloneTouch(command, { clones, powershell: ps });
+      // starts: the start checks run for this session (the lead), so a start is exempt for its --cwd, --label and --name values
+      const touched = tabs.cloneTouch(command, { clones, powershell: ps, starts: !sub, cwd });
       if (touched) {
         deny(touched);
         return;
