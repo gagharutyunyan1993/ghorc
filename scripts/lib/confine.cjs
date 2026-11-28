@@ -13,6 +13,7 @@ const { deny, readState, writeState } = require('./hook-io.cjs');
 const { findConfig, load, gitCommonRoot } = require('./config.cjs');
 const { canonPath, envProjectDir, projectRoot } = require('./root.cjs');
 const { segments } = require('./cmd.cjs');
+const { roleOf } = require('./role.cjs');
 
 const WIN = process.platform === 'win32';
 // Read from the raw file text: a file that does not parse still confines, unless the key is plainly off / false / null.
@@ -248,13 +249,33 @@ function pluginRoot() {
   return env && env.trim() ? path.resolve(env) : path.resolve(__dirname, '..', '..');
 }
 
+// A profiled worker session (GHORC_ROLE=worker and GHORC_PROFILE=1, set by the profile and not changeable from inside the session).
+const profiled = () => roleOf() === 'worker' && String(process.env.GHORC_PROFILE || '').trim() === '1';
+
+// GHORC_OUTBOX as a writable root: an absolute path of an existing real directory (a link, a relative value or a missing
+// directory is no root and no error).
+function outboxRoot() {
+  const raw = process.env.GHORC_OUTBOX;
+  if (!raw || !(WIN ? /^(?:[A-Za-z]:[\\/]|\\\\)/ : /^\//).test(raw)) return null;
+  try {
+    const st = fs.lstatSync(raw);
+    return st.isDirectory() && !st.isSymbolicLink() ? canonAny(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
 // { read, write, project }: canonical roots, and the project directory as written (for messages).
-function rootsOf(input, cfg) {
+function rootsOf(input, cfg, opts = {}) {
   const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
   const project = envProjectDir() ? path.resolve(envProjectDir()) : projectRoot(cwd);
   const write = [canonAny(project)];
   const main = mainRootOf(input, project);
   if (main) write.push(canonAny(path.join(main, '.claude', 'ghorc-out')));
+  if (opts.profiled) {
+    const outbox = outboxRoot();
+    if (outbox) write.push(outbox);
+  }
   if (typeof input.transcript_path === 'string' && input.transcript_path) {
     write.push(canonAny(path.join(path.dirname(path.resolve(cwd, input.transcript_path)), 'memory')));
   }
@@ -314,17 +335,33 @@ function patternProblem(v) {
 }
 
 // The fixed prefix of a Glob / Grep pattern (the segments before the first one that holds a glob character or a brace), when it
-// is not empty, is a path under the tool's path argument (or the cwd): link/* is judged as link, with links followed.
+// is not empty, is a path under the tool's path argument (or the cwd): link/* is judged as link, with links followed. A pattern
+// without a glob character is only that path. Otherwise the directory before the glob segment (the path argument or the cwd plus
+// the prefix, also when the prefix is empty) is read once with file types: an entry that is a symbolic link or a junction, or a
+// directory that cannot be read, denies (the glob could reach through the link, as in R19).
 function prefixReason(pattern, base, cwd, roots) {
   const fixed = [];
+  let glob = false;
   for (const s of String(pattern).split(/[\\/]/)) {
-    if (/[*?[\]{}(),|]/.test(s)) break;
+    if (/[*?[\]{}(),|]/.test(s)) {
+      glob = true;
+      break;
+    }
     fixed.push(s);
   }
   const prefix = fixed.filter(Boolean).join('/');
-  if (!prefix) return null;
-  const full = `${path.resolve(cwd, base)}${path.sep}${prefix}`;
-  return within(readings(full, cwd), roots.read) ? null : T_B2(full, roots.project);
+  const dir = prefix ? `${path.resolve(cwd, base)}${path.sep}${prefix}` : path.resolve(cwd, base);
+  const vars = readings(dir, cwd);
+  if (!within(vars, roots.read)) return T_B2(dir, roots.project);
+  if (!glob) return null;
+  for (const v of vars) {
+    try {
+      if (v === INVALID || fs.readdirSync(v, { withFileTypes: true }).some((e) => e.isSymbolicLink())) return T_B2(dir, roots.project);
+    } catch {
+      return T_B2(dir, roots.project);
+    }
+  }
+  return null;
 }
 
 function pathReason(tool, ti, cwd, roots) {
@@ -358,7 +395,7 @@ const LINE_BREAKS = new RegExp(`\\r(?!\\n)|[${String.fromCharCode(0x85, 0x2028, 
 // PowerShell reads U+2018-U+201B as ', U+201C-U+201E as " and U+2013-U+2015 as -; the word builder does not, so they are refused.
 const TYPOGRAPHIC = new RegExp(`[${String.fromCharCode(0x2013)}-${String.fromCharCode(0x2015)}${String.fromCharCode(0x2018)}-${String.fromCharCode(0x201e)}]`);
 // A word like name:rest can be a drive of a provider, also one the user defined (PowerShell, programs other than git and hc).
-const PS_DRIVE = /^[A-Za-z][\w.-]+:(?=\S)/;
+const PS_DRIVE = /^[^\\/:\s]{2,}:(?=\S)/;
 // PowerShell providers read more than files (environment, variables, registry, certificates): a word on one is never inside.
 const PS_PROVIDER = /^(?:env|variable|function|alias|hk(?:lm|cu|cr|u|cc)|cert|wsman):(?=\S|$)|::/i;
 
@@ -377,11 +414,12 @@ function buildWords(text, powershell) {
   let prog = '';
   const end = () => {
     if (cur !== null) {
-      if (fresh && !pending) {
+      const start = fresh && !pending;
+      if (start) {
         prog = cur;
         fresh = false;
       }
-      words.push({ value: cur, target: pending, prog });
+      words.push({ value: cur, target: pending, prog, start });
       pending = false;
       cur = null;
     }
@@ -523,7 +561,7 @@ function targetReason(w, cwd, roots) {
 // null, or the deny text: expansion, the working directory, the command list, then the words.
 function shellReason(command, powershell, roots, commands, cwd) {
   const text = String(command).replace(LINE_BREAKS, '\n'); // a lone CR and the Unicode line breaks end a line in PowerShell
-  if (/[$`]|\\['"]/.test(text) || TYPOGRAPHIC.test(text)) return T_B5;
+  if (/[$`]|\\['"]/.test(text) || (powershell && TYPOGRAPHIC.test(text))) return T_B5; // bash reads the typographic characters as plain bytes
   if (!within([canonAny(cwd)], roots.read)) return T_B6C(cwd);
   const noFd = text.replace(/\d*>&\d+/g, ' ');
   for (const raw of segments(noFd.replace(/&>/g, ' '), { powershell })) {
@@ -533,11 +571,29 @@ function shellReason(command, powershell, roots, commands, cwd) {
   const { words, bs, bareRedirect } = buildWords(noFd, powershell);
   if (bs) return T_B5;
   if (bareRedirect) return T_B6('a redirect without a target', roots.project);
-  for (const { value, target, prog } of words) {
+  let pos = 0; // the place of a word in its command, 0 is the program
+  let commit = false; // the command is `git commit`
+  let prev = null;
+  let prevText = false;
+  for (const { value, target, prog, start } of words) {
+    if (start) {
+      pos = 0;
+      commit = false;
+    } else if (!target) {
+      pos += 1;
+      if (pos === 1) commit = prog === 'git' && value === 'commit';
+    }
+    // The message of `git commit` is text: the word directly after -m, --message or a bundle of no-argument flags ending in m
+    // (-am), and the value of --message=. R1 and R17 above still judged it; no path, option-value, glob or drive rule does.
+    const text =
+      commit && !target && pos >= 2 && ((!prevText && prev && !prev.target && (prev.value === '--message' || /^-[aeinoqsv]*m$/.test(prev.value))) || value.startsWith('--message='));
+    prev = { value, target };
+    prevText = text;
     if (target) {
       const r = targetReason(value, cwd, roots);
       if (r) return r;
     }
+    if (text) continue;
     for (const w of value ? candidates(value) : []) {
       if (powershell && (PS_PROVIDER.test(w) || (prog !== 'git' && prog !== 'hc' && PS_DRIVE.test(w)))) return T_B6(w, roots.project);
       const r = wordReason(w, cwd, roots);
@@ -571,26 +627,51 @@ function check(input, cfg, roots) {
   return null;
 }
 
-// The PreToolUse branch of context-guard for a call with agent_id. Never throws; denies through deny().
+// The texts of a profiled worker session: the one mapping. The prefix and the words "a subagent" change; T-B5 gets one more sentence.
+const T_B5_PROFILE = ' Write the command without variables, substitutions and here-documents; a commit message goes into one or more plain -m "..." words.';
+function profileText(t) {
+  const s = (t.startsWith(P) ? `worker profile: ${t.slice(P.length)}` : t)
+    .replace(/\b([Aa]) subagent/g, '$1 profiled worker')
+    .replace(/subagent confinement/g, 'confinement');
+  return t === T_B5 ? s + T_B5_PROFILE : s;
+}
+
+// The PreToolUse branch of context-guard: a call with agent_id (a subagent, confined when isolation.subagents is on), and every
+// call of a profiled worker session, its own and its subagents' (always confined; a missing, unreadable or invalid config means
+// the default lists). Never throws; denies through deny(). Returns true when it denied.
 function guard(input) {
-  let on = false;
+  const profile = profiled();
+  let on = profile;
   let reason = null;
   try {
     const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
-    const key = readKey(cwd);
-    on = key.on;
-    if (!on) return;
-    if (key.parseError) {
-      reason = T_B7(`not valid JSON: ${key.parseError}`);
+    if (profile) {
+      let cfg = {};
+      try {
+        cfg = load(cwd);
+        if (cfg.invalid) cfg = {};
+      } catch {
+        cfg = {};
+      }
+      reason = check(input, cfg, rootsOf(input, cfg, { profiled: true }));
     } else {
-      const cfg = load(cwd);
-      reason = cfg.invalid ? T_B7(cfg.invalid) : check(input, cfg, rootsOf(input, cfg));
+      const key = readKey(cwd);
+      on = key.on;
+      if (!on) return false;
+      if (key.parseError) {
+        reason = T_B7(`not valid JSON: ${key.parseError}`);
+      } else {
+        const cfg = load(cwd);
+        reason = cfg.invalid ? T_B7(cfg.invalid) : check(input, cfg, rootsOf(input, cfg));
+      }
     }
   } catch (e) {
-    if (!on) return; // the key could not be read: nothing to enforce
+    if (!on) return false; // the key could not be read: nothing to enforce
     reason = T_B8(e && e.message ? e.message : String(e));
   }
-  if (reason) deny(reason);
+  if (!reason) return false;
+  deny(profile ? profileText(reason) : reason);
+  return true;
 }
 
-module.exports = { guard, check, rootsOf, shellReason, canonAny, inside, commandList, CONFINED_TOOLS, CONSULT_MCP };
+module.exports = { guard, check, rootsOf, shellReason, canonAny, inside, commandList, profiled, profileText, CONFINED_TOOLS, CONSULT_MCP };
