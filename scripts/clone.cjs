@@ -60,13 +60,27 @@ if (cmd === 'prepare' && !opt['--from']) usage('--from is needed');
 if (opt['--branch'] && opt['--into']) usage('--branch and --into cannot be used together');
 
 const cwd = opt['--cwd'] ? path.resolve(opt['--cwd']) : process.cwd();
+// A worker clone is never a project (C-29): its .git and files are the worker's, and git there would run the worker's config. The
+// directory, CLAUDE_PROJECT_DIR and the --into value are judged as text before any git call, the resolved root once more after it.
+const refuseInside = (line) => {
+  console.log(line);
+  process.exit(1);
+};
+for (const p of [cwd, process.env.CLAUDE_PROJECT_DIR && path.resolve(process.env.CLAUDE_PROJECT_DIR), opt['--into'] && path.resolve(cwd, opt['--into'])]) {
+  const line = p && clone.insideLine(p);
+  if (line) refuseInside(line);
+}
 const root = projectRoot(cwd);
+{
+  const line = clone.insideLine(root);
+  if (line) refuseInside(line);
+}
 const cfg = load(cwd);
 
 let res;
 if (cmd === 'prepare') res = clone.prepare(root, cfg, { name: opt['--name'], from: opt['--from'] });
 else if (cmd === 'take') res = clone.take(root, cfg, { name: opt['--name'], branch: opt['--branch'], into: opt['--into'] ? path.resolve(cwd, opt['--into']) : undefined, full: !!opt['--full'] });
-else if (cmd === 'drop') res = clone.drop(root, cfg, { name: opt['--name'], discard: !!opt['--discard'] });
+else if (cmd === 'drop') res = clone.drop(root, cfg, { name: opt['--name'], discard: !!opt['--discard'], say: (l) => console.log(l) });
 else res = clone.list(root);
 
 for (const l of res.lines) console.log(l);

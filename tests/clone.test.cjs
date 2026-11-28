@@ -349,7 +349,7 @@ T('prepare: seeds', () => {
   const wcfg = { ...w.cfg, isolation: { ...w.cfg.isolation, cloneSeed: ['../x'] } };
   const r3 = clone.prepare(w.root, wcfg, { name: 'a-implementer', from: 'HEAD' });
   assert.equal(r3.code, 1);
-  assert.match(r3.lines[0], /^clone: seed \.\.\/x is not ignored/);
+  assert.equal(r3.lines[0], 'clone: seed ../x is refused: it has the component ...');
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -604,9 +604,10 @@ T('take: dirty intake, no intake option, existing branch, not a worktree', () =>
   r = take(p, 'a-implementer');
   assert.equal(r.code, 1);
   assert.equal(r.lines[0], `clone: the intake ${fwd(path.join(p.dir, '.claude', 'worktrees', 'pkg-one'))} has uncommitted changes; commit or discard the previous take first.`);
-  // the clones directory is never an intake, whatever a worktree list says about it
+  // the clones directory is never an intake, whatever a worktree list says about it (C-29: a clone is not a project)
   r = take(p, 'a-implementer', { into: C });
-  assert.match(r.lines[0], /is not a worktree of this repository/);
+  assert.equal(r.code, 1);
+  assert.equal(r.lines[0], `clone: ${fwd(C)} is inside a worker clone, which is not a project; run the command for the project (--cwd <project directory>).`);
 });
 
 T('take: a worker .gitattributes picks no filter', () => {
@@ -695,7 +696,12 @@ T('drop', () => {
   assert.match(r.lines[0], /has 0 changed files that were never taken and \d+ paths listed as not taken/);
   r = drop(p, 'a-implementer', { discard: true });
   assert.equal(r.code, 0, r.lines.join('\n'));
-  assert.deepEqual(r.lines, [`dropped a-implementer: ${D}/a-implementer removed, refs/ghorc/takes/a-implementer deleted; the intake and its branch are untouched.`]);
+  // --discard says what is lost before it deletes (the lines come back with the result when no `say` is given)
+  assert.deepEqual(r.lines, [
+    `drop --discard: 0 files never taken and 1 paths listed as not taken are lost with ${D}/a-implementer.`,
+    '- jx/target.txt: link in path',
+    `dropped a-implementer: ${D}/a-implementer removed, refs/ghorc/takes/a-implementer deleted; the intake and its branch are untouched.`,
+  ]);
   assert.equal(fs.existsSync(C), false);
   assert.equal(entry(p), null);
   assert.equal(fs.existsSync(clone.notTakenPath(p.root, 'a-implementer')), false);
@@ -831,14 +837,14 @@ T('take: hook-runner files are not taken, package.json is, with a note', () => {
   assert.equal(r.code, 0, r.lines.join('\n'));
   const D = fwd(clone.clonesDir(p.root));
   const I = fwd(intakeOf(p, 'pkg'));
-  const note = (f) => `clone: note: ${f} changed in this take; its scripts and hook settings run on this machine at the next npm or commit command, so read that diff before running anything.`;
+  const note = (groups) => `clone: note: tool configuration changed in this take (${groups}); it runs or steers programs on this machine when you test or build, open the editor or push, so read that diff before running anything.`;
   assert.equal(r.lines[0], `take a-implementer #1: 3 files written, 1 deleted, staged in ${I} (branch pkg); nothing is committed.`);
   assert.equal(r.lines[1], `review: git -C ${I} diff --cached`);
-  assert.deepEqual(r.lines.slice(2, 5), [note('new/Package.JSON'), note('old/package.json'), note('package.json')]);
-  assert.equal(r.lines[5], `not taken (tell the owner; the files stay in ${D}/a-implementer until drop): ${runners.length + 1}`);
+  assert.equal(r.lines[2], note('test or build: new/Package.JSON, old/package.json, package.json'));
+  assert.equal(r.lines[3], `not taken (tell the owner; the files stay in ${D}/a-implementer until drop): ${runners.length + 1}`);
   for (const f of runners) assert.ok(has(r.lines, `- pkg/${f}: session config`), f);
   assert.deepEqual(sorted(git(intakeOf(p, 'pkg'), ['diff', '--cached', '--no-renames', '--name-only'])), ['a.txt', 'new/Package.JSON', 'old/package.json', 'package.json']);
-  assert.equal(r.lines.filter((l) => l.startsWith('clone: note:')).length, 3);
+  assert.equal(r.lines.filter((l) => l.startsWith('clone: note:')).length, 1, 'one note, however many files');
   // a take without a package.json change has no such line
   const q = project({ files: { 'package.json': '{"name":"a"}\n' } });
   wr(prep(q).C, 'c.txt', 'sea2\n');
@@ -1314,4 +1320,472 @@ T('boundary: take and drop work with the key off; CLI exit codes and usage', () 
   const h = runScript('clone.cjs', '', { args: ['--help'] });
   assert.equal(h.code, 0);
   assert.equal(h.out.split(/\r?\n/)[0], USAGE);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// round f4: the fixes after the review (rev13)
+const cliAt = (cwd, args, env = {}) => {
+  const r = runScript('clone.cjs', '', { args: [...args, '--cwd', cwd], env: { GHORC_TMP: process.env.GHORC_TMP, GHORC_CAPACITY_HC_JSON: NO_TABS, ...env } });
+  return { ...r, lines: r.out.split(/\r?\n/).filter(Boolean) };
+};
+
+T('boundary: the CLI never treats a worker clone as a project (C-29), with and without CLAUDE_PROJECT_DIR', () => {
+  const tmp = freshTmp();
+  const p = project();
+  const { C } = prep(p);
+  // the worker plants what runs a program when git works in the clone: fsmonitor, a clean filter, attributes, a valid config
+  const marks = scratch('mk');
+  const mk = (n) => `echo ran > '${fwd(path.join(marks, n))}'`;
+  fs.appendFileSync(path.join(C, '.git', 'config'), `[core]\n\tfsmonitor = ${mk('fsmonitor')}\n[filter "w"]\n\tclean = ${mk('clean')}\n\tsmudge = cat\n`);
+  wr(C, '.gitattributes', '* filter=w\n');
+  wr(C, '.claude/ghorc.json', JSON.stringify({ isolation: { workerProfile: true, clone: true } }));
+  const line = (d) => `clone: ${fwd(d)} is inside a worker clone, which is not a project; run the command for the project (--cwd <project directory>).`;
+  const before = fs.readdirSync(tmp).sort();
+  const jc = path.join(scratch('jc'), 'jclone');
+  link(C, jc); // a link to the clone from outside is the clone
+  const cases = [
+    [C, 'prepare', ['--name', 'z-implementer', '--from', 'HEAD']],
+    [C, 'take', ['--name', 'a-implementer', '--branch', 'zz']],
+    [C, 'drop', ['--name', 'a-implementer', '--discard']],
+    [C, 'list', []],
+    [path.join(C, 'sub'), 'list', []],
+    [jc, 'list', []],
+    [path.dirname(C), 'list', []],
+  ];
+  for (const env of [{}, { CLAUDE_PROJECT_DIR: p.dir }, { CLAUDE_PROJECT_DIR: C }]) {
+    for (const [cwd, cmd, rest] of cases) {
+      const r = cliAt(cwd, [cmd, ...rest], env);
+      assert.notEqual(r.code, 0, `${cmd} in ${cwd} ${JSON.stringify(env)}`);
+      assert.equal(r.lines[0], line(path.resolve(cwd)), `${cmd} ${JSON.stringify(env)}: ${r.out}${r.err}`);
+    }
+  }
+  // the project as cwd but the clone in the environment
+  const e = runScript('clone.cjs', '', { args: ['list', '--cwd', p.dir], env: { GHORC_TMP: tmp, CLAUDE_PROJECT_DIR: C } });
+  assert.equal(e.out.trim(), line(C));
+  // --into of take
+  for (const into of [C, path.join(C, 'x')]) {
+    const r = cliAt(p.dir, ['take', '--name', 'a-implementer', '--into', into]);
+    assert.equal(r.code, 1);
+    assert.equal(r.lines[0], line(path.resolve(into)));
+  }
+  assert.deepEqual(fs.readdirSync(marks), [], 'the worker config ran nothing');
+  assert.deepEqual(fs.readdirSync(tmp).sort(), before, 'no clones directory was made for the clone');
+  assert.equal(fs.existsSync(path.join(C, '.git', 'refs', 'ghorc')), false, 'nothing was written into the clone .git');
+  // the library says the same
+  assert.equal(clone.list(C).lines[0], line(C));
+  assert.equal(clone.take(C, p.cfg, { name: 'a-implementer', branch: 'q' }).lines[0], line(C));
+  assert.equal(clone.drop(C, p.cfg, { name: 'a-implementer' }).lines[0], line(C));
+  assert.equal(clone.prepare(C, p.cfg, { name: 'z-implementer', from: 'HEAD' }).lines[0], line(C));
+  // the project itself still works, with a directory of its own that merely looks alike
+  assert.equal(cliAt(p.dir, ['list']).code, 0);
+  const look = path.join(scratch('look'), 'clones-12345678', 'x');
+  fs.mkdirSync(look, { recursive: true });
+  assert.equal(clone.insideClones(look), false, 'only the ghorc temp directory holds clones');
+});
+
+T('take: what only a rule written in the clone hides is not taken and is counted by drop; what the base ignores stays out', () => {
+  freshTmp();
+  const p = project({ files: { '.gitignore': 'build/\nnode_modules/\n', 'src/keep.js': 'k\n' } });
+  const { C } = prep(p);
+  wr(C, '.gitignore', '*\n'); // the worker hides everything it adds, the tracked .gitignore is a modified tracked file
+  wr(C, 'work/feature0.js', 'f0\n');
+  wr(C, 'work/feature1.js', 'f1\n');
+  wr(C, 'src/.gitignore', 'impl.js\n');
+  wr(C, 'src/impl.js', 'impl\n');
+  wr(C, 'a.txt', 'one\nTWO\nthree\n');
+  wr(C, 'build/out.js', 'built\n'); // the base ignores build/: not a change
+  wr(C, 'node_modules/x/i.js', 'dep\n');
+  const r = take(p, 'a-implementer', { branch: 'hid' });
+  assert.equal(r.code, 0, r.lines.join('\n'));
+  assert.match(r.lines[0], /: 2 files written, 0 deleted, staged in /);
+  assert.deepEqual(sorted(git(intakeOf(p, 'hid'), ['diff', '--cached', '--no-renames', '--name-only'])), ['.gitignore', 'a.txt']);
+  const D = fwd(clone.clonesDir(p.root));
+  assert.ok(has(r.lines, `not taken (tell the owner; the files stay in ${D}/a-implementer until drop): 3`), r.lines.join('\n'));
+  for (const x of ['work/', 'src/impl.js', 'src/.gitignore']) assert.ok(has(r.lines, `- ${x}: ignored only by a rule written in the clone`), `${x}\n${r.lines.join('\n')}`);
+  assert.equal(r.lines.some((l) => /build|node_modules/.test(l)), false, 'what the base ignores is not listed');
+  // drop refuses, names them, and keeps the clone
+  const d = drop(p, 'a-implementer');
+  assert.equal(d.code, 1);
+  assert.match(d.lines[0], /has 0 changed files that were never taken and 3 paths listed as not taken/);
+  assert.ok(has(d.lines, '- work/: ignored only by a rule written in the clone'), d.lines.join('\n'));
+  assert.ok(fs.existsSync(path.join(C, 'work', 'feature0.js')));
+  assert.equal(drop(p, 'a-implementer', { discard: true }).code, 0);
+
+  // the review's scenario: no .gitignore in the base, the worker writes `*`, a nested one and a file only they hide
+  const q = project();
+  const c2 = prep(q).C;
+  wr(c2, '.gitignore', '*\n');
+  for (let i = 0; i < 5; i++) wr(c2, `work/feature${i}.js`, `f${i}\n`);
+  wr(c2, 'src/.gitignore', 'impl.js\n');
+  wr(c2, 'src/impl.js', 'impl\n');
+  wr(c2, 'a.txt', 'one\nTWO\nthree\n');
+  const t2 = take(q, 'a-implementer', { branch: 'b-gitignore' });
+  assert.equal(t2.code, 0, t2.lines.join('\n'));
+  assert.match(t2.lines[0], /: 1 files written, 0 deleted/);
+  assert.ok(has(t2.lines, '- work/: ignored only by a rule written in the clone'), t2.lines.join('\n'));
+  const d2 = drop(q, 'a-implementer');
+  assert.equal(d2.code, 1, 'drop without --discard no longer deletes the hidden files');
+  assert.ok(fs.existsSync(path.join(c2, 'work', 'feature4.js')));
+  // the same holds before any take, and a hidden-only change is one for drop
+  const s = project();
+  const c3 = prep(s).C;
+  wr(c3, '.gitignore', '*\n');
+  wr(c3, 'secret-work.js', 'x\n');
+  const d3 = drop(s, 'a-implementer');
+  assert.equal(d3.code, 1, d3.lines.join('\n'));
+  assert.ok(has(d3.lines, '- secret-work.js: ignored only by a rule written in the clone'), d3.lines.join('\n'));
+  // info/exclude and an excludes setting of the clone are not read either
+  const u = project();
+  const c4 = prep(u).C;
+  fs.appendFileSync(path.join(c4, '.git', 'info', 'exclude'), 'hidden-by-exclude.js\n');
+  wr(c4, 'hidden-by-exclude.js', 'x\n');
+  const t4 = take(u, 'a-implementer', { branch: 'ex' });
+  assert.equal(t4.code, 0, t4.lines.join('\n'));
+  assert.match(t4.lines[0], /: 1 files written/);
+});
+
+T('take: a cherry-pick that fails part way leaves the intake exactly as it was', () => {
+  freshTmp();
+  // a required filter of the owner that fails on *.bad files: the pick writes a.txt and m.txt, then fails on z.bad
+  const p = project({ files: { '.gitattributes': '*.bad filter=bad\n' } });
+  git(p.dir, ['config', 'filter.bad.clean', 'cat']);
+  git(p.dir, ['config', 'filter.bad.smudge', 'false']);
+  git(p.dir, ['config', 'filter.bad.required', 'true']);
+  const { C } = prep(p);
+  wr(C, 'a.txt', 'one\nTWO\nthree\n');
+  wr(C, 'm.txt', 'new\n');
+  wr(C, 'z.bad', 'new\n');
+  const I = intakeOf(p, 'pk');
+  let r = take(p, 'a-implementer', { branch: 'pk' });
+  assert.equal(r.code, 1, r.lines.join('\n'));
+  assert.match(r.lines[0], /^clone: git cherry-pick failed: .*; nothing was taken\.$/);
+  assert.equal(git(I, ['status', '--porcelain', '--untracked-files=all']), '', 'no change, no index entry, no new untracked file');
+  assert.equal(fs.readFileSync(path.join(I, 'a.txt'), 'utf8'), 'one\ntwo\nthree\n');
+  assert.equal(fs.existsSync(path.join(I, 'm.txt')), false);
+  // the next take is not refused as dirty
+  fs.rmSync(path.join(C, 'z.bad'));
+  r = take(p, 'a-implementer', { into: I });
+  assert.equal(r.code, 0, r.lines.join('\n'));
+  assert.deepEqual(sorted(git(I, ['diff', '--cached', '--no-renames', '--name-only'])), ['a.txt', 'm.txt']);
+});
+
+T('take: a path over 300 characters is taken, or refused with the intake untouched (the review\'s longpath input)', () => {
+  freshTmp();
+  const p = project();
+  const { C } = prep(p);
+  wr(C, 'a.txt', 'worker edit of a tracked file\n');
+  wr(C, 'aaa-new.js', 'module.exports = "worker";\n');
+  const long = `${`${'d'.repeat(60)}/`.repeat(5)}zz.txt`;
+  let wrote = true;
+  try {
+    wr(C, long, 'long\n');
+  } catch {
+    wrote = false; // the file system itself refuses it
+  }
+  const I = intakeOf(p, 'lp');
+  const r = take(p, 'a-implementer', { branch: 'lp' });
+  if (r.code === 0) {
+    assert.ok(!wrote || fs.existsSync(path.join(I, ...long.split('/'))) || has(r.lines, 'not taken'), 'the long path is in the intake or listed');
+    return;
+  }
+  assert.equal(git(I, ['status', '--porcelain', '--untracked-files=all']), '', `the intake is as it was: ${r.lines.join('\n')}`);
+  fs.rmSync(path.join(C, long.split('/')[0]), { recursive: true, force: true });
+  const r2 = take(p, 'a-implementer', { into: I });
+  assert.equal(r2.code, 0, `not refused as dirty: ${r2.lines.join('\n')}`);
+});
+
+T('prepare and take: the target of a tracked link whose name is session config is session config too', () => {
+  freshTmp();
+  const p = project({ files: { 'docs/agent.md': 'rules v1\n', 'scripts/hook.sh': 'echo 1\n' } });
+  // CLAUDE.md as a link (mode 120000) to docs/agent.md, made at the tree level (git update-index --cacheinfo) so that it runs
+  // where the platform makes no symlinks; a real symlink variant follows when the platform allows it
+  const blob = git(p.dir, ['hash-object', '-w', '--stdin'], { input: 'docs/agent.md' });
+  git(p.dir, ['update-index', '--add', '--cacheinfo', `120000,${blob},CLAUDE.md`]);
+  commit(p.dir, 'link');
+  git(p.dir, ['checkout', '-q', '-b', 'side']);
+  fs.writeFileSync(path.join(p.dir, 'docs', 'agent.md'), 'rules v2\n');
+  fs.writeFileSync(path.join(p.dir, 'scripts', 'hook.sh'), 'echo 2\n');
+  git(p.dir, ['add', 'docs', 'scripts']);
+  commit(p.dir, 'side');
+  git(p.dir, ['checkout', '-q', 'main']);
+  // prepare from the side branch: docs/agent.md differs between HEAD and the revision, and CLAUDE.md links to it
+  const r = clone.prepare(p.root, p.cfg, { name: 'a-implementer', from: 'side' });
+  assert.equal(r.code, 1, r.lines.join('\n'));
+  assert.equal(r.lines[0], 'clone: side and this checkout\'s HEAD differ in session config paths, which a worker in the clone would load: docs/agent.md. Bring this checkout to that config first (the owner works with it here), or base the clone on a revision without these changes.');
+  assert.equal(fs.existsSync(clone.cloneDir(p.root, 'a-implementer')), false);
+  // from HEAD it is made, and take refuses the target (and keeps the other file)
+  const { C } = prep(p);
+  wr(C, 'docs/agent.md', 'rules by the worker\n');
+  wr(C, 'scripts/hook.sh', 'echo worker\n');
+  wr(C, 'a.txt', 'one\nTWO\nthree\n');
+  const t = take(p, 'a-implementer', { branch: 'lk' });
+  assert.equal(t.code, 0, t.lines.join('\n'));
+  assert.ok(has(t.lines, '- docs/agent.md: session config'), t.lines.join('\n'));
+  assert.deepEqual(sorted(git(intakeOf(p, 'lk'), ['diff', '--cached', '--no-renames', '--name-only'])), ['a.txt', 'scripts/hook.sh']);
+  // a link to a directory covers what is under it; a chain of links is followed; a link to outside the project is no target
+  const q = project({ files: { 'docs/agents/x.md': 'x\n', 'rules/one.md': 'one\n' } });
+  const b1 = git(q.dir, ['hash-object', '-w', '--stdin'], { input: 'docs/agents' });
+  const b2 = git(q.dir, ['hash-object', '-w', '--stdin'], { input: 'rules' });
+  const b3 = git(q.dir, ['hash-object', '-w', '--stdin'], { input: '../outside.md' });
+  git(q.dir, ['update-index', '--add', '--cacheinfo', `120000,${b1},CLAUDE.md`, '--cacheinfo', `120000,${b2},docs/ref`, '--cacheinfo', `120000,${b3},.mcp.json`]);
+  git(q.dir, ['update-index', '--add', '--cacheinfo', `120000,${b2},CLAUDE.local.md`]);
+  commit(q.dir, 'links');
+  const { C: c2 } = prep(q);
+  wr(c2, 'docs/agents/x.md', 'x2\n');
+  wr(c2, 'rules/one.md', 'one2\n');
+  wr(c2, 'c.txt', 'sea2\n');
+  const t2 = take(q, 'a-implementer', { branch: 'lk2' });
+  assert.equal(t2.code, 0, t2.lines.join('\n'));
+  assert.ok(has(t2.lines, '- docs/agents/x.md: session config'), t2.lines.join('\n'));
+  assert.ok(has(t2.lines, '- rules/one.md: session config'), 'CLAUDE.local.md links to rules');
+  assert.deepEqual(sorted(git(intakeOf(q, 'lk2'), ['diff', '--cached', '--no-renames', '--name-only'])), ['c.txt']);
+  // a link with an ordinary name makes nothing session config
+  const s = project({ files: { 'docs/other.md': 'o\n' } });
+  const b4 = git(s.dir, ['hash-object', '-w', '--stdin'], { input: 'docs/other.md' });
+  git(s.dir, ['update-index', '--add', '--cacheinfo', `120000,${b4},notes.md`]);
+  commit(s.dir, 'plain link');
+  const c3 = prep(s).C;
+  wr(c3, 'docs/other.md', 'o2\n');
+  const t3 = take(s, 'a-implementer', { branch: 'lk3' });
+  assert.equal(t3.code, 0, t3.lines.join('\n'));
+  assert.ok(!has(t3.lines, 'session config'), t3.lines.join('\n'));
+});
+
+T('prepare and take: a real symlink with a session config name (where the platform makes symlinks)', { skip: canLinkFile ? false : 'no symlinks here' }, () => {
+  freshTmp();
+  const p = project({ files: { 'docs/agent.md': 'rules v1\n' } });
+  git(p.dir, ['config', 'core.symlinks', 'true']);
+  fs.rmSync(path.join(p.dir, 'CLAUDE.md'), { force: true });
+  fs.symlinkSync('docs/agent.md', path.join(p.dir, 'CLAUDE.md'));
+  git(p.dir, ['add', '-A']);
+  commit(p.dir, 'link');
+  if (git(p.dir, ['ls-files', '-s', 'CLAUDE.md']).split(' ')[0] !== '120000') return; // git stored a plain file: nothing to test here
+  git(p.dir, ['checkout', '-q', '-b', 'side']);
+  fs.writeFileSync(path.join(p.dir, 'docs', 'agent.md'), 'rules v2\n');
+  git(p.dir, ['add', '-A']);
+  commit(p.dir, 'side');
+  git(p.dir, ['checkout', '-q', 'main']);
+  const r = clone.prepare(p.root, p.cfg, { name: 'a-implementer', from: 'side' });
+  assert.equal(r.code, 1, r.lines.join('\n'));
+  assert.match(r.lines[0], /session config paths, which a worker in the clone would load: docs\/agent\.md\./);
+});
+
+T('take: one note names every taken file that runs or steers tools, by what triggers it', () => {
+  freshTmp();
+  const p = project({ files: { 'package.json': '{}\n', 'Makefile': 'all:\n', '.github/workflows/ci.yml': 'a: 1\n', 'eslint.config.js': 'x\n' } });
+  const { C } = prep(p);
+  const changed = {
+    'package.json': '{"a":1}\n', 'Makefile': 'all:\n\techo\n', '.github/workflows/ci.yml': 'a: 2\n', 'eslint.config.js': 'y\n',
+    'jest.config.js': 'j\n', 'sub/tsconfig.base.json': '{}\n', 'rust/.cargo/config.toml': 'c\n', '.cursor/rules/x.mdc': 'r\n', 'AGENTS.md': 'a\n',
+    '.gitlab-ci.yml': 'g\n', 'Jenkinsfile': 'j\n', 'gradle/wrapper/gradle-wrapper.properties': 'p\n', 'go.mod': 'module x\n',
+    // looks like config and is inert: no mention
+    '.nvmrc': '20\n', '.mailmap': 'a\n', 'renovate.json': '{}\n', 'src/app.js': 'x\n',
+  };
+  for (const [f, v] of Object.entries(changed)) wr(C, f, v);
+  const t = take(p, 'a-implementer', { branch: 'tc' });
+  assert.equal(t.code, 0, t.lines.join('\n'));
+  const notes = t.lines.filter((l) => l.startsWith('clone: note:'));
+  assert.equal(notes.length, 1);
+  assert.equal(
+    notes[0],
+    'clone: note: tool configuration changed in this take (test or build: Makefile, go.mod, gradle/wrapper/gradle-wrapper.properties, jest.config.js, package.json, rust/.cargo/config.toml, sub/tsconfig.base.json; ' +
+      'editor: .cursor/rules/x.mdc, AGENTS.md, eslint.config.js; CI: .github/workflows/ci.yml, .gitlab-ci.yml, Jenkinsfile); it runs or steers programs on this machine when you test or build, open the editor or push, so read that diff before running anything.',
+  );
+  // a deleted one counts, and more than 20 names end in a count
+  const q = project({ files: Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`m${String(i).padStart(2, '0')}/package.json`, '{}\n'])) });
+  const c2 = prep(q).C;
+  for (let i = 0; i < 25; i++) wr(c2, `m${String(i).padStart(2, '0')}/package.json`, '{"v":2}\n');
+  const t2 = take(q, 'a-implementer', { branch: 'tc2' });
+  const n2 = t2.lines.find((l) => l.startsWith('clone: note:'));
+  assert.ok(n2.includes('m19/package.json') && !n2.includes('m20/package.json') && n2.includes(' and 5 more)'), n2);
+});
+
+T('drop: the take directories a killed take left are removed, and a take removes the stale ones of its own clone', () => {
+  freshTmp();
+  const p = project();
+  const { C } = prep(p);
+  const meta = clone.metaDir(p.root);
+  const stale = (n, tag) => {
+    const d = path.join(meta, `${n}.take-${tag}`);
+    fs.mkdirSync(path.join(d, 'snap'), { recursive: true });
+    fs.writeFileSync(path.join(d, 'snap', 'x.txt'), 'x');
+    return d;
+  };
+  const mine = stale('a-implementer', 'AAAAAA');
+  const other = stale('b-implementer', 'BBBBBB');
+  wr(C, 'a.txt', 'one\nTWO\nthree\n');
+  assert.equal(take(p, 'a-implementer', { branch: 'st' }).code, 0);
+  assert.equal(fs.existsSync(mine), false, 'a take removes the stale directories of its own clone');
+  assert.equal(fs.existsSync(other), true, 'and no other clone\'s');
+  const mine2 = stale('a-implementer', 'CCCCCC');
+  assert.equal(drop(p, 'a-implementer', { discard: true }).code, 0);
+  assert.equal(fs.existsSync(mine2), false, 'drop --discard removes them');
+  assert.equal(fs.existsSync(other), true);
+  const q = prep(p, 'a-implementer');
+  const mine3 = stale('a-implementer', 'DDDDDD');
+  assert.equal(drop(p, 'a-implementer').code, 0, 'an untouched clone drops without --discard');
+  assert.equal(fs.existsSync(mine3), false);
+  assert.ok(q.C);
+});
+
+T('drop: C-23 names the files never taken (first 20, then a count) and drop --discard says what it loses', () => {
+  freshTmp();
+  const p = project();
+  const { C } = prep(p);
+  for (let i = 0; i < 23; i++) wr(C, `n/f${String(i).padStart(2, '0')}.txt`, `${i}\n`);
+  wr(C, 'a.txt', 'one\nTWO\nthree\n');
+  const outside = scratch('out');
+  fs.writeFileSync(path.join(outside, 't.txt'), 't\n');
+  link(outside, path.join(C, 'jx'));
+  const D = fwd(clone.clonesDir(p.root));
+  const r = drop(p, 'a-implementer');
+  assert.equal(r.code, 1);
+  assert.equal(r.lines[0], `clone: a-implementer has 24 changed files that were never taken and 1 paths listed as not taken; take them, or drop --discard once the owner has seen the list (${D}/.meta/a-implementer.not-taken.txt).`);
+  assert.equal(r.lines[1], 'never taken (24):');
+  assert.equal(r.lines[2], '- a.txt');
+  assert.equal(r.lines[21], '- n/f18.txt');
+  assert.equal(r.lines[22], '- and 4 more');
+  assert.equal(r.lines[23], 'listed as not taken (1):');
+  assert.equal(r.lines[24], '- jx/t.txt: link in path');
+  assert.equal(r.lines.length, 25);
+  // the file C-23 points at holds the whole list
+  const f = fs.readFileSync(clone.notTakenPath(p.root, 'a-implementer'), 'utf8').split(/\r?\n/);
+  assert.ok(f[0].startsWith('# a-implementer drop refused '));
+  assert.ok(f.includes('never taken\tn/f22.txt') && f.includes('link in path\tjx/t.txt'), f.join('\n'));
+  // --discard: how many, the first 20 names, then the deletion; with `say` the lines are printed before the deletion
+  const said = [];
+  const d = clone.drop(p.root, p.cfg, { name: 'a-implementer', discard: true, say: (l) => said.push(`${fs.existsSync(C)}|${l}`) });
+  assert.equal(d.code, 0, d.lines.join('\n'));
+  assert.equal(said[0], `true|drop --discard: 24 files never taken and 1 paths listed as not taken are lost with ${D}/a-implementer.`);
+  assert.equal(said.length, 23, said.join('\n'));
+  assert.equal(said[1], 'true|- a.txt');
+  assert.equal(said[20], 'true|- n/f18.txt');
+  assert.equal(said[21], 'true|- and 4 more');
+  assert.equal(said[22], 'true|- jx/t.txt: link in path');
+  assert.deepEqual(d.lines, [`dropped a-implementer: ${D}/a-implementer removed, refs/ghorc/takes/a-implementer deleted; the intake and its branch are untouched.`]);
+  // the CLI prints them before the dropped line
+  const q = project();
+  const c2 = prep(q).C;
+  wr(c2, 'a.txt', 'one\nTWO\nthree\n');
+  const cr = cli(q, ['drop', '--name', 'a-implementer', '--discard']);
+  assert.equal(cr.code, 0, cr.out + cr.err);
+  assert.match(cr.lines[0], /^drop --discard: 1 files never taken and 0 paths listed as not taken are lost with /);
+  assert.equal(cr.lines[1], '- a.txt');
+  assert.match(cr.lines[2], /^dropped a-implementer: /);
+  // a clone that cannot be read still drops with --discard
+  const s = project();
+  const c3 = prep(s).C;
+  fs.rmSync(c3, { recursive: true, force: true });
+  const out = scratch('ds');
+  link(out, c3);
+  const ds = drop(s, 'a-implementer', { discard: true });
+  assert.equal(ds.code, 0, ds.lines.join('\n'));
+  assert.ok(ds.lines[0].startsWith('drop --discard: what was never taken could not be listed (clone: '), ds.lines[0]);
+  assert.ok(fs.existsSync(out), 'the target of the link is still there');
+});
+
+T('prepare: a seed whose path holds a link is refused, and a refused seed gives its real reason', () => {
+  freshTmp();
+  const outside = scratch('seedout');
+  fs.mkdirSync(path.join(outside, 'dir'), { recursive: true });
+  fs.writeFileSync(path.join(outside, 'dir', 'inner.txt'), 'outside\n');
+  const p = project({ iso: { cloneSeed: ['linkdeps/inner.txt'] }, files: { '.gitignore': 'linkdeps\nreal\n' } });
+  link(path.join(outside, 'dir'), path.join(p.dir, 'linkdeps'));
+  const r = clone.prepare(p.root, p.cfg, { name: 'a-implementer', from: 'HEAD' });
+  assert.equal(r.code, 1, r.lines.join('\n'));
+  assert.equal(r.lines[0], 'clone: seed linkdeps/inner.txt is refused: linkdeps is a link in this checkout, and a seed path holds no links.');
+  assert.equal(fs.existsSync(clone.cloneDir(p.root, 'a-implementer')), false);
+  // the link itself as the seed is refused too
+  const wcfg = (seeds) => ({ ...p.cfg, isolation: { ...p.cfg.isolation, cloneSeed: seeds } });
+  assert.equal(clone.prepare(p.root, wcfg(['linkdeps']), { name: 'a-implementer', from: 'HEAD' }).lines[0], 'clone: seed linkdeps is refused: linkdeps is a link in this checkout, and a seed path holds no links.');
+  // the texts of the other refusals (prepare refuses what the validator refuses, with the same reason)
+  const cases = {
+    '.git./config': 'it names .git',
+    'GIT~1/config': 'the name GIT~1 cannot be checked out on every platform (a reserved or short name, a trailing dot or space, or a character Windows refuses)',
+    '.': 'it has the component .',
+    '../x': 'it has the component ..',
+    '/abs': 'it is not a path relative to the project',
+    'C:/x': 'it is not a path relative to the project',
+    'a//b': 'it has an empty path component',
+    'node_modules:x': 'the name node_modules:x cannot be checked out on every platform (a reserved or short name, a trailing dot or space, or a character Windows refuses)',
+  };
+  for (const [s, why] of Object.entries(cases)) {
+    const x = clone.prepare(p.root, wcfg([s]), { name: 'a-implementer', from: 'HEAD' });
+    assert.equal(x.lines[0], `clone: seed ${s} is refused: ${why}.`, s);
+    assert.equal(clone.seedProblem(s), why);
+  }
+  // a seed that is simply not ignored keeps C-8
+  assert.equal(clone.prepare(p.root, wcfg(['src']), { name: 'a-implementer', from: 'HEAD' }).lines[0], 'clone: seed src is not ignored by git in this checkout; only ignored paths (dependencies, build caches) can be seeded.');
+  // a real directory seed still works
+  fs.mkdirSync(path.join(p.dir, 'real'));
+  fs.writeFileSync(path.join(p.dir, 'real', 'f.txt'), 'f\n');
+  const ok = clone.prepare(p.root, wcfg(['real']), { name: 'a-implementer', from: 'HEAD' });
+  assert.equal(ok.code, 0, ok.lines.join('\n'));
+  assert.equal(fs.readFileSync(path.join(clone.cloneDir(p.root, 'a-implementer'), 'real', 'f.txt'), 'utf8'), 'f\n');
+});
+
+T('configPathReason: an isolation.cloneSensitive entry for a directory covers everything under it', () => {
+  const r = (p, list) => clone.configPathReason(p, { isolation: { cloneSensitive: list } }, null);
+  const S = 'sensitive (isolation.cloneSensitive)';
+  for (const entry of ['secrets', 'secrets/', '/secrets/**', './secrets', './/secrets//', '/secrets', 'secrets/**']) {
+    assert.equal(r('secrets/k.txt', [entry]), S, entry);
+    assert.equal(r('secrets/deep/er/k.txt', [entry]), S, entry);
+    assert.equal(r('Secrets/k.txt', [entry]), S, entry);
+  }
+  // a path entry with a slash is anchored at the root and covers what is under it
+  assert.equal(r('config/keys/k.txt', ['config/keys']), S);
+  assert.equal(r('config/keys/deep/k.txt', ['./config/keys/']), S);
+  assert.equal(r('other/config/keys/k.txt', ['config/keys']), null);
+  assert.equal(r('config/keysx/k.txt', ['config/keys']), null);
+  // an entry that can match nothing matches nothing (the validator reports it)
+  for (const bad of ['', '/', './', '../x', 'a/../b', 'C:/x']) assert.equal(r('a/b.txt', [bad]), null, bad);
+  assert.equal(clone.sensitiveProblem('/'), 'is empty once a leading "/" or "./" and a trailing "/" are dropped');
+  assert.equal(clone.sensitiveProblem('a/../b'), 'holds ".."');
+  assert.equal(clone.sensitiveProblem('secrets/'), null);
+});
+
+T('take: files that differ only in case in a case-sensitive directory are all seen (listed as not taken), none vanish', { skip: WIN ? false : 'case-sensitive directories are made with fsutil on Windows' }, (t) => {
+  freshTmp();
+  const p = project();
+  const { C } = prep(p);
+  const cs = path.join(C, 'cs');
+  fs.mkdirSync(cs);
+  const f = cp.spawnSync('fsutil.exe', ['file', 'setCaseSensitiveInfo', cs, 'enable'], { encoding: 'utf8' });
+  if (f.status !== 0 || !/enabled/.test(f.stdout || '')) {
+    t.skip('this file system has no case-sensitive directories');
+    return;
+  }
+  wr(C, 'cs/N.txt', 'a\n');
+  wr(C, 'cs/n.txt', 'b\n');
+  wr(C, 'cs/x/1.txt', '1\n');
+  wr(C, 'cs/X/2.txt', '2\n');
+  wr(C, 'a.txt', 'one\nTWO\nthree\n');
+  const r = take(p, 'a-implementer', { branch: 'cs' });
+  assert.equal(r.code, 0, r.lines.join('\n'));
+  const listed = r.lines.filter((l) => l.startsWith('- cs/'));
+  assert.deepEqual(listed.map((l) => l.split(':')[0]).sort(), ['- cs/N.txt', '- cs/X/2.txt', '- cs/n.txt', '- cs/x/1.txt'], r.lines.join('\n'));
+  assert.deepEqual(sorted(git(intakeOf(p, 'cs'), ['diff', '--cached', '--no-renames', '--name-only'])), ['a.txt']);
+  const d = drop(p, 'a-implementer');
+  assert.equal(d.code, 1, 'drop refuses while they exist');
+  assert.match(d.lines[0], /4 paths listed as not taken/);
+});
+
+T('take: a case-only rename is a change (git with core.ignorecase true saw none)', () => {
+  freshTmp();
+  const p = project();
+  const { C } = prep(p);
+  fs.renameSync(path.join(C, 'b.txt'), path.join(C, 'B.txt'));
+  const r = take(p, 'a-implementer', { branch: 'cr' });
+  assert.equal(r.code, 0, r.lines.join('\n'));
+  assert.match(r.lines[0], /: 1 files written, 1 deleted, staged in /);
+  assert.deepEqual(git(intakeOf(p, 'cr'), ['diff', '--cached', '--no-renames', '--name-status']).split(/\r?\n/).sort(), ['A\tB.txt', 'D\tb.txt']);
+});
+
+T('show: C0, DEL, C1 and the bidirectional controls are escaped in names printed to the lead', () => {
+  assert.equal(clone.show('a\u001bb\u007fc'), 'a\\x1bb\\x7fc');
+  assert.equal(clone.show('x\u0085y\u009bz'), 'x\\x85y\\x9bz');
+  assert.equal(clone.show('evil\u202etxt.exe'), 'evil\\u202etxt.exe');
+  assert.equal(clone.show('\u202a\u202b\u202c\u202d\u2066\u2067\u2068\u2069\u200e\u200f\u061c\u2028\u2029'), '\\u202a\\u202b\\u202c\\u202d\\u2066\\u2067\\u2068\\u2069\\u200e\\u200f\\u061c\\u2028\\u2029');
+  assert.equal(clone.show('plain name.txt'), 'plain name.txt');
+  assert.equal(clone.show('caf\u00e9 \u4e2d\u6587'), 'caf\u00e9 \u4e2d\u6587', 'ordinary non-ASCII letters stay');
 });
