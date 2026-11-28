@@ -14,6 +14,7 @@ const HELP = [
   '--args    prints five lines: "claude:" (the claude words, one run, copied after the other claude arguments), "hc env:" (words in',
   '          front of claude in an hc start), "herdr env:" (the --env words of herdr tab create), "outbox:" (where a profiled worker',
   '          reads its brief and writes its report) and "check:" (whether worker starts are allowed now).',
+  '          When checks.fast cannot be written as a permission rule, both modes add a "worker profile: note: ..." line.',
   '--status  prints "check: <text>", a note when GHORC_CLAUDE_BIN is set and a warning when the project\'s .claude/settings.json',
   '          allows rules (a profiled worker loads them too). Exit code 0 only when worker starts are allowed.',
   '--canary  writes the settings file, then runs two short Haiku sessions with the profile: the first (Claude Code\'s own rules,',
@@ -71,6 +72,8 @@ if (mode === '--args') {
   console.log(`herdr env: ${[...env.set.map((w) => `--env ${w}`), ...env.unset.map((n) => `--env ${n}=`)].join(' ')}`);
   console.log(`outbox: ${g.outbox}`);
   console.log(`check: ${g.state().text}`);
+  const dropped = profile.checksFastNote(cfg);
+  if (dropped) console.log(dropped);
   process.exit(0);
 }
 
@@ -78,6 +81,8 @@ if (mode === '--status') {
   const s = profile.startState(root, cfg);
   console.log(`check: ${s.text}`);
   if (binSet()) console.log(NOTE);
+  const dropped = profile.checksFastNote(cfg);
+  if (dropped) console.log(dropped);
   try {
     const allow = JSON.parse(fs.readFileSync(path.join(root, '.claude', 'settings.json'), 'utf8')).permissions.allow;
     if (Array.isArray(allow) && allow.length) {

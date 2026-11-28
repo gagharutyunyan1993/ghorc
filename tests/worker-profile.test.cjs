@@ -12,6 +12,7 @@ delete process.env.CLAUDE_PROJECT_DIR;
 delete process.env.GHORC_ROLE;
 const profile = require('../scripts/lib/profile.cjs');
 const config = require('../scripts/lib/config.cjs');
+const confine = require('../scripts/lib/confine.cjs');
 const { projectRoot } = require('../scripts/lib/root.cjs');
 
 const FAKE = path.join(__dirname, 'fake-claude.cjs');
@@ -95,6 +96,69 @@ test('settingsFor: windows', () => {
   assert.ok(bare.includes('Bash(git commit:*)') && bare.includes('Bash(hc send:*)'));
   // the default list of AM-4: exactly these 20 entries, none of rg, sort, uniq, git grep
   assert.deepEqual(profile.commandList({}), ['git status', 'git diff', 'git log', 'git show', 'git add', 'git commit', 'git restore', 'git mv', 'git rm', 'git rev-parse', 'git ls-files', 'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'pdftotext', 'pdftoppm', 'hc send']);
+});
+
+// ---- checks.fast: one rule per command segment, as confine.commandList splits it ----
+
+const FAST_NOTE = (text) => `worker profile: note: checks.fast (${text}) cannot be written as a permission rule, so a profiled worker cannot run it; list its commands in isolation.commands.`;
+
+test('checks.fast: a compound command gives one rule per segment, the same list as confine.commandList', () => {
+  freshTmp();
+  for (const fast of ['npm test && npm run lint', 'npm test; npm run lint', 'npm test || npm run lint', 'npm test | npm run lint', '(npm test) && npm run lint', 'npm test\nnpm run lint']) {
+    const cfg = { isolation: { ...ISO, commands: ['git status', 'hc send'] }, checks: { fast } };
+    assert.deepEqual(profile.commandList(cfg), ['git status', 'hc send', 'npm test', 'npm run lint'], JSON.stringify(fast));
+    assert.deepEqual(profile.commandList(cfg), confine.commandList(cfg), `the same list as the confinement: ${JSON.stringify(fast)}`);
+    assert.deepEqual(profile.settingsFor(cfg, 'win32').permissions.allow.slice(-4), ['Bash(git status:*)', 'Bash(hc send:*)', 'Bash(npm test:*)', 'Bash(npm run lint:*)'], JSON.stringify(fast));
+    assert.equal(profile.checksFastNote(cfg), null, `nothing was dropped: ${JSON.stringify(fast)}`);
+  }
+  // a segment already on the list, or repeated, is not added twice; the whole string is never a rule
+  const dup = { isolation: { ...ISO, commands: ['npm test'] }, checks: { fast: 'npm test && npm test && npm run lint' } };
+  assert.deepEqual(profile.commandList(dup), ['npm test', 'npm run lint']);
+  assert.equal(profile.settingsFor(dup, 'win32').permissions.allow.some((r) => r.includes('&&')), false);
+});
+
+test('checks.fast: a single command gives exactly the rule of before; no Bash in workerTools gives no rule', () => {
+  freshTmp();
+  const cfg = { isolation: { ...ISO, commands: ['ls'] }, checks: { fast: 'npm test' } };
+  assert.deepEqual(profile.settingsFor(cfg, 'win32').permissions.allow, ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash(ls:*)', 'Bash(npm test:*)']);
+  assert.equal(profile.checksFastNote(cfg), null);
+  const noBash = { isolation: { ...ISO, workerTools: ['Read'] }, checks: { fast: '&&' } };
+  assert.deepEqual(profile.settingsFor(noBash, 'win32').permissions.allow, ['Read']);
+  assert.equal(profile.checksFastNote(noBash), null, 'a worker without Bash cannot run it anyway: no note');
+  for (const checks of [undefined, {}, { fast: '' }, { fast: '   ' }, { fast: 5 }]) {
+    assert.equal(profile.checksFastNote({ isolation: ISO, checks }), null, JSON.stringify(checks));
+  }
+});
+
+test('checks.fast: one that cannot be a rule is dropped, no rule is made, and the note is exact', () => {
+  freshTmp();
+  const cfg = { isolation: { ...ISO, commands: ['ls'] }, checks: { fast: '&&' } };
+  assert.deepEqual(profile.commandList(cfg), ['ls']);
+  assert.deepEqual(profile.settingsFor(cfg, 'win32').permissions.allow, ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash(ls:*)']);
+  assert.equal(profile.checksFastNote(cfg), FAST_NOTE('&&'));
+  // only the first 80 characters of the text, whitespace collapsed to one line
+  const long = `${';'.repeat(100)}`;
+  assert.equal(profile.checksFastNote({ isolation: ISO, checks: { fast: long } }), FAST_NOTE(';'.repeat(80)));
+  assert.equal(profile.checksFastNote({ isolation: ISO, checks: { fast: '&&\n  &&' } }), FAST_NOTE('&& &&'));
+});
+
+test('checks.fast: --args and --status print the note only when one was dropped', () => {
+  freshTmp();
+  const ok = proj();
+  const a = cli(ok, '--args');
+  assert.equal(a.lines.length, 5, 'five lines as before');
+  assert.equal(a.lines.some((l) => l.includes('note: checks.fast')), false);
+  const s0 = cli(ok, '--status');
+  assert.equal(s0.lines.some((l) => l.includes('note: checks.fast')), false);
+  const bad = proj({}, { checks: { fast: '&&' } });
+  const a2 = cli(bad, '--args');
+  assert.equal(a2.code, 0);
+  assert.equal(a2.lines.length, 6);
+  assert.deepEqual(a2.lines.slice(0, 5).map((l) => l.split(':')[0]), ['claude', 'hc env', 'herdr env', 'outbox', 'check']);
+  assert.equal(a2.lines[5], FAST_NOTE('&&'));
+  const s = cli(bad, '--status');
+  assert.equal(s.lines.filter((l) => l === FAST_NOTE('&&')).length, 1);
+  assert.equal(s.lines[0].startsWith('check: '), true);
 });
 
 test('settingsFor: linux', () => {
@@ -1153,6 +1217,86 @@ test('project-settings: an absent file, or only hooks, env, permissions.deny and
   // now a widening key turns an ok verdict into a refusal
   putProjectSettings(p, { hooks: {}, permissions: { allow: ['WebFetch'] } });
   assert.equal(profile.startState(p.root, p.cfg).state, 'project-settings');
+});
+
+test('project-settings: an env entry named PATH, CLAUDE_CONFIG_DIR, GHORC_* or CLAUDE_CODE_* is named; other names are not', () => {
+  freshTmp();
+  for (const name of ['PATH', 'CLAUDE_CONFIG_DIR', 'GHORC_PROFILE', 'GHORC_OUTBOX', 'CLAUDE_CODE_SUBPROCESS_ENV_SCRUB', 'CLAUDE_CODE_USE_BEDROCK']) {
+    const p = proj();
+    putProjectSettings(p, { env: { [name]: '' } });
+    assert.deepEqual(profile.startState(p.root, p.cfg), { ok: false, state: 'project-settings', text: projectSettingsText(`env.${name}`) }, name);
+  }
+  // the names are matched without regard to case (a Windows environment is case-insensitive)
+  const lower = proj();
+  putProjectSettings(lower, { env: { path: '/x', ghorc_profile: '0' } });
+  assert.equal(profile.startState(lower.root, lower.cfg).text, projectSettingsText('env.path, env.ghorc_profile'));
+  // several entries are listed after the other keys, in the order of the file; other names are left out
+  const p = proj();
+  putProjectSettings(p, { env: { NODE_ENV: 'test', GHORC_ROLE: 'lead', HOME: '/x', PATH: '/y', MY_GHORC_X: '1', CLAUDE_CODEX: '1', CLAUDE_CODE: '1' }, sandbox: {} });
+  assert.equal(profile.startState(p.root, p.cfg).text, projectSettingsText('sandbox, env.GHORC_ROLE, env.PATH'));
+  // an env with other names, an empty env and an env that is not an object are not named
+  for (const body of [{ env: { NODE_ENV: 'test', HOME: '/x', ANTHROPIC_MODEL: 'haiku' } }, { env: {} }, { env: ['PATH'] }, { env: null }]) {
+    putProjectSettings(p, body);
+    assert.notEqual(profile.startState(p.root, p.cfg).state, 'project-settings', JSON.stringify(body));
+  }
+});
+
+test('project-settings: hooks, enabledPlugins and apiKeyHelper are not named by the scan', () => {
+  freshTmp();
+  const p = proj();
+  putProjectSettings(p, { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'true' }] }] }, enabledPlugins: { 'x@y': true }, apiKeyHelper: 'echo k' });
+  assert.equal(profile.startState(p.root, p.cfg).state, 'missing-file', 'the next state is reached');
+});
+
+test('project-settings: a change of .claude/settings.json after an ok verdict gives the stale state', () => {
+  freshTmp();
+  const p = proj();
+  putProjectSettings(p, { hooks: {} });
+  assert.equal(cli(p, '--canary').code, 0);
+  assert.equal(profile.startState(p.root, p.cfg).state, 'ok');
+  // a change that the scan does not name: the content is in the fingerprint
+  putProjectSettings(p, { hooks: { PreToolUse: [] } });
+  let s = profile.startState(p.root, p.cfg);
+  assert.equal(s.state, 'stale-profile');
+  assert.equal(s.ok, false);
+  // the same keys written another way are another content too
+  putProjectSettings(p, '{ "hooks": {} }\n');
+  assert.equal(profile.startState(p.root, p.cfg).state, 'stale-profile');
+  // the old content again: the old verdict holds again
+  putProjectSettings(p, { hooks: {} });
+  assert.equal(profile.startState(p.root, p.cfg).state, 'ok');
+  // the file appears, or goes away, after a verdict made without it
+  fs.rmSync(path.join(p.root, '.claude', 'settings.json'));
+  assert.equal(profile.startState(p.root, p.cfg).state, 'stale-profile', 'removed');
+  assert.equal(cli(p, '--canary').code, 0);
+  assert.equal(profile.startState(p.root, p.cfg).state, 'ok');
+  putProjectSettings(p, { hooks: {} });
+  s = profile.startState(p.root, p.cfg);
+  assert.equal(s.state, 'stale-profile', 'added');
+  assert.equal(s.text, `worker profile: the profile changed since the last pre-start check (config, ghorc version or paths). Run node "${profile.pluginRoot()}/scripts/worker-profile.cjs" --canary again.`);
+});
+
+test('project-settings: the fingerprint holds the hash of the content, and the verdict file records it', () => {
+  freshTmp();
+  const p = proj();
+  const sha = () => profile.fingerprint(p.root, p.cfg).projectSettingsSha;
+  assert.equal(sha(), 'absent');
+  putProjectSettings(p, { hooks: {} });
+  const a = sha();
+  assert.match(a, /^[0-9a-f]{40}$/);
+  assert.equal(sha(), a, 'stable');
+  const keyA = profile.fingerprint(p.root, p.cfg).key;
+  putProjectSettings(p, { hooks: { x: [] } });
+  assert.notEqual(sha(), a);
+  assert.notEqual(profile.fingerprint(p.root, p.cfg).key, keyA, 'the key changes with the content');
+  putProjectSettings(p, { hooks: {} });
+  assert.equal(profile.fingerprint(p.root, p.cfg).key, keyA, 'and back');
+  assert.equal(cli(p, '--canary').code, 0);
+  assert.equal(profile.readVerdict(p.root).projectSettingsSha, a);
+  // a file that cannot be read as a file (a directory in its place) is its own content
+  fs.rmSync(path.join(p.root, '.claude', 'settings.json'));
+  fs.mkdirSync(path.join(p.root, '.claude', 'settings.json'));
+  assert.equal(sha(), 'unreadable');
 });
 
 test('project-settings: the state comes after no-claude and before the verdict states', () => {
