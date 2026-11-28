@@ -14,7 +14,12 @@ an unreadable file still counts). Without one every hook is silent: nothing is d
 lead; `GHORC_ROLE=lead` only switches on the strict mode (`readGuard.leadNoMedia`, `heavyGuard.requireLeadEnv`).
 
 **Failure behavior.** A hook that fails internally (bad stdin, unreadable state, an exception) allows the call. The
-only deliberate deny on an error is the "config invalid" one of the heavy guard.
+only deliberate deny on an error is the "config invalid" one of the heavy guard, and the opt-in isolation checks
+([isolation.md](isolation.md)): an invalid config or an internal error of subagent confinement while
+`isolation.subagents` is `"on"`, an invalid config with `isolation.workerProfile` on, and the start states of the
+worker profile. The tabs guard and the heavy guard also deny on purpose an `hc` or `herdr` command they cannot parse, a
+`herdr tab create` of the wrong shape, and an `hc send` whose target cannot be read. Confinement still fails open when node cannot
+start the hook, when `context-guard.cjs` cannot load and at Claude Code's 5 s hook timeout.
 
 ## read-guard.cjs
 
@@ -271,6 +276,16 @@ only warns. The flag and its throttle state live in `<tmp>/ghorc-<user>`; a deny
 
 **How to disable or loosen.** Raise `thresholds.ctxHandoff`, or disable the plugin.
 
+**Subagent confinement.** The same script checks the PreToolUse calls of a subagent (`agent_id`) when `isolation.subagents`
+is `"on"` (`scripts/lib/confine.cjs`): tools outside a fixed list, path arguments outside the project, its
+`.claude/ghorc-out`, the session memory directory and `isolation.extraDirs`, writes into a `.git` directory, `Glob` and
+`Grep` patterns that reach outside, and shell commands that are not on `isolation.commands` or that use variables,
+substitutions, backticks or outside paths are denied. The rules, texts and limits are in [isolation.md](isolation.md).
+*Cost:* the main session pays one property test; a subagent call pays the config lookup, plus one file read with the key
+off, plus about 1-5 ms with it on. *Failure behavior:* while the key is on, an internal error and an invalid config deny
+the call (fail-closed); with the key off or absent nothing is checked. It still fails open when node cannot start the
+hook, when `context-guard.cjs` cannot load and at the 5 s timeout. Test seam: `GHORC_CONFINE_TEST_THROW=1`.
+
 ## capacity-guard.cjs
 
 **When it fires.** Stop, UserPromptSubmit, SubagentStart and SubagentStop. Off by default: without
@@ -387,6 +402,17 @@ that binds every session (lead, subagent, worker) is the dev-command rule below.
   `herdr` are skipped like `timeout` and `setsid`; a quoted `env -S` string in front of `hc` or `herdr` (`env -S'hc run' ...`) is
   denied. The send checks, the built-in deny for subagents and workers and the heavy-command matching look through the same env
   options, also with the string attached (`env -Shc run ...`) and with `env --`.
+- **Worker profile (only with `isolation.workerProfile` on).** A worker start (`hc run ... claude`, `herdr agent start`,
+  and the worker `herdr tab create`; not a lead name, not a long-lived tab) must carry the words that
+  `node "<plugin>/scripts/worker-profile.cjs" --args` prints: the claude words as one run, with no other option than
+  `-n`, `--model` and `--effort` and each profile option once; the `env` words and the removal of the `isolation.dropEnv`
+  names (hc: `env -u NAME` or `-i`; herdr: `--env NAME=value` and `--env NAME=` on the tab); an assignment that contradicts
+  a profile word is denied. The start state of the pre-start check must allow a start (`ok`); its text is the deny
+  otherwise. With an invalid config an agent start is denied instead of passing unchecked. The guard also reads report
+  files in the outbox of the profile (`<ghorc tmp dir>/worker-out-<root hash>/<name>.md`) besides
+  `.claude/ghorc-out/`; `NORESULT` and `GONE` name that path. Texts, start lines and the check:
+  [isolation.md](isolation.md#worker-profile). Cost for a start with the profile on: three small file reads, one `mkdir -p`
+  of the outbox and a `PATH` scan (about 5-20 ms, no process); other commands pay nothing.
 - **Workspace (herdr).** The lead's own workspace is the `workspace_id` of this session's row in `herdr agent list` (matched by
   session id: a pane the owner moved gets a new id while the process keeps the old ones in its env); without that row it is the prefix of `HERDR_PANE_ID` (`w4:p1` is in `w4`); `HERDR_WORKSPACE_ID` alone is taken as
   it is, and when both are set and disagree, or neither is, the workspace is unknown and only presence checks apply. When the row

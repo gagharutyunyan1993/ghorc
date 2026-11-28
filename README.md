@@ -67,6 +67,7 @@ before it runs.
 | 📊 | **Status line** | Model, effort, context %, 5h and 7d usage, role, branch, at a glance. |
 | 📒 | **Call ledger** | One line per subagent call: role, model, tokens, duration. Never the prompt. |
 | 🔒 | **Opt-in guards** | `git-guard` (no `--no-verify` and friends), `ci-retry-guard`, `capacity-guard`. |
+| 🧱 | **Isolation (opt-in)** | Subagent confinement, worker profile, pre-start check ([docs](docs/isolation.md)). |
 | 🪶 | **Light and safe** | Zero dependencies, no network calls, opt-in per project, fails open on internal errors. |
 
 ## 🚀 Quick start (60 seconds)
@@ -184,6 +185,8 @@ Full cycle: [docs/workflow.md](docs/workflow.md).
 | A subagent starting agents or sending prompts (list below) | Reports: at most 25 lines, the rest to a file |
 | A PDF without `pages`; media outside the `media` role; media budgets | Context thresholds: 120K, 150K |
 | Any heavy command while `.claude/ghorc.json` is invalid | The lead runs the full check once, in the background |
+| With `isolation.subagents` on: a subagent's tool, path or command outside the project | |
+| With `isolation.workerProfile` on: a worker start without the profile words or a passing pre-start check | |
 
 Denied for subagents: `claude -p`, `herdr agent start|prompt|send-keys`, `herdr pane run|send-keys|send-text`,
 `hc run|exec|keys|interrupt` (and `hc send`, except a worker to its own parent).
@@ -261,8 +264,10 @@ Known limits:
   do not name. `heavyCommands` is empty by default, and then the heavy guard denies nothing.
 - **The heavy guard is not a scheduler.** It does not queue or limit parallel runs; it only denies matched commands to
   subagents and workers.
-- **Fail-open.** On an internal error the hooks let the call proceed. The one exception: an invalid
-  `.claude/ghorc.json` makes the heavy guard deny heavy commands for everyone until the file is fixed.
+- **Fail-open.** On an internal error the hooks let the call proceed, except the opt-in isolation checks. The one other
+  exception: an invalid `.claude/ghorc.json` makes the heavy guard deny heavy commands for everyone until the file is
+  fixed. The isolation checks are off by default; read [docs/isolation.md](docs/isolation.md#limits) before relying on
+  them (on native Windows there is no sandbox).
 
 ## ❓ FAQ
 
@@ -347,6 +352,7 @@ claude plugin marketplace remove ghorc
 | [models.md](docs/models.md) | which model and effort each role and class of work gets, and why |
 | [hooks.md](docs/hooks.md) | each hook, the status line, the watchdog and the scripts |
 | [configuration.md](docs/configuration.md) | every key of `.claude/ghorc.json` |
+| [isolation.md](docs/isolation.md) | opt-in subagent confinement, worker profile and pre-start check |
 | [handoff.md](docs/handoff.md) | handing the lead shift to a fresh session |
 | [with-herdr.md](docs/with-herdr.md) | optional terminal integration (`hc` and `herdr` backends) |
 | [troubleshooting.md](docs/troubleshooting.md) | denials, status line, watchdog, updating |

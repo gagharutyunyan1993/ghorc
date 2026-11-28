@@ -203,6 +203,11 @@ file: `DONE <name>` / `BLOCKED <name>: <reason>` / `HANDOFF <name>`. A result li
 not count: the lead does not see your screen as a result.</report_back>
 ```
 
+With `isolation.workerProfile` on, a tab worker's brief is written to, and its report expected in, the outbox directory
+that `node "<plugin>/scripts/worker-profile.cjs" --args` prints (`outbox:`): the brief is `<O>/<name>-brief.md` and the
+report `<O>/<name>.md`, with the result line last as usual; the tabs guard reads reports there too. Lead tabs keep
+`.claude/ghorc-out/` ([isolation.md](isolation.md#worker-profile)).
+
 The effort goes on the Agent call (`effort: "medium"`), not in the brief. A smaller, runnable example is
 [examples/demo/briefs/fix-slugify.md](../examples/demo/briefs/fix-slugify.md) with its
 [expected report](../examples/demo/expected-report.md).
@@ -245,12 +250,14 @@ not the conversation. While a background `full` runs, the lead waits for the not
 | `permissions` (warning, owner decision) | `<project>/.claude/ghorc.json` | `worker.permissionArgs` and `handoff.candidatePermissionArgs` from `--mode <bypass\|acceptEdits\|prompts>`; the owner answers, `--apply all` never picks |
 | `leadTabClose` (warning, owner decision) | `<project>/.claude/ghorc.json` | `handoff.allowSendKeysExit` from `--closer <lead\|owner>`: whether the new lead closes the old lead tab after a handoff (`lead`) or the owner does (`owner`, the default); ok once the key is set in the project file, so setup asks once; `--apply all` never picks |
 | `bypassPrompt` (warning, owner decision) | `~/.claude/settings.json` | `skipDangerousModePermissionPrompt` = `true`, so the first worker started in bypassPermissions does not stop on the one-time warning |
+| `confine` (warning, owner decision) | `<project>/.claude/ghorc.json` | `isolation.subagents` from `--confine <on\|off>`: keeps a subagent's file tools and commands inside the project, fail-closed while on; `off` is the 0.11.5 behaviour; ok once the key is in the project file; `--apply all` never picks ([isolation.md](isolation.md#subagent-confinement)) |
+| `workerProfile` (warning, owner decision) | `<project>/.claude/ghorc.json` | `isolation.workerProfile` from `--profile <on\|off>`; `on` also writes `worker.permissionArgs` = `[]` and prints the next step, `node "<plugin>/scripts/worker-profile.cjs" --canary`; ok once the key is in the project file; `--apply all` never picks ([isolation.md](isolation.md#worker-profile)) |
 | `explore` (warning) | `<project>/.claude/agents/Explore.md` | a project `Explore` agent on `haiku` (from `templates/Explore.md`); the built-in one runs on the lead's model. An existing file is left as it is |
 
 `heavy` proposes regexes from the script names in `package.json` of the project root and `app/` (test, e2e, build and
 lint names). It never proposes a pattern that matches `checks.fast`, and drops `test:x` when `test` is proposed.
 `--check` lists the proposals; `--apply heavy` prints and writes them. `heavy`, `watchdog`, `explore`,
-`permissions`, `leadTabClose` and `bypassPrompt` are warning items: they never make `--check` unclean and `--apply all` skips them, so name them. `--apply all` does include `model` and
+`permissions`, `leadTabClose`, `confine`, `workerProfile` and `bypassPrompt` are warning items: they never make `--check` unclean and `--apply all` skips them, so name them. `--apply all` does include `model` and
 `effort`. `pct` is GLOBAL (every project) unless `--project` is given. `--apply` first copies `settings.json` to
 `settings.json.ghorc-<timestamp>.bak`, changes only the listed keys and prints a diff. Changes take effect in a new
 session. `GHORC_HOME` overrides the home directory (used by tests).

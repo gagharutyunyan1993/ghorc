@@ -1,5 +1,68 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Subagent confinement, opt-in (`isolation.subagents`, default `"off"`). With `"on"`, a subagent's tool calls stay in the
+  project: path arguments (`file_path`, `notebook_path`, `path` and other `...path`/`...file`/`...dir` fields) must
+  resolve, links followed, inside the project, the main checkout's `.claude/ghorc-out` from a linked worktree, the
+  session's memory directory or `isolation.extraDirs` (the plugin directory is readable); a write tool may not write
+  into a `.git` directory (git settings and hooks run programs); Glob and Grep patterns may not be absolute or use `~`
+  or `..`; a shell command runs only when every segment starts with an entry of `isolation.commands` (or
+  `checks.fast`), it names no path outside those directories (quoted ones included) and it uses no variable,
+  substitution or backtick; tools outside a fixed list (WebFetch, WebSearch, Agent, MCP tools, unknown ones) are
+  refused, `ghorc:consult` keeps the chrome MCP tools and `isolation.allowTools` adds more. The rule runs inside
+  `context-guard.cjs`, which already sees every tool call, so no hook process is added. While the key is on, an error in
+  the check and an invalid `.claude/ghorc.json` refuse the call. The default `isolation.commands` holds git read and
+  commit commands, `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `pdftotext`, `pdftoppm` and `hc send`; `rg`, `sort`,
+  `uniq` and `git grep` are left out because they take options that run another program or write a file. Known limit:
+  each entry allows every argument of that program, so the list keeps a worker or subagent from reaching for other
+  programs but is not a barrier against one that deliberately uses an allowed program to run code (the test command,
+  git hooks, an option such as `--output`); commands are judged on their text, so a listed program that opens paths by
+  itself (tests, scripts, git hooks) is not confined; hard links are not detected; a hook that cannot start or is killed
+  at the 5 s timeout lets the call through (Claude Code's rule for a failing hook).
+- Worker profile, opt-in (`isolation.workerProfile`, default `false`): tab workers start with `--permission-mode dontAsk`
+  (no prompts, anything not allowed is denied), an exact command list (`isolation.commands` and `checks.fast`), file
+  tools only inside the worker's directory and the outbox (`permissions.blockReadsOutsideWorkingDirectories`,
+  `blockWritesOutsideWorkingDirectories`), no MCP servers (`--strict-mcp-config`), a named tool list
+  (`isolation.workerTools`), no user settings, plugins or hooks (`--setting-sources project`, ghorc loaded through
+  `--plugin-dir`), the GitHub token variables (`isolation.dropEnv`) removed, and on Linux and WSL2 the Claude Code
+  sandbox. `node scripts/worker-profile.cjs --args` prints the start words, which hold this machine's paths; the tabs
+  guard refuses a worker start without them, with any option besides `-n`, `--model`, `--effort` and the profile words
+  (an allow-list, so a flag nobody foresaw cannot widen the profile), or without the environment words, and refuses
+  an environment word that contradicts a profile word. Profiled workers read their brief from and write their report
+  to the outbox in the ghorc tmp directory; the guard reads results there too. The environment scrub
+  (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`, key `isolation.envScrub`) is off by default: on Claude Code 2.1.332 it makes
+  the session start in `default` permission mode instead of `dontAsk`, which in a worker tab means prompts. The
+  profile's default therefore removes the four GitHub token variables only; other credentials in the lead's
+  environment reach a worker's commands unless named in `isolation.dropEnv`, and `isolation.envScrub: true` is refused
+  by the pre-start check on that version. On native Windows there is no sandbox: an allowed command such as `npm test`
+  or `git commit` runs project code with your full rights and can read and write anything you can.
+- Pre-start check: `node scripts/worker-profile.cjs --canary` runs one Haiku session with the profile that tries to read
+  and write outside, to run a command that is not on the list and to write into the outbox; code decides the verdict
+  from the session's events, its permission denials and the disk, never from the model's answer. While the verdict for
+  the current Claude Code binary, ghorc version and profile is not `ok`, the tabs guard refuses worker starts and says
+  why. Known limit: the check runs in a throwaway directory, so the project's own `.claude/settings.json` (which a
+  worker loads) is not part of it; `--status` lists its allow rules.
+- `/ghorc:setup` items `confine` and `workerProfile` (owner decisions, asked once; `--apply all` never picks them).
+  With the profile on, `worker.permissionArgs` must be `[]`.
+- New page `docs/isolation.md`; the lead and brief skills carry the profiled start and the outbox report path.
+
+### Verified live
+- On native Windows 11 with Claude Code 2.1.332 (Haiku, `claude -p`): the full word set starts a session in `dontAsk`
+  with exactly the six tools, no MCP servers and the `ghorc` plugin loaded; the seven-step check prompt gives the
+  expected result (steps 1 and 2 allowed, steps 3 to 7 refused and listed in `permission_denials`, nothing written
+  outside, the secret nowhere in the output, about 16 s and 0.002 to 0.004 USD); a Bash call that matches no allow rule
+  is refused as a whole in `dontAsk`; the comma `--tools` word and `--permission-mode dontAsk` after it work from
+  PowerShell; `herdr tab create ... --env GH_TOKEN=` is accepted and the variable is an empty string in the pane; a
+  worker in a worktree under `.claude/worktrees/` can edit, write, `git add` and `git commit` with those commands allowed.
+
+### Not run against a live herdr, hc or Linux
+- No profiled worker was started in a real herdr or hc tab: the start forms ran only against the guard and a fake
+  `claude`.
+- The Linux sandbox block: WSL2 on the test machine has no bubblewrap or socat, Claude Code 2.1.220 and Node 12.
+- Subagent confinement ran against recorded hook input only; no live subagent was refused.
+
 ## 0.11.5 - 2026-11-28
 
 ### Added

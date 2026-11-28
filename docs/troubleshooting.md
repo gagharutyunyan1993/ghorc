@@ -23,6 +23,43 @@ Every deny is also in `<tmp>/ghorc-<user>/denials.log` ([hooks.md](hooks.md#deni
 - **The heavy guard denies nothing.** `heavyCommands` is empty (the default). Run `/ghorc:setup`: it proposes
   patterns from your `package.json` scripts and writes them only after you confirm (`--apply heavy`).
 
+## Isolation
+
+Only with the opt-in keys of [isolation.md](isolation.md) set. Every text below starts with `isolation.subagents:` or
+`worker profile:`; the full list with the reader's action is in that page.
+
+- **A subagent call is refused with `isolation.subagents: ...`.** Confinement is on (`isolation.subagents: "on"`). The
+  text names the cause: a tool outside the list, a path outside the project, a pattern that reaches outside, a write into
+  `.git`, a command that is not on `isolation.commands`, or a variable, substitution or backtick in a command. The
+  subagent reports back; the lead copies an outside file into `.claude/ghorc-out/`, or the owner adds an
+  `isolation.extraDirs` entry, an `isolation.allowTools` regex or an `isolation.commands` entry.
+- **Every subagent call is refused: ".claude/ghorc.json is invalid".** With the key on, an invalid config refuses all
+  subagent calls. Run `node "<plugin>/scripts/check-config.cjs"` and fix the file.
+- **"the confinement check failed (<message>)".** An internal error while the key is on. Run the config check; if it
+  stays, the owner sets `isolation.subagents` to `"off"` and reports the message.
+- **A worker start is refused with `worker profile: ...`.** The profile is on. For "the profile words are missing or out
+  of order", an option that is not allowed, a doubled option or a missing environment word, run
+  `node "<plugin>/scripts/worker-profile.cjs" --args` and copy the words; never type them from memory.
+- **A worker start is refused with a start-state text** ("no pre-start check has passed", "Claude Code changed", "the
+  profile changed", "the settings file ... is missing"). Run `node "<plugin>/scripts/worker-profile.cjs" --canary`; it
+  prints `verdict: ok` when starts are allowed again. A Claude Code or ghorc update makes the verdict stale, and so does a
+  config change.
+- **The settings file or the outbox is gone.** An OS temp cleaner (Windows Storage Sense) removed it from the ghorc tmp
+  directory. Run `--canary` again; it writes both. To keep them, set `GHORC_TMP` to a directory the cleaner does not
+  touch.
+- **"has a space or a quote".** The ghorc tmp directory or the plugin directory has a space or a quote, so the profile
+  words cannot be plain words. Set `GHORC_TMP` to a path without one; a plugin directory with a space must be moved.
+- **The pre-start check ended `failed`.** Tell the owner and do not rerun it in a loop. `log:` in its output is the
+  session's event stream. `permission mode is default, not dontAsk` means `isolation.envScrub` is `true`, which Claude
+  Code 2.1.332 does not allow with `dontAsk`; set it to `false`.
+- **The pre-start check ended `silent` or `error`.** `silent`: run it once more; a second `silent` goes to the owner.
+  `error`: the reason says what to fix (`claude` not found on `PATH`, a missing binary, no init event).
+- **A profiled worker's report is not found.** It is in the outbox (`outbox:` line of `--args`), not in
+  `.claude/ghorc-out/`; `NORESULT` and `GONE` name the path.
+- **A profiled worker is refused a command.** Claude Code's "don't ask mode" text: the command is not on
+  `isolation.commands` or `checks.fast`. The worker reports `BLOCKED` with the command; the owner adds it to the list if
+  workers should run it.
+
 ## Status line and ctx
 
 - **Status line empty.** `statusLine` is missing from settings, or `node` is not on `PATH`. Run `/ghorc:setup` and

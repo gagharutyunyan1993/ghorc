@@ -27,6 +27,13 @@ asking. What still holds then: ghorc's PreToolUse hooks deny as usual (verified 
 bypass), your deny rules apply, critical-path removals and `AskUserQuestion` still stop the session, and an
 organization's `disableBypassPermissionsMode` setting turns the mode off.
 
+## Opt-in isolation
+
+Subagent confinement (`isolation.subagents`) and the worker profile (`isolation.workerProfile`, with a pre-start check)
+are off by default and described in [docs/isolation.md](docs/isolation.md), limits included. On native Windows there is
+no sandbox: an allowed command such as `npm test` or `git commit` runs project code (tests, git hooks) with your full
+rights, and that code can read and write anything you can.
+
 ## What the hooks cannot do
 
 - They make no network calls: the scripts use no HTTP, socket or fetch API.
@@ -39,7 +46,9 @@ organization's `disableBypassPermissionsMode` setting turns the mode off.
 
 On an internal error (bad stdin, unreadable state, exception) the guard hooks fail open: the tool call proceeds. The
 one exception is an invalid `.claude/ghorc.json` (bad JSON, wrong type, broken regex): then the heavy-command guard
-denies heavy commands with the reason until the file is fixed.
+denies heavy commands with the reason until the file is fixed. The opt-in isolation checks are the exception the other
+way: while `isolation.subagents` is `"on"` an internal error or an invalid config refuses a subagent's call, and with
+`isolation.workerProfile` on a worker start is refused until the config is valid and the pre-start check has passed.
 
 ## Where state lives
 
