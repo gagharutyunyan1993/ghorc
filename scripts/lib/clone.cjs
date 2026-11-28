@@ -803,10 +803,14 @@ function catBlobs(root, ids) {
 }
 // Tracked links whose own name is on the session config lists make the path they point to session config too (a CLAUDE.md that is a
 // link to docs/agent.md loads docs/agent.md): the target of each such link of `entries` (parseLsTree of one revision), normalised,
-// lower-case, relative to the project, followed through further links of the tree (up to 8 hops). Targets outside the project are left out.
+// lower-case, relative to the project. The target counts as written and as really read: every prefix of it (the last component
+// included) that is itself a tracked link of the same tree is swapped for what it points to, until none is (LINK_HOPS swaps at most).
+// A target that does not settle within the limit, or that leaves the project, is no target.
+const LINK_HOPS = 40;
 function linkTargets(root, entries, cfg, hooksRel) {
   const links = new Map(entries.filter((e) => e.mode === '120000').map((e) => [e.path, e.sha]));
   if (!links.size) return [];
+  const linkAt = new Map([...links.keys()].map((p) => [p.toLowerCase(), p]));
   const named = [...links.keys()].filter((p) => configPathReason(p, cfg, hooksRel) === SESSION_CONFIG);
   if (!named.length) return [];
   const blobs = catBlobs(root, [...new Set([...links.values()])]);
@@ -820,11 +824,31 @@ function linkTargets(root, entries, cfg, hooksRel) {
   };
   const out = new Set();
   for (const p of named) {
+    const seen = new Set();
     let cur = targetOf(p);
-    for (let hop = 0; cur && hop < 8; hop++) {
-      out.add(cur.toLowerCase());
-      cur = links.has(cur) ? targetOf(cur) : null;
+    let settled = false;
+    for (let hop = 0; cur && hop <= LINK_HOPS; hop++) {
+      seen.add(cur.toLowerCase());
+      const comps = cur.split('/');
+      let next = null;
+      for (let i = 1; i <= comps.length && next === null; i++) {
+        const real = linkAt.get(comps.slice(0, i).join('/').toLowerCase());
+        if (real === undefined) continue;
+        const t = targetOf(real);
+        if (t === null) {
+          cur = null; // a link on the way points nowhere usable (outside the project, empty, unreadable): no target
+          break;
+        }
+        next = [t, ...comps.slice(i)].join('/');
+      }
+      if (cur === null) break;
+      if (next === null) {
+        settled = true;
+        break;
+      }
+      cur = next;
     }
+    if (settled) for (const s of seen) out.add(s);
   }
   return [...out];
 }

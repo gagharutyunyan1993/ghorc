@@ -1153,7 +1153,7 @@ test('profileOn and the exports of the contract', () => {
   for (const v of [false, 'true', 1, null, undefined]) assert.equal(profile.profileOn({ isolation: { workerProfile: v } }), false);
   assert.equal(profile.profileOn({}), false);
   assert.equal(profile.profileOn(null), false);
-  for (const n of ['profileOn', 'pluginRoot', 'settingsPath', 'outboxDir', 'verdictPath', 'logPath', 'commandList', 'settingsFor', 'claudeWords', 'envWords', 'pathProblem', 'findClaude', 'fingerprint', 'readVerdict', 'startState', 'forGuard', 'judge', 'runCanary', 'ALLOWED_WITH_PROFILE', 'SINGLE_WITH_PROFILE']) {
+  for (const n of ['profileOn', 'pluginRoot', 'settingsPath', 'outboxDir', 'verdictPath', 'logPath', 'commandList', 'checksFastNote', 'settingsSha', 'settingsFor', 'claudeWords', 'envWords', 'pathProblem', 'findClaude', 'fingerprint', 'readVerdict', 'startState', 'forGuard', 'judge', 'runCanary', 'ALLOWED_WITH_PROFILE', 'SINGLE_WITH_PROFILE']) {
     assert.ok(n in profile, `${n} is exported`);
   }
   assert.deepEqual(profile.ALLOWED_WITH_PROFILE, ['-n', '--name', '--model', '--effort']);
@@ -1219,9 +1219,9 @@ test('project-settings: an absent file, or only hooks, env, permissions.deny and
   assert.equal(profile.startState(p.root, p.cfg).state, 'project-settings');
 });
 
-test('project-settings: an env entry named PATH, CLAUDE_CONFIG_DIR, GHORC_* or CLAUDE_CODE_* is named; other names are not', () => {
+test('project-settings: an env entry named PATH, CLAUDE_CONFIG_DIR, NODE_OPTIONS, GHORC_* or CLAUDE_CODE_* is named; other names are not', () => {
   freshTmp();
-  for (const name of ['PATH', 'CLAUDE_CONFIG_DIR', 'GHORC_PROFILE', 'GHORC_OUTBOX', 'CLAUDE_CODE_SUBPROCESS_ENV_SCRUB', 'CLAUDE_CODE_USE_BEDROCK']) {
+  for (const name of ['PATH', 'CLAUDE_CONFIG_DIR', 'NODE_OPTIONS', 'GHORC_PROFILE', 'GHORC_OUTBOX', 'CLAUDE_CODE_SUBPROCESS_ENV_SCRUB', 'CLAUDE_CODE_USE_BEDROCK']) {
     const p = proj();
     putProjectSettings(p, { env: { [name]: '' } });
     assert.deepEqual(profile.startState(p.root, p.cfg), { ok: false, state: 'project-settings', text: projectSettingsText(`env.${name}`) }, name);
@@ -1297,6 +1297,58 @@ test('project-settings: the fingerprint holds the hash of the content, and the v
   fs.rmSync(path.join(p.root, '.claude', 'settings.json'));
   fs.mkdirSync(path.join(p.root, '.claude', 'settings.json'));
   assert.equal(sha(), 'unreadable');
+});
+
+test('project-settings: env.NODE_OPTIONS is named with the same note, also next to other keys and in lower case; NODE_ENV is not', () => {
+  freshTmp();
+  const p = proj();
+  putProjectSettings(p, { env: { NODE_OPTIONS: '--require ./x.js' } });
+  const s = profile.startState(p.root, p.cfg);
+  assert.deepEqual(s, { ok: false, state: 'project-settings', text: projectSettingsText('env.NODE_OPTIONS') });
+  assert.equal(s.text, 'worker profile: .claude/settings.json of this project holds env.NODE_OPTIONS (or cannot be read), which a profiled worker would load too and which would widen it. Move these keys to .claude/settings.local.json (a profiled worker does not load that file), then start the worker again.');
+  putProjectSettings(p, { env: { node_options: '--require ./x.js', PATH: '/y' }, permissions: { defaultMode: 'plan' } });
+  assert.equal(profile.startState(p.root, p.cfg).text, projectSettingsText('permissions.defaultMode, env.node_options, env.PATH'));
+  putProjectSettings(p, { env: { NODE_ENV: 'test', NODE_OPTIONS_X: '1' } });
+  assert.notEqual(profile.startState(p.root, p.cfg).state, 'project-settings');
+  assert.equal(cli(p, '--status').lines[0].startsWith('check: worker profile: the settings file'), true, '--status reaches the next state');
+  putProjectSettings(p, { env: { NODE_OPTIONS: '' } });
+  const r = cli(p, '--status');
+  assert.equal(r.code, 1);
+  assert.equal(r.lines[0], `check: ${projectSettingsText('env.NODE_OPTIONS')}`);
+});
+
+test('settingsSha: the three forms of projectSettingsSha, computed by the same code for any directory', () => {
+  freshTmp();
+  const p = proj();
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-sha-'));
+  try {
+    // absent: a directory without the file, a directory that does not exist, a path whose parent is a file
+    assert.equal(profile.settingsSha(p.root), 'absent');
+    assert.equal(profile.settingsSha(path.join(other, 'nope')), 'absent');
+    fs.writeFileSync(path.join(other, 'afile'), 'x');
+    assert.equal(profile.settingsSha(path.join(other, 'afile')), 'absent');
+    assert.equal(profile.fingerprint(p.root, p.cfg).projectSettingsSha, profile.settingsSha(p.root), 'the fingerprint holds the same value');
+    // the sha1 text, the same for the same bytes in another directory, another one for other bytes
+    putProjectSettings(p, { hooks: {} });
+    const sha = profile.settingsSha(p.root);
+    assert.match(sha, /^[0-9a-f]{40}$/);
+    fs.mkdirSync(path.join(other, '.claude'));
+    fs.writeFileSync(path.join(other, '.claude', 'settings.json'), JSON.stringify({ hooks: {} }));
+    assert.equal(profile.settingsSha(other), sha, 'the same bytes in a worktree give the same value (comparable with ===)');
+    assert.equal(profile.fingerprint(p.root, p.cfg).projectSettingsSha, sha);
+    assert.equal(profile.fingerprint(p.root, p.cfg).projectSettingsSha === profile.settingsSha(other), true);
+    fs.writeFileSync(path.join(other, '.claude', 'settings.json'), JSON.stringify({ hooks: {} }, null, 2));
+    assert.notEqual(profile.settingsSha(other), sha, 'other bytes, other value');
+    // unreadable: the path exists and is not a readable file
+    fs.rmSync(path.join(other, '.claude', 'settings.json'));
+    fs.mkdirSync(path.join(other, '.claude', 'settings.json'));
+    assert.equal(profile.settingsSha(other), 'unreadable');
+    // an ok verdict stores the value of the project root
+    assert.equal(cli(p, '--canary').code, 0);
+    assert.equal(profile.readVerdict(p.root).projectSettingsSha, profile.settingsSha(p.root));
+  } finally {
+    fs.rmSync(other, { recursive: true, force: true });
+  }
 });
 
 test('project-settings: the state comes after no-claude and before the verdict states', () => {

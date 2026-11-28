@@ -13,11 +13,13 @@
 
 // Subagent-only denies, built in (not from config).
 // herdr: starting an agent, and every way to put text or keys into another pane (the lead's prompt channel).
-const HERDR = String.raw`^\s*(?:\S*[\\/])?herdr(?:\.exe)?(?:\s+--?[\w-]+(?:=\S+)?)*\s+`;
+// An option word is written -[\w-]+ everywhere below (not --?[\w-]+, which reads a leading -- two ways and backtracks
+// exponentially over a run of options).
+const HERDR = String.raw`^\s*(?:\S*[\\/])?herdr(?:\.exe)?(?:\s+-[\w-]+(?:=\S+)?)*\s+`;
 // hc (herdr-app): run and exec start programs and agents, keys and interrupt drive another terminal. `hc send` is not in
 // the list: it is the report channel of a worker to its parent, so heavy-check-guard.cjs judges it by its target
 // (hcSendTargets below).
-const HC = String.raw`^\s*(?:\S*[\\/])?hc(?:\.exe)?(?:\s+--?[\w-]+(?:=\S+)?)*\s+`;
+const HC = String.raw`^\s*(?:\S*[\\/])?hc(?:\.exe)?(?:\s+-[\w-]+(?:=\S+)?)*\s+`;
 const BUILTIN_SUBAGENT_DENY = [
   /^\s*claude\b.*\s(?:-p|--print)\b/i,
   new RegExp(`${HERDR}(?:agent\\s+(?:start|prompt|send-keys)|pane\\s+(?:run|send-keys|send-text))\\b`, 'i'),
@@ -89,7 +91,7 @@ const WRAPPER_PREFIX = new RegExp(
 // options, the ones with a separate value listed: timeout [-k D] [-s SIG] DURATION, nice [-n N], stdbuf -oL, sudo [-u U],
 // setsid [-w], cmd /c start ["title"] [/b]. `timeout -k 1 5 herdr pane run ...` is peeled down to the herdr command.
 const WRAPPER_PATH = String.raw`(?:\S*[\\/])?`;
-const TIMEOUT_WRAPPER = String.raw`${WRAPPER_PATH}g?timeout(?:\.exe)?\s+(?:(?:-[A-Za-z]*[ks]\s*\S+|--(?:kill-after|signal)(?:=|\s+)\S+|--[\w-]+|-\w+)\s+)*(?:inf(?:inity)?|[\d.]+[smhd]?)\s+`;
+// timeout, chroot, flock and script (and the slot wrapper's options) are not regular expressions: see "Heads read word by word".
 const NICE_WRAPPER = String.raw`${WRAPPER_PATH}nice(?:\.exe)?\s+(?:(?:-n\s*\S+|--adjustment(?:=|\s+)\S+|--?\d+|--?[A-Za-z][\w-]*)\s+)*`;
 const STDBUF_WRAPPER = String.raw`${WRAPPER_PATH}stdbuf(?:\.exe)?\s+(?:(?:-[ioe]\s*\S+|--(?:input|output|error)(?:=|\s+)\S+)\s+)+`;
 // sudo's options are case-sensitive (-H and -P take no value, -h and -p do), so it is peeled by its own regex without the i flag.
@@ -97,17 +99,11 @@ const SUDO_PREFIX = new RegExp(
   String.raw`^${WRAPPER_PATH}[Ss][Uu][Dd][Oo](?:\.[Ee][Xx][Ee])?\s+(?:(?:-[A-Za-z]*[ughpCDRrTU]\s+\S+|--(?:user|group|host|prompt|chdir|role|type|other-user|close-from)(?:=|\s+)\S+|--?[A-Za-z][\w-]*)\s+)*`,
 );
 const DOAS_WRAPPER = String.raw`${WRAPPER_PATH}doas(?:\.exe)?\s+(?:(?:-[uC]\s*\S+|-\w+)\s+)*`;
-const CHROOT_WRAPPER = String.raw`${WRAPPER_PATH}chroot(?:\.exe)?\s+(?:(?:--(?:userspec|groups)(?:=|\s+)\S+|--[\w-]+)\s+)*\S+\s+`;
 const WATCH_WRAPPER = String.raw`${WRAPPER_PATH}watch(?:\.exe)?\s+(?:(?:-[ni]\s*\S+|--interval(?:=|\s+)\S+|--?[A-Za-z][\w-]*)\s+)*`;
 const PARALLEL_WRAPPER = String.raw`${WRAPPER_PATH}parallel(?:\.exe)?\s+(?:(?:-[jnNSalLsmXC]\s+\S+|--(?:jobs|max-args|max-procs|sshlogin|arg-file|delimiter)(?:=|\s+)\S+|--?[A-Za-z][\w-]*(?:=\S+)?)\s+)*`;
 const IONICE_WRAPPER = String.raw`${WRAPPER_PATH}ionice(?:\.exe)?\s+(?:(?:-[cn]\s*\S+|--(?:class|classdata)(?:=|\s+)\S+|--?[A-Za-z][\w-]*)\s+)*`;
 const CHRT_WRAPPER = String.raw`${WRAPPER_PATH}chrt(?:\.exe)?\s+(?:--?[A-Za-z][\w-]*\s+)*\d+\s+`;
 const TASKSET_WRAPPER = String.raw`${WRAPPER_PATH}taskset(?:\.exe)?\s+(?:-[A-Za-z]+\s+)*(?:(?:-c|--cpu-list)\s+\S+|0x[0-9a-f]+|\d[0-9a-f]*)\s+`;
-// flock [-n] [-w S] FILE cmd, and flock FILE -c "cmd" (the quoted command is inlined, see WRAP_HEAD).
-const FLOCK_BASE = String.raw`${WRAPPER_PATH}flock(?:\.exe)?\s+(?:(?:-[wE]\s*\S+|--(?:timeout|wait|conflict-exit-code)(?:=|\s+)\S+|--?[A-Za-z][\w-]*)\s+)*\S+\s+`;
-const FLOCK_WRAPPER = String.raw`${FLOCK_BASE}(?:-c\s+)?`;
-// script [-q] -c "cmd" [file]
-const SCRIPT_HEAD = String.raw`${WRAPPER_PATH}script(?:\.exe)?\s+(?:(?:-[IOTEmo]\s+\S+|-[A-Za-z]+|--[\w-]+(?:=\S+)?)\s+)*?-[A-Za-z]*c\s+`;
 // find ... -exec cmd {} \;  (the braces and ; cut the segment after cmd's arguments)
 const FIND_WRAPPER = String.raw`${WRAPPER_PATH}find(?:\.exe)?\s+(?:\S+\s+)*?-(?:exec|execdir|ok|okdir)\s+`;
 // PowerShell Invoke-Expression "cmd" / iex "cmd" (the quoted command is inlined, see WRAP_HEAD).
@@ -115,13 +111,11 @@ const IEX_HEAD = String.raw`(?:Invoke-Expression|iex|eval)\s+(?:-Command\s+)?`;
 const SETSID_WRAPPER = String.raw`${WRAPPER_PATH}setsid(?:\.exe)?\s+(?:(?:-[wcf]+|--(?:wait|ctty|fork))\s+)*`;
 const START_WRAPPER = String.raw`start\s+(?:""\s+|"[^"]*"\s+)?(?:\/[A-Za-z]+\s+)*`;
 const EXTRA_PREFIX = new RegExp(
-  `^(?:${XARGS_WRAPPER}|${TIMEOUT_WRAPPER}|${NICE_WRAPPER}|${STDBUF_WRAPPER}|${SETSID_WRAPPER}|${START_WRAPPER}|${DOAS_WRAPPER}|${CHROOT_WRAPPER}|${WATCH_WRAPPER}|${PARALLEL_WRAPPER}|${IONICE_WRAPPER}|${CHRT_WRAPPER}|${TASKSET_WRAPPER}|${FLOCK_WRAPPER}|${SCRIPT_HEAD}|${FIND_WRAPPER}|${IEX_HEAD})`,
+  `^(?:${XARGS_WRAPPER}|${NICE_WRAPPER}|${STDBUF_WRAPPER}|${SETSID_WRAPPER}|${START_WRAPPER}|${DOAS_WRAPPER}|${WATCH_WRAPPER}|${PARALLEL_WRAPPER}|${IONICE_WRAPPER}|${CHRT_WRAPPER}|${TASKSET_WRAPPER}|${FIND_WRAPPER}|${IEX_HEAD})`,
   'i',
 );
-const SLOT_WRAPPER_PREFIX = new RegExp(
-  String.raw`^node(?:\.exe)?\s+(?:--?[\w-]+(?:=\S+)?\s+)*\S*heavy-slot\.cjs\s+run\s+(?:--[A-Za-z][\w-]*(?:=(?:""|\S*)|\s+(?!--(?:\s|$))(?:""|\S+))?\s+)*--\s+`,
-  'i',
-);
+// The head up to `run`; the options of the slot wrapper after it are read word by word (slotEnd).
+const SLOT_START = new RegExp(String.raw`^node(?:\.exe)?\s+(?:-[\w-]+(?:=\S+)?\s+)*\S*heavy-slot\.cjs\s+run\s+`, 'i');
 // Forms from a real project's classifier (E-gh-heavy): shell flow keywords, a PowerShell assignment target, a redirection or `@` in
 // front of the command, wsl, corepack, cross-env, builtin, coproc and a bare powershell/pwsh (`powershell "npm test"` has no
 // -Command in Windows PowerShell 5.1). Peeled only in the last form of variants(), so the older forms are unchanged.
@@ -140,7 +134,7 @@ const EXTRA2_PREFIXES = [
 // npx [options] runner and npm exec|x [options] [--] runner: the options before the runner are dropped.
 const NPX_PREFIX = /^(?:npx|npm\s+(?:exec|x))\s+(?:(?:(?:-p|--package|--prefix|-w|--workspace)(?:=|\s+)\S+|--?[A-Za-z][\w-]*(?:=\S+)?|--(?=\s))\s+)*/i;
 // node .../node_modules/vitest/vitest.mjs (or dist/cli.js, .bin/vitest, playwright's cli.js) is the runner itself.
-const NODE_RUNNER = /^node(?:\.exe)?\s+(?:--?[\w-]+(?:=\S+)?\s+)*(?:\S*[\\/])?node_modules[\\/](?:\.bin[\\/](vitest|playwright)(?:\.cmd)?|(vitest)[\\/](?:dist[\\/])?(?:vitest|cli)\.m?js|(?:@playwright[\\/]test|(playwright))[\\/]cli\.js)(?=\s|$)/i;
+const NODE_RUNNER = /^node(?:\.exe)?\s+(?:-[\w-]+(?:=\S+)?\s+)*(?:\S*[\\/])?node_modules[\\/](?:\.bin[\\/](vitest|playwright)(?:\.cmd)?|(vitest)[\\/](?:dist[\\/])?(?:vitest|cli)\.m?js|(?:@playwright[\\/]test|(playwright))[\\/]cli\.js)(?=\s|$)/i;
 // The program word of a segment without its directory and .cmd/.exe/.bat/.ps1/.com: C:\x\npm.cmd test -> npm test.
 const HEAD_PATH = /^(?:\S*[\\/])?([\w.@+-]+?)(?:\.(?:cmd|bat|exe|ps1|com))?(?=\s|$)/i;
 const QUOTED_SLOT_PATH =/(["'])(?:[^"']*[\\/])?heavy-slot\.cjs\1/g;
@@ -154,7 +148,8 @@ const SHELL_CMD = String.raw`(?:\S*[\\/])?cmd(?:\.exe)?`;
 // env -S 'cmd' and npx|npm exec -c 'cmd': the quoted value is a command line.
 const ENV_S_HEAD = String.raw`(?:\S*[\\/])?env(?:\.exe)?\s+(?:-\w+\s+)*?-S\s+`;
 const NPX_C_HEAD = String.raw`(?:npx|npm\s+(?:exec|x))\s+(?:-\S+\s+)*?(?:-c|--call)\s+`;
-const WRAP_HEAD = String.raw`(^|[\s;&|(\x60{])(${SHELLS_OTHER}(?:\s+(?:[-/][\w:-]+|\w+))*?\s+|${SHELL_CMD}(?:\s+(?:[-/][\w:-]+|(?!start\b)\w+))*?\s+|${SCRIPT_HEAD}|${FLOCK_BASE}-c\s+|${IEX_HEAD}|${ENV_S_HEAD}|${NPX_C_HEAD})`;
+const WRAP_HEAD = String.raw`(^|[\s;&|(\x60{])(${SHELLS_OTHER}(?:\s+(?:[-/][\w:-]+|\w+))*?\s+|${SHELL_CMD}(?:\s+(?:[-/][\w:-]+|(?!start\b)\w+))*?\s+|${IEX_HEAD}|${ENV_S_HEAD}|${NPX_C_HEAD})`;
+// The heads of script and flock in front of a quoted command are read word by word (HEADS, inlineHeads below), next to this expression.
 // A shell wrapper followed (after its flags) by a quoted argument: the quotes are dropped so the argument is matched too.
 const WRAPPED_QUOTE = new RegExp(`${WRAP_HEAD}(${BASH_DQ}|${SQ})`, 'gi');
 const WRAPPED_QUOTE_PS = new RegExp(`${WRAP_HEAD}(${PS_DQ}|${SQ})`, 'gi');
@@ -162,13 +157,253 @@ const PS_WRAPPER = /(^|[\s;&|(\x60{])(?:\S*[\\/])?(?:powershell|pwsh)(?:\.exe)?\
 // powershell -Command "..." at the end of the command: everything between the first and the last quote is the script.
 const PS_GREEDY = /(^|[\s;&|(\x60{])((?:\S*[\\/])?(?:powershell|pwsh)(?:\.exe)?(?:\s+(?:[-/][\w:-]+|\w+))*?\s+)"([\s\S]*)"\s*$/i;
 // npm global options before the subcommand; the listed ones take a value.
-const NPM_OPTS = /^npm((?:\s+(?:(?:--prefix|-C|--workspace|-w)(?:=|\s+)\S+|-{1,2}[\w-]+(?:=\S+)?))+)(?=\s)/i;
+const NPM_OPTS = /^npm((?:\s+(?:(?:--prefix|-C|--workspace|-w)(?:=|\s+)\S+|-[\w-]+(?:=\S+)?))+)(?=\s)/i;
+
+// Heads read word by word. timeout, chroot, flock and script take options in two spellings that read the same text two ways
+// (`-o` is a flag or a flag with a value), so as one regular expression under a repeat they backtrack exponentially when the
+// rest of the head fails. Here a head is a search over word positions: every position is tried once (a visited set), the
+// alternatives in the order the regular expressions tried them, so the first head found is the one they found.
+// words(text, from): the words after `from`, read lazily; w.at(i) = { t, s, e, n, blank }: the text, the start and the end of
+// the word, the start of the next word (or the end of the text), and whether whitespace follows it (the \s+ after an option).
+function words(text, from) {
+  const re = /\S+/g;
+  re.lastIndex = from;
+  const list = [];
+  let done = false;
+  return {
+    at(i) {
+      while (!done && list.length <= i + 1) {
+        const m = re.exec(text);
+        if (!m) done = true;
+        else list.push({ t: m[0], s: m.index, e: m.index + m[0].length });
+      }
+      const w = list[i];
+      if (!w) return null;
+      return { t: w.t, s: w.s, e: w.e, n: list[i + 1] ? list[i + 1].s : text.length, blank: w.e < text.length };
+    },
+  };
+}
+
+// kids(i): the positions an option at word i can lead to, in priority order; end(i): the offset where the head ends at word i, or -1.
+function headSearch(kids, end, lazy) {
+  const seen = new Set([0]);
+  const frame = (i) => ({ i, ks: null, k: 0, ended: false });
+  const stack = [frame(0)];
+  while (stack.length) {
+    const f = stack[stack.length - 1];
+    if (lazy && !f.ended) {
+      f.ended = true;
+      const r = end(f.i);
+      if (r >= 0) return r;
+    }
+    if (!f.ks) f.ks = kids(f.i);
+    if (f.k < f.ks.length) {
+      const j = f.ks[f.k++];
+      if (!seen.has(j)) {
+        seen.add(j);
+        stack.push(frame(j));
+      }
+      continue;
+    }
+    if (!lazy) {
+      const r = end(f.i);
+      if (r >= 0) return r;
+    }
+    stack.pop();
+  }
+  return -1;
+}
+
+// An option of one word (to i + 1) or of a flag and its value word (to i + 2, the value being blank too); every option ends in whitespace.
+function valueKid(w, i, kids) {
+  const v = w.at(i + 1);
+  if (v && v.blank) kids.push(i + 2);
+}
+
+// Each head function: (text, from, accept) -> the offset after the head and the whitespace behind it, or -1. `accept` tells
+// whether the text at an offset is acceptable (the quote after a wrapper head); a head that ends where it is not is not a head.
+const HEADS = {
+  // script [-q] -c "cmd" [file]: (?:-[IOTEmo]\s+\S+|-[A-Za-z]+|--[\w-]+(?:=\S+)?)\s+)*? then -[A-Za-z]*c\s+
+  script(text, from, accept) {
+    const w = words(text, from);
+    const kids = (i) => {
+      const x = w.at(i);
+      const out = [];
+      if (!x || !x.blank) return out;
+      if (/^-[iotem]$/i.test(x.t)) valueKid(w, i, out);
+      if (/^-[a-z]+$/i.test(x.t) || /^--[\w-]+(?:=\S+)?$/.test(x.t)) out.push(i + 1);
+      return out;
+    };
+    const end = (i) => {
+      const x = w.at(i);
+      return x && x.blank && /^-[a-z]*c$/i.test(x.t) && accept(x.n) ? x.n : -1;
+    };
+    return headSearch(kids, end, true);
+  },
+  // flock [-n] [-w S] FILE cmd (a trailing -c is part of the head) and, wrapped, flock FILE -c "cmd"
+  flock(text, from, accept, wrap) {
+    const w = words(text, from);
+    const kids = (i) => {
+      const x = w.at(i);
+      const out = [];
+      if (!x || !x.blank) return out;
+      if (/^-[we]/i.test(x.t)) {
+        if (x.t.length > 2) out.push(i + 1);
+        else valueKid(w, i, out);
+      }
+      const m = /^--(?:timeout|wait|conflict-exit-code)(?:(=)(.+)|$)/i.exec(x.t);
+      if (m) {
+        if (m[1]) out.push(i + 1);
+        else valueKid(w, i, out);
+      }
+      if (/^--?[a-z][\w-]*$/i.test(x.t)) out.push(i + 1);
+      return out;
+    };
+    const end = (i) => {
+      const x = w.at(i);
+      if (!x || !x.blank) return -1;
+      const c = w.at(i + 1);
+      const dashC = c && c.blank && /^-c$/i.test(c.t);
+      if (wrap && !dashC) return -1;
+      const r = dashC ? c.n : x.n;
+      return accept(r) ? r : -1;
+    };
+    return headSearch(kids, end, false);
+  },
+  // timeout [-k D] [-s SIG] DURATION
+  timeout(text, from, accept) {
+    const w = words(text, from);
+    const kids = (i) => {
+      const x = w.at(i);
+      const out = [];
+      if (!x || !x.blank) return out;
+      let m = /^-([a-z]*)/i.exec(x.t);
+      if (m && x.t[0] === '-') {
+        // -[A-Za-z]*[ks]\s*\S+: the flag letter is the last k or s of the letters; the text after it is the value, or the next word
+        for (let q = m[1].length - 1; q >= 0; q--) {
+          if (/[ks]/i.test(m[1][q])) {
+            if (q + 2 === x.t.length) valueKid(w, i, out);
+            else out.push(i + 1);
+          }
+        }
+      }
+      m = /^--(?:kill-after|signal)(?:(=)(.+)|$)/i.exec(x.t);
+      if (m) {
+        if (m[1]) out.push(i + 1);
+        else valueKid(w, i, out);
+      }
+      if (/^--[\w-]+$/.test(x.t) || /^-\w+$/.test(x.t)) out.push(i + 1);
+      return out;
+    };
+    const end = (i) => {
+      const x = w.at(i);
+      return x && x.blank && /^(?:inf(?:inity)?|[\d.]+[smhd]?)$/i.test(x.t) && accept(x.n) ? x.n : -1;
+    };
+    return headSearch(kids, end, false);
+  },
+  // chroot [--userspec U] [--groups G] DIR
+  chroot(text, from, accept) {
+    const w = words(text, from);
+    const kids = (i) => {
+      const x = w.at(i);
+      const out = [];
+      if (!x || !x.blank) return out;
+      const m = /^--(?:userspec|groups)(?:(=)(.+)|$)/i.exec(x.t);
+      if (m) {
+        if (m[1]) out.push(i + 1);
+        else valueKid(w, i, out);
+      }
+      if (/^--[\w-]+$/.test(x.t)) out.push(i + 1);
+      return out;
+    };
+    const end = (i) => {
+      const x = w.at(i);
+      return x && x.blank && accept(x.n) ? x.n : -1;
+    };
+    return headSearch(kids, end, false);
+  },
+  // heavy-slot.cjs run [--label x] [--opt=v] -- cmd: the options after `run`
+  slot(text, from, accept) {
+    const w = words(text, from);
+    const kids = (i) => {
+      const x = w.at(i);
+      const out = [];
+      if (!x || !x.blank) return out;
+      if (/^--[a-z][\w-]*=/i.test(x.t)) out.push(i + 1);
+      else if (/^--[a-z][\w-]*$/i.test(x.t)) {
+        const v = w.at(i + 1);
+        if (v && v.blank && v.t !== '--') out.push(i + 2);
+        out.push(i + 1);
+      }
+      return out;
+    };
+    const end = (i) => {
+      const x = w.at(i);
+      return x && x.blank && x.t === '--' && accept(x.n) ? x.n : -1;
+    };
+    return headSearch(kids, end, false);
+  },
+};
+const ANY = () => true;
+const WORD_HEAD = /^(?:\S*[\\/])?(g?timeout|chroot|flock|script)(?:\.exe)?\s+/i;
+
+// replace(EXTRA_PREFIX, '') with the four word-read heads: they are told apart by the name of the first word (the others
+// cannot match the same text: each needs its own name there).
+function peelExtra(s) {
+  const m = WORD_HEAD.exec(s);
+  if (!m) return s.replace(EXTRA_PREFIX, '');
+  const r = HEADS[m[1].toLowerCase().replace(/^g/, '')](s, m[0].length, ANY, false);
+  return r < 0 ? s : s.slice(r);
+}
+
+// The slot wrapper (node heavy-slot.cjs run [options] -- cmd) peeled: the head up to `run` by regular expression, its options by word.
+function peelSlot(s) {
+  const m = SLOT_START.exec(s);
+  if (!m) return s;
+  const r = HEADS.slot(s, m[0].length, ANY, false);
+  return r < 0 ? s : s.slice(r);
+}
+
+// script and flock in front of a quoted command (script -c "cmd", flock FILE -c "cmd"): the other wrappers are in WRAP_HEAD.
+const HEAD_NAME = /(script|flock)(?:\.exe)?(?=\s)/gi;
+const QUOTE_AT = new RegExp(`${BASH_DQ}|${SQ}`, 'y');
+const QUOTE_AT_PS = new RegExp(`${PS_DQ}|${SQ}`, 'y');
+function inlineHeads(s, ps) {
+  if (!/script|flock/i.test(s)) return s;
+  const quote = ps ? QUOTE_AT_PS : QUOTE_AT;
+  let out = '';
+  let last = 0;
+  for (const m of s.matchAll(HEAD_NAME)) {
+    if (m.index < last) continue;
+    // the head starts at a boundary, or after a path (a slash)
+    if (m.index > 0 && !/[\s;&|(\x60{\\/]/.test(s[m.index - 1])) continue;
+    const ws = /\s+/y;
+    ws.lastIndex = m.index + m[0].length;
+    ws.exec(s);
+    const from = ws.lastIndex;
+    let q = null;
+    const accept = (off) => {
+      quote.lastIndex = off;
+      q = quote.exec(s);
+      return !!q;
+    };
+    const name = m[1].toLowerCase();
+    const off = HEADS[name](s, from, accept, name === 'flock');
+    if (off < 0) continue;
+    quote.lastIndex = off;
+    q = quote.exec(s);
+    if (!q) continue;
+    out += s.slice(last, off) + q[0].slice(1, -1);
+    last = off + q[0].length;
+  }
+  return out + s.slice(last);
+}
 
 function inlineWrapped(command, ps) {
   let s = String(command);
   const re = ps ? WRAPPED_QUOTE_PS : WRAPPED_QUOTE;
   for (let i = 0; i < 4; i++) {
-    const next = s.replace(re, (_m, pre, head, q) => `${pre}${head}${q.slice(1, -1)}`);
+    const next = inlineHeads(s.replace(re, (_m, pre, head, q) => `${pre}${head}${q.slice(1, -1)}`), ps);
     if (next === s) break;
     s = next;
   }
@@ -186,41 +421,235 @@ function stripQuotes(command, ps = false) {
   });
 }
 
-// Heredoc operators on one line, outside quotes and comments: [{ tag, dash }]. <<< (a here-string) and \<< are not one.
-function heredocTags(line) {
-  const masked = line.replace(new RegExp(`${BASH_DQ}|${SQ}`, 'g'), (q) => ' '.repeat(q.length)).replace(/(^|\s)#.*$/, (m) => ' '.repeat(m.length));
-  const out = [];
-  const re = /<<(-?)[ \t]*(?:'([^']+)'|"([^"]+)"|\\?(\w+))/g;
-  let m;
-  while ((m = re.exec(line))) {
-    if (masked.slice(m.index, m.index + 2) !== '<<' || line[m.index - 1] === '<' || line[m.index - 1] === '\\') continue;
-    out.push({ tag: m[2] || m[3] || m[4], dash: m[1] === '-' });
+// ---- here-documents: ONE reader, bash's rules (b8) ------------------------------------------------------------------------
+// Every guard that drops the body of a here-document from the command lines (segments, stripHeredocs) and the confinement word
+// builder (confine.cjs heredocs()) read them here, so the two can never disagree about which lines are body. The rules:
+//  - the operator is << or <<- (<<< is a here-string, \<< is no operator), seen only outside quotes and comments, in a command
+//    context: the top level, inside $( ), ( ) and backticks, also when those sit inside double quotes;
+//  - the tag is every character up to a blank or one of ; & | ( ) < >, with the quotes removed ('EOF', "EOF", \EOF, E"O"F are EOF);
+//    a quoted part makes the body literal (no expansion); a tag that holds $ or a backtick (a substitution, $'..') is not sure;
+//  - the quote state (' " $' backslash, $( ) ${ } and backticks) is carried across lines, so a << inside a string that runs over
+//    a line break opens nothing; a backslash at the end of a line continues the line;
+//  - the body starts after the line end that follows the operator, one body after the other when a line opens several, and ends
+//    at the first line that is exactly the tag (<<-: after leading tabs; a CR at the end of the line is ignored);
+//  - NOT SURE -> nothing is dropped, every line stays a command line: no closing line, a quote or a $( ) left open, a newline inside a
+//    quote while a document is pending, $(( and ((, an unmatched ), a backslash-CR, an empty tag.
+// Returns { all, quoted, docs }: the sets of dropped line numbers (all: every body and terminator line, quoted: those of
+// documents with a quoted tag) and docs [{ from, to, quoted }] (body lines from..to-1, terminator to).
+const NO_DOCS = () => ({ all: new Set(), quoted: new Set(), docs: [] });
+
+// The tag word of a here-document that starts at s[from]: { tag, quoted, end } or null (empty or not sure).
+function heredocTag(s, from) {
+  let tag = '';
+  let quoted = false;
+  let j = from;
+  for (; j < s.length && !/[ \t\r;&|()<>]/.test(s[j]); j++) {
+    const d = s[j];
+    if (d === "'") {
+      const k = s.indexOf("'", j + 1);
+      if (k < 0) return null;
+      tag += s.slice(j + 1, k);
+      quoted = true;
+      j = k;
+    } else if (d === '"') {
+      let k = j + 1;
+      let part = '';
+      while (k < s.length && s[k] !== '"') {
+        if (s[k] === '$' || s[k] === '`') return null;
+        if (s[k] === '\\' && k + 1 < s.length && '"\\'.includes(s[k + 1])) k++;
+        part += s[k];
+        k++;
+      }
+      if (k >= s.length) return null;
+      tag += part;
+      quoted = true;
+      j = k;
+    } else if (d === '\\') {
+      if (j + 1 >= s.length) return null;
+      tag += s[++j];
+      quoted = true;
+    } else if (d === '$' || d === '`') return null;
+    else tag += d;
   }
-  return out;
+  return tag ? { tag, quoted, end: j } : null;
 }
 
-// Drops heredoc bodies and their terminator lines; the command line that opens a heredoc stays.
-function stripHeredocs(text) {
-  if (!text.includes('<<')) return text;
+function readHeredocs(text) {
+  if (!text.includes('<<')) return NO_DOCS();
   const lines = text.split('\n');
-  const out = [];
-  for (let i = 0; i < lines.length; i++) {
-    out.push(lines[i]);
-    for (const { tag, dash } of heredocTags(lines[i])) {
-      let end = -1;
-      for (let j = i + 1; j < lines.length; j++) {
-        let l = lines[j].replace(/\r$/, '');
-        if (dash) l = l.replace(/^\t+/, '');
-        if (l === tag) {
-          end = j;
+  const all = new Set();
+  const quoted = new Set();
+  const docs = [];
+  const stack = []; // 'sq', 'ansi' ($'..'), 'dq', 'paren', 'bt', 'brace'
+  let pending = [];
+  for (let l = 0; l < lines.length; l++) {
+    const s = lines[l];
+    let cont = false;
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      const top = stack.length ? stack[stack.length - 1] : '';
+      if (top === 'sq') {
+        if (c === "'") stack.pop();
+        continue;
+      }
+      if (top === 'ansi') {
+        if (c === '\\') i++;
+        else if (c === "'") stack.pop();
+        continue;
+      }
+      if (c === '\\') {
+        if (i === s.length - 1) cont = true;
+        else if (s[i + 1] === '\r' && i + 2 === s.length) return NO_DOCS();
+        else if (top === 'bt' && s[i + 1] === '`') return NO_DOCS();
+        else i++;
+        continue;
+      }
+      if (top === 'dq') {
+        if (c === '"') stack.pop();
+        else if (c === '$' && s[i + 1] === '(') {
+          if (s[i + 2] === '(') return NO_DOCS();
+          stack.push('paren');
+          i++;
+        } else if (c === '$' && s[i + 1] === '{') {
+          stack.push('brace');
+          i++;
+        } else if (c === '`') stack.push('bt');
+        continue;
+      }
+      // a command context: the top level, $( ), ( ), backticks, and ${ } (where only quotes and substitutions count)
+      if (c === "'") stack.push('sq');
+      else if (c === '"') stack.push('dq');
+      else if (c === '$' && s[i + 1] === "'") {
+        stack.push('ansi');
+        i++;
+      } else if (c === '$' && s[i + 1] === '"') {
+        stack.push('dq');
+        i++;
+      } else if (c === '$' && s[i + 1] === '(') {
+        if (s[i + 2] === '(') return NO_DOCS();
+        stack.push('paren');
+        i++;
+      } else if (c === '$' && s[i + 1] === '{') {
+        stack.push('brace');
+        i++;
+      } else if (c === '`') {
+        if (top === 'bt') stack.pop();
+        else stack.push('bt');
+      } else if (top === 'brace') {
+        if (c === '}') stack.pop();
+      } else if (c === '(') {
+        if (s[i + 1] === '(') return NO_DOCS();
+        stack.push('paren');
+      } else if (c === ')') {
+        if (top !== 'paren') return NO_DOCS();
+        stack.pop();
+      } else if (c === '#' && (i === 0 || /[\s;&|()<>]/.test(s[i - 1]))) {
+        break; // a comment to the end of the line
+      } else if (c === '<' && s[i + 1] === '<') {
+        if (s[i + 2] === '<') {
+          i += 2; // a here-string
+          continue;
+        }
+        let j = i + 2;
+        const dash = s[j] === '-';
+        if (dash) j++;
+        while (s[j] === ' ' || s[j] === '\t') j++;
+        const t = heredocTag(s, j);
+        if (!t) return NO_DOCS();
+        pending.push({ tag: t.tag, dash, quoted: t.quoted });
+        i = t.end - 1;
+      }
+    }
+    if (cont || l === lines.length - 1 || !pending.length) continue; // a continued line has no line end yet
+    const top = stack.length ? stack[stack.length - 1] : '';
+    if (top && top !== 'paren' && top !== 'bt') return NO_DOCS(); // the line end is inside a quote or ${ }
+    let next = l + 1;
+    for (const d of pending) {
+      let at = -1;
+      for (let k = next; k < lines.length; k++) {
+        let t = lines[k].replace(/\r$/, '');
+        if (d.dash) t = t.replace(/^\t+/, '');
+        if (t === d.tag) {
+          at = k;
           break;
         }
       }
-      if (end < 0) break; // unterminated: bash would not read a body either, so the lines stay matchable
-      i = end;
+      if (at < 0) return NO_DOCS();
+      for (let k = next; k <= at; k++) {
+        all.add(k);
+        if (d.quoted) quoted.add(k);
+      }
+      docs.push({ from: next, to: at, quoted: d.quoted });
+      next = at + 1;
+    }
+    pending = [];
+    l = next - 1;
+  }
+  if (pending.length || stack.length) return NO_DOCS();
+  return { all, quoted, docs };
+}
+
+// The commands an unquoted-tag document runs (bash expands $( ) and backticks in its body): the text inside each substitution, or
+// null when that cannot be read with certainty (a quote, a backslash or a nested ( ) or backtick inside one).
+function bodySubstitutions(body) {
+  const out = [];
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (c === '\\') {
+      if (body[i + 1] === '$' || body[i + 1] === '`') return null; // an escaped $ or backtick: say nothing, keep the lines
+      continue;
+    }
+    if (c === '$' && body[i + 1] === '(') {
+      const j = body.indexOf(')', i + 2);
+      if (j < 0) return null;
+      out.push(body.slice(i + 2, j));
+      i = j;
+    } else if (c === '`') {
+      const j = body.indexOf('`', i + 1);
+      if (j < 0) return null;
+      out.push(body.slice(i + 1, j));
+      i = j;
     }
   }
+  return out.every((t) => !/["'\\()`$]/.test(t)) ? out : null;
+}
+
+// Drops here-document bodies and their terminator lines; the command line that opens a document stays. The commands an unquoted-
+// tag body runs ($(..), backticks) stay as lines of their own; a body whose substitutions cannot be read keeps all its lines.
+function stripHeredocs(text) {
+  const { all, docs } = readHeredocs(text);
+  if (!all.size) return text;
+  const lines = text.split('\n');
+  const keep = new Set();
+  const extra = new Map(); // first body line -> the lines that stand for the substitutions of its document
+  for (const d of docs) {
+    if (d.quoted) continue;
+    const subs = bodySubstitutions(lines.slice(d.from, d.to).join('\n'));
+    if (subs === null) for (let k = d.from; k <= d.to; k++) keep.add(k);
+    else if (subs.length) extra.set(d.from, subs);
+  }
+  const out = [];
+  for (let k = 0; k < lines.length; k++) {
+    if (extra.has(k)) out.push(...extra.get(k));
+    if (!all.has(k) || keep.has(k)) out.push(lines[k]);
+  }
   return out.join('\n');
+}
+
+// Per line, for stdinScripts: the heredoc operators of one line, outside quotes and comments: [{ tag, dash }]. The tag is read
+// by the rule above; an operator whose tag is not sure is left out.
+function heredocTags(line) {
+  const masked = line.replace(new RegExp(`${BASH_DQ}|${SQ}`, 'g'), (q) => ' '.repeat(q.length)).replace(/(^|\s)#.*$/, (m) => ' '.repeat(m.length));
+  const out = [];
+  const re = /<<(-?)[ \t]*/g;
+  let m;
+  while ((m = re.exec(line))) {
+    if (masked.slice(m.index, m.index + 2) !== '<<' || line[m.index - 1] === '<' || line[m.index - 1] === '\\') continue;
+    if (line[m.index + 2] === '<') continue;
+    const t = heredocTag(line, m.index + m[0].length);
+    if (t) out.push({ tag: t.tag, dash: m[1] === '-', at: m.index });
+  }
+  return out;
 }
 
 const cut = (text, ps) =>
@@ -266,7 +695,7 @@ function startProcess(text) {
 
 // A quoted subcommand right after hc / herdr and their options (hc "run" claude, herdr "agent" "start"): quotes dropped, as
 // they are blanked otherwise. Only the words that can start the subcommand are touched, so `hc send t5 "run"` is left alone.
-const CLI_OPTS = String.raw`(?:\s+-{1,2}[\w-]+(?:=\S+)?(?:\s+[^\s"'-]\S*)?)*`;
+const CLI_OPTS = String.raw`(?:\s+-[\w-]+(?:=\S+)?(?:\s+[^\s"'-]\S*)?)*`;
 const WORD = String.raw`(?:"[\w-]+"|'[\w-]+'|[\w-]+)`;
 const QUOTED_HC_VERB = new RegExp(String.raw`((?:^|[\s;&|(\x60{])(?:\S*[\\/])?hc(?:\.exe)?${CLI_OPTS}\s+)(${WORD})`, 'gi');
 const QUOTED_HERDR_VERB = new RegExp(String.raw`((?:^|[\s;&|(\x60{])(?:\S*[\\/])?herdr(?:\.exe)?${CLI_OPTS}\s+)(${WORD}(?:\s+${WORD})?)`, 'gi');
@@ -316,13 +745,7 @@ function stdinScripts(text) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].replace(/\r$/, '');
     const masked = line.replace(new RegExp(`${BASH_DQ}|${SQ}`, 'g'), (q) => ' '.repeat(q.length));
-    const ops = heredocTags(line).map((h, k) => ({ ...h, at: -1, k }));
-    // positions of the operators in the masked line, in order
-    let from = 0;
-    for (const o of ops) {
-      o.at = masked.indexOf('<<', from);
-      from = o.at + 2;
-    }
+    const ops = heredocTags(line).map((h, k) => ({ ...h, k })); // each operator carries its position in the line
     // units (cut at && || ; & ( ) { } and backticks) and their pipe stages
     const noRedir = masked.replace(/\d*>&\d*|&>>?|>\|/g, (m) => ' '.repeat(m.length));
     const stages = [];
@@ -446,7 +869,7 @@ function peel(segment, wrappers, rounds) {
   let a = segment.replace(ENV_PREFIX, '');
   for (let i = 0; i < rounds; i++) {
     let b = a;
-    for (const re of wrappers) b = b.replace(re, '');
+    for (const re of wrappers) b = typeof re === 'function' ? re(b) : b.replace(re, '');
     b = b.replace(ENV_PREFIX, '');
     if (b === a) break;
     a = b;
@@ -457,9 +880,9 @@ function peel(segment, wrappers, rounds) {
 // The forms of one segment a pattern is tried against: with the shell wrappers peeled off (v0.7.0), and with the slot
 // wrapper peeled off as well; each also without the npm run / npx runner.
 function variants(segment) {
-  const all = [WRAPPER_PREFIX, SLOT_WRAPPER_PREFIX, EXTRA_PREFIX, SUDO_PREFIX];
+  const all = [WRAPPER_PREFIX, peelSlot, peelExtra, SUDO_PREFIX];
   const forms = [
-    ...new Set([peel(segment, [WRAPPER_PREFIX], 4), peel(segment, [WRAPPER_PREFIX, SLOT_WRAPPER_PREFIX], 8), peel(segment, all, 8), peel(segment, [...all, ...EXTRA2_PREFIXES], 8)]),
+    ...new Set([peel(segment, [WRAPPER_PREFIX], 4), peel(segment, [WRAPPER_PREFIX, peelSlot], 8), peel(segment, all, 8), peel(segment, [...all, ...EXTRA2_PREFIXES], 8)]),
   ];
   const out = [];
   for (const f0 of forms) {
@@ -527,6 +950,7 @@ function hcSendTargets(command, opts = {}) {
 module.exports = {
   inlineWrapped,
   stripHeredocs,
+  readHeredocs,
   stdinScripts,
   encodedScripts,
   BUILTIN_SUBAGENT_DENY,

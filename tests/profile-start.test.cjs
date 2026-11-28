@@ -62,7 +62,8 @@ function ready(iso = {}, extra = {}) {
   return p;
 }
 
-const penv = (p, env = {}) => ({ CLAUDE_PROJECT_DIR: p.cwd, GHORC_CLAUDE_BIN: p.bin, GHORC_CAPACITY_HERDR_JSON: NONE, GHORC_CAPACITY_HC_JSON: hcl([]), HERDR_WORKSPACE_ID: 'w1', ...env });
+// GHORC_DECISION_MS: the 6 s decision time is not what these tests measure (the deadline tests unset it); a full run keeps the machine busy
+const penv = (p, env = {}) => ({ CLAUDE_PROJECT_DIR: p.cwd, GHORC_CLAUDE_BIN: p.bin, GHORC_CAPACITY_HERDR_JSON: NONE, GHORC_CAPACITY_HC_JSON: hcl([]), HERDR_WORKSPACE_ID: 'w1', GHORC_DECISION_MS: '60000', ...env });
 const pre = (p, command, { tool = 'Bash', env = {} } = {}) =>
   runScript('tabs-guard.cjs', { hook_event_name: 'PreToolUse', tool_name: tool, session_id: p.sid, cwd: p.cwd, tool_input: { command } }, { cwd: p.cwd, env: penv(p, env) });
 const reasonOf = (r) => JSON.parse(r.out).hookSpecificOutput.permissionDecisionReason;
@@ -936,7 +937,11 @@ test('profile on: a second claude start in the same command is judged on its own
     assert.match(reasonOf(r), /the profile words are missing or out of order/);
     assert.equal((reasonOf(r).match(/^hc run:$/gm) || []).length, 1, 'only the second start is named');
   }
-  allowed(pre(p, `${good} ; ${hc(p, { name: 'b-scout' })}`));
+  // two correct starts in one call: the second has a start in front of it (D-13), the first is fine
+  const two = pre(p, `${good} ; ${hc(p, { name: 'b-scout' })}`);
+  assert.ok(denied(two));
+  assert.ok(reasonOf(two).includes('must be the first command of its call (in front of it: hc run --bg --name a-implementer --cwd . '), reasonOf(two));
+  assert.equal((reasonOf(two).match(/^hc run:$/gm) || []).length, 1, 'only the second start is named');
   // with another start in front the first one is still checked
   assert.ok(denied(pre(p, `${bare} ; ${good}`)));
 });
@@ -1118,7 +1123,8 @@ test('profile on: the exact recorded path is accepted, compared like the file sy
 
 // ---- D-11: the environment words are a closed list ----
 
-const d11 = (name) => `worker profile: ${name} is an environment word the profile does not set; a profiled worker starts with the profile's words only (node "${profile.pluginRoot()}/scripts/worker-profile.cjs" --args prints them).`;
+const d13 = (front) => `worker profile: a profiled worker start must be the first command of its call (in front of it: ${front.slice(0, 60)}); run the other command in a call of its own.`;
+const d11 = (name) =>`worker profile: ${name} is an environment word the profile does not set; a profiled worker starts with the profile's words only (node "${profile.pluginRoot()}/scripts/worker-profile.cjs" --args prints them).`;
 
 test('profile on: an environment word the profile does not set is denied on hc and on herdr tab create (D-11)', () => {
   const p = ready();
@@ -1183,8 +1189,12 @@ test('profile on: a variable or substitution as the --cwd of hc run is denied, l
   const ps = pre(p, hc(p).replace('--cwd .', '--cwd $env:PWD'), { tool: 'PowerShell' });
   assert.ok(denied(ps));
   assert.ok(reasonOf(ps).includes(d8('$env:PWD')), reasonOf(ps));
-  // a written-out directory is fine, and the tab create has the same rule
-  allowed(pre(p, hc(p).replace('--cwd .', '--cwd /work/pkg')));
+  // a written-out directory is not a variable (D-8 leaves it alone) and is fine when it is inside the project; the test used to allow
+  // `--cwd /work/pkg` to show that only variables are D-8 material, but that directory is outside the project (d8: refused as on tab create)
+  allowed(pre(p, hc(p).replace('--cwd .', `--cwd ${p.cwd.replace(/\\/g, '/')}/pkg`)));
+  const outside = pre(p, hc(p).replace('--cwd .', '--cwd /work/pkg'));
+  assert.ok(denied(outside) && /--cwd \/work\/pkg is outside the project/.test(reasonOf(outside)) && !reasonOf(outside).includes(d8('/work/pkg')), reasonOf(outside));
+  // and the tab create has the same rule
   const tab = pre(p, tabCreate(p, 'a-implementer').replace('--cwd .', '--cwd $PWD'));
   assert.ok(denied(tab));
   assert.ok(reasonOf(tab).includes(d8('$PWD')), reasonOf(tab));
@@ -1202,7 +1212,7 @@ test('profile on: three slow reads together end in a refusal inside the 6 s boun
   const slow = path.join(p.cwd, 'slow-herdr.cjs');
   const body = { agent: { result: { agents: [] } }, tab: { id: 'cli:tab:list', result: { tabs: [tabRow('a-implementer')] } }, pane: { id: 'cli:pane:list', result: { panes: [paneRow()] } } };
   fs.writeFileSync(slow, `const a = process.argv.slice(2);\nconst b = ${JSON.stringify(body)};\nsetTimeout(() => process.stdout.write(JSON.stringify(b[a[0]])), Number(process.env.SLOW_MS || 0));\n`);
-  const env = { HERDR_ENV: '1', GHORC_CAPACITY_HERDR_JSON: undefined, GHORC_CAPACITY_HC_JSON: undefined, GHORC_HERDR_BIN: JSON.stringify([process.execPath, slow]), GHORC_TOOL_TIMEOUT_MS: '4500' };
+  const env = { HERDR_ENV: '1', GHORC_CAPACITY_HERDR_JSON: undefined, GHORC_CAPACITY_HC_JSON: undefined, GHORC_HERDR_BIN: JSON.stringify([process.execPath, slow]), GHORC_TOOL_TIMEOUT_MS: '4500', GHORC_DECISION_MS: undefined };
   // control: the same reads, quick, are allowed (the fake program and the lists are right)
   allowed(pre(p, agentStart(p, 'a-implementer'), { env: { ...env, SLOW_MS: '0' } }));
   // 3 x 2.8 s = 8.4 s in total, each read alone is inside GHORC_TOOL_TIMEOUT_MS: the shared deadline cuts the third one
@@ -1321,7 +1331,9 @@ test('profile on: an assignment in front of hc or herdr, or $env:NAME = ... in t
     refused(pre(p, `$env:FOO = 1; $env:BAR = 2; ${line}`, { tool: 'PowerShell' }), 'BAR', `ps ${what}: two names`);
     assert.ok(reasonOf(pre(p, `$env:FOO = 1; $env:BAR = 2; ${line}`, { tool: 'PowerShell' })).includes(d11('FOO')), `ps ${what}: two names, the first`);
     refused(pre(p, `${line}; $env:FOO = '1'`, { tool: 'PowerShell' }), 'FOO', `ps ${what}: behind the start`);
-    if (line !== tab) allowed(pre(p, `$env:${sname} = '${sval}'; ${line}`, { tool: 'PowerShell' }));
+    // a profile word as a PowerShell assignment is no D-11 any more, but it is a command in front of the start: D-13
+    const psSet = pre(p, `$env:${sname} = '${sval}'; ${line}`, { tool: 'PowerShell' });
+    assert.ok(denied(psSet) && /must be the first command of its call/.test(reasonOf(psSet)) && !reasonOf(psSet).includes(d11(sname)), `ps ${what}: a profile word in front`);
     refused(pre(p, `$env:${sname} = 'other'; ${line}`, { tool: 'PowerShell' }), sname, `ps ${what}: another value of a profile name`);
   }
   // the reading is of words: the text of the task prompt does not count
@@ -1368,4 +1380,261 @@ test('profile on: MSYS_NO_PATHCONV=1 in front of hc or herdr is allowed; another
   refused(pre(p, `${NAME}=1 ${tabCreate(p, 'a-implementer', `${p.w.herdrEnv} --env ${NAME}=1`)}`), NAME, 'tab create: in front and --env');
   refused(pre(p, hc(p, { env: `${ENV} ${p.w.hcEnv} ${NAME}=1` })), NAME, 'hc run: env word');
   refused(pre(p, `${NAME}=1 ${hc(p, { env: `${ENV} ${p.w.hcEnv} ${NAME}=1` })}`), NAME, 'hc run: in front and env word');
+}));
+
+// ---- D-13: the segment that starts a worker is the first command of its call ----
+
+test('profile on: a worker start with any other command in front of it is refused (D-13); a start alone, with commands after it, or a capture is allowed', () => withView((pre) => {
+  const p = ready();
+  const hcLine = hc(p);
+  const tab = tabCreate(p, 'a-implementer');
+  const agentLine = agentStart(p, 'a-implementer');
+  const starts = [[hcLine, 'hc run'], [tab, 'tab create'], [agentLine, 'agent start']];
+  const refused13 = (r, front, msg) => {
+    assert.ok(denied(r), msg);
+    assert.ok(reasonOf(r).includes(d13(front)), `${msg}: ${reasonOf(r)}`);
+  };
+  allowed(pre(p, tab)); // records the tab of a-implementer for the agent start
+  for (const [line, what] of starts) {
+    // bash: whatever stands in front
+    refused13(pre(p, `cd x && ${line}`), 'cd x', `${what}: cd`);
+    refused13(pre(p, `export A=1; ${line}`), 'export A=1', `${what}: export`);
+    refused13(pre(p, `declare -x A=1; ${line}`), 'declare -x A=1', `${what}: declare`);
+    refused13(pre(p, `source f; ${line}`), 'source f', `${what}: source`);
+    refused13(pre(p, `. ./env.sh; ${line}`), '. ./env.sh', `${what}: dot script`);
+    refused13(pre(p, `set -a; ${line}`), 'set -a', `${what}: set -a`);
+    refused13(pre(p, `echo hi\n${line}`), 'echo hi', `${what}: a line in front`);
+    refused13(pre(p, `true | ${line}`), 'true', `${what}: a pipe in front`);
+    // the first segment is the one named, cut at 60 characters
+    const long = `echo ${'x'.repeat(80)}`;
+    refused13(pre(p, `${long}; ${line}`), long, `${what}: a long segment`);
+    assert.ok(!reasonOf(pre(p, `${long}; ${line}`)).includes('x'.repeat(61)), `${what}: cut at 60`);
+    // PowerShell
+    refused13(pre(p, `Set-Item env:A 1; ${line}`, { tool: 'PowerShell' }), 'Set-Item env:A 1', `ps ${what}: Set-Item`);
+    refused13(pre(p, `[Environment]::SetEnvironmentVariable('A','1'); ${line}`, { tool: 'PowerShell' }), '[Environment]::SetEnvironmentVariable', `ps ${what}: SetEnvironmentVariable`);
+    refused13(pre(p, `cd x; ${line}`, { tool: 'PowerShell' }), 'cd x', `ps ${what}: cd`);
+    // the start alone is allowed (also the profile's own words in its segment), and so are commands after it
+    allowed(pre(p, line));
+    // (the one-line shape of herdr tab create allows nothing after it but a comment: that is its own rule)
+    if (line !== tab) {
+      allowed(pre(p, `${line} && hc ls`));
+      allowed(pre(p, `${line}; hc ls`, { tool: 'PowerShell' }));
+    }
+    allowed(pre(p, `${line} # a note`));
+  }
+  // a start in a capture is still the first command
+  allowed(pre(p, `T=$(${tab})`));
+  allowed(pre(p, `T="$(${tab} | jq -r .id)"`));
+  allowed(pre(p, `$t = ${tab} | ConvertFrom-Json`, { tool: 'PowerShell' }));
+  refused13(pre(p, `cd x && T=$(${hcLine})`), 'cd x', 'a capture behind another command');
+  refused13(pre(p, `A=1; T=$(${hcLine})`), 'A=1', 'an assignment in front of a capture');
+  refused13(pre(p, `A=; ${hcLine}`), 'A=', 'an empty assignment is a command in front');
+  // a lead start, a tool tab and a command that starts no worker are not judged
+  allowed(pre(p, `cd x && hc run --bg --name lead-x --cwd . ${ENV} GHORC_ROLE=lead ${CLAUDE} -n lead-x --model opus --effort medium "task"`));
+  allowed(pre(p, `cd x && hc run --bg --outlive-parent --name a-runner --cwd . node build.js`));
+  allowed(pre(p, 'cd x && hc ls'));
+  // profile off: not judged
+  const off = fs.realpathSync.native(tmpProject({ tabs: {}, worker: { permissionArgs: [] } }));
+  const q = { cwd: off, sid: sidOf(), bin: BIN };
+  allowed(pre(q, `cd x && hc run --bg --name a-implementer --cwd . ${ENV} GHORC_ROLE=worker ${CLAUDE} -n a-implementer --model sonnet --effort medium "x"`));
+  allowed(pre(q, `Set-Item env:A 1; hc run --bg --name a-implementer --cwd . ${ENV} GHORC_ROLE=worker ${CLAUDE} -n a-implementer --model sonnet --effort medium "x"`, { tool: 'PowerShell' }));
+}));
+
+// ---- d8 H-1: the --cwd of a profiled hc run is judged like the --cwd of herdr tab create ----
+
+const fwd = (x) => String(x).replace(/\\/g, '/');
+const cwdOut = (val, root) => `--cwd ${val} is outside the project (${root}): the guard would neither count nor watch the tab; start it in the project or a worktree under .claude/worktrees`;
+
+test('profile on: the --cwd of an hc run must be inside the project, as on herdr tab create (d8 H-1)', () => {
+  const p = ready();
+  const home = fwd(require('node:os').homedir());
+  const inProject = ['.', 'src', './src', '.claude/worktrees/w1', `${fwd(p.cwd)}/pkg`, `${fwd(p.cwd)}/.claude/worktrees/w1`];
+  fs.mkdirSync(path.join(p.cwd, '.claude', 'worktrees', 'w1'), { recursive: true });
+  for (const c of inProject) allowed(pre(p, hc(p).replace('--cwd .', `--cwd ${c}`)), c);
+  // the same values on the tab create and on the hc run: the same refusal text
+  const outside = ['..', '../other-repo', '../..', home, 'C:/Users/HAGA', '/c/Users/HAGA', 'D:/Projects/ghorc', '/work/pkg', 'Z:/elsewhere', `${fwd(p.cwd)}/../other`];
+  for (const c of outside) {
+    const r = pre(p, hc(p).replace('--cwd .', `--cwd ${c}`));
+    assert.ok(denied(r), c);
+    assert.ok(reasonOf(r).includes(`--cwd ${c} is outside the project (${p.cwd}): the guard would neither count nor watch the tab; start it in the project or a worktree under .claude/worktrees`), `${c}: ${reasonOf(r)}`);
+    const t = pre(p, tabCreate(p, 'a-implementer').replace('--cwd .', `--cwd ${c}`));
+    assert.ok(denied(t) && reasonOf(t).includes(`--cwd ${c} is outside the project`), `tab create ${c}`);
+  }
+  // ~ is an expansion the guard cannot read, on both
+  for (const c of ['~', '~/x']) {
+    const r = pre(p, hc(p).replace('--cwd .', `--cwd ${c}`));
+    assert.ok(denied(r) && reasonOf(r).includes(`--cwd ${c} is a variable, an expansion or ~, so the guard cannot tell where it points`), `${c}: ${reasonOf(r)}`);
+  }
+  // inline value, a quoted value, an empty value and a missing value; two values are both judged
+  assert.ok(denied(pre(p, hc(p).replace('--cwd .', '--cwd=../x'))));
+  assert.ok(reasonOf(pre(p, hc(p).replace('--cwd .', '--cwd "../x"'))).includes('--cwd ../x is outside the project'));
+  assert.ok(reasonOf(pre(p, hc(p).replace('--cwd .', '--cwd ""'))).includes('--cwd "" cannot be read by the guard'));
+  assert.ok(reasonOf(pre(p, hc(p).replace('--cwd .', '--cwd . --cwd ../x'))).includes('--cwd ../x is outside the project'));
+  // PowerShell: backslash and drive forms
+  const ps = pre(p, hc(p).replace('--cwd .', '--cwd C:\\Users\\HAGA'), { tool: 'PowerShell' });
+  assert.ok(denied(ps) && reasonOf(ps).includes('is outside the project'), reasonOf(ps));
+  allowed(pre(p, hc(p).replace('--cwd .', '--cwd src'), { tool: 'PowerShell' }));
+  // a run without --cwd starts in the session's directory: nothing to judge
+  allowed(pre(p, hc(p).replace(' --cwd .', '')));
+  // a lead start and a tool tab are not judged, and neither is a profile that is off
+  allowed(pre(p, `hc run --bg --name lead-x --cwd ../x ${ENV} GHORC_ROLE=lead ${CLAUDE} -n lead-x --model opus --effort medium "task"`));
+  const off = fs.realpathSync.native(tmpProject({ tabs: {}, worker: { permissionArgs: [] } }));
+  allowed(pre({ cwd: off, sid: sidOf(), bin: BIN }, `hc run --bg --name a-implementer --cwd ../x ${ENV} GHORC_ROLE=worker ${CLAUDE} -n a-implementer --model sonnet --effort medium "task"`));
+  assert.ok(cwdOut('..', p.cwd).length > 0);
+});
+
+// ---- d8 M-3: the settings file of the directory the worker starts in is the one the check ran with (D-14) ----
+
+const d14 = (cwd, root) => `worker profile: ${cwd}/.claude/settings.json is not the file the pre-start check ran with (${root}/.claude/settings.json); make the two the same, or start the worker in the project directory.`;
+
+test('profile on: a worker started in a directory whose .claude/settings.json differs from the checked one is refused (D-14)', () => {
+  // the project root has a settings file: the check ran with it
+  const p = project();
+  const same = '{"model":"sonnet"}';
+  fs.writeFileSync(path.join(p.cwd, '.claude', 'settings.json'), same);
+  canary(p);
+  p.w = words(p);
+  assert.match(p.w.check, /worker starts are allowed/);
+  const wt = (name, content) => {
+    const dir = path.join(p.cwd, '.claude', 'worktrees', name);
+    fs.mkdirSync(path.join(dir, '.claude'), { recursive: true });
+    if (content !== null) fs.writeFileSync(path.join(dir, '.claude', 'settings.json'), content);
+    return `.claude/worktrees/${name}`;
+  };
+  const root = fwd(p.cwd);
+  const text = (rel) => d14(`${root}/${rel}`, root);
+  const refused14 = (r, rel, msg) => {
+    assert.ok(denied(r), msg);
+    assert.ok(reasonOf(r).includes(text(rel)), `${msg}: ${reasonOf(r)}`);
+  };
+  const same1 = wt('same', same);
+  const changed = wt('changed', '{"model":"opus"}');
+  const absent = wt('absent', null);
+  const broken = wt('broken', null);
+  fs.mkdirSync(path.join(p.cwd, '.claude', 'worktrees', 'broken', '.claude', 'settings.json')); // exists and cannot be read
+  // the root itself (also written out) and a worktree with the same file: allowed
+  allowed(pre(p, hc(p)));
+  allowed(pre(p, hc(p).replace('--cwd .', `--cwd ${root}`)));
+  allowed(pre(p, hc(p).replace('--cwd .', `--cwd ${same1}`)));
+  allowed(pre(p, tabCreate(p, 'a-implementer').replace('--cwd .', `--cwd ${same1}`)));
+  // another content, no file where the root has one, an unreadable file: D-14, on hc run and on herdr tab create
+  for (const [rel, what] of [[changed, 'changed'], [absent, 'absent'], [broken, 'unreadable']]) {
+    refused14(pre(p, hc(p).replace('--cwd .', `--cwd ${rel}`)), rel, `hc run ${what}`);
+    refused14(pre(p, tabCreate(p, 'a-implementer').replace('--cwd .', `--cwd ${rel}`)), rel, `tab create ${what}`);
+    refused14(pre(p, hc(p).replace('--cwd .', `--cwd ${rel}`), { tool: 'PowerShell' }), rel, `ps hc run ${what}`);
+  }
+  // a subdirectory has no settings file of its own: not the checked one either
+  fs.mkdirSync(path.join(p.cwd, 'src'), { recursive: true });
+  refused14(pre(p, hc(p).replace('--cwd .', '--cwd src')), 'src', 'a subdirectory');
+  // a value the cwd rule refuses is refused by that rule only
+  const out = pre(p, hc(p).replace('--cwd .', '--cwd ../x'));
+  assert.ok(denied(out) && !reasonOf(out).includes('is not the file the pre-start check ran with'), reasonOf(out));
+  // no --cwd: the run starts in the hook's cwd, which may be a worktree of the project (CLAUDE_PROJECT_DIR is the root)
+  const preAt = (rel, command, tool = 'Bash') => {
+    const dir = path.join(p.cwd, ...rel.split('/'));
+    return runScript('tabs-guard.cjs', { hook_event_name: 'PreToolUse', tool_name: tool, session_id: p.sid, cwd: dir, tool_input: { command } }, { cwd: dir, env: penv(p) });
+  };
+  const noCwd = hc(p).replace(' --cwd .', '');
+  refused14(preAt(changed, noCwd), changed, 'no --cwd, hook cwd in a worktree with another file');
+  refused14(preAt(absent, noCwd), absent, 'no --cwd, hook cwd in a worktree without a file');
+  refused14(preAt(broken, noCwd), broken, 'no --cwd, hook cwd with an unreadable file');
+  refused14(preAt(changed, noCwd, 'PowerShell'), changed, 'ps no --cwd');
+  allowed(preAt(same1, noCwd));
+  allowed(preAt('.', noCwd)); // the project root: no comparison
+  // --cwd . in a worktree is that worktree too
+  refused14(preAt(changed, hc(p)), changed, '--cwd . in a worktree');
+  allowed(preAt(same1, hc(p)));
+  // a lead start and profile off are not judged
+  allowed(pre(p, `hc run --bg --name lead-x --cwd ${changed} ${ENV} GHORC_ROLE=lead ${CLAUDE} -n lead-x --model opus --effort medium "task"`));
+  // the project root has no settings file: a worktree with one differs
+  const q = ready();
+  const dir = path.join(q.cwd, '.claude', 'worktrees', 'w2', '.claude');
+  fs.mkdirSync(dir, { recursive: true });
+  allowed(pre(q, hc(q).replace('--cwd .', '--cwd .claude/worktrees/w2')));
+  fs.writeFileSync(path.join(dir, 'settings.json'), same);
+  const r = pre(q, hc(q).replace('--cwd .', '--cwd .claude/worktrees/w2'));
+  assert.ok(denied(r) && reasonOf(r).includes(d14(`${fwd(q.cwd)}/.claude/worktrees/w2`, fwd(q.cwd))), reasonOf(r));
+});
+
+test('d8: a read under the deadline of the run ends in time; no time left means no read', () => {
+  try {
+    // a child that does not answer is stopped at the deadline
+    tabs.setDeadline(Date.now() + 500);
+    const t0 = Date.now();
+    assert.throws(() => tabs.inChild('setTimeout(() => {}, 20000)'));
+    assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`);
+    // a deadline that is used up starts nothing
+    tabs.setDeadline(Date.now() - 1);
+    assert.throws(() => tabs.inChild('process.stdout.write("x")'), /time for this decision is used up/);
+    // time left: the child answers
+    tabs.setDeadline(Date.now() + 20000);
+    assert.equal(tabs.inChild('process.stdout.write(process.argv[1])', ['hello']), 'hello');
+    // the start state of a spent deadline is a throw, which checkProfile turns into a refusal
+    tabs.setDeadline(Date.now() - 1);
+    assert.throws(() => tabs.boundedStartState(process.cwd(), {}));
+  } finally {
+    tabs.setDeadline(null);
+  }
+  // the hook: a decision time that is already spent (GHORC_DECISION_MS=1) refuses a worker start in time, with the reason
+  const p = ready();
+  const r = pre(p, hc(p), { env: { GHORC_DECISION_MS: '1' } });
+  assert.ok(denied(r));
+  assert.ok(reasonOf(r).includes('the start state could not be read (the time for this decision is used up), so the start is refused.'), reasonOf(r));
+  allowed(pre(p, hc(p)));
+});
+
+// ---- d8 step 3: an agent start of a worker without --kind claude or --pane; env -i in front of the client ----
+
+test('profile on: a herdr agent start of a worker name is judged as a worker start whatever else the line lacks (d8)', () => withView((pre) => {
+  const p = ready();
+  allowed(pre(p, tabCreate(p, 'a-implementer'))); // records the tab
+  const good = agentStart(p, 'a-implementer');
+  allowed(pre(p, good));
+  const text = d9(p, 'a-implementer');
+  const refused9 = (line, msg) => {
+    const r = pre(p, line);
+    assert.ok(denied(r), msg);
+    assert.ok(reasonOf(r).includes(text), `${msg}: ${reasonOf(r)}`);
+    return r;
+  };
+  // no --kind: the line would be a claude start for herdr as far as the guard can tell: D-9, and the corrected form has --kind claude
+  const noKind = refused9(good.replace(' --kind claude', ''), 'no --kind');
+  assert.match(reasonOf(noKind), /Corrected form: herdr agent start a-implementer --kind claude /);
+  refused9(good.replace('--kind claude', '--kind codex'), 'another kind');
+  refused9(good.replace('--kind claude', '--kind=codex'), 'another kind, inline');
+  // no --pane (the reviewer's form: --tab and --workspace, no --kind, no --pane)
+  refused9(`herdr agent start a-implementer --tab t1 --workspace $HERDR_WORKSPACE_ID -- ${p.w.claude}`, 'tab and workspace');
+  refused9(good.replace(' --pane w1:p1', ''), 'no --pane');
+  // the words after -- are judged all the same
+  const bare = pre(p, good.replace(' --kind claude', '').replace(p.w.claude, ''));
+  assert.ok(denied(bare) && /the profile words are missing or out of order/.test(reasonOf(bare)), reasonOf(bare));
+  // a lead start, a long-lived tool tab and profile off are not judged
+  allowed(pre(p, 'herdr agent start lead-x --pane w1:p1 -- -n lead-x --model opus --effort medium'));
+  allowed(pre(p, 'herdr agent start a-runner --pane w1:p1 -- -n a-runner --model sonnet --effort medium'));
+  const off = fs.realpathSync.native(tmpProject({ tabs: {}, worker: { permissionArgs: [] } }));
+  allowed(pre({ cwd: off, sid: sidOf(), bin: BIN }, 'herdr agent start a-implementer --tab t1 -- -n a-implementer --model sonnet --effort medium'));
+}));
+
+test('profile on: env in front of the client is judged by D-11 with its options (d8, L-4)', () => withView((pre) => {
+  const p = ready();
+  allowed(pre(p, tabCreate(p, 'a-implementer')));
+  const refused = (line, name, msg) => {
+    const r = pre(p, line);
+    assert.ok(denied(r), msg);
+    assert.ok(reasonOf(r).includes(d11(name)), `${msg}: ${reasonOf(r)}`);
+  };
+  for (const [line, what] of [[hc(p), 'hc run'], [agentStart(p, 'a-implementer'), 'agent start']]) {
+    // env -i alone changes nothing the profile cares about; with a word behind it the word reaches the client
+    allowed(pre(p, `env -i ${line}`));
+    refused(`env -i FOO=1 ${line}`, 'FOO', `${what}: env -i NAME=value`);
+    refused(`env --ignore-environment FOO=1 ${line}`, 'FOO', `${what}: env --ignore-environment NAME=value`);
+    refused(`env - FOO=1 ${line}`, 'FOO', `${what}: env - NAME=value`);
+    refused(`env -u PATH ${line}`, 'PATH', `${what}: env -u PATH`);
+    refused(`env --unset=PATH ${line}`, 'PATH', `${what}: env --unset=PATH`);
+    refused(`env -i -u PATH FOO=1 ${line}`, 'FOO', `${what}: several`);
+    // the profile's own dropped names may be removed from the client's environment too
+    allowed(pre(p, `env -u GH_TOKEN ${line}`));
+    // a profile word with its value behind env -i is the profile's own
+    allowed(pre(p, `env -i ${setOf(p)[0]} ${line}`));
+  }
 }));

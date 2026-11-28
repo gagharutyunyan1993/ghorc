@@ -199,9 +199,11 @@ function makePrivate(root) {
 
 // Keys of the project's .claude/settings.json that a profiled worker would load (setting source project) and that would widen
 // it: allow rules, extra directories, a default mode, a sandbox block, MCP server approvals, and env entries named PATH,
-// CLAUDE_CONFIG_DIR, GHORC_* or CLAUDE_CODE_* (listed as env.<NAME>). hooks, enabledPlugins and apiKeyHelper are not named: the
-// check's sessions and the fingerprint cover them. null when the file is absent or holds none of them; a file that cannot be
-// parsed counts as widening (the text says so).
+// CLAUDE_CONFIG_DIR, NODE_OPTIONS, GHORC_* or CLAUDE_CODE_* (listed as env.<NAME>). hooks, enabledPlugins and apiKeyHelper are
+// not named: for the settings file of the directory the check ran in (the project root) the check's sessions and the
+// fingerprint cover them; a worker started in another directory (a worktree has its own .claude/settings.json) is compared
+// against the verdict's projectSettingsSha at start by the tabs guard. null when the file is absent or holds none of them; a
+// file that cannot be parsed counts as widening (the text says so).
 function projectSettingsKeys(root) {
   let text;
   try {
@@ -228,21 +230,23 @@ function projectSettingsKeys(root) {
   if (j.sandbox !== undefined) keys.push('sandbox');
   if (j.enableAllProjectMcpServers !== undefined) keys.push('enableAllProjectMcpServers');
   if (filled(j.enabledMcpjsonServers)) keys.push('enabledMcpjsonServers');
-  // env entries that change what the worker's programs or ghorc's hook see: PATH, CLAUDE_CONFIG_DIR, GHORC_*, CLAUDE_CODE_*
+  // env entries that change what the worker's programs or ghorc's hook see: PATH, CLAUDE_CONFIG_DIR, NODE_OPTIONS (a --require
+  // there runs a file inside every hook process), GHORC_*, CLAUDE_CODE_*
   if (isObj(j.env)) {
     for (const n of Object.keys(j.env)) {
       const u = n.toUpperCase();
-      if (u === 'PATH' || u === 'CLAUDE_CONFIG_DIR' || u.startsWith('GHORC_') || u.startsWith('CLAUDE_CODE_')) keys.push(`env.${n}`);
+      if (u === 'PATH' || u === 'CLAUDE_CONFIG_DIR' || u === 'NODE_OPTIONS' || u.startsWith('GHORC_') || u.startsWith('CLAUDE_CODE_')) keys.push(`env.${n}`);
     }
   }
   return keys.length ? keys : null;
 }
 
-// The hash of the content of the project's .claude/settings.json, the one settings file a profiled session loads (--setting-sources
-// project): 'absent' when there is none, 'unreadable' when it exists and cannot be read.
-function projectSettingsSha(root) {
+// The hash of the content of <dir>/.claude/settings.json, the one settings file a profiled session loads in that directory
+// (--setting-sources project): the sha1 text, 'absent' when there is none, 'unreadable' when it exists and cannot be read. The
+// verdict stores it for the project root as projectSettingsSha; the tabs guard compares it with the one of a worker's directory.
+function settingsSha(dir) {
   try {
-    return sha1(fs.readFileSync(path.join(root, '.claude', 'settings.json')).toString('latin1'));
+    return sha1(fs.readFileSync(path.join(dir, '.claude', 'settings.json')).toString('latin1'));
   } catch (e) {
     return e && (e.code === 'ENOENT' || e.code === 'ENOTDIR') ? 'absent' : 'unreadable';
   }
@@ -304,7 +308,7 @@ function findClaude(env = process.env) {
 
 // What a verdict is bound to. key = sha1 of JSON [claude.id, size, mtimeMs, every element of the claude argv, the resolved path
 // of the program, ghorc version, platform, profileSha, words, env, projectSettingsSha]; the claude version string is display
-// only. projectSettingsSha is the hash of the content of the project's .claude/settings.json (see projectSettingsSha). opts
+// only. projectSettingsSha is the hash of the content of the project root's .claude/settings.json (see settingsSha). opts
 // (tests): platform, ghorc, env. null when claude is not found.
 function fingerprint(root, cfg, opts = {}) {
   const c = findClaude(opts.env || process.env);
@@ -315,9 +319,9 @@ function fingerprint(root, cfg, opts = {}) {
   const words = claudeWords(root, cfg);
   const env = envWords(cfg, root);
   const claude = { id: c.id, size: c.size, mtimeMs: c.mtimeMs };
-  const settingsSha = projectSettingsSha(root);
-  const key = sha1(JSON.stringify([claude.id, claude.size, claude.mtimeMs, c.argv, c.resolved, ghorc, platform, profileSha, words, env, settingsSha]));
-  return { key, claude, ghorc, platform, profileSha, words, env, projectSettingsSha: settingsSha };
+  const projectSettingsSha = settingsSha(root);
+  const key = sha1(JSON.stringify([claude.id, claude.size, claude.mtimeMs, c.argv, c.resolved, ghorc, platform, profileSha, words, env, projectSettingsSha]));
+  return { key, claude, ghorc, platform, profileSha, words, env, projectSettingsSha };
 }
 
 const VERDICTS = ['ok', 'failed', 'silent', 'error'];
@@ -804,6 +808,7 @@ module.exports = {
   logPath,
   commandList,
   checksFastNote,
+  settingsSha,
   settingsFor,
   settingsText,
   claudeWords,

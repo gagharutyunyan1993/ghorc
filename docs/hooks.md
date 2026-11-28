@@ -18,10 +18,12 @@ only deliberate deny on an error is the "config invalid" one of the heavy guard,
 ([isolation.md](isolation.md)): an invalid config or an internal error of subagent confinement while
 `isolation.subagents` is `"on"` (any value of the key except absent, `"off"`, `false` and `null` counts as on, and an
 unreadable config confines), the same confinement of every call of a profiled worker session (`GHORC_ROLE=worker` and
-`GHORC_PROFILE=1`, whatever the key says), an invalid config with `isolation.workerProfile` on, and the start states
-and start rules of the worker profile. The tabs guard and the heavy guard also deny on purpose an `hc` or `herdr` command they cannot parse, a
-`herdr tab create` of the wrong shape, and an `hc send` whose target cannot be read. Confinement still fails open when node cannot
-start the hook, when `context-guard.cjs` cannot load and at Claude Code's 5 s hook timeout.
+`GHORC_PROFILE=1`, whatever the key says), a confined command whose judging takes more than 3 s, a profiled worker's hook
+that cannot load or throws, an invalid config with `isolation.workerProfile` on, a worker start while the config that had
+the profile on has vanished, and the start states and start rules of the worker profile. The tabs guard and the heavy guard also deny on
+purpose an `hc` or `herdr` command they cannot parse, a `herdr tab create` of the wrong shape, and an `hc send` whose
+target cannot be read. Confinement still fails open when node cannot start the hook, when `context-guard.cjs` cannot load
+(except in a profiled worker) and at Claude Code's 5 s hook timeout.
 
 ## read-guard.cjs
 
@@ -284,16 +286,23 @@ is on (`scripts/lib/confine.cjs`), and every call of a profiled worker session (
 the default lists, and `GHORC_OUTBOX` is one more writable place). Denied: tools outside a fixed list, path arguments
 outside the project, its `.claude/ghorc-out`, the session memory directory and `isolation.extraDirs`, writes into a `.git`
 directory, a `.claude` directory (except `ghorc-out` and `worktrees`) or `.mcp.json`, `Glob` and `Grep` patterns that
-reach outside or through a link, and shell commands that are not on `isolation.commands` (then the `&&` / `;` segments of
-`checks.fast`) or that use variables, substitutions, backticks, outside path words or glob words next to a link. In a
-profiled worker the texts start with `worker profile: `. The rules, texts and limits are in
-[isolation.md](isolation.md). *Cost:* the main session pays one property test; a subagent call pays the config lookup,
-plus one file read with the key off, plus about 10-12 ms with it on. Measured on Windows (median of 20 hook processes): a
-profiled worker's Read 70 ms and Bash 80 ms, against 63 ms for a worker without the profile and 73 ms for a lead's Read
-(the machine's noise is of the same size). *Failure behavior:* while the key is on, and always in a profiled worker, an
-internal error and an invalid config deny the call (fail-closed); with the key off or absent, and outside a profiled
-worker, nothing is checked. It still fails open when node cannot start the hook, when `context-guard.cjs` cannot load and
-at the 5 s timeout. Test seam: `GHORC_CONFINE_TEST_THROW=1`.
+reach outside or through a link, and shell commands that are not on `isolation.commands` (then the segments of
+`checks.fast`) or that use variables, substitutions, backticks, outside path words or glob words next to a link, a git
+path word that is a glob, starts with `:` or names a directory holding `.git`, `.claude` or `.mcp.json`, `grep -R`,
+`ls -LR`, `find -L`, `wc --files0-from`, and (Windows) an NTFS stream type or a colon name that cuts down to a protected
+file. The judging of a shell command runs in a worker thread and is cut off at 3 s after the hook process started: the
+call is then denied (`the command could not be judged in time`). Once a session has seen the key on, it keeps what it
+read, so deleting or editing `.claude/ghorc.json` does not switch confinement off in that session. In a profiled worker
+the texts start with `worker profile: `. The rules, texts and limits are in [isolation.md](isolation.md). *Cost:* the
+main session pays one property test; a subagent call pays the config lookup, plus one file read with the key off. Measured
+on Windows (median of 20 hook processes, whole process): a lead's Read 54 ms, a subagent's Bash 88 ms and Read 84 ms with
+the key on, a profiled worker's Bash 92 ms and Read 84 ms, so about 30 ms more than a lead's call. *Failure behavior:*
+while the key is on, and always in a profiled worker, an internal error, an invalid config and a judging that does not
+end in 3 s deny the call (fail-closed); with the key off or absent, and outside a profiled worker, nothing is checked
+(except the kept record above). In a profiled worker a hook that cannot load, or that throws, also denies the PreToolUse
+call (`the ghorc hook could not run`). Everywhere else it still fails open when node cannot start the hook, when
+`context-guard.cjs` cannot load and at Claude Code's 5 s timeout. Test seams: `GHORC_CONFINE_TEST_THROW=1`,
+`GHORC_TEST_CONFINE_DELAY_MS`, `GHORC_TEST_GUARD_THROW=1`.
 
 ## capacity-guard.cjs
 
@@ -417,8 +426,13 @@ that binds every session (lead, subagent, worker) is the dev-command rule below.
   `-n`, `--model` and `--effort` and each profile option once; the `env` words and the removal of the `isolation.dropEnv`
   names (hc: `env -u NAME` or `-i`; herdr: `--env NAME=value` and `--env NAME=` on the tab); an assignment that contradicts
   a profile word is denied (the words include `GHORC_ROLE=worker`, `GHORC_PROFILE=1` and `GHORC_OUTBOX=<outbox>`). A
-  variable or substitution in a worker start is denied (the `$HERDR_WORKSPACE_ID` value of `--workspace` and the quoted
-  task text are exempt). A herdr `agent start <n>` of a worker needs a `herdr tab create ... --label <n>` of this session
+  variable or substitution in a worker start is denied, the `--cwd` of `hc run` included (the `$HERDR_WORKSPACE_ID` value
+  of `--workspace` and the quoted task text are exempt). An `hc run` under a worker name must run the word `claude`
+  (`claude.exe` on Windows) or exactly the program the pre-start check ran. The environment words are a closed list: the
+  profile's own names only, also in front of `hc` or `herdr` (`FOO=1 hc run`, `export`, PowerShell `$env:FOO = ...`);
+  `MSYS_NO_PATHCONV=1` in front of the client in Bash is the one exception. The start must be the first command of its
+  call (a bash capture of a tab create is exempt). If the config that had the profile on goes missing during the
+  session, a worker start is denied. A herdr `agent start <n>` of a worker needs a `herdr tab create ... --label <n>` of this session
   that carried the profile words (kept 24 hours), a literal `--pane`, and the guard reads `herdr pane list` and
   `herdr tab list` to confirm that the pane is in the tab labelled `<n>`; anything it cannot prove is denied. The start
   state of the pre-start check must allow a start (`ok`); its text is the deny otherwise (states: path, unsafe-tmp,
@@ -428,23 +442,33 @@ that binds every session (lead, subagent, worker) is the dev-command rule below.
   that path. It does not see a start hidden in a command string (`bash -c`), typed into a pane, made without `hc` or
   `herdr`, or of another program kind. Texts, start lines and the check: [isolation.md](isolation.md#worker-profile).
   Cost for a start with the profile on: three small file reads, one `mkdir -p` of the outbox and a `PATH` scan, plus the
-  two list reads of a herdr `agent start`. Measured on Windows with fake backends (median of 20 hook processes): an
-  allowed profiled `agent start` 91 ms against 84 ms with the key absent, a profiled `tab create` 93 ms, a command that
-  is not a start 67 ms; the two real `herdr` list calls were not timed. Other commands pay nothing.
+  two list reads of a herdr `agent start`; with the profile on, one small state-file read per lead command (the record
+  for the vanished-config rule). All the guard's own reads of one decision share a deadline of 6 s after the hook
+  process started, so a slow `herdr` or `hc` ends in a denial and never in Claude Code's 8 s timeout, which would let the
+  call through. Measured on Windows with fake backends (median of 20 hook processes, other work running): an ordinary
+  lead command 199 ms with the key absent and 219 ms with the profile on, an allowed profiled `hc run` 266 ms, a profiled
+  `tab create` 275 ms, an allowed profiled `agent start` 250 ms; the two real `herdr` list calls were not timed.
+  With the key absent nothing is added.
 - **Worker clones (only with `isolation.clone` and `isolation.workerProfile` on).** A worker whose name has a kind in
   `isolation.cloneRoles` starts only in its own clone, the directory `clone.cjs prepare` printed (`<tmp>/ghorc-<user>/clones-<hash>/<name>`;
   it lies outside the project, and for these names the start's `--cwd` is judged against the clone instead of the project root).
   Checks of a clone start, before the profile checks above and shown together with them: `clone: <n> has no prepared clone; ...`
   (K-1: no valid registry entry of this project), `clone: <n>'s clone is not ready (state preparing); ...` (K-3),
   `clone: <n> starts only in its own clone: --cwd <C>.` (K-2: `--cwd` missing, a variable, the project, a subdirectory of the
-  clone, another clone, a link into one; on `hc run` too, where 0.12.0 judged no `--cwd`; K-2 also refuses any other name
+  clone, another clone, a link into one; on `hc run` and on `herdr tab create` alike; K-2 also refuses any other name
   started in a clone), and K-4 when `hc run` starts a program that is not `claude` in the clone. `herdr agent start` has no
   `--cwd`, so only K-1 and K-3 apply to it. Where K-2 can build a corrected form it is shown and is accepted when fed back.
+  The profile's own `--cwd` rule (inside the project) has one exemption for a directory under the clones directory, in
+  the one place that both start kinds call; a clone start also passes D-13 (first command of its call) and D-14 (the
+  `.claude/settings.json` of the start directory is the file the pre-start check ran with).
   A registry that cannot be read refuses the start (`CLONE_UNREADABLE`, a registry read failure text, `CLONE_LATE` when the
   one 6 s deadline of the hook run is used up). **K-4** also acts on the lead's other commands: a Bash or PowerShell command
   whose words name a clone or the clones directory (a path, `clones-<hash>`, a glob or brace word that can expand to one, the
-  system temp directory above it) is denied with `clone: the lead runs nothing in or on a clone (<p>): ...`, unless it is the
-  plugin's own `node "<plugin>/scripts/clone.cjs" ...` or the `--cwd`, `--label` or `--name` value of a start. It is a check
+  system temp directory above it; a brace range with an end of more than 15 digits counts as not certain) is denied with
+  `clone: the lead runs nothing in or on a clone (<p>): ...`. Exempt are only the words of a start that its own checks
+  judge (`--cwd`, `--label` or `--name`) and, in the plugin's own `node "<plugin>/scripts/clone.cjs" ...` segment, the
+  program, the node flags, the script and a `--cwd` that is the project directory; any other word of that segment that
+  names a clone is refused. It is a check
   of the command text, a seat belt and not a boundary: a variable, an earlier `cd`, a link inside the project or a script
   reaches a clone unseen. A worker in a clone counts as this project's worker (limits, flags, NORESULT, GONE). SessionStart
   adds one line when clone entries exist: `clones: <n> (<state>, <k> takes, <age>d)[, ...]: take with node

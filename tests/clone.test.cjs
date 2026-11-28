@@ -1551,6 +1551,92 @@ T('prepare and take: the target of a tracked link whose name is session config i
   assert.ok(!has(t3.lines, 'session config'), t3.lines.join('\n'));
 });
 
+// Tracked links added at the tree level (mode 120000), so that the test runs where the platform makes no symlinks.
+const trackLinks = (dir, links, msg) => {
+  const args = ['update-index', '--add'];
+  for (const [name, target] of Object.entries(links)) {
+    args.push('--cacheinfo', `120000,${git(dir, ['hash-object', '-w', '--stdin'], { input: target })},${name}`);
+  }
+  git(dir, args);
+  commit(dir, msg);
+};
+
+T('prepare and take: a target reached through a directory that is a tracked link is session config (the file really read)', () => {
+  freshTmp();
+  // CLAUDE.md -> a/b/notes.md while a -> real: what is read is real/b/notes.md
+  const p = project({ files: { 'real/b/notes.md': 'v1\n', 'real/b/other.txt': 'o\n' } });
+  trackLinks(p.dir, { a: 'real', 'CLAUDE.md': 'a/b/notes.md' }, 'links');
+  git(p.dir, ['checkout', '-q', '-b', 'side']);
+  fs.writeFileSync(path.join(p.dir, 'real', 'b', 'notes.md'), 'v2\n');
+  git(p.dir, ['add', 'real']);
+  commit(p.dir, 'side');
+  git(p.dir, ['checkout', '-q', 'main']);
+  const r = clone.prepare(p.root, p.cfg, { name: 'a-implementer', from: 'side' });
+  assert.equal(r.code, 1, r.lines.join('\n'));
+  assert.match(r.lines[0], /session config paths, which a worker in the clone would load: real\/b\/notes\.md\./);
+  assert.equal(fs.existsSync(clone.cloneDir(p.root, 'a-implementer')), false);
+  const { C } = prep(p);
+  wr(C, 'real/b/notes.md', 'by the worker\n');
+  wr(C, 'real/b/other.txt', 'o2\n');
+  wr(C, 'a.txt', 'one\nTWO\nthree\n');
+  const t = take(p, 'a-implementer', { branch: 'th1' });
+  assert.equal(t.code, 0, t.lines.join('\n'));
+  assert.ok(has(t.lines, '- real/b/notes.md: session config'), t.lines.join('\n'));
+  assert.deepEqual(sorted(git(intakeOf(p, 'th1'), ['diff', '--cached', '--no-renames', '--name-only'])), ['a.txt', 'real/b/other.txt']);
+
+  // through a chain of two linked directories: CLAUDE.local.md -> x/n.md, x -> y, y -> real2
+  const q = project({ files: { 'real2/n.md': 'v1\n', 'real2/m.txt': 'm\n' } });
+  trackLinks(q.dir, { x: 'y', y: 'real2', 'CLAUDE.local.md': 'x/n.md' }, 'chain');
+  const c2 = prep(q).C;
+  wr(c2, 'real2/n.md', 'by the worker\n');
+  wr(c2, 'real2/m.txt', 'm2\n');
+  const t2 = take(q, 'a-implementer', { branch: 'th2' });
+  assert.equal(t2.code, 0, t2.lines.join('\n'));
+  assert.ok(has(t2.lines, '- real2/n.md: session config'), t2.lines.join('\n'));
+  assert.deepEqual(sorted(git(intakeOf(q, 'th2'), ['diff', '--cached', '--no-renames', '--name-only'])), ['real2/m.txt']);
+
+  // a link on the way that points outside the project: no target, nothing else changes
+  const s = project({ files: { 'real3/n.md': 'v1\n' } });
+  trackLinks(s.dir, { out: '../elsewhere', 'CLAUDE.md': 'out/n.md' }, 'outside');
+  const c3 = prep(s).C;
+  wr(c3, 'real3/n.md', 'v2\n');
+  const t3 = take(s, 'a-implementer', { branch: 'th3' });
+  assert.equal(t3.code, 0, t3.lines.join('\n'));
+  assert.ok(!has(t3.lines, 'session config'), t3.lines.join('\n'));
+});
+
+T('prepare and take: a loop of tracked links ends, and a chain longer than the hop limit is no target', () => {
+  freshTmp();
+  const p = project({ files: { 'real/f.md': 'v1\n' } });
+  trackLinks(p.dir, { l1: 'l2', l2: 'l1', '.mcp.json': 'l1/f.md', 'CLAUDE.md': 'CLAUDE.md' }, 'loop');
+  const started = Date.now();
+  const { C } = prep(p);
+  wr(C, 'real/f.md', 'v2\n');
+  const t = take(p, 'a-implementer', { branch: 'lp' });
+  assert.equal(t.code, 0, t.lines.join('\n'));
+  assert.ok(Date.now() - started < 60000, 'no hang');
+  assert.deepEqual(sorted(git(intakeOf(p, 'lp'), ['diff', '--cached', '--no-renames', '--name-only'])), ['real/f.md']);
+  // 45 links in a row, CLAUDE.md at the head: more than 40 swaps, so it is no target
+  const q = project({ files: { 'end/f.md': 'v1\n' } });
+  const links = { 'CLAUDE.md': 'k0/f.md' };
+  for (let i = 0; i < 45; i++) links[`k${i}`] = i === 44 ? 'end' : `k${i + 1}`;
+  trackLinks(q.dir, links, 'long chain');
+  const c2 = prep(q).C;
+  wr(c2, 'end/f.md', 'v2\n');
+  const t2 = take(q, 'a-implementer', { branch: 'lp2' });
+  assert.equal(t2.code, 0, t2.lines.join('\n'));
+  assert.ok(!has(t2.lines, 'session config'), t2.lines.join('\n'));
+  // 30 links in a row resolve
+  const s = project({ files: { 'end/f.md': 'v1\n' } });
+  const l2 = { 'CLAUDE.md': 'k0/f.md' };
+  for (let i = 0; i < 30; i++) l2[`k${i}`] = i === 29 ? 'end' : `k${i + 1}`;
+  trackLinks(s.dir, l2, 'chain 30');
+  const c3 = prep(s).C;
+  wr(c3, 'end/f.md', 'v2\n');
+  const t3 = take(s, 'a-implementer', { branch: 'lp3' });
+  assert.ok(has(t3.lines, '- end/f.md: session config'), t3.lines.join('\n'));
+});
+
 T('prepare and take: a real symlink with a session config name (where the platform makes symlinks)', { skip: canLinkFile ? false : 'no symlinks here' }, () => {
   freshTmp();
   const p = project({ files: { 'docs/agent.md': 'rules v1\n' } });

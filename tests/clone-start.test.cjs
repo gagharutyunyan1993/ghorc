@@ -67,8 +67,9 @@ function cli(p, script, mode, env = {}) {
   const r = runScript(script, '', { args: [...mode, '--cwd', p.cwd], env: { GHORC_TMP: TEST_TMP, GHORC_CLAUDE_BIN: p.bin, GHORC_CAPACITY_HC_JSON: NO_TABS, ...env } });
   return { ...r, lines: r.out.split(/\r?\n/).filter(Boolean) };
 }
-function ready(iso = {}, extra = {}) {
+function ready(iso = {}, extra = {}, before = null) {
   const p = project(iso, extra);
+  if (before) before(p); // e.g. the project's own .claude/settings.json, which the check records
   const c = cli(p, 'worker-profile.cjs', ['--canary'], { GHORC_FAKE_CLAUDE_MODE: 'ok' });
   assert.equal(c.lines[c.lines.length - 1], 'verdict: ok', c.out + c.err);
   const r = cli(p, 'worker-profile.cjs', ['--args']);
@@ -103,7 +104,9 @@ const setCfg = (p, fn) => {
   fs.writeFileSync(path.join(p.cwd, '.claude', 'ghorc.json'), JSON.stringify(c));
 };
 
-const penv = (p, env = {}) => ({ CLAUDE_PROJECT_DIR: p.cwd, GHORC_CLAUDE_BIN: p.bin, GHORC_CAPACITY_HERDR_JSON: NONE, GHORC_CAPACITY_HC_JSON: NO_TABS, HERDR_WORKSPACE_ID: 'w1', ...env });
+// GHORC_DECISION_MS: the decision deadline of a hook run (6 s) is long enough alone, but not for a start whose state is read in a child
+// process while the whole suite runs; the deadline tests below unset it
+const penv = (p, env = {}) => ({ CLAUDE_PROJECT_DIR: p.cwd, GHORC_CLAUDE_BIN: p.bin, GHORC_CAPACITY_HERDR_JSON: NONE, GHORC_CAPACITY_HC_JSON: NO_TABS, HERDR_WORKSPACE_ID: 'w1', GHORC_DECISION_MS: '60000', ...env });
 const pre = (p, command, { tool = 'Bash', env = {} } = {}) =>
   runScript('tabs-guard.cjs', { hook_event_name: 'PreToolUse', tool_name: tool, session_id: p.sid, cwd: p.cwd, tool_input: { command } }, { cwd: p.cwd, env: penv(p, env) });
 const reasonOf = (r) => JSON.parse(r.out).hookSpecificOutput.permissionDecisionReason;
@@ -305,6 +308,53 @@ T('clone on: herdr tab create and agent start', () => {
   allowed(pre(p, agentStart(p, 'a-implementer'), { env: view }));
 });
 
+// ---- d8 M-3 (D-14) for a clone start: the effective start directory is the clone ----
+
+const D14 = (cwd, root) => `worker profile: ${cwd}/.claude/settings.json is not the file the pre-start check ran with (${root}/.claude/settings.json); make the two the same, or start the worker in the project directory.`;
+
+T('clone on + D-14: the clone\'s .claude/settings.json must be the file the pre-start check ran with', () => {
+  const same = '{"model":"sonnet"}';
+  const p = ready({}, {}, (q) => fs.writeFileSync(path.join(q.cwd, '.claude', 'settings.json'), same));
+  for (const n of ['a-implementer', 'b-scout', 'a-reviewer']) prepare(p, n);
+  const put = (n, content) => {
+    const dir = path.join(clone.clonesDir(p.cwd), n, '.claude');
+    fs.mkdirSync(dir, { recursive: true });
+    const f = path.join(dir, 'settings.json');
+    if (content === null) fs.rmSync(f, { force: true });
+    else fs.writeFileSync(f, content);
+  };
+  const root = fwd(p.cwd);
+  const refused14 = (r, n, msg) => {
+    assert.ok(denied(r), msg);
+    assert.ok(reasonOf(r).includes(D14(p.C(n), root)), `${msg}: ${reasonOf(r)}`);
+  };
+  // the same bytes as the root's: allowed, on hc run (both shells) and on herdr tab create
+  put('a-implementer', same);
+  allowed(pre(p, hc(p, 'a-implementer', p.C('a-implementer'))), 'hc run, same bytes');
+  allowed(pre(p, hc(p, 'a-implementer', p.C('a-implementer')), { tool: 'PowerShell' }), 'ps hc run, same bytes');
+  allowed(pre(p, tabCreate(p, 'a-implementer', p.C('a-implementer'))), 'tab create, same bytes');
+  // another content: D-14 with the clone path
+  put('a-implementer', '{"model":"opus"}');
+  refused14(pre(p, hc(p, 'a-implementer', p.C('a-implementer'))), 'a-implementer', 'hc run, another content');
+  refused14(pre(p, hc(p, 'a-implementer', p.C('a-implementer')), { tool: 'PowerShell' }), 'a-implementer', 'ps hc run, another content');
+  refused14(pre(p, tabCreate(p, 'a-implementer', p.C('a-implementer'))), 'a-implementer', 'tab create, another content');
+  // no file while the root has one
+  put('b-scout', null);
+  refused14(pre(p, hc(p, 'b-scout', p.C('b-scout'))), 'b-scout', 'hc run, no file');
+  refused14(pre(p, tabCreate(p, 'b-scout', p.C('b-scout'))), 'b-scout', 'tab create, no file');
+  // the clone rules still come first for another name: its clone is not the one named
+  assert.deepEqual(lines(reasonOf(pre(p, hc(p, 'a-reviewer', p.C('a-implementer'))))).filter((l) => l.startsWith('clone:')), [K2('a-reviewer', p.C('a-reviewer'))]);
+  // a root without a settings file: a clone without one is the same (no comparison fails), a clone with one differs
+  const q = ready();
+  prepare(q, 'a-implementer');
+  allowed(pre(q, hc(q, 'a-implementer', q.C('a-implementer'))), 'neither has a file');
+  const dir = path.join(clone.clonesDir(q.cwd), 'a-implementer', '.claude');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'settings.json'), same);
+  const r = pre(q, hc(q, 'a-implementer', q.C('a-implementer')));
+  assert.ok(denied(r) && reasonOf(r).includes(D14(q.C('a-implementer'), fwd(q.cwd))), reasonOf(r));
+});
+
 T('clone on: a clone worker start with a variable is D-8, and the other profile rules apply on top of the clone ones', () => {
   const p = fx();
   const C = p.C('a-implementer');
@@ -392,11 +442,15 @@ T('clone off: no clone rule, no attribution, no SessionStart line, and no regist
     c.isolation.clone = false;
   });
   const C = q.C('a-implementer');
-  // the starts of 0.12.0: an hc start anywhere (no cwd rule on hc), a clone role without a clone
+  // the starts of 0.12.0 with the worker profile: an hc start in the project (the cwd rule of a profiled hc run, d8), a clone role without
+  // a clone; a clone directory is outside the project here, as for tab create below
   const log = spied((e) => {
     allowed(pre(q, hc(q, 'a-implementer', null), { env: e }), 'no --cwd');
     allowed(pre(q, hc(q, 'a-implementer', '.'), { env: e }), 'the project');
-    allowed(pre(q, hc(q, 'a-implementer', C), { env: e }), 'in a clone directory');
+    const inClone = pre(q, hc(q, 'a-implementer', C), { env: e });
+    assert.ok(denied(inClone), 'in a clone directory');
+    assert.match(reasonOf(inClone), /--cwd .* is outside the project/);
+    assert.equal(reasonOf(inClone).includes('clone:'), false);
     allowed(pre(q, hc(q, 'b-implementer', '.'), { env: e }), 'no clone at all');
     allowed(pre(q, `git -C ${C} log`, { env: e }), 'the lead names a clone');
     allowed(pre(q, 'git status', { env: e }));
@@ -533,8 +587,14 @@ T('K-4: the lead runs nothing in or on a clone; the clone CLI, a start and a wor
   assert.ok(denied(pre(p, `git -C ${C} log`, { tool: 'PowerShell' })));
   // the clone CLI is the way in
   allowed(pre(p, `node "${PLUGIN}/scripts/clone.cjs" take --name a-implementer`));
-  allowed(pre(p, `node "${PLUGIN}/scripts/clone.cjs" list --cwd ${C}`), 'the CLI with a path in a clone');
-  allowed(pre(p, `node ${PLUGIN}/scripts/clone.cjs drop --name a-implementer --cwd ${p.D}`), 'the CLI with the clones directory');
+  allowed(pre(p, `node "${PLUGIN}/scripts/clone.cjs" list --cwd ${fwd(p.cwd)}`), 'the CLI with the project directory');
+  allowed(pre(p, `node ${PLUGIN}/scripts/clone.cjs drop --name a-implementer --cwd ${fwd(p.cwd)}`), 'the CLI, drop, the project directory');
+  // g6: the exemption covers the program, the script and the project directory only; a path in a clone is K-4 in the CLI's line too
+  for (const cmd of [`node "${PLUGIN}/scripts/clone.cjs" list --cwd ${C}`, `node ${PLUGIN}/scripts/clone.cjs drop --name a-implementer --cwd ${p.D}`, `node "${PLUGIN}/scripts/clone.cjs" take --name a-implementer --into ${C}/x`, `node "${PLUGIN}/scripts/clone.cjs" prepare --name z-implementer --from HEAD --cwd ${C}`, `node "${PLUGIN}/scripts/clone.cjs" list > ${C}/f`, `${C}/node.cmd "${PLUGIN}/scripts/clone.cjs" list`, `./node scripts/clone.cjs list ${C}`]) {
+    const d = pre(p, cmd);
+    assert.ok(denied(d), cmd);
+    assert.ok(reasonOf(d).includes('clone: the lead runs nothing in or on a clone ('), reasonOf(d));
+  }
   // a worker session judges no K-4
   allowed(pre(p, `git -C ${C} log`, { env: { GHORC_ROLE: 'worker' } }));
   allowed(pre(p, `git -C ${C} log`, { env: { GHORC_ROLE: 'Worker ' } }));
@@ -588,8 +648,8 @@ test('K-4: the forms of a path that names a clone (unit)', () => {
     'git status',
     `ls ${fwd(root)}`,
     `node "${PLUGIN}/scripts/clone.cjs" take --name a-implementer`,
-    `node "${PLUGIN}/scripts/clone.cjs" list --cwd ${C}`,
-    `node --no-warnings ${PLUGIN}/scripts/clone.cjs list --cwd ${C}`,
+    `node "${PLUGIN}/scripts/clone.cjs" list --cwd ${fwd(root)}`,
+    `node --no-warnings ${PLUGIN}/scripts/clone.cjs list --cwd ${fwd(root)}`,
     `hc run --bg --name a-implementer --cwd ${C} env GHORC_ROLE=worker claude -n a-implementer`,
     `herdr tab create --workspace "$HERDR_WORKSPACE_ID" --no-focus --label a-implementer --cwd ${C}`,
     `herdr agent start a-implementer --kind claude --pane w1:p1 -- -n a-implementer`,
@@ -600,7 +660,8 @@ test('K-4: the forms of a path that names a clone (unit)', () => {
   assert.ok(hit(`Set-Location ${psC}`, true));
   assert.ok(hit(`& git -C '${psC}' log`, true));
   assert.ok(hit(`Get-ChildItem ${C}`, true));
-  assert.equal(hit(`& node "${PLUGIN}/scripts/clone.cjs" list --cwd ${psC}`, true), null);
+  assert.equal(hit(`& node "${PLUGIN}/scripts/clone.cjs" list --cwd ${root}`, true), null);
+  assert.ok(hit(`& node "${PLUGIN}/scripts/clone.cjs" list --cwd ${psC}`, true));
   // key off or no keys: nothing
   assert.equal(tabs.cloneTouch(`git -C ${C} log`, { clones: [] }), null);
   assert.equal(tabs.cloneTouch(`git -C ${C} log`, {}), null);
@@ -671,17 +732,46 @@ test('K-4: only the plugin\'s own clone.cjs is the clone CLI, with nothing in fr
   const own = `${fwd(PLUGIN)}/scripts/clone.cjs`;
   const deny = (cmd, o) => assert.ok(isK4(touch(cmd, o)), cmd);
   const pass = (cmd, o) => assert.equal(touch(cmd, o), null, cmd);
+  const P = fwd(root); // the project directory: the one --cwd the exemption covers
   pass(`node ${own} take --name a-implementer`);
-  pass(`node "${own}" list --cwd ${C}`);
-  pass(`node --no-warnings --enable-source-maps ${own} drop --name a-implementer --cwd ${D}`);
-  pass(`node "${PLUGIN.replace(/\//g, '\\')}\\scripts\\clone.cjs" list --cwd ${C}`); // backward slashes
-  pass(`node ${own}`.replace('/scripts/', '/./scripts/') + ` list --cwd ${C}`); // a . segment folds
-  pass(`node "${own.replace(/\/scripts\/clone\.cjs$/, '/scripts/../scripts/clone.cjs')}" list --cwd ${C}`);
-  pass(`node scripts/clone.cjs list --cwd ${C}`, { cwd: PLUGIN }); // relative, resolved against the command's cwd
-  pass(`node ./scripts/clone.cjs list --cwd ${C}`, { cwd: PLUGIN });
-  pass(`& node "${own}" list --cwd ${C}`, { powershell: true });
-  if (WIN) pass(`node ${own.toUpperCase()} list --cwd ${C}`); // another case
-  if (WIN) pass(`node ${own.replace(/^([A-Za-z]):/, (m, d) => `/${d.toLowerCase()}`)} list --cwd ${C}`); // Git Bash /c/..
+  pass(`node "${own}" list --cwd ${P}`);
+  pass(`node "${own}" list --cwd=${P}`);
+  pass(`node --no-warnings --enable-source-maps ${own} drop --name a-implementer --cwd ${P}`);
+  pass(`node "${PLUGIN.replace(/\//g, '\\')}\\scripts\\clone.cjs" list --cwd ${P}`); // backward slashes
+  pass(`node ${own}`.replace('/scripts/', '/./scripts/') + ` list --cwd ${P}`); // a . segment folds
+  pass(`node "${own.replace(/\/scripts\/clone\.cjs$/, '/scripts/../scripts/clone.cjs')}" list --cwd ${P}`);
+  pass(`node scripts/clone.cjs list --cwd ${P}`, { cwd: PLUGIN }); // relative, resolved against the command's cwd
+  pass(`node ./scripts/clone.cjs list --cwd ${P}`, { cwd: PLUGIN });
+  pass(`& node "${own}" list --cwd ${P}`, { powershell: true });
+  pass(`node.exe ${own} list --cwd ${P}`); // node.exe is the program word too
+  if (WIN) pass(`node ${own.toUpperCase()} list --cwd ${P}`); // another case
+  if (WIN) pass(`node ${own.replace(/^([A-Za-z]):/, (m, d) => `/${d.toLowerCase()}`)} list --cwd ${P}`); // Git Bash /c/..
+  // g6: a path in a clone is no part of the exemption: a --cwd or --into value, a redirect target, any other word
+  deny(`node "${own}" list --cwd ${C}`);
+  deny(`node "${own}" list --cwd=${C}`);
+  deny(`node "${own}" prepare --name z-implementer --from HEAD --cwd ${C}`);
+  deny(`node "${own}" take --name a-implementer --into ${C}/x`);
+  deny(`node "${own}" list > ${C}/f`);
+  deny(`node "${own}" list >${C}/f`);
+  deny(`node "${own}" list ${C}/evil.js`);
+  deny(`node --no-warnings ${own} drop --name a-implementer --cwd ${D}`);
+  deny(`& node "${own}" list --cwd ${C}`, { powershell: true });
+  deny(`node "${own}" list --cwd ${P} --into ${C}/x`); // the project --cwd does not cover another word
+  // g6: the program word is node / node.exe, or a path to a node binary outside the project and outside a clones directory
+  const outside = process.platform === 'win32' ? 'C:/Program Files/nodejs/node.exe' : '/usr/bin/node';
+  pass(`"${outside}" ${own} list --cwd ${P}`);
+  deny(`${C}/node.exe ${own} list --cwd ${P}`); // a node binary inside a clone
+  deny(`${C}/node ${own} list --cwd ${P}`);
+  deny(`${C}/node.cmd ${own} list`);
+  deny(`${D}/node.bat ${own} list`);
+  deny(`./node ${own} list --cwd ${P} ${C}`); // inside the project (cwd is the root)
+  pass(`./node ${own} list --cwd ${P}`); // no clone named: nothing for K-4 to refuse, with or without the exemption
+  deny(`./node scripts/clone.cjs list ${C}`, { cwd: PLUGIN });
+  deny(`${P}/node ${own} list --cwd ${P} ${C}`);
+  deny(`./node.cmd ${own} list ${C}/x`);
+  deny(`& '${C}/node.exe' "${own}" list`, { powershell: true });
+  deny(`${outside}.cmd ${own} list ${C}/x`); // only node / node.exe is the program word
+  deny(`$NODE ${own} list ${C}/x`);
   // any other clone.cjs is K-4 when it names a clone
   deny(`node ${fwd(root)}/clone.cjs take --name a-implementer --cwd ${C}`);
   deny(`node D:/x/clone.cjs take --name a --cwd ${C}`);
@@ -817,6 +907,17 @@ test('K-4: braces are expanded the way bash does before a word is judged', () =>
   pass('echo {1..64}');
   pass('echo {a..c}/x {01..03}');
   pass('echo {10..1..3}');
+  // g6: a range with huge ends, written with more than 15 digits, or past 2^53 is not certain, so a clone, and neither loops nor allocates
+  for (const word of ['{1..99999999999}', '{0000000000000001..9}', '{9007199254740993..9007199254740999}', '{1..5..99999999999999999999}', '{-1..99999999999999999999}', `{${'9'.repeat(400)}..1}`, '{1..1000000000000000}', '{a..z..9999999999999999}x{1..99999999999}']) {
+    const t0 = process.hrtime.bigint();
+    const why = touch(`echo ${word}`);
+    const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+    assert.ok(isK4(why), `${word} -> ${why}`);
+    assert.ok(ms < 100, `${word}: ${ms} ms`);
+  }
+  // within 15 digits and the bound: still expanded
+  pass('echo {000000000000001..9}');
+  pass('echo {999999999999990..999999999999999}');
   // ordinary text: no comma or range inside, unclosed, a variable, JSON-like words
   pass('echo {a,b}');
   pass('echo {x}');

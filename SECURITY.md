@@ -35,17 +35,23 @@ inside two layers: Claude Code's permission rules from a generated settings file
 path word of a command (an allowed command such as `git mv` or `pdftotext` takes paths the permission rules do not
 judge). The pre-start check proves the second layer is active before a worker may start. Both are seat belts that judge
 tool calls and command text; they are not a sandbox, and the page lists what they do not see (a start hidden in
-`bash -c`, typed into a pane or made without `hc` or `herdr`; project code run by an allowed command). On native Windows
-there is no sandbox: an allowed command such as `npm test` or `git commit` runs project code (tests, git hooks) with
-your full rights, and that code can read and write anything you can. The Linux sandbox block of the profile was never run
-live.
+`bash -c`, typed into a pane or made without `hc` or `herdr`; project code run by an allowed command; files such as
+`CLAUDE.md`, `.vscode` and `.husky`, which are outside the protected set; the `hooks`, `enabledPlugins` and
+`apiKeyHelper` keys of the project's settings). On native Windows there is no sandbox: the command list and the blocked
+paths are a seat belt against mistakes, not a boundary against a worker that tries to get out, and an allowed command
+such as `npm test` or `git commit` runs project code (tests, git hooks) with your full rights, and that code can read
+and write anything you can. A hook that crashes or runs out of time lets a call through, except a profiled worker's
+hook that cannot run and a confined command whose judging takes more than 3 seconds. The Linux sandbox block of the
+profile was never run live.
 
 Worker clones (`isolation.clone`, needs the worker profile, off by default) give a tab worker its own copy of the project
 outside it, and `node scripts/clone.cjs take` copies the changed files back into a worktree for review. A clone keeps a
 worker's file tools and its git away from your checkout; it does not contain the programs the worker runs: on native
 Windows an allowed command still runs with your full rights, and the files a take copies are code that your tests will run.
 `clone.cjs` is a command the lead runs, not a hook; it runs `git` against your repository (never with the clone's config)
-and copies only regular files that pass its checks. The guard's refusal of a lead command that names a clone is a check of
+and copies only regular files that pass its checks; it refuses a directory inside a clone as the project (C-29), judges
+new files by the ignore rules of the base and never by a rule the worker wrote, and lists a file that only a rule of the
+clone hides as not taken. The guard's refusal of a lead command that names a clone is a check of
 the command text, a seat belt and not a boundary. What a take does not copy, what the guard does not see and what was not
 run live: [docs/isolation.md](docs/isolation.md#worker-clones-known-limits).
 
@@ -63,9 +69,10 @@ On an internal error (bad stdin, unreadable state, exception) the guard hooks fa
 one exception is an invalid `.claude/ghorc.json` (bad JSON, wrong type, broken regex): then the heavy-command guard
 denies heavy commands with the reason until the file is fixed. The opt-in isolation checks are the exception the other
 way: while `isolation.subagents` is `"on"` an internal error or an invalid config refuses a subagent's call (the key
-counts as on for every value except absent, `"off"`, `false` and `null`), a profiled worker session is confined the same
-way whatever that key says, and with `isolation.workerProfile` on a worker start is refused until the config is valid
-and the pre-start check has passed.
+counts as on for every value except absent, `"off"`, `false` and `null`; a command not judged within 3 seconds is
+refused too), a profiled worker session is confined the same way whatever that key says (and its call is refused when
+the hook cannot run), and with `isolation.workerProfile` on a worker start is refused until the config is valid and the
+pre-start check has passed, and also when the config that had the profile on has gone missing during the session.
 
 ## Where state lives
 
