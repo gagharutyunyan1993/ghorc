@@ -1679,12 +1679,12 @@ function clonesKey(root, s) {
 const DRIVE_FORMS = /(^|[\s"'=(:,;&|<>])\/(?:(?:cygdrive|mnt)\/)?([a-z])(?=\/|$)/gi;
 const lowSlash = (t) => slashes(t).replace(DRIVE_FORMS, '$1$2:').toLowerCase();
 
-// A start of a tab (the start checks judge it) is exempt from K-4 only for the values of its own --cwd, --label and --name options;
-// every other word of it (the program, its arguments, the words after `--` of an agent start, the environment words, the task prompt)
-// is tested like any command. Where the start checks do not run for the session (ctx.starts false: a subagent) nothing is exempt.
+// A start of a tab (the start checks judge it) is exempt from K-4 only for the values the start checks really judge: --cwd and --label
+// of `herdr tab create`, --cwd and --name of `hc run`, nothing of `herdr agent start`; every other word of it (the program, its
+// arguments, the words after `--` of an agent start, the environment words, the task prompt) is tested like any command. Where the
+// start checks do not run for the session (ctx.starts false: a subagent) nothing is exempt.
 // The clone CLI is exempt as a whole: `node [flags] <the plugin's own scripts/clone.cjs>` with nothing in front of node.
-const START_TYPES = new Set(['tab-create', 'agent-start', 'hc-run']);
-const START_OPTS = new Set(['--cwd', '--label', '--name']);
+const START_OPTS = { 'tab-create': new Set(['--cwd', '--label']), 'hc-run': new Set(['--cwd', '--name']), 'agent-start': new Set() };
 const NODE_FLAGS = new Set(['--no-warnings', '--no-deprecation', '--enable-source-maps']);
 // A file path as the file system compares it: `/` separators, a Git Bash, Cygwin or WSL drive as c:/, . and .. folded, no trailing /;
 // lower case on Windows only (elsewhere a different case is a different file, which keeps the comparison strict).
@@ -1718,34 +1718,53 @@ function touchWords(words, ctx) {
   if (cloneCli(words, ctx)) return [];
   if (!ctx.starts) return words;
   const p = parseSegment(words) || parseSegment(peelWrappers(words));
-  if (!p || !START_TYPES.has(p.type)) return words;
+  const exempt = p && START_OPTS[p.type];
+  if (!exempt) return words;
   const off = words.length - p.tokens.length; // the parsed tokens are a tail of the words
   if (off < 0 || p.tokens.some((t, i) => words[off + i] !== t)) return words;
   const skip = new Set();
   for (const o of p.opts) {
-    if (!START_OPTS.has(o.name)) continue;
+    if (!exempt.has(o.name)) continue;
     skip.add(off + o.i);
     if (!o.inline && o.value !== undefined) skip.add(off + o.i + 1);
   }
   return words.filter((_, i) => !skip.has(i));
 }
 
-// A word that holds `clones` and a glob character where the name continues, or a glob where the hash is (clones-*, clone?-x, clones-[a-f]*)
-const CLONES_GLOB = /clones[*?[{]|clone[*?[{]s?-|clones-[0-9a-f-]*[*?[{]/;
+const GLOB_CHAR = /[*?[{]/;
+// A word with a glob character names the clones directory by a path rule, not by the shape of the glob: its fixed part (the text before
+// the first glob character, cut back to the last separator) is resolved like other path words (a relative one against the command's cwd,
+// . and .. folded, the drive forms normalised), and the word names a clone when the clones directory is that directory, lies under it,
+// or it lies under the clones directory. A fixed part that cannot be resolved (no cwd, a variable in it) names a clone when the text
+// of the command also holds `clone` (any case).
+function globNames(word, keys, cwd, textHasClone) {
+  const at = String(word).search(GLOB_CHAR);
+  if (at < 0) return false;
+  const fixed = slashes(String(word).slice(0, at));
+  const cut = fixed.slice(0, fixed.lastIndexOf('/') + 1);
+  const absolute = /^(?:[A-Za-z]:|\/)/.test(cut);
+  if (/[$%~`]/.test(cut) || (!absolute && !cwd)) return textHasClone;
+  const f = fsKey(absolute ? cut : `${slashes(cwd)}/${cut}`).toLowerCase();
+  const base = f.endsWith('/') ? f : `${f}/`;
+  return keys.some((d) => d === f || d.startsWith(base) || f.startsWith(`${d}/`));
+}
 
 // K-4: -> the deny reason, or null. The lead's command (not GHORC_ROLE=worker) whose text names the clones directory: one lower-case
-// substring test; the segments are split only on a hit. A word names it by the key of the directory (either spelling), by its bare name
-// clones-<hash> (also behind a variable: %TEMP%/ghorc-x/clones-..), or by a glob of that name. A path reached through a variable, an
-// earlier cd or a link inside the project is a stated limit. ctx: { clones: clonesKey, powershell, starts, cwd }.
+// substring test (and one test for a glob character); the segments are split only on a hit. A word names it by the key of the directory
+// (either spelling), by its bare name clones-<hash> (also behind a variable: %TEMP%/ghorc-x/clones-..), or by a glob that can match it
+// (globNames). A path reached through a variable, an earlier cd or a link inside the project is a stated limit.
+// ctx: { clones: clonesKey, powershell, starts, cwd }.
 function cloneTouch(command, ctx) {
   const keys = Array.isArray(ctx && ctx.clones) ? ctx.clones : [];
   if (!keys.length || typeof command !== 'string') return null;
   const needles = [...keys, keys[0].slice(keys[0].lastIndexOf('/') + 1)];
+  const low = lowSlash(command);
+  if (!needles.some((k) => low.includes(k)) && !GLOB_CHAR.test(command)) return null;
+  const textHasClone = /clone/i.test(command);
   const named = (t) => {
-    const low = lowSlash(t);
-    return needles.some((k) => low.includes(k)) || (low.includes('clone') && CLONES_GLOB.test(low));
+    const l = lowSlash(t);
+    return needles.some((k) => l.includes(k)) || globNames(t, keys, ctx.cwd, textHasClone);
   };
-  if (!named(command)) return null;
   const ps = Boolean(ctx.powershell);
   // two readings: the decoded words, and the words of the text with `\` as `/` (bash drops the backslashes of an unquoted path)
   for (const text of [command, command.replace(/\\/g, '/')]) {

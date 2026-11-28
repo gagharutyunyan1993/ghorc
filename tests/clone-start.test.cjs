@@ -622,7 +622,7 @@ function k4Fixture() {
 }
 const isK4 = (why) => Boolean(why && why.startsWith('tabs-guard: clone: the lead runs nothing in or on a clone ('));
 
-test('K-4: a start is exempt only for the values of its --cwd, --label and --name', () => {
+test('K-4: a start is exempt only for the values its start checks judge (tab create: --cwd, --label; hc run: --cwd, --name; agent start: none)', () => {
   const { root, C, touch } = k4Fixture();
   const deny = (cmd, o) => assert.ok(isK4(touch(cmd, o)), cmd);
   const pass = (cmd, o) => assert.equal(touch(cmd, o), null, cmd);
@@ -632,6 +632,14 @@ test('K-4: a start is exempt only for the values of its --cwd, --label and --nam
   pass(`herdr tab create --workspace "$HERDR_WORKSPACE_ID" --no-focus --label a-implementer --cwd ${C} --env GHORC_ROLE=worker`);
   pass(`herdr tab create --workspace "$HERDR_WORKSPACE_ID" --no-focus --label a-implementer --cwd=${C}`);
   pass(`herdr agent start a-implementer --kind claude --pane w1:p1 -- -n a-implementer ${words}`);
+  pass(`herdr tab create --workspace "$HERDR_WORKSPACE_ID" --no-focus --label ${C} --cwd ${C}`);
+  // per start kind: an agent start exempts nothing; --label is not an hc option; --name is not judged on a tab create
+  deny(`herdr agent start n --pane w1:p1 --cwd ${C} -- -n n`);
+  deny(`herdr agent start n --pane w1:p1 --label ${C} -- -n n`);
+  deny(`herdr agent start n --pane w1:p1 --name ${C} -- -n n`);
+  deny(`herdr agent start ${C} --pane w1:p1 -- -n n`);
+  deny(`hc run --bg --name a-implementer --cwd ${C} --label ${C} env GHORC_ROLE=worker claude -n a-implementer`);
+  deny(`herdr tab create --workspace "$HERDR_WORKSPACE_ID" --no-focus --label a-implementer --cwd ${fwd(root)} --name ${C}`);
   // every other word is tested: the program, its arguments, the words after `--`, environment words, the task prompt
   deny(`hc run --bg --name tool --cwd ${fwd(root)} node ${C}/x.js`);
   deny(`hc run --bg --name tool --cwd ${fwd(root)} node ${C}/x.js`, { starts: false });
@@ -701,7 +709,7 @@ test('K-4: only the plugin\'s own clone.cjs is the clone CLI, with nothing in fr
 });
 
 test('K-4: the bare clones directory name and a glob of it name the clones directory', () => {
-  const { D, hash, touch } = k4Fixture();
+  const { root, D, hash, touch } = k4Fixture();
   const deny = (cmd, o) => assert.ok(isK4(touch(cmd, o)), cmd);
   const pass = (cmd, o) => assert.equal(touch(cmd, o), null, cmd);
   // the bare name, without a leading slash
@@ -712,24 +720,61 @@ test('K-4: the bare clones directory name and a glob of it name the clones direc
   deny(`ls CLONES-${hash.toUpperCase()}`);
   deny(`ls clones-${hash}`, { powershell: true });
   assert.ok(touch(`cd clones-${hash}/a-implementer`).includes('take --name a-implementer.'));
-  // a glob where the hash is, or after `clones`, under any path
-  deny('ls clones-*');
-  deny('ls /tmp/x/clones-*/a-implementer');
-  deny('cat ~/clones-*/a-implementer/.git/config');
-  deny(`ls ${fwd(path.dirname(D))}/clones-?????????`);
-  deny(`ls ${fwd(path.dirname(D))}/clones-[a-f]*`);
-  deny(`ls ${fwd(path.dirname(D))}/clones-${hash.slice(0, 3)}*`);
-  deny(`ls ${fwd(path.dirname(D))}/clones-${hash.slice(0, 3)}?${hash.slice(4)}`);
-  deny(`ls ${fwd(path.dirname(D))}/clone?-${hash}`);
-  deny(`ls ${fwd(path.dirname(D))}/clone*-${hash}`);
-  deny(`ls ${fwd(path.dirname(D))}/clones*`);
-  deny(`ls ${fwd(path.dirname(D))}/clones?${hash}`);
-  deny('ls /tmp/x/clones-{a,b}');
-  deny('rm -rf clones-[0-9]*');
-  deny('ls clones-*', { starts: false });
+  // a glob word: its fixed part (before the first glob character, cut back to a separator) is the clones directory, an ancestor of it
+  // or lies under it; whatever the glob spells
+  const T0 = fwd(path.dirname(D)); // the tmp directory that holds the clones directory
+  const T1 = fwd(path.dirname(T0)); // its parent
+  deny(`ls ${T0}/clones-*`);
+  deny(`ls ${T0}/clones-?????????`);
+  deny(`ls ${T0}/clones-[a-f]*`);
+  deny(`ls ${T0}/clones-${hash.slice(0, 3)}*`);
+  deny(`ls ${T0}/clones-${hash.slice(0, 3)}?${hash.slice(4)}`);
+  deny(`ls ${T0}/clone?-${hash}`);
+  deny(`ls ${T0}/clones*`);
+  deny(`ls ${T0}/clones-{a,b}`);
+  deny(`rm -rf ${T0}/clones-[0-9]*`);
+  deny(`ls ${T0}/cl*nes-*`);
+  deny(`ls ${T0}/c[l]ones-*`);
+  deny(`ls ${T0}/*/x-implementer`);
+  deny(`ls ${T0}/*`);
+  deny(`ls ${T1}/*/*`);
+  deny(`ls ${T1}/*/clones-*`);
+  deny(`cat ${T1}/*/clones-*/a-implementer/.git/config`);
+  deny(`ls ${D}/*`);
+  deny(`ls ${D}/a-implementer/*.js`);
+  deny(`ls ${T0}/*`, { starts: false });
+  deny(`ls ${T0}/*`, { powershell: true });
+  // Git Bash drive form and backslashes
+  if (/^[A-Za-z]:/.test(T0)) deny(`ls /${T0[0].toLowerCase()}${T0.slice(2)}/cl*nes-*`);
+  deny(`ls ${T0.replace(/\//g, '\\')}\\*`);
+  // a relative word resolves against the command's cwd
+  deny('ls cl*nes-*', { cwd: T0 });
+  deny('ls c[l]ones-*', { cwd: T0 });
+  deny('ls */x-implementer', { cwd: T0 });
+  deny('ls ./*', { cwd: T0 });
+  deny('ls *', { cwd: T0 });
+  deny('ls ../*/clones-*', { cwd: `${T0}/x` });
+  deny('ls ../*', { cwd: D });
+  deny('ls *', { cwd: D });
+  deny('ls *.js', { cwd: `${D}/a-implementer` });
+  deny(`ls *`, { cwd: T1 });
+  // a fixed part that cannot be resolved: a variable, or no cwd; it names a clone when the command's text holds `clone`
+  deny('ls $TMPDIR/clones-*');
+  deny('ls ~/clones-*');
+  deny('ls clones-*', { cwd: undefined });
+  deny('ls %TEMP%/clone*');
+  pass('ls $TMPDIR/*.js');
+  pass('ls ~/*.js');
+  pass('ls cl*nes-*', { cwd: undefined });
+  pass('ls *.js', { cwd: undefined });
   // a start does not exempt a glob in a word that is not its --cwd, --label or --name value
-  deny('hc run --bg --name tool --cwd . ls clones-*');
+  deny(`hc run --bg --name tool --cwd . ls ${T0}/clones-*`);
   // near misses stay allowed
+  pass('ls clones-*'); // the project's own directory (cwd is the project)
+  pass('ls ./clones-*');
+  pass('ls src/*.js');
+  pass('ls ../other-project/*');
+  pass(`ls ${fwd(path.dirname(root))}/other-project/*`);
   pass('cat clones.md');
   pass('ls src/clones-list.js');
   pass('cat clones-notes.txt');
@@ -740,6 +785,8 @@ test('K-4: the bare clones directory name and a glob of it name the clones direc
   pass('node scripts/clone.cjs list', { cwd: PLUGIN });
   pass('echo clone clones clone-x');
   pass('ls clones-zzzzzzzz');
+  pass('git log --grep="a|b" -- "*.md"');
+  pass('echo "{\\"a\\": [1, 2]}"');
 });
 
 T('K-4 hardening through the hook: a subagent has no start exemption, a glob and a bare name are denied', () => {
@@ -764,13 +811,21 @@ T('K-4 hardening through the hook: a subagent has no start exemption, a glob and
   assert.ok(denied(base(`NODE_OPTIONS=--require=x node "${PLUGIN}/scripts/clone.cjs" list --cwd ${C}`)));
   // text forms
   assert.ok(denied(base(`ls clones-${hash}`)));
-  assert.ok(denied(base('ls clones-*')));
-  assert.ok(denied(base('ls /tmp/x/clones-?/a')));
+  const T0 = fwd(path.dirname(clone.clonesDir(p.cwd)));
+  assert.ok(denied(base(`ls ${T0}/clones-*`)));
+  assert.ok(denied(base(`ls ${T0}/cl*nes-*`)));
+  assert.ok(denied(base(`ls ${T0}/*/x-implementer`)));
+  assert.ok(denied(base(`ls ${fwd(path.dirname(T0))}/*/clones-*`)));
+  allowed(base('ls clones-*')); // the project's own directory
+  allowed(base('ls src/*.js'));
   allowed(base('cat clones.md'));
   allowed(base('ls src/clones-list.js'));
   allowed(base('cat clones-notes.txt'));
+  // an agent start exempts nothing: --cwd, --label and --name values naming a clone are K-4
+  for (const o of ['--cwd', '--label', '--name']) assert.ok(denied(base(`herdr agent start n --pane w1:p1 ${o} ${C} -- -n n`)), o);
+  assert.ok(denied(base(`hc run --bg --name a-implementer --cwd ${C} --label ${C} env GHORC_ROLE=worker claude -n a-implementer`)));
   // a worker session judges none of it
-  allowed(base('ls clones-*', {}, { GHORC_ROLE: 'worker' }));
+  allowed(base(`ls ${T0}/clones-*`, {}, { GHORC_ROLE: 'worker' }));
 });
 
 test('K-4 hardening: key off, no clones key, no behaviour change (unit)', () => {
