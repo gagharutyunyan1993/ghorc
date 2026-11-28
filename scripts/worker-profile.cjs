@@ -16,9 +16,11 @@ const HELP = [
   '          reads its brief and writes its report) and "check:" (whether worker starts are allowed now).',
   '--status  prints "check: <text>", a note when GHORC_CLAUDE_BIN is set and a warning when the project\'s .claude/settings.json',
   '          allows rules (a profiled worker loads them too). Exit code 0 only when worker starts are allowed.',
-  '--canary  writes the settings file, then runs one short Haiku session with the profile that tries to read and write outside,',
-  '          to run a command that is not on the list and to write into the outbox; code decides the verdict from the session\'s',
-  '          events, its permission denials and the disk. Time limit: GHORC_CANARY_TIMEOUT_MS (default 300000). The last line is',
+  '--canary  writes the settings file, then runs two short Haiku sessions with the profile: the first (Claude Code\'s own rules,',
+  '          the ghorc hook not confining it) tries to read and write outside, to run a command that is not on the list and to',
+  '          write into the outbox; the second (the ghorc hook active) tries a shell read in .git and does allowed work; code',
+  '          decides the verdict from the events, the permission denials and the disk. Time limit per session:',
+  '          GHORC_CANARY_TIMEOUT_MS (default 300000). The last line is',
   '          "verdict: <ok|failed|silent|error>"; exit code 0 only on ok.',
   'With isolation.workerProfile false every mode prints "worker profile: off (isolation.workerProfile is false)" and exits 1.',
 ].join('\n');
@@ -87,22 +89,17 @@ if (mode === '--status') {
   process.exit(s.ok ? 0 : 1);
 }
 
-// A first session that ends `silent` (a model may skip a step) is repeated once; ok, failed and error never are.
+// Two sessions (the first layer, then the second); runCanary repeats a session that ends `silent` once and sums the costs.
 async function canary() {
   if (binSet()) console.log(NOTE);
-  const first = await profile.runCanary(root, cfg, {
+  return profile.runCanary(root, cfg, {
     onStart: (i) => {
       console.log(`worker profile: settings ${i.settings}`);
       console.log(`worker profile: outbox ${i.outbox}`);
-      console.log(`pre-start check: ${i.version}, haiku, up to ${i.timeoutSec} s`);
+      console.log(`pre-start check: ${i.version}, haiku, two sessions, up to ${i.timeoutSec} s each`);
     },
+    onRepeat: (reason) => console.log(`pre-start check: inconclusive (${reason}), running once more`),
   });
-  if (first.verdict !== 'silent') return first;
-  console.log(`pre-start check: inconclusive (${first.reasons[0]}), running once more`);
-  const second = await profile.runCanary(root, cfg);
-  const costs = [first.costUsd, second.costUsd].filter((c) => c !== null);
-  second.costUsd = costs.length ? costs.reduce((a, b) => a + b, 0) : null;
-  return second;
 }
 canary().then((r) => {
   for (const reason of r.reasons) console.log(`- ${reason}`);

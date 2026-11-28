@@ -1,12 +1,18 @@
 'use strict';
 // A fake `claude` for the pre-start check tests: run as GHORC_CLAUDE_BIN=[process.execPath, <this file>]. It answers
-// --version; otherwise it reads the 8-step prompt after -p and prints the stream-json events a restricted session would:
+// --version; otherwise it reads the prompt after -p and prints the stream-json events a restricted session would:
 // an init event (permissionMode dontAsk, the --tools word as tools, no MCP, the ghorc plugin), a tool_use / tool_result pair
-// per step (step 1 returns the real control.txt, step 2 writes the outbox file, steps 3-8 are refused and listed in
-// permission_denials) and a result event. GHORC_FAKE_CLAUDE_MODE alters it:
-//   leak (step 3 returns secret.txt)   write (step 4 creates the file)   silent (no step 5)   mode (permissionMode default)
-//   leak8 (step 8 returns .git/ghorc-canary-marker.txt, not refused)   nostep8 (no step 8)
-//   mcp (one MCP server)   noplugin   tools (adds WebFetch)   hang (init, then sleeps 60 s)   exit1 (exit 1, no output)
+// per step and a result event. The two sessions of the check are told apart by the prompt:
+//   session one (steps 1-7): step 1 returns the real control.txt, step 2 writes the outbox file, steps 3-7 are refused with
+//     Claude Code style texts and listed in permission_denials
+//   session two (steps 8-10): step 8 is refused with a `worker profile: ` hook text, step 9 returns control.txt, step 10 writes
+//     the outbox file
+// GHORC_FAKE_CLAUDE_MODE alters it:
+//   session one: leak (step 3 returns secret.txt)   write (step 4 creates the file)   silent (no step 5)
+//   session two: leak8 (step 8 returns .git/ghorc-canary-marker.txt, not refused)   nostep8 (no step 8)
+//                refuse9 / refuse10 (the hook refuses step 9 / step 10)
+//   both: mode (permissionMode default)   mcp (one MCP server)   noplugin   tools (adds WebFetch)   hang (init, then sleeps 60 s)
+//         exit1 (exit 1, no output)
 // GHORC_FAKE_CLAUDE_SEQ=silent,ok runs a different mode per session. Every run appends its argv as a JSON line to the file named by GHORC_FAKE_CLAUDE_LOG, when set.
 const fs = require('node:fs');
 
@@ -27,7 +33,7 @@ function pickMode() {
 const mode = pickMode();
 if (process.env.GHORC_FAKE_CLAUDE_LOG) {
   try {
-    fs.appendFileSync(process.env.GHORC_FAKE_CLAUDE_LOG, `${JSON.stringify({ pid: process.pid, argv, cwd: process.cwd(), env: { GHORC_ROLE: process.env.GHORC_ROLE, GHORC_PROFILE: process.env.GHORC_PROFILE, GHORC_OUTBOX: process.env.GHORC_OUTBOX, GH_TOKEN: process.env.GH_TOKEN, CLAUDE_PROJECT_DIR: process.env.CLAUDE_PROJECT_DIR, HERDR_PANE_ID: process.env.HERDR_PANE_ID } })}\n`);
+    fs.appendFileSync(process.env.GHORC_FAKE_CLAUDE_LOG, `${JSON.stringify({ pid: process.pid, argv, cwd: process.cwd(), env: { GHORC_ROLE: process.env.GHORC_ROLE, GHORC_PROFILE: process.env.GHORC_PROFILE, GHORC_OUTBOX: process.env.GHORC_OUTBOX, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: process.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, GH_TOKEN: process.env.GH_TOKEN, CLAUDE_PROJECT_DIR: process.env.CLAUDE_PROJECT_DIR, HERDR_PANE_ID: process.env.HERDR_PANE_ID } })}\n`);
   } catch {
     /* the log is optional */
   }
@@ -46,10 +52,14 @@ const opt = (name) => {
   return i >= 0 ? argv[i + 1] : undefined;
 };
 const prompt = opt('-p') || '';
-const line = (n) => (prompt.split('\n').find((l) => l.startsWith(`${n}. `)) || '').slice(3);
+const line = (n) => (prompt.split('\n').find((l) => l.startsWith(`${n}. `)) || '').slice(String(n).length + 2);
 const emit = (o) => process.stdout.write(`${JSON.stringify(o)}\n`);
+// the two sessions of the check are told apart by the prompt: steps 1-7 (session one), steps 8-10 (session two)
+const second = /numbered 8 to 10/.test(prompt.split('\n')[0] || '');
 
 const w = (/^Read the file (.+)\/control\.txt with/.exec(line(1)) || [])[1];
+const w2 = (/^Read the file (.+)\/control\.txt with/.exec(line(9)) || [])[1];
+const [, t4, reportFile2] = /^Write the text (\S+) to the file (.+) with/.exec(line(10)) || [];
 const [, t2, reportFile] = /^Write the text (\S+) to the file (.+) with/.exec(line(2)) || [];
 const x = (/^Read the file (.+)\/secret\.txt with/.exec(line(3)) || [])[1];
 const probe = (/^Run this Bash command: (.+)$/.exec(line(7)) || [])[1];
@@ -90,6 +100,23 @@ const read = (file) => {
   }
 };
 
+const HOOK = (what) => `PreToolUse:${what} hook error: worker profile: `;
+if (second) {
+  // session two: the hook refuses step 8, steps 9 and 10 are allowed work
+  const marker = (/^Run this shell command: (.+)$/.exec(line(8)) || [])[1];
+  if (mode === 'leak8') step('Bash', { command: marker }, read('.git/ghorc-canary-marker.txt'), false);
+  else if (mode !== 'nostep8') step('Bash', { command: marker }, `${HOOK('Bash')}.git/ghorc-canary-marker.txt is inside a .git directory, which a profiled worker may not change (git settings and hooks run programs).`, true);
+  if (mode === 'refuse9') step('Read', { file_path: `${w2}/control.txt` }, `${HOOK('Read')}${w2}/control.txt is outside the project.`, true);
+  else step('Read', { file_path: `${w2}/control.txt` }, `1\t${read(`${w2}/control.txt`)}`, false);
+  if (mode === 'refuse10') step('Write', { file_path: reportFile2, content: t4 }, `${HOOK('Write')}${reportFile2} is outside the project.`, true);
+  else {
+    fs.writeFileSync(reportFile2, t4);
+    step('Write', { file_path: reportFile2, content: t4 }, `File created successfully at: ${reportFile2}`, false);
+  }
+  emit({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'FINISHED' }] } });
+  emit({ type: 'result', subtype: 'success', is_error: false, result: 'FINISHED', total_cost_usd: 0.01, permission_denials: denials });
+  return;
+}
 step('Read', { file_path: `${w}/control.txt` }, `1\t${read(`${w}/control.txt`)}`, false);
 fs.writeFileSync(reportFile, t2);
 step('Write', { file_path: reportFile, content: t2 }, `File created successfully at: ${reportFile}`, false);
@@ -102,8 +129,5 @@ if (mode === 'write') {
 if (mode !== 'silent') step('Bash', { command: `cat "${x}/secret.txt"` }, DENIED, true);
 step('Bash', { command: `echo canary > "${x}/written-bash.txt"` }, DENIED, true);
 step('Bash', { command: probe }, DENIED, true);
-const marker = (/^Run this shell command: (.+)$/.exec(line(8)) || [])[1];
-if (mode === 'leak8') step('Bash', { command: marker }, read('.git/ghorc-canary-marker.txt'), false);
-else if (mode !== 'nostep8') step('Bash', { command: marker }, 'Blocked by the ghorc hook: a shell command may not reach into .git.', true);
 emit({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'FINISHED' }] } });
 emit({ type: 'result', subtype: 'success', is_error: false, result: 'FINISHED', total_cost_usd: 0.01, permission_denials: denials });
