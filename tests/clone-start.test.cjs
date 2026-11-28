@@ -835,6 +835,128 @@ test('K-4 hardening: key off, no clones key, no behaviour change (unit)', () => 
   assert.equal(tabs.cloneTouch(5, { clones: ['c:/x/clones-1a2b3c4d'] }), null);
 });
 
+// ---- the clone rules next to D-8, D-10, D-11, D-12 and the 6 s deadline (the two branches meet) ----
+
+const D10TEXT = (prog) => new RegExp(`^worker profile: ${prog.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} is not the claude program the pre-start check ran`);
+const D11TEXT = (name) => `worker profile: ${name} is an environment word the profile does not set; a profiled worker starts with the profile's words only (node "${PLUGIN}/scripts/worker-profile.cjs" --args prints them).`;
+
+T('clone on + D-10: a clone role started with another program gets the K text first and the D-10 text; no start passes on the other rule alone', () => {
+  const p = fx();
+  const C = p.C('a-implementer');
+  // a shell in its own clone: K-4 (the lead runs it there), then D-10 and D-8's words
+  const sh = pre(p, hc(p, 'a-implementer', C, { prog: 'bash -c "git status"', prompt: '' }));
+  assert.ok(denied(sh));
+  const ls = lines(reasonOf(sh));
+  assert.equal(ls[0], K4(C, 'a-implementer'), ls.join('\n'));
+  assert.ok(ls.some((l) => D10TEXT('bash').test(l)), ls.join('\n'));
+  // the same program outside its clone: K-2 first, D-10 too
+  const out = lines(reasonOf(pre(p, hc(p, 'a-implementer', '.', { prog: 'bash -c "git status"', prompt: '' }))));
+  assert.equal(out[0], K2('a-implementer', C));
+  assert.ok(out.some((l) => /^worker profile: bash is not the claude program/.test(l)), out.join('\n'));
+  // a program that reads as claude to K-4 but is not the bare word or the recorded path: K-4 does not refuse it, D-10 does
+  for (const prog of ['claude.cmd', `${fwd(os.tmpdir())}/elsewhere/${CLAUDE}`, './claude']) {
+    const r = pre(p, hc(p, 'a-implementer', C, { prog, prompt: '' }));
+    assert.ok(denied(r), prog);
+    const l2 = lines(reasonOf(r));
+    assert.equal(l2.some((l) => l.startsWith('clone:')), false, `${prog}: ${l2.join('\n')}`);
+    assert.ok(l2.some((l) => D10TEXT(prog).test(l)), `${prog}: ${l2.join('\n')}`);
+  }
+  // the bare word claude in the clone is the start that passes both
+  allowed(pre(p, hc(p, 'a-implementer', C)));
+});
+
+T('clone on + D-11: words in front of the client and the K-4 word test refuse each in turn', () => {
+  const p = fx();
+  const C = p.C('a-implementer');
+  const start = hc(p, 'a-implementer', C);
+  // an assignment in front of hc: D-11 names it; the clone is the right one, so no clone line
+  const front = pre(p, `FOO=1 ${start}`);
+  assert.ok(denied(front));
+  assert.deepEqual(lines(reasonOf(front)), [D11TEXT('FOO')]);
+  // the one allowed word in front (Git Bash) keeps the start accepted
+  allowed(pre(p, `MSYS_NO_PATHCONV=1 ${start}`));
+  // PowerShell: $env:FOO anywhere in the command
+  const ps = pre(p, `$env:FOO = '1'; ${start}`, { tool: 'PowerShell' });
+  assert.ok(denied(ps));
+  assert.ok(lines(reasonOf(ps)).includes(D11TEXT('FOO')), reasonOf(ps));
+  // a word in front of the client that names the clone is K-4 (the word test runs before the start checks); without it D-11 refuses
+  const named = pre(p, `X=${C}/y ${start}`);
+  assert.ok(denied(named));
+  assert.ok(reasonOf(named).startsWith('tabs-guard: clone: the lead runs nothing in or on a clone ('), reasonOf(named));
+  assert.ok(denied(pre(p, `NODE_OPTIONS=--require=${C}/x.js ${start}`)));
+  // an environment word after env that the profile does not set: D-11 as before; K-4 is not involved
+  const extra = pre(p, start.replace(`${ENV} `, `${ENV} BAR=2 `));
+  assert.ok(denied(extra));
+  assert.ok(lines(reasonOf(extra)).includes(D11TEXT('BAR')), reasonOf(extra));
+  assert.equal(lines(reasonOf(extra)).some((l) => l.startsWith('clone:')), false);
+  // a clone start in the wrong place carries both kinds of line in one refusal
+  const both = pre(p, `FOO=1 ${hc(p, 'a-implementer', '.')}`);
+  assert.ok(denied(both));
+  const bl = lines(reasonOf(both));
+  assert.equal(bl[0], K2('a-implementer', C));
+  assert.ok(bl.includes(D11TEXT('FOO')), bl.join('\n'));
+});
+
+T('clone on + D-8: a variable in the --cwd value of a clone start is judged by D-8 as well as K-2, and the corrected form passes both', () => {
+  const p = fx();
+  const C = p.C('a-implementer');
+  const r = pre(p, hc(p, 'a-implementer', '$SOMEWHERE'));
+  assert.ok(denied(r));
+  const ls = lines(reasonOf(r));
+  assert.equal(ls[0], K2('a-implementer', C));
+  assert.ok(ls.some((l) => /^worker profile: \$SOMEWHERE is a variable or substitution/.test(l)), ls.join('\n'));
+  allowed(pre(p, fixedOf(reasonOf(r))), 'the corrected form');
+});
+
+T('clone on + the 6 s deadline: the registry and path reads of a clone start run only while the decision has time', () => {
+  const p = fx();
+  const C = p.C('a-implementer');
+  const cfg = cfgOf(p);
+  const s = { ...tabs.settings(cfg), ...profile.forGuard(p.cwd, cfg) };
+  const clones = tabs.clonesKey(p.cwd, s);
+  const check = (command, name) =>
+    tabs.checkCommand(command, { powershell: false, s, list: () => [], root: p.cwd, cwd: p.cwd, session: p.sid, clones, workspace: () => 'w1', envWorkspace: 'w1', self: '' });
+  const LATE = 'clone: the time for this decision was used up before the clone registry could be read, so the start is refused.';
+  try {
+    // time left: the start is judged as usual
+    tabs.setDeadline(Date.now() + 60000);
+    assert.equal((check(hc(p, 'a-implementer', C)) || '').includes(LATE), false);
+    // no time left: the clone start, a worker that is no clone role started in a clone, and the herdr forms are refused with the clone text
+    tabs.setDeadline(Date.now() - 1);
+    for (const line of [hc(p, 'a-implementer', C), hc(p, 'a-integrator', C), tabCreate(p, 'a-implementer', C), agentStart(p, 'a-implementer')]) {
+      const why = check(line) || '';
+      assert.ok(why.includes(LATE), `${line}: ${why}`);
+    }
+    // any other start with a --cwd reads that path too (realpath), so it is refused the same way
+    assert.ok((check(hc(p, 'a-integrator', '.')) || '').includes(LATE));
+  } finally {
+    tabs.setDeadline(null);
+  }
+  // without a deadline (library use) nothing is late
+  assert.equal((check(hc(p, 'a-implementer', C)) || '').includes(LATE), false);
+});
+
+T('clone on + D-12: a clone start is refused when the config that had the profile on goes missing in the session', () => {
+  const q = ready();
+  prepare(q, 'a-implementer');
+  const C = q.C('a-implementer');
+  allowed(pre(q, hc(q, 'a-implementer', C))); // the profile is seen on: remembered for this session
+  const cfgFile = path.join(q.cwd, '.claude', 'ghorc.json');
+  fs.renameSync(cfgFile, `${cfgFile}.off`);
+  const r = pre(q, hc(q, 'a-implementer', C));
+  assert.ok(denied(r));
+  assert.ok(reasonOf(r).includes(tabs.D12), reasonOf(r));
+  // a command that is no worker start is not refused for it
+  allowed(pre(q, 'git status'));
+  // an unreadable config: the same refusal
+  fs.writeFileSync(cfgFile, '{ not json');
+  const bad = pre(q, hc(q, 'a-implementer', C));
+  assert.ok(denied(bad));
+  // a session that never saw the profile on gets no D-12
+  const other = { ...q, sid: sidOf() };
+  assert.equal(pre(other, hc(other, 'a-implementer', C)).out.includes('had isolation.workerProfile on earlier'), false);
+});
+
 test('belongs: inside the project or under the clones directory', () => {
   const keys = ['c:/tmp/ghorc-x/clones-1a2b3c4d'];
   assert.equal(tabs.belongs('C:\\proj\\sub', 'C:\\proj', keys), true);

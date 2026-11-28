@@ -30,9 +30,15 @@ organization's `disableBypassPermissionsMode` setting turns the mode off.
 ## Opt-in isolation
 
 Subagent confinement (`isolation.subagents`) and the worker profile (`isolation.workerProfile`, with a pre-start check)
-are off by default and described in [docs/isolation.md](docs/isolation.md), limits included. On native Windows there is
-no sandbox: an allowed command such as `npm test` or `git commit` runs project code (tests, git hooks) with your full
-rights, and that code can read and write anything you can.
+are off by default and described in [docs/isolation.md](docs/isolation.md), limits included. A profiled worker runs
+inside two layers: Claude Code's permission rules from a generated settings file, and ghorc's own hook judging every
+path word of a command (an allowed command such as `git mv` or `pdftotext` takes paths the permission rules do not
+judge). The pre-start check proves the second layer is active before a worker may start. Both are seat belts that judge
+tool calls and command text; they are not a sandbox, and the page lists what they do not see (a start hidden in
+`bash -c`, typed into a pane or made without `hc` or `herdr`; project code run by an allowed command). On native Windows
+there is no sandbox: an allowed command such as `npm test` or `git commit` runs project code (tests, git hooks) with
+your full rights, and that code can read and write anything you can. The Linux sandbox block of the profile was never run
+live.
 
 ## What the hooks cannot do
 
@@ -47,8 +53,10 @@ rights, and that code can read and write anything you can.
 On an internal error (bad stdin, unreadable state, exception) the guard hooks fail open: the tool call proceeds. The
 one exception is an invalid `.claude/ghorc.json` (bad JSON, wrong type, broken regex): then the heavy-command guard
 denies heavy commands with the reason until the file is fixed. The opt-in isolation checks are the exception the other
-way: while `isolation.subagents` is `"on"` an internal error or an invalid config refuses a subagent's call, and with
-`isolation.workerProfile` on a worker start is refused until the config is valid and the pre-start check has passed.
+way: while `isolation.subagents` is `"on"` an internal error or an invalid config refuses a subagent's call (the key
+counts as on for every value except absent, `"off"`, `false` and `null`), a profiled worker session is confined the same
+way whatever that key says, and with `isolation.workerProfile` on a worker start is refused until the config is valid
+and the pre-start check has passed.
 
 ## Where state lives
 

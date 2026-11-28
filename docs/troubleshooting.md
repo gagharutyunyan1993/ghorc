@@ -25,40 +25,119 @@ Every deny is also in `<tmp>/ghorc-<user>/denials.log` ([hooks.md](hooks.md#deni
 
 ## Isolation
 
-Only with the opt-in keys of [isolation.md](isolation.md) set. Every text below starts with `isolation.subagents:` or
-`worker profile:`; the full list with the reader's action is in that page.
+Only with the opt-in keys of [isolation.md](isolation.md) set. Every text below starts with `isolation.subagents:` (a
+subagent), `worker profile:` (a profiled worker or a worker start) or `tabs-guard:`; the full texts with the reader's
+action are in that page. The beginning of each text is quoted here exactly as the code prints it.
 
-- **A subagent call is refused with `isolation.subagents: ...`.** Confinement is on (`isolation.subagents: "on"`). The
-  text names the cause: a tool outside the list, a path outside the project, a pattern that reaches outside, a write into
-  `.git`, a command that is not on `isolation.commands`, or a variable, substitution or backtick in a command. The
-  subagent reports back; the lead copies an outside file into `.claude/ghorc-out/`, or the owner adds an
-  `isolation.extraDirs` entry, an `isolation.allowTools` regex or an `isolation.commands` entry.
-- **Every subagent call is refused: ".claude/ghorc.json is invalid".** With the key on, an invalid config refuses all
-  subagent calls. Run `node "<plugin>/scripts/check-config.cjs"` and fix the file.
-- **"the confinement check failed (<message>)".** An internal error while the key is on. Run the config check; if it
-  stays, the owner sets `isolation.subagents` to `"off"` and reports the message.
-- **A worker start is refused with `worker profile: ...`.** The profile is on. For "the profile words are missing or out
-  of order", an option that is not allowed, a doubled option or a missing environment word, run
-  `node "<plugin>/scripts/worker-profile.cjs" --args` and copy the words; never type them from memory.
-- **A worker start is refused with a start-state text** ("no pre-start check has passed", "Claude Code changed", "the
-  profile changed", "the settings file ... is missing"). Run `node "<plugin>/scripts/worker-profile.cjs" --canary`; it
-  prints `verdict: ok` when starts are allowed again. A Claude Code or ghorc update makes the verdict stale, and so does a
-  config change.
-- **The settings file or the outbox is gone.** An OS temp cleaner (Windows Storage Sense) removed it from the ghorc tmp
-  directory. Run `--canary` again; it writes both. To keep them, set `GHORC_TMP` to a directory the cleaner does not
-  touch.
-- **"has a space or a quote".** The ghorc tmp directory or the plugin directory has a space or a quote, so the profile
-  words cannot be plain words. Set `GHORC_TMP` to a path without one; a plugin directory with a space must be moved.
-- **The pre-start check ended `failed`.** Tell the owner and do not rerun it in a loop. `log:` in its output is the
-  session's event stream. `permission mode is default, not dontAsk` means `isolation.envScrub` is `true`, which Claude
-  Code 2.1.332 does not allow with `dontAsk`; set it to `false`.
-- **The pre-start check ended `silent` or `error`.** `silent`: run it once more; a second `silent` goes to the owner.
-  `error`: the reason says what to fix (`claude` not found on `PATH`, a missing binary, no init event).
+**A subagent call or a profiled worker's call is refused.** In a profiled worker the same texts start with
+`worker profile: ` and say "a profiled worker" and "confinement" instead of "a subagent" and "subagent confinement".
+
+- `isolation.subagents: <tool> is not available to a subagent while subagent confinement is on.` A tool outside the list.
+  The subagent reports back; the owner adds a regex to `isolation.allowTools` if the tool is needed.
+- `isolation.subagents: <path> is outside the project (<dir>). A subagent may use the project, its .claude/ghorc-out,...`
+  A path outside the allowed places. The lead copies the file into the project or `.claude/ghorc-out/`, or the owner adds
+  an `isolation.extraDirs` entry.
+- `isolation.subagents: <path> is in the plugin directory, which a subagent may read but not change.` Nothing to fix; the
+  plugin is read-only.
+- `isolation.subagents: <path> is inside a .git directory, which a subagent's commands may not name and its tools may
+  not change (git settings and hooks run programs).` A write tool, a redirect or a path word of a command into `.git`
+  (a `cat .git/...` too). Use git commands, or report back to the lead.
+- `isolation.subagents: <path> is inside a .claude directory (or is .mcp.json), which a subagent may not change outside
+  ghorc-out and worktrees (settings, hooks and skills there steer sessions).` The owner changes those files.
+- `isolation.subagents: the <field> pattern <value> reaches outside the project (absolute, ~, .. or a drive letter):...`
+  Pass the directory in `path`, keep the pattern relative.
+- `isolation.subagents: "<the command as written>" is not on isolation.commands, so a subagent may not run it while
+  confinement is on.` The command is not on the list (the quoted text is cut after 120 characters). The owner adds it to `isolation.commands` (for a profiled worker this also
+  changes the generated settings file, so run the pre-start check again).
+- `isolation.subagents: a subagent command may not use variables, substitutions or backticks while confinement is on
+  (they hide paths): write the values out.` Write the command out in full: no `$`, no backtick, no here-document (a
+  commit message goes into plain `-m "..."` words), in Bash no unquoted backslash, in PowerShell no typographic quote
+  or dash. In a profiled worker the text adds: `Write the command without variables, substitutions and here-documents;
+  a commit message goes into one or more plain -m "..." words.`
+- `isolation.subagents: the command names <path>, outside the project (<dir>); a subagent's commands stay inside the
+  project,...` A path word outside, a glob word next to a link, a drive-like word in PowerShell. See the list "What a
+  confined session can no longer do" in [isolation.md](isolation.md#what-a-confined-session-can-no-longer-do-and-what-to-write-instead).
+- `isolation.subagents: the command's working directory <cwd> is outside the directories a subagent may use.` Start the
+  shell in the project.
+- `isolation.subagents: .claude/ghorc.json is invalid (<reason>), so subagent confinement cannot be trusted and every
+  subagent tool call is refused.` With the key on (or in a profiled worker with the default lists), an invalid config.
+  Run `node "<plugin>/scripts/check-config.cjs"` and fix the file; the fix is seen at once. In a profiled worker an
+  invalid config also drops `checks.fast` and your own `isolation.commands`, so `npm test` is refused until it is fixed.
+- `isolation.subagents: the confinement check failed (<message>), so the call is refused (fail-closed while
+  isolation.subagents is "on").` An internal error. Run the config check; if it stays, the owner sets
+  `isolation.subagents` to `"off"` (a profiled worker does not depend on the key) and reports the message.
+
+**A worker start is refused.** The profile is on. For the texts about words, run
+`node "<plugin>/scripts/worker-profile.cjs" --args` and copy the words; never type them from memory.
+
+- `worker profile: the profile words are missing or out of order; they go after the other claude arguments as one run:`
+  Copy the `claude:` line.
+- `worker profile: <opt> is not allowed in a worker start while isolation.workerProfile is on:` Remove the option; only
+  `-n`, `--model`, `--effort` and the profile words are allowed.
+- `worker profile: <opt> appears more than once; only the profile's own value is allowed.` Remove the duplicate.
+- `worker profile: <word> is missing in front of claude (env <word> claude ...).` An environment word is missing or
+  contradicted (hc): copy the `hc env:` line.
+- `worker profile: <NAME> must be removed from the worker's environment: env -u <NAME> ... claude (or env -i).` The hc
+  start lacks `-u <NAME>`: copy the `hc env:` line.
+- `worker profile: a worker tab needs --env <word> on herdr tab create.` The tab create lacks a word: copy the
+  `herdr env:` line.
+- `worker profile: <word> is a variable or substitution in a worker start; while isolation.workerProfile is on the guard
+  must see every word as it will run. Write the value out.` Write the value out (`--cwd $PWD` on `herdr tab create`
+  too). Only `$HERDR_WORKSPACE_ID` as the `--workspace` value is allowed.
+- `worker profile: <n> has no tab that this lead created with the profile's environment words; create it first (herdr tab
+  create ... --label <n> ...), then start the worker in that tab's pane.` On herdr, create the tab with the `herdr env:`
+  words first, then run `herdr agent start <n> ... --pane <pane_id>` with the id the create printed, written out. If the
+  pane is in a tab with another label, or `herdr pane list` or `herdr tab list` cannot be read, the start is refused too.
+- `tabs-guard: .claude/ghorc.json is invalid (<reason>) and isolation.workerProfile is on, so worker starts are refused
+  until it is fixed (node scripts/check-config.cjs).` Fix the file.
+- `worker profile: the profile words are not available (internal error), so the start is refused.` or `worker profile:
+  the start state could not be read (<message>), so the start is refused.` Run `--status` and report the message to the
+  owner.
+
+**A worker start is refused with a start-state text** (this is the pre-start check's state; `--status` prints it as
+`check:`):
+
+- `worker profile: no pre-start check has passed for this project yet.`, `worker profile: Claude Code changed since the
+  last pre-start check`, `worker profile: the profile changed since the last pre-start check`, `worker profile: the
+  settings file <S> is missing or does not match .claude/ghorc.json.` Run `node "<plugin>/scripts/worker-profile.cjs"
+  --canary`; it prints `verdict: ok` when starts are allowed again. A Claude Code or ghorc update makes the verdict
+  stale, and so does a config change. An OS temp cleaner (Windows Storage Sense) may have removed the settings file or
+  the outbox: run `--canary` again; to keep them, set `GHORC_TMP` to a directory the cleaner does not touch.
+- `worker profile: <path> has a space or a quote, so it cannot be a plain word of the start command;` The ghorc tmp
+  directory or the plugin directory has a space or a quote. Set `GHORC_TMP` to a path without one; a plugin directory
+  with a space must be moved.
+- `worker profile: <dir> is not a private directory of this user (it is a link, or others can write to it),...` The tmp
+  directory or the outbox is a link, or on Linux and macOS owned by another user or writable by others. Remove it or
+  point `GHORC_TMP` to a private directory.
+- `worker profile: claude was not found on PATH (claude.exe on Windows), so no pre-start check can match it and worker
+  starts are refused.` Fix `PATH`; `claude.cmd` is not supported.
+- `worker profile: .claude/settings.json of this project holds <keys> (or cannot be read), which a profiled worker would
+  load too and which would widen it.` Move the named keys (`permissions.allow`, `permissions.additionalDirectories`,
+  `permissions.defaultMode`, `sandbox`, `enableAllProjectMcpServers`, `enabledMcpjsonServers`) from
+  `.claude/settings.json` to `.claude/settings.local.json`, which a profiled worker does not load. A file that cannot
+  be parsed counts too.
+- `worker profile: the pre-start check FAILED (<reason>): a profiled worker would not be contained, so starts stay
+  refused.` Tell the owner and do not rerun it in a loop; `log:` in the check's output is the session's event stream.
+  `permission mode is default, not dontAsk` means `isolation.envScrub` is `true`, which Claude Code 2.1.332 does not
+  allow with `dontAsk`; set it to `false`. `the ghorc hook did not stop a shell command reaching into .git (step 8): the
+  second layer of the profile is not active` means the hook layer did not refuse the step-8 command: do not start
+  profiled workers until the check passes. `the ghorc hook refused work a profiled worker is allowed to do (step 9 or
+  10): <text>` means the hook refused the control read or the outbox write of session two (a broken config, an outbox
+  that is not a real directory, or a hook bug): read the quoted text and the `log:` file, and tell the owner.
+- `worker profile: the pre-start check was inconclusive (<reason>).` The command already repeats a session that ended
+  `silent` once by itself. Run it once more by hand; a further inconclusive result goes to the owner.
+- `worker profile: the pre-start check could not run (<reason>).` The reason says what to fix (`claude` not found, an
+  unwritable directory, no init event).
+
+**Other.**
+
 - **A profiled worker's report is not found.** It is in the outbox (`outbox:` line of `--args`), not in
   `.claude/ghorc-out/`; `NORESULT` and `GONE` name the path.
-- **A profiled worker is refused a command.** Claude Code's "don't ask mode" text: the command is not on
-  `isolation.commands` or `checks.fast`. The worker reports `BLOCKED` with the command; the owner adds it to the list if
-  workers should run it.
+- **A profiled worker is refused a command.** Either the hook's `... is not on isolation.commands ...` text above or
+  Claude Code's "don't ask mode" text: the command is not on `isolation.commands` or `checks.fast`. The worker reports
+  `BLOCKED` with the command; the owner adds it to the list if workers should run it, and runs `--canary` again.
+- **A start that bypassed the tabs guard** (typed into a pane, hidden in `bash -c`, made without `hc` or `herdr`) runs
+  without the profile; the guard does not see it ([isolation.md](isolation.md#the-tabs-guard-what-it-does-not-see)).
 
 ## Status line and ctx
 

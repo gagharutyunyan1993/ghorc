@@ -20,7 +20,7 @@ if (process.argv.includes('--help')) {
       '-n equal to the tab name, worker.permissionArgs / handoff.candidatePermissionArgs; no live name twice; at most tabs.maxWorkers agent workers; ' +
       '--outlive-parent for full/runner/train. The reason shows the corrected form. Internal errors and unreadable lists allow the command. ' +
       'tabs.devCommands (regexes; every session, backend hc or herdr): dev servers and watchers are denied outside a <pkg>-runner tab. '+
-      'With isolation.workerProfile true a worker start (hc run, herdr agent start, herdr tab create of a worker tab) must also carry the profile words and environment words of scripts/worker-profile.cjs --args and a passed pre-start check, and reports are read from the outbox too. '+
+      'With isolation.workerProfile true a worker start (hc run, herdr agent start, herdr tab create of a worker tab) must also carry the profile words and environment words of scripts/worker-profile.cjs --args and a passed pre-start check, and reports are read from the outbox too; the program of an hc worker start is the word claude or the path the check ran, the environment words are the profile\'s own only, and a config that goes missing after the profile was seen on refuses worker starts. '+
       'With isolation.clone true (it needs the profile) a worker whose role is in isolation.cloneRoles starts only in its prepared clone (--cwd <clones dir>/<name>, made by scripts/clone.cjs prepare), a worker in a clone counts as the project\'s worker, the lead\'s commands that name a clone are denied unless they run scripts/clone.cjs or start a tab, and SessionStart lists the clones. '+
       'The other events list the project\'s worker tabs (`tabs: N live (name status minutes, ...)`) with a flag line for BLOCKED, FINISHED ' +
       '(report file has a result line, tab still open), NORESULT (a tasked worker is idle or done with no fresh result line; blocks Stop once), STALLED (idle >= tabs.idleMin, no fresh result), OVERTIME (>= tabs.overtimeMin), OVER_LIMIT and RESULT? (a result line at the first sighting, never blocks Stop), ' +
@@ -43,7 +43,16 @@ run((input) => {
   if (sub && event !== 'PreToolUse') return;
   const cwd = input.cwd || process.cwd();
   // ghorc is installed at user scope: a project that has no .claude/ghorc.json never opted in, so nothing is denied or reported there
-  if (!found(cwd)) return;
+  // a worker start while the profile was seen on in this session (D-12): refused, the config being gone says nothing about the owner's choice
+  const seenOn = () => {
+    if (sub || event !== 'PreToolUse' || (input.tool_name !== 'Bash' && input.tool_name !== 'PowerShell')) return false;
+    const cmd = input.tool_input && input.tool_input.command;
+    return typeof cmd === 'string' && matches(cmd, AGENT_START, { powershell: input.tool_name === 'PowerShell' }) && tabs.profileWasSeen(String(input.session_id || 'unknown'));
+  };
+  if (!found(cwd)) {
+    if (seenOn()) deny(`tabs-guard: ${tabs.D12}`);
+    return;
+  }
   const cfg = load(cwd);
   if (cfg.invalid) {
     // fail open, except that with isolation.workerProfile on a start of claude is refused (D-7): the profile cannot be judged
@@ -51,15 +60,24 @@ run((input) => {
       const cmd = input.tool_input && input.tool_input.command;
       if (typeof cmd === 'string' && matches(cmd, AGENT_START, { powershell: input.tool_name === 'PowerShell' })) {
         deny(`tabs-guard: .claude/ghorc.json is invalid (${cfg.invalid}) and isolation.workerProfile is on, so worker starts are refused until it is fixed (node scripts/check-config.cjs).`);
+        return;
       }
     }
+    // an invalid config that no longer shows the key on, after the profile was seen on in this session: the same refusal (D-12)
+    if (seenOn()) deny(`tabs-guard: ${tabs.D12}`);
     return;
   }
   const s = tabs.settings(cfg);
   if (!s.enabled) return;
   const root = projectRoot(cwd);
-  // the profile words, the environment words, the outbox (created here) and the lazy start state; a worker or subagent judges no start
-  if (s.profile && !sub) Object.assign(s, require('./lib/profile.cjs').forGuard(root, cfg));
+  if (s.profile && !sub) {
+    // one deadline for every read of this run: the decision is printed within 6 s of the process start, never at the 8 s hook timeout
+    tabs.setDeadline();
+    // the profile is on: remembered for this session, so a config that goes missing later still refuses worker starts (D-12)
+    tabs.markProfileSeen(String(input.session_id || 'unknown'));
+    // the profile words, the environment words, the outbox (created here) and the lazy start state; a worker or subagent judges no start
+    Object.assign(s, require('./lib/profile.cjs').forGuard(root, cfg));
+  }
   // worker clones (isolation.clone): the keys of the clones directory; a worker session never judges a clone (it works in one)
   const clones = s.clone && !isWorker() ? tabs.clonesKey(root, s) : [];
 
