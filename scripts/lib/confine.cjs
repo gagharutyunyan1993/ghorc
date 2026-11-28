@@ -41,7 +41,7 @@ const T_B2 = (p, project) =>
   'directory and isolation.extraDirs; the lead copies an outside file into .claude/ghorc-out first.';
 const T_B2R = (p) => `${P}${p} is in the plugin directory, which a subagent may read but not change.`;
 const T_B2G = (p) =>
-  `${P}${p} is inside a .git directory, which a subagent may not change (git settings and hooks run programs).`;
+  `${P}${p} is inside a .git directory, which a subagent's commands may not name and its tools may not change (git settings and hooks run programs).`;
 const T_B2C = (p) =>
   `${P}${p} is inside a .claude directory (or is .mcp.json), which a subagent may not change outside ghorc-out and worktrees ` +
   '(settings, hooks and skills there steer sessions).';
@@ -49,7 +49,7 @@ const T_B3 = (field, value) =>
   `${P}the ${field} pattern ${value} reaches outside the project (absolute, ~, .. or a drive letter): pass the directory in ` +
   'path and keep the pattern relative.';
 const T_B4 = (seg) =>
-  `${P}"${seg.slice(0, 80)}" is not on isolation.commands, so a subagent may not run it while confinement is on. Report back ` +
+  `${P}"${seg}" is not on isolation.commands, so a subagent may not run it while confinement is on. Report back ` +
   'to the lead, or the owner adds the command to isolation.commands.';
 const T_B5 =
   `${P}a subagent command may not use variables, substitutions or backticks while confinement is on (they hide paths): write ` +
@@ -558,6 +558,40 @@ function targetReason(w, cwd, roots) {
   return null;
 }
 
+// The segments are read from a text with the quoted parts blanked, which is not what the worker wrote. For the not-on-the-list
+// text: the piece of the original command that holds the segment (cut at the unquoted ; | & and line breaks, an & next to a >
+// is a redirect), else the whole command; trimmed, control characters removed (a tab becomes a blank), cut to 120 characters
+// with "..." when longer. Only runs on the deny path.
+function writtenSegment(text, seg, powershell) {
+  const pieces = [];
+  let cur = '';
+  let quote = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote) {
+      if (c === quote) quote = '';
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === ';' || c === '|' || c === '\n' || (c === '&' && text[i - 1] !== '>' && text[i + 1] !== '>')) {
+      pieces.push(cur);
+      cur = '';
+      continue;
+    }
+    cur += c;
+  }
+  pieces.push(cur);
+  let shown = text;
+  for (const piece of pieces) {
+    const blanked = piece.replace(/\d*>&\d+/g, ' ').replace(/&>/g, ' ');
+    if (segments(blanked, { powershell }).some((s) => s.replace(/\s+/g, ' ').trim() === seg)) {
+      shown = piece;
+      break;
+    }
+  }
+  const t = shown.replace(/\t/g, ' ').replace(/[\x00-\x1f\x7f]/g, '').trim();
+  return t.length > 120 ? `${t.slice(0, 120)}...` : t;
+}
+
 // null, or the deny text: expansion, the working directory, the command list, then the words.
 function shellReason(command, powershell, roots, commands, cwd) {
   const text = String(command).replace(LINE_BREAKS, '\n'); // a lone CR and the Unicode line breaks end a line in PowerShell
@@ -566,7 +600,7 @@ function shellReason(command, powershell, roots, commands, cwd) {
   const noFd = text.replace(/\d*>&\d+/g, ' ');
   for (const raw of segments(noFd.replace(/&>/g, ' '), { powershell })) {
     const seg = raw.replace(/\s+/g, ' ').trim();
-    if (seg && !commands.some((e) => seg === e || seg.startsWith(`${e} `))) return T_B4(seg);
+    if (seg && !commands.some((e) => seg === e || seg.startsWith(`${e} `))) return T_B4(writtenSegment(text, seg, powershell));
   }
   const { words, bs, bareRedirect } = buildWords(noFd, powershell);
   if (bs) return T_B5;

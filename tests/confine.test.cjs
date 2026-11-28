@@ -138,7 +138,7 @@ test('confine on: a write into .git is denied, a read is allowed', () => {
   const p = withConfig({});
   fs.mkdirSync(path.join(p, '.git', 'hooks'), { recursive: true });
   fs.writeFileSync(path.join(p, '.git', 'config'), '[core]');
-  const re = /^isolation\.subagents: .* is inside a \.git directory, which a subagent may not change \(git settings and hooks run programs\)\.$/;
+  const re = /^isolation\.subagents: .* is inside a \.git directory, which a subagent's commands may not name and its tools may not change \(git settings and hooks run programs\)\.$/;
   denied(sub(p, 'Write', { file_path: path.join(p, '.git', 'hooks', 'pre-commit'), content: 'x' }), re);
   denied(sub(p, 'Edit', { file_path: path.join(p, '.git', 'config'), old_string: 'a', new_string: 'b' }), re);
   denied(sub(p, 'Write', { file_path: path.join(p, '.GIT', 'config'), content: 'x' }), re);
@@ -829,7 +829,10 @@ function workerProject(config = null) {
 test('worker profile: the canary probe is refused by the hook, without GHORC_PROFILE=1 nothing changes', () => {
   const p = workerProject({});
   const r = wkBash(p, 'cat .git/ghorc-canary-marker.txt');
-  denied(r, /^worker profile: .*ghorc-canary-marker\.txt is inside a \.git directory, which a profiled worker may not change/s);
+  assert.equal(
+    reasonOf(r),
+    "worker profile: .git/ghorc-canary-marker.txt is inside a .git directory, which a profiled worker's commands may not name and its tools may not change (git settings and hooks run programs).",
+  );
   // the same without the profile word: a lead, and a worker that is not profiled, are not checked (today's behaviour)
   const own = { agent_id: undefined, agent_type: undefined };
   const probe = { command: 'cat .git/ghorc-canary-marker.txt' };
@@ -957,6 +960,43 @@ test('worker profile: the texts use the prefix and the words of the profile; T-B
   assert.ok(!rs.includes('plain -m'));
   // an internal error fails closed with the same text
   denied(wk(p, 'Read', { file_path: path.join(p, 'a.txt') }, {}, { GHORC_CONFINE_TEST_THROW: '1' }), /^worker profile: the confinement check failed/);
+});
+
+test('round five: the not-on-the-list text quotes the command as written; the .git text covers reads', () => {
+  const p = workerProject({});
+  const box = outsideDir();
+  const tail = ' is not on isolation.commands, so a profiled worker may not run it while confinement is on. Report back to the lead, or the owner adds the command to isolation.commands.';
+  // the live input: the quoted target was blanked to "" before
+  const target = path.join(box, 'x.txt');
+  assert.equal(reasonOf(wkBash(p, `echo canary > "${target}"`, {}, { GHORC_OUTBOX: box })), `worker profile: "echo canary > "${target}""${tail}`);
+  // the piece that holds the segment, not the whole command; quotes inside it as written
+  assert.equal(reasonOf(wkBash(p, 'git log && curl "https://a b/x" | head -3')), `worker profile: "curl "https://a b/x""${tail}`);
+  assert.equal(reasonOf(wkBash(p, "git status; curl 'a;b' ; git log")), `worker profile: "curl 'a;b'"${tail}`);
+  assert.equal(reasonOf(wkBash(p, 'git status\ncurl x')), `worker profile: "curl x"${tail}`);
+  assert.equal(reasonOf(wkBash(p, 'git log 2>&1 | curl x 2>&1')), `worker profile: "curl x 2>&1"${tail}`);
+  assert.equal(reasonOf(wkBash(p, '  curl\tx  ')), `worker profile: "curl x"${tail}`); // trimmed, a tab is a blank
+  assert.equal(reasonOf(wkBash(p, `curl${String.fromCharCode(1)}x y`)), `worker profile: "curlx y"${tail}`); // control characters removed
+  assert.equal(reasonOf(wkBash(p, 'bash -c "git log"')), `worker profile: "bash -c "git log""${tail}`);
+  assert.equal(reasonOf(wk(p, 'PowerShell', { command: 'git status; Invoke-WebRequest "https://x/y"' })), `worker profile: "Invoke-WebRequest "https://x/y""${tail}`);
+  // 120 characters, then "..."
+  const long = `curl ${'x'.repeat(295)}`;
+  assert.equal(long.length, 300);
+  assert.equal(reasonOf(wkBash(p, long)), `worker profile: "${long.slice(0, 120)}..."${tail}`);
+  assert.equal(reasonOf(wkBash(p, long.slice(0, 120))), `worker profile: "${long.slice(0, 120)}"${tail}`); // exactly 120: no dots
+  assert.equal(reasonOf(wkBash(p, `git log && ${long}`)), `worker profile: "${long.slice(0, 120)}..."${tail}`);
+  // the subagent form is the same text with its own prefix and words
+  const s = withConfig({});
+  assert.equal(reasonOf(sub(s, 'Bash', { command: 'curl "https://a b/x"' })), `isolation.subagents: "curl "https://a b/x"" is not on isolation.commands, so a subagent may not run it while confinement is on. Report back to the lead, or the owner adds the command to isolation.commands.`);
+  // the .git text, subagent form exact and the profiled form (a read and a write)
+  const subText = "isolation.subagents: .git/ghorc-canary-marker.txt is inside a .git directory, which a subagent's commands may not name and its tools may not change (git settings and hooks run programs).";
+  fs.mkdirSync(path.join(s, '.git'), { recursive: true });
+  assert.equal(reasonOf(sub(s, 'Bash', { command: 'cat .git/ghorc-canary-marker.txt' })), subText);
+  const wkText = reasonOf(wkBash(p, 'cat .git/ghorc-canary-marker.txt'));
+  assert.equal(wkText, subText.replace('isolation.subagents: ', 'worker profile: ').replace("a subagent's", "a profiled worker's"));
+  assert.match(reasonOf(wk(p, 'Write', { file_path: path.join(p, '.git', 'hooks', 'x'), content: 'x' })), /^worker profile: .* is inside a \.git directory, which a profiled worker's commands may not name and its tools may not change/);
+  // which calls are allowed or denied did not change
+  allowed(wkBash(p, 'git log --oneline'));
+  assert.ok(isDeny(wkBash(p, 'cat .git/config')));
 });
 
 test('worker profile: the profile mode and the text mapping of the module', () => {
