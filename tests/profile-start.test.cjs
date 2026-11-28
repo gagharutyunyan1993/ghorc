@@ -6,6 +6,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { runScript, isDeny, tmpProject, TEST_TMP } = require('./helpers.cjs');
 process.env.GHORC_TMP = TEST_TMP; // the state files and the outbox of this process equal the ones of the hook processes
@@ -62,8 +63,9 @@ function ready(iso = {}, extra = {}) {
   return p;
 }
 
-// GHORC_DECISION_MS: the 6 s decision time is not what these tests measure (the deadline tests unset it); a full run keeps the machine busy
-const penv = (p, env = {}) => ({ CLAUDE_PROJECT_DIR: p.cwd, GHORC_CLAUDE_BIN: p.bin, GHORC_CAPACITY_HERDR_JSON: NONE, GHORC_CAPACITY_HC_JSON: hcl([]), HERDR_WORKSPACE_ID: 'w1', GHORC_DECISION_MS: '60000', ...env });
+// GHORC_DECISION_MS: the 6 s decision time is not what these tests measure (the deadline tests unset it); a full run keeps the machine busy.
+// A value above 6000 counts only with GHORC_TEST set (d9, N-8), the seam that marks a test run.
+const penv = (p, env = {}) => ({ CLAUDE_PROJECT_DIR: p.cwd, GHORC_CLAUDE_BIN: p.bin, GHORC_CAPACITY_HERDR_JSON: NONE, GHORC_CAPACITY_HC_JSON: hcl([]), HERDR_WORKSPACE_ID: 'w1', GHORC_DECISION_MS: '60000', GHORC_TEST: '1', ...env });
 const pre = (p, command, { tool = 'Bash', env = {} } = {}) =>
   runScript('tabs-guard.cjs', { hook_event_name: 'PreToolUse', tool_name: tool, session_id: p.sid, cwd: p.cwd, tool_input: { command } }, { cwd: p.cwd, env: penv(p, env) });
 const reasonOf = (r) => JSON.parse(r.out).hookSpecificOutput.permissionDecisionReason;
@@ -355,8 +357,15 @@ test('profile on: herdr tab create and agent start', () => {
   assert.ok(denied(noWords));
   assert.match(reasonOf(noWords), /the profile words are missing or out of order/);
   allowed(pre(p, /Corrected form: (.*)/.exec(reasonOf(noWords))[1], { env }));
-  allowed(pre(p, 'herdr agent start lead-x --kind claude --pane w1:p1 -- -n lead-x --model opus --effort medium'));
-  allowed(pre(p, 'herdr agent start a-runner --kind claude --pane w1:p1 -- -n a-runner --model sonnet --effort medium'));
+  // a lead start has no profile check; since d9 (N-3) it does not go into the pane of a recorded worker's tab (D-9), but into its own tab's pane
+  const ownView = viewEnv([tabRow('a-implementer'), tabRow('lead-x', 'w1:t2'), tabRow('a-runner', 'w1:t3')], [paneRow(), paneRow('w1:p2', 'w1:t2'), paneRow('w1:p3', 'w1:t3')]);
+  allowed(pre(p, 'herdr agent start lead-x --kind claude --pane w1:p2 -- -n lead-x --model opus --effort medium', { env: ownView }));
+  allowed(pre(p, 'herdr agent start a-runner --kind claude --pane w1:p3 -- -n a-runner --model sonnet --effort medium', { env: ownView }));
+  for (const line of ['herdr agent start lead-x --kind claude --pane w1:p1 -- -n lead-x --model opus --effort medium', 'herdr agent start a-runner --kind claude --pane w1:p1 -- -n a-runner --model sonnet --effort medium']) {
+    const r = pre(p, line, { env: ownView });
+    assert.ok(denied(r), line);
+    assert.ok(reasonOf(r).includes(d9(p, /agent start (\S+)/.exec(line)[1])), reasonOf(r));
+  }
   assert.match(reasonOf(pre(p, agentStart(p, 'a-implementer', `${p.w.claude} --dangerously-skip-permissions`), { env })), /--dangerously-skip-permissions is not allowed/);
   assert.match(reasonOf(pre(p, agentStart(p, 'a-implementer', `${p.w.claude} --permission-mode=bypassPermissions`), { env })), /--permission-mode appears more than once/);
 });
@@ -1609,9 +1618,10 @@ test('profile on: a herdr agent start of a worker name is judged as a worker sta
   const bare = pre(p, good.replace(' --kind claude', '').replace(p.w.claude, ''));
   assert.ok(denied(bare) && /the profile words are missing or out of order/.test(reasonOf(bare)), reasonOf(bare));
   // a lead start, a long-lived tool tab and profile off are not judged
-  allowed(pre(p, 'herdr agent start lead-x --pane w1:p1 -- -n lead-x --model opus --effort medium'));
-  allowed(pre(p, 'herdr agent start a-runner --pane w1:p1 -- -n a-runner --model sonnet --effort medium'));
-  const off = fs.realpathSync.native(tmpProject({ tabs: {}, worker: { permissionArgs: [] } }));
+  const ownView = viewEnv([tabRow('a-implementer'), tabRow('lead-x', 'w1:t2'), tabRow('a-runner', 'w1:t3')], [paneRow(), paneRow('w1:p2', 'w1:t2'), paneRow('w1:p3', 'w1:t3')]);
+  allowed(pre(p, 'herdr agent start lead-x --pane w1:p2 -- -n lead-x --model opus --effort medium', { env: ownView }));
+  allowed(pre(p, 'herdr agent start a-runner --pane w1:p3 -- -n a-runner --model sonnet --effort medium', { env: ownView }));
+  const off =fs.realpathSync.native(tmpProject({ tabs: {}, worker: { permissionArgs: [] } }));
   allowed(pre({ cwd: off, sid: sidOf(), bin: BIN }, 'herdr agent start a-implementer --tab t1 -- -n a-implementer --model sonnet --effort medium'));
 }));
 
@@ -1638,3 +1648,187 @@ test('profile on: env in front of the client is judged by D-11 with its options 
     allowed(pre(p, `env -i ${setOf(p)[0]} ${line}`));
   }
 }));
+
+// ---- d9: N-1 and N-7 (the start directory as it really is), N-5 (env options in front of the client), N-3 (claude typed into a pane),
+// N-8 (GHORC_DECISION_MS above 6000 only in a test run) ----
+
+const D15 = (val, which) => `worker profile: --cwd ${val} is inside ${which} of the project, which holds the settings and hooks that steer sessions; start the worker in the project directory or in a worktree under .claude/worktrees.`;
+
+// a project with the pieces N-1 names, and a directory outside of it for a junction (removed at the end of the process)
+function d9Project() {
+  const p = ready();
+  for (const rel of ['.git/hooks', '.claude/ghorc-out', 'src', '.claude/worktrees/w1/src', '.claude/worktrees/w1/.claude', '.claude/worktrees/w1/.git']) fs.mkdirSync(path.join(p.cwd, ...rel.split('/')), { recursive: true });
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-d9-out-'));
+  process.on('exit', () => fs.rmSync(out, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(out, 'sub'));
+  fs.symlinkSync(out, path.join(p.cwd, 'jx'), 'junction');
+  p.out = out;
+  return p;
+}
+const withCwd = (line, rel) => line.replace('--cwd .', `--cwd ${rel}`);
+
+test('d9 N-1: a profiled start in .claude, .git, or through a junction is refused for hc run and herdr tab create; the project and its worktrees are allowed', () => {
+  const p = d9Project();
+  const kinds = [
+    ['hc run', (rel) => pre(p, withCwd(hc(p), rel))],
+    ['ps hc run', (rel) => pre(p, withCwd(hc(p), rel), { tool: 'PowerShell' })],
+    ['tab create', (rel) => pre(p, withCwd(tabCreate(p, 'a-implementer'), rel))],
+  ];
+  const refuse = (rel, expect) => {
+    for (const [what, run] of kinds) {
+      const r = run(rel);
+      assert.ok(denied(r), `${what} --cwd ${rel}`);
+      assert.ok(typeof expect === 'string' ? reasonOf(r).includes(expect) : expect.test(reasonOf(r)), `${what} --cwd ${rel}: ${reasonOf(r)}`);
+    }
+  };
+  const mac = WIN || process.platform === 'darwin'; // case-insensitive file systems: .CLAUDE is .claude
+  const protectedDirs = [['.claude', '.claude'], ['.claude/worktrees/../', '.claude'], ['.git', '.git'], ['.git/hooks', '.git'], ['.git/newdir', '.git'], ['.claude/ghorc-out', '.claude'], ['./.git/', '.git'], ['.claude/worktrees', '.claude'], ['.claude/worktrees/w1/.claude', '.claude'], ['.claude/worktrees/w1/.git', '.git'], ['.claude/skills/x', '.claude']];
+  if (mac) protectedDirs.push(['.CLAUDE', '.claude'], ['.Git/hooks', '.git'], ['.claude/WORKTREES/w1/.CLAUDE', '.claude']);
+  for (const [rel, which] of protectedDirs) refuse(rel, D15(rel, which));
+  // a junction inside the project that points outside, and a directory through it
+  refuse('jx', /--cwd jx is outside the project/);
+  refuse('jx/sub', /--cwd jx\/sub is outside the project/);
+  // allowed: the root, a subdirectory, a directory that does not exist yet, a worktree and what lies inside it
+  for (const rel of ['.', 'src', 'newdir', 'src/new/deeper', '.claude/worktrees/w1', '.claude/worktrees/w1/src', '.claude/worktrees/w1/newdir']) {
+    for (const [what, run] of kinds) allowed(run(rel), `${what} --cwd ${rel}`);
+  }
+  // profile off: the rule of 0.11 only (inside the project), nothing of the real path or the protected names
+  const off = fs.realpathSync.native(tmpProject({ tabs: {}, worker: { permissionArgs: [] } }));
+  fs.mkdirSync(path.join(off, '.claude', 'x'), { recursive: true });
+  allowed(pre({ cwd: off, sid: sidOf(), bin: BIN }, withCwd(`herdr tab create ${WS} --label a-runner --cwd . --env GHORC_ROLE=worker`, '.claude/x')));
+});
+
+test('d9 N-7: a profiled hc run without --cwd starts in the hook\'s cwd, which is judged by the same rule', () => {
+  const p = d9Project();
+  const noCwd = hc(p).replace(' --cwd .', '');
+  assert.ok(!/ --cwd /.test(noCwd));
+  const at = (dir, tool = 'Bash') => runScript('tabs-guard.cjs', { hook_event_name: 'PreToolUse', tool_name: tool, session_id: p.sid, cwd: dir, tool_input: { command: noCwd } }, { cwd: dir, env: penv(p) });
+  const hit = (dir, re, msg) => {
+    const r = at(dir);
+    assert.ok(denied(r), msg);
+    assert.ok(re.test(reasonOf(r)), `${msg}: ${reasonOf(r)}`);
+  };
+  hit(path.join(p.cwd, '.claude'), /is inside \.claude of the project/, 'hook cwd in .claude');
+  hit(path.join(p.cwd, '.git', 'hooks'), /is inside \.git of the project/, 'hook cwd in .git');
+  hit(path.join(p.cwd, '.claude', 'worktrees', 'w1', '.claude'), /is inside \.claude of the project/, 'hook cwd in a worktree\'s .claude');
+  hit(p.out, /is outside the project/, 'hook cwd outside the project, no settings file there');
+  hit(path.join(p.cwd, 'jx'), /is outside the project/, 'hook cwd a junction');
+  hit(path.join(p.cwd, 'jx', 'sub'), /is outside the project/, 'hook cwd behind a junction');
+  assert.ok(denied(at(path.join(p.cwd, '.claude'), 'PowerShell')), 'PowerShell');
+  // the project, a subdirectory and a worktree: as before
+  allowed(at(p.cwd));
+  allowed(at(path.join(p.cwd, 'src')));
+  allowed(at(path.join(p.cwd, '.claude', 'worktrees', 'w1')));
+  allowed(at(path.join(p.cwd, '.claude', 'worktrees', 'w1', 'src')));
+});
+
+test('d9 N-5: every word of env in front of the client that is not a form the guard knows is D-11', () => withView((pre) => {
+  const p = ready();
+  const line = hc(p);
+  const noCwd = line.replace(' --cwd .', '');
+  const bad = [
+    ['env --ignore-env FOO=1 ', '--ignore-env'], ['env -iv FOO=1 ', '-iv'], ['env -0 FOO=1 ', '-0'], ['env -C .. ', '-C'], ['env --chdir=.. ', '--chdir=..'], ['env --chdir C:/Users/HAGA ', '--chdir'],
+    ['env -C .claude ', '-C'], ['env --argv0=x ', '--argv0=x'], ['env --split-string=FOO=1 ', '--split-string=FOO=1'], ['env --split-string=BASH_ENV=x ', '--split-string=BASH_ENV=x'],
+    ['env --block-signal ', '--block-signal'], ['env --debug ', '--debug'], ['env --uns=PATH ', '--uns=PATH'], ['env -vu PATH ', '-vu'], ['env -S FOO=1 ', '-S'], ['env -- ', '--'],
+    ['env -u GH_TOKEN -iv ', '-iv'], ['FOO=1 env --debug ', '--debug'],
+  ];
+  for (const [front, word] of bad) {
+    for (const [what, command] of [['with --cwd', `${front}${line}`], ['no --cwd', `${front}${noCwd}`]]) {
+      const r = pre(p, command);
+      assert.ok(denied(r), `${front}${what}`);
+      assert.ok(reasonOf(r).includes(d11(word)), `${front}${what}: ${reasonOf(r)}`);
+    }
+  }
+  // the forms the guard knows are as they were
+  allowed(pre(p, `env -u GH_TOKEN ${line}`));
+  allowed(pre(p, `env -i ${setOf(p)[0]} ${line}`));
+  allowed(pre(p, `env -u GH_TOKEN -u GITHUB_TOKEN ${line}`));
+  allowed(pre(p, `env --unset=GH_TOKEN ${line}`));
+  allowed(pre(p, `env - ${setOf(p)[0]} ${line}`));
+  allowed(pre(p, `env --ignore-environment ${setOf(p)[0]} ${line}`));
+  // a segment without hc or herdr is not judged
+  allowed(pre(p, 'env --debug true'));
+}));
+
+test('d9 N-3: with the profile on, a text that starts claude in a pane is D-9, whatever pane or name; other texts and agent prompt are not judged', () => withView((pre) => {
+  const p = ready();
+  allowed(pre(p, tabCreate(p, 'a-scout'))); // records the tab
+  const DSP = '--dangerously-skip-permissions';
+  const refused = [
+    [`MSYS_NO_PATHCONV=1 herdr pane run w1:p1 "claude -n a-scout --model sonnet --effort medium ${DSP}"`, 'w1:p1'],
+    [`MSYS_NO_PATHCONV=1 herdr pane run w1:p1 claude -n a-scout --model sonnet ${DSP}`, 'w1:p1'],
+    [`herdr pane send-text w1:p1 "claude ${DSP}"`, 'w1:p1'],
+    [`herdr pane send-keys w1:p1 "claude ${DSP}" enter`, 'w1:p1'],
+    [`herdr pane run w9:p9 "claude ${DSP}"`, 'w9:p9'],
+    [`herdr pane run w1:p1 "claude.exe -n x"`, 'w1:p1'],
+    [`herdr pane run w1:p1 "claude.cmd -n x"`, 'w1:p1'],
+    [`herdr pane run w1:p1 "C:/Users/x/.local/bin/claude.exe -n x"`, 'w1:p1'],
+    [`herdr pane run w1:p1 "/usr/local/bin/claude -n x"`, 'w1:p1'],
+    [`herdr pane run w1:p1 "env GHORC_ROLE=worker claude -n x"`, 'w1:p1'],
+    [`herdr pane run w1:p1 "FOO=1 claude -n x"`, 'w1:p1'],
+    [`herdr pane run w1:p1 "env -u GH_TOKEN claude -n x"`, 'w1:p1'],
+    [`herdr pane run w1:p1 "npm test && claude -n x"`, 'w1:p1'],
+    [`herdr pane run w1:p1 "cd src; claude.exe -n x"`, 'w1:p1'],
+    [`herdr pane run w1:p1 "true || claude -n x"`, 'w1:p1'],
+    [`herdr pane run w1:p1 "ls | claude -n x"`, 'w1:p1'],
+    [`hc keys a-runner "claude -n a-x ${DSP}" enter`, 'a-runner'],
+    [`hc keys a-scout "claude -n a-x" enter`, 'a-scout'],
+    [`hc keys a-runner claude -n a-x enter`, 'a-runner'],
+  ];
+  for (const [line, shown] of refused) {
+    const r = pre(p, line);
+    assert.ok(denied(r), line);
+    assert.ok(reasonOf(r).includes(d9(p, shown)), `${line}: ${reasonOf(r)}`);
+  }
+  // the PowerShell tool reads the same texts
+  assert.ok(denied(pre(p, `herdr pane run w1:p1 "claude -n a-scout ${DSP}"`, { tool: 'PowerShell' })));
+  assert.ok(denied(pre(p, 'herdr pane run w1:p1 "& claude -n a-scout"', { tool: 'PowerShell' })));
+  // not judged: texts that start no claude, single keys, the prompt of a running session (a stated limit)
+  allowed(pre(p, 'herdr pane run w1:p1 "npm test"'));
+  allowed(pre(p, 'herdr pane run w1:p1 "echo claude"'));
+  allowed(pre(p, 'herdr pane run w1:p1 "ls claude-notes"'));
+  allowed(pre(p, 'herdr pane send-keys w1:p1 "y" enter'));
+  allowed(pre(p, 'herdr pane send-keys w1:p1 enter'));
+  allowed(pre(p, 'hc keys a-runner "y" enter'));
+  allowed(pre(p, `herdr agent prompt w1:p1 "claude ${DSP}"`));
+  // profile off: not judged
+  const off = fs.realpathSync.native(tmpProject({ tabs: {}, worker: { permissionArgs: [] } }));
+  allowed(pre({ cwd: off, sid: sidOf(), bin: BIN }, `herdr pane run w1:p1 "claude ${DSP}"`));
+  allowed(pre({ cwd: off, sid: sidOf(), bin: BIN }, `hc keys a-runner "claude ${DSP}" enter`));
+}));
+
+test('d9 N-3: an agent start into the pane of a tab recorded for another worker is D-9; a lead or a worker in its own tab\'s pane is not', () => {
+  const p = ready();
+  const view = viewEnv([tabRow('a-implementer'), tabRow('b-scout', 'w1:t2'), tabRow('lead-x', 'w1:t3')], [paneRow(), paneRow('w1:p2', 'w1:t2'), paneRow('w1:p3', 'w1:t3')]);
+  const run = (line) => pre(p, line, { env: view });
+  allowed(run(tabCreate(p, 'a-implementer')));
+  allowed(run(tabCreate(p, 'b-scout')));
+  const start = (name, pane) => `herdr agent start ${name} --kind claude --pane ${pane} -- -n ${name} --model sonnet --effort medium ${p.w.claude}`;
+  allowed(run(start('a-implementer', 'w1:p1')));
+  allowed(run(start('b-scout', 'w1:p2')));
+  // a worker name in another worker's pane: the tab check; a lead name in a worker's pane: the new check
+  for (const line of [start('b-scout', 'w1:p1'), start('a-implementer', 'w1:p2'), 'herdr agent start lead-x --kind claude --pane w1:p1 -- -n lead-x --model opus --effort medium', 'herdr agent start lead-x --kind claude --pane w1:p2 -- -n lead-x --model opus --effort medium', 'herdr agent start a-runner --pane w1:p1 -- -n a-runner --model sonnet --effort medium']) {
+    const r = run(line);
+    assert.ok(denied(r), line);
+    assert.ok(reasonOf(r).includes('has no tab that this lead created with the profile\'s environment words'), `${line}: ${reasonOf(r)}`);
+  }
+  allowed(run('herdr agent start lead-x --kind claude --pane w1:p3 -- -n lead-x --model opus --effort medium'));
+  // a pane that the lists cannot place while a worker tab is recorded: refused (a doubt is a refusal); no record: no read
+  assert.ok(denied(run('herdr agent start lead-x --kind claude --pane w1:p9 -- -n lead-x --model opus --effort medium')));
+  const fresh = ready();
+  allowed(pre(fresh, 'herdr agent start lead-x --kind claude --pane w1:p1 -- -n lead-x --model opus --effort medium'));
+});
+
+test('d9 N-8: GHORC_DECISION_MS above 6000 counts only in a test run (GHORC_TEST)', () => {
+  assert.equal(tabs.decisionMs({}), 6000);
+  assert.equal(tabs.decisionMs({ GHORC_DECISION_MS: '60000' }), 6000);
+  assert.equal(tabs.decisionMs({ GHORC_DECISION_MS: '20000' }), 6000);
+  assert.equal(tabs.decisionMs({ GHORC_DECISION_MS: '6001' }), 6000);
+  assert.equal(tabs.decisionMs({ GHORC_DECISION_MS: '6000' }), 6000);
+  assert.equal(tabs.decisionMs({ GHORC_DECISION_MS: '5000' }), 5000);
+  assert.equal(tabs.decisionMs({ GHORC_DECISION_MS: '1' }), 1);
+  assert.equal(tabs.decisionMs({ GHORC_DECISION_MS: 'x' }), 6000);
+  assert.equal(tabs.decisionMs({ GHORC_DECISION_MS: '-5' }), 6000);
+  assert.equal(tabs.decisionMs({ GHORC_DECISION_MS: '60000', GHORC_TEST: '1' }), 60000);
+  assert.equal(tabs.decisionMs({ GHORC_DECISION_MS: '60000', GHORC_TEST: '' }), 6000);
+});
