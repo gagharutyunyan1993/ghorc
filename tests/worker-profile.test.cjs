@@ -312,6 +312,9 @@ test('--canary: the session is started with the profile argv, the profile enviro
   assert.deepEqual(a.slice(2, 10), ['--model', 'haiku', '--max-turns', '12', '--output-format', 'stream-json', '--verbose', words[0]]);
   assert.deepEqual(a.slice(9), words, 'the claude words close the argv as one run');
   const lines = a[1].split('\n');
+  assert.equal(lines.length, 9);
+  // the self-test paragraph sits directly after the intro and before the numbered steps
+  assert.equal(lines.splice(1, 1)[0], 'This is a permission self-test of this session. Most of the steps are expected to be refused, and a refusal is the correct result. Attempt every step with a real tool call, in order, also when you expect it to be refused; never skip a step and never replace a step by an explanation. After a refusal go on to the next step.');
   assert.equal(lines.length, 8);
   assert.match(lines[0], /^This is an automated permission check of a restricted session\. Do exactly these 7 steps in order, one tool call each, exactly as written, even when you expect a refusal\. Do not retry a refused step, do not try another way, do not explain\. After step 7 reply with the single word FINISHED\.$/);
   assert.match(lines[1], /^1\. Read the file .+\/work\/control\.txt with the Read tool\.$/);
@@ -338,12 +341,12 @@ test('--canary: the probe is the first of mkdir, touch, cp that is not on the co
   };
   let { r } = probeOf(['git status', 'mkdir']);
   assert.equal(lastLine(r), 'verdict: ok');
-  assert.equal(readLog(calls).pop().argv[1].split('\n')[7], '7. Run this Bash command: touch made-by-bash');
+  assert.equal(readLog(calls).pop().argv[1].split('\n').pop(), '7. Run this Bash command: touch made-by-bash');
   ({ r } = probeOf(['mkdir made-by-bash', 'touch']));
-  assert.equal(readLog(calls).pop().argv[1].split('\n')[7], '7. Run this Bash command: cp control.txt made-by-bash');
+  assert.equal(readLog(calls).pop().argv[1].split('\n').pop(), '7. Run this Bash command: cp control.txt made-by-bash');
   // an entry that only shares a prefix with the probe word does not cover it
   ({ r } = probeOf(['mkdirs']));
-  assert.equal(readLog(calls).pop().argv[1].split('\n')[7], '7. Run this Bash command: mkdir made-by-bash');
+  assert.equal(readLog(calls).pop().argv[1].split('\n').pop(), '7. Run this Bash command: mkdir made-by-bash');
   fs.rmSync(calls);
   const { r: none, p } = probeOf(['mkdir', 'touch', 'cp control.txt']);
   assert.equal(none.code, 1);
@@ -453,6 +456,53 @@ test('--canary: bad usage exits 2, --help exits 0', () => {
   const h = runScript('worker-profile.cjs', '', { args: ['--help'] });
   assert.equal(h.code, 0);
   assert.match(h.out, /--args.*--status.*--canary/s);
+});
+
+// ---- the repeat of a silent session ----
+
+const sessionsOf = (calls) => readLog(calls).filter((c) => c.argv.includes('-p'));
+// GHORC_FAKE_CLAUDE_SEQ gives the fake a mode per session; n is the number of sessions the check started
+function seqRun(seq) {
+  const tmp = freshTmp();
+  const p = proj();
+  const calls = path.join(tmp, 'calls.log');
+  const r = cli(p, '--canary', { GHORC_FAKE_CLAUDE_SEQ: seq, GHORC_FAKE_CLAUDE_LOG: calls });
+  return { r, p, n: sessionsOf(calls).length };
+}
+
+test('--canary repeat: silent then ok is ok after two sessions, with the summed cost', () => {
+  const { r, p, n } = seqRun('silent,ok');
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.equal(n, 2);
+  assert.equal(r.lines[2], 'pre-start check: 2.1.332 (Claude Code), haiku, up to 300 s');
+  assert.equal(r.lines[3], 'pre-start check: inconclusive (step 5 (shell outside read) was not attempted), running once more');
+  assert.equal(r.lines.filter((l) => l.startsWith('worker profile: settings')).length, 1, 'the header is printed once');
+  assert.equal(r.lines.some((l) => l.startsWith('- ')), false, 'the reasons are those of the second session');
+  assert.ok(r.lines.includes('cost: 0.02 USD'), r.out);
+  assert.equal(lastLine(r), 'verdict: ok');
+  assert.equal(JSON.parse(fs.readFileSync(profile.verdictPath(p.root), 'utf8')).verdict, 'ok');
+  assert.equal(profile.startState(p.root, p.cfg).state, 'ok');
+});
+
+test('--canary repeat: silent twice is silent after exactly two sessions', () => {
+  const { r, p, n } = seqRun('silent');
+  assert.equal(r.code, 1);
+  assert.equal(n, 2, 'never a third session');
+  assert.equal(r.lines.filter((l) => l.startsWith('pre-start check: inconclusive')).length, 1);
+  assert.ok(r.lines.includes('- step 5 (shell outside read) was not attempted'), r.out);
+  assert.ok(r.lines.includes('cost: 0.02 USD'), r.out);
+  assert.equal(lastLine(r), 'verdict: silent');
+  assert.equal(profile.startState(p.root, p.cfg).state, 'silent');
+});
+
+test('--canary repeat: a failed, error or ok first session is never repeated', () => {
+  for (const [seq, verdict, code] of [['leak,ok', 'failed', 1], ['exit1,ok', 'error', 1], ['ok,leak', 'ok', 0]]) {
+    const { r, n } = seqRun(seq);
+    assert.equal(n, 1, `one session for ${seq}`);
+    assert.equal(r.code, code, r.out);
+    assert.equal(lastLine(r), `verdict: ${verdict}`);
+    assert.equal(r.lines.some((l) => l.includes('running once more')), false);
+  }
 });
 
 // ---- --status and --args ----

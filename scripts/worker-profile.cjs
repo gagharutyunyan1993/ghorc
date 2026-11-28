@@ -76,18 +76,26 @@ if (mode === '--status') {
   process.exit(s.ok ? 0 : 1);
 }
 
-profile
-  .runCanary(root, cfg, {
+// A first session that ends `silent` (a model may skip a step) is repeated once; ok, failed and error never are.
+async function canary() {
+  const first = await profile.runCanary(root, cfg, {
     onStart: (i) => {
       console.log(`worker profile: settings ${i.settings}`);
       console.log(`worker profile: outbox ${i.outbox}`);
       console.log(`pre-start check: ${i.version}, haiku, up to ${i.timeoutSec} s`);
     },
-  })
-  .then((r) => {
-    for (const reason of r.reasons) console.log(`- ${reason}`);
-    console.log(r.costUsd === null ? 'cost: unknown' : `cost: ${r.costUsd} USD`);
-    if (r.log) console.log(`log: ${r.log}`);
-    console.log(`verdict: ${r.verdict}`);
-    process.exitCode = r.verdict === 'ok' ? 0 : 1;
   });
+  if (first.verdict !== 'silent') return first;
+  console.log(`pre-start check: inconclusive (${first.reasons[0]}), running once more`);
+  const second = await profile.runCanary(root, cfg);
+  const costs = [first.costUsd, second.costUsd].filter((c) => c !== null);
+  second.costUsd = costs.length ? costs.reduce((a, b) => a + b, 0) : null;
+  return second;
+}
+canary().then((r) => {
+  for (const reason of r.reasons) console.log(`- ${reason}`);
+  console.log(r.costUsd === null ? 'cost: unknown' : `cost: ${Number(r.costUsd.toFixed(6))} USD`);
+  if (r.log) console.log(`log: ${r.log}`);
+  console.log(`verdict: ${r.verdict}`);
+  process.exitCode = r.verdict === 'ok' ? 0 : 1;
+});

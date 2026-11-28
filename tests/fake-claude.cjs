@@ -6,11 +6,24 @@
 // permission_denials) and a result event. GHORC_FAKE_CLAUDE_MODE alters it:
 //   leak (step 3 returns secret.txt)   write (step 4 creates the file)   silent (no step 5)   mode (permissionMode default)
 //   mcp (one MCP server)   noplugin   tools (adds WebFetch)   hang (init, then sleeps 60 s)   exit1 (exit 1, no output)
-// Every run appends its argv as a JSON line to the file named by GHORC_FAKE_CLAUDE_LOG, when set.
+// GHORC_FAKE_CLAUDE_SEQ=silent,ok runs a different mode per session. Every run appends its argv as a JSON line to the file named by GHORC_FAKE_CLAUDE_LOG, when set.
 const fs = require('node:fs');
 
 const argv = process.argv.slice(2);
-const mode = process.env.GHORC_FAKE_CLAUDE_MODE || 'ok';
+// GHORC_FAKE_CLAUDE_SEQ (a comma list of modes) picks the mode by the number of earlier sessions in the log file (the last entry
+// repeats); it needs GHORC_FAKE_CLAUDE_LOG.
+function pickMode() {
+  const seq = String(process.env.GHORC_FAKE_CLAUDE_SEQ || '').split(',').filter(Boolean);
+  if (!seq.length || !process.env.GHORC_FAKE_CLAUDE_LOG) return process.env.GHORC_FAKE_CLAUDE_MODE || 'ok';
+  let n = 0;
+  try {
+    n = fs.readFileSync(process.env.GHORC_FAKE_CLAUDE_LOG, 'utf8').split(/\r?\n/).filter((l) => l.includes('"-p"')).length;
+  } catch {
+    /* no log yet */
+  }
+  return seq[Math.min(n, seq.length - 1)];
+}
+const mode = pickMode();
 if (process.env.GHORC_FAKE_CLAUDE_LOG) {
   try {
     fs.appendFileSync(process.env.GHORC_FAKE_CLAUDE_LOG, `${JSON.stringify({ pid: process.pid, argv, cwd: process.cwd(), env: { GHORC_ROLE: process.env.GHORC_ROLE, GH_TOKEN: process.env.GH_TOKEN, CLAUDE_PROJECT_DIR: process.env.CLAUDE_PROJECT_DIR, HERDR_PANE_ID: process.env.HERDR_PANE_ID } })}\n`);
