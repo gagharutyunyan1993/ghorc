@@ -936,7 +936,11 @@ test('profile on: a second claude start in the same command is judged on its own
     assert.match(reasonOf(r), /the profile words are missing or out of order/);
     assert.equal((reasonOf(r).match(/^hc run:$/gm) || []).length, 1, 'only the second start is named');
   }
-  allowed(pre(p, `${good} ; ${hc(p, { name: 'b-scout' })}`));
+  // two correct starts in one call: the second has a start in front of it (D-13), the first is fine
+  const two = pre(p, `${good} ; ${hc(p, { name: 'b-scout' })}`);
+  assert.ok(denied(two));
+  assert.ok(reasonOf(two).includes('must be the first command of its call (in front of it: hc run --bg --name a-implementer --cwd . '), reasonOf(two));
+  assert.equal((reasonOf(two).match(/^hc run:$/gm) || []).length, 1, 'only the second start is named');
   // with another start in front the first one is still checked
   assert.ok(denied(pre(p, `${bare} ; ${good}`)));
 });
@@ -1118,7 +1122,8 @@ test('profile on: the exact recorded path is accepted, compared like the file sy
 
 // ---- D-11: the environment words are a closed list ----
 
-const d11 = (name) => `worker profile: ${name} is an environment word the profile does not set; a profiled worker starts with the profile's words only (node "${profile.pluginRoot()}/scripts/worker-profile.cjs" --args prints them).`;
+const d13 = (front) => `worker profile: a profiled worker start must be the first command of its call (in front of it: ${front.slice(0, 60)}); run the other command in a call of its own.`;
+const d11 = (name) =>`worker profile: ${name} is an environment word the profile does not set; a profiled worker starts with the profile's words only (node "${profile.pluginRoot()}/scripts/worker-profile.cjs" --args prints them).`;
 
 test('profile on: an environment word the profile does not set is denied on hc and on herdr tab create (D-11)', () => {
   const p = ready();
@@ -1321,7 +1326,9 @@ test('profile on: an assignment in front of hc or herdr, or $env:NAME = ... in t
     refused(pre(p, `$env:FOO = 1; $env:BAR = 2; ${line}`, { tool: 'PowerShell' }), 'BAR', `ps ${what}: two names`);
     assert.ok(reasonOf(pre(p, `$env:FOO = 1; $env:BAR = 2; ${line}`, { tool: 'PowerShell' })).includes(d11('FOO')), `ps ${what}: two names, the first`);
     refused(pre(p, `${line}; $env:FOO = '1'`, { tool: 'PowerShell' }), 'FOO', `ps ${what}: behind the start`);
-    if (line !== tab) allowed(pre(p, `$env:${sname} = '${sval}'; ${line}`, { tool: 'PowerShell' }));
+    // a profile word as a PowerShell assignment is no D-11 any more, but it is a command in front of the start: D-13
+    const psSet = pre(p, `$env:${sname} = '${sval}'; ${line}`, { tool: 'PowerShell' });
+    assert.ok(denied(psSet) && /must be the first command of its call/.test(reasonOf(psSet)) && !reasonOf(psSet).includes(d11(sname)), `ps ${what}: a profile word in front`);
     refused(pre(p, `$env:${sname} = 'other'; ${line}`, { tool: 'PowerShell' }), sname, `ps ${what}: another value of a profile name`);
   }
   // the reading is of words: the text of the task prompt does not count
@@ -1368,4 +1375,62 @@ test('profile on: MSYS_NO_PATHCONV=1 in front of hc or herdr is allowed; another
   refused(pre(p, `${NAME}=1 ${tabCreate(p, 'a-implementer', `${p.w.herdrEnv} --env ${NAME}=1`)}`), NAME, 'tab create: in front and --env');
   refused(pre(p, hc(p, { env: `${ENV} ${p.w.hcEnv} ${NAME}=1` })), NAME, 'hc run: env word');
   refused(pre(p, `${NAME}=1 ${hc(p, { env: `${ENV} ${p.w.hcEnv} ${NAME}=1` })}`), NAME, 'hc run: in front and env word');
+}));
+
+// ---- D-13: the segment that starts a worker is the first command of its call ----
+
+test('profile on: a worker start with any other command in front of it is refused (D-13); a start alone, with commands after it, or a capture is allowed', () => withView((pre) => {
+  const p = ready();
+  const hcLine = hc(p);
+  const tab = tabCreate(p, 'a-implementer');
+  const agentLine = agentStart(p, 'a-implementer');
+  const starts = [[hcLine, 'hc run'], [tab, 'tab create'], [agentLine, 'agent start']];
+  const refused13 = (r, front, msg) => {
+    assert.ok(denied(r), msg);
+    assert.ok(reasonOf(r).includes(d13(front)), `${msg}: ${reasonOf(r)}`);
+  };
+  allowed(pre(p, tab)); // records the tab of a-implementer for the agent start
+  for (const [line, what] of starts) {
+    // bash: whatever stands in front
+    refused13(pre(p, `cd x && ${line}`), 'cd x', `${what}: cd`);
+    refused13(pre(p, `export A=1; ${line}`), 'export A=1', `${what}: export`);
+    refused13(pre(p, `declare -x A=1; ${line}`), 'declare -x A=1', `${what}: declare`);
+    refused13(pre(p, `source f; ${line}`), 'source f', `${what}: source`);
+    refused13(pre(p, `. ./env.sh; ${line}`), '. ./env.sh', `${what}: dot script`);
+    refused13(pre(p, `set -a; ${line}`), 'set -a', `${what}: set -a`);
+    refused13(pre(p, `echo hi\n${line}`), 'echo hi', `${what}: a line in front`);
+    refused13(pre(p, `true | ${line}`), 'true', `${what}: a pipe in front`);
+    // the first segment is the one named, cut at 60 characters
+    const long = `echo ${'x'.repeat(80)}`;
+    refused13(pre(p, `${long}; ${line}`), long, `${what}: a long segment`);
+    assert.ok(!reasonOf(pre(p, `${long}; ${line}`)).includes('x'.repeat(61)), `${what}: cut at 60`);
+    // PowerShell
+    refused13(pre(p, `Set-Item env:A 1; ${line}`, { tool: 'PowerShell' }), 'Set-Item env:A 1', `ps ${what}: Set-Item`);
+    refused13(pre(p, `[Environment]::SetEnvironmentVariable('A','1'); ${line}`, { tool: 'PowerShell' }), '[Environment]::SetEnvironmentVariable', `ps ${what}: SetEnvironmentVariable`);
+    refused13(pre(p, `cd x; ${line}`, { tool: 'PowerShell' }), 'cd x', `ps ${what}: cd`);
+    // the start alone is allowed (also the profile's own words in its segment), and so are commands after it
+    allowed(pre(p, line));
+    // (the one-line shape of herdr tab create allows nothing after it but a comment: that is its own rule)
+    if (line !== tab) {
+      allowed(pre(p, `${line} && hc ls`));
+      allowed(pre(p, `${line}; hc ls`, { tool: 'PowerShell' }));
+    }
+    allowed(pre(p, `${line} # a note`));
+  }
+  // a start in a capture is still the first command
+  allowed(pre(p, `T=$(${tab})`));
+  allowed(pre(p, `T="$(${tab} | jq -r .id)"`));
+  allowed(pre(p, `$t = ${tab} | ConvertFrom-Json`, { tool: 'PowerShell' }));
+  refused13(pre(p, `cd x && T=$(${hcLine})`), 'cd x', 'a capture behind another command');
+  refused13(pre(p, `A=1; T=$(${hcLine})`), 'A=1', 'an assignment in front of a capture');
+  refused13(pre(p, `A=; ${hcLine}`), 'A=', 'an empty assignment is a command in front');
+  // a lead start, a tool tab and a command that starts no worker are not judged
+  allowed(pre(p, `cd x && hc run --bg --name lead-x --cwd . ${ENV} GHORC_ROLE=lead ${CLAUDE} -n lead-x --model opus --effort medium "task"`));
+  allowed(pre(p, `cd x && hc run --bg --outlive-parent --name a-runner --cwd . node build.js`));
+  allowed(pre(p, 'cd x && hc ls'));
+  // profile off: not judged
+  const off = fs.realpathSync.native(tmpProject({ tabs: {}, worker: { permissionArgs: [] } }));
+  const q = { cwd: off, sid: sidOf(), bin: BIN };
+  allowed(pre(q, `cd x && hc run --bg --name a-implementer --cwd . ${ENV} GHORC_ROLE=worker ${CLAUDE} -n a-implementer --model sonnet --effort medium "x"`));
+  allowed(pre(q, `Set-Item env:A 1; hc run --bg --name a-implementer --cwd . ${ENV} GHORC_ROLE=worker ${CLAUDE} -n a-implementer --model sonnet --effort medium "x"`, { tool: 'PowerShell' }));
 }));

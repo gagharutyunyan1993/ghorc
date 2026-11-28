@@ -383,7 +383,9 @@ function parseCommand(command, powershell) {
   const out = [];
   const seen = new Set();
   const text = readable(command);
-  for (const seg of segments(powershell ? text : splitSubs(text), { powershell })) {
+  const list = segments(powershell ? text : splitSubs(text), { powershell });
+  for (let idx = 0; idx < list.length; idx++) {
+    const seg = list[idx];
     if (!HC_HERDR_WORD.test(seg)) continue;
     // a wrapper cmd.cjs leaves in place (timeout 5, nice -n 5, env -u X ...) is peeled as in the send checks
     const p = parseSegment(seg) || parseSegment(peelWrappers(String(seg).trim().split(/\s+/)));
@@ -391,9 +393,30 @@ function parseCommand(command, powershell) {
     const key = p.tokens.join(' ');
     if (seen.has(key)) continue;
     seen.add(key);
+    p.front = frontSegment(list, idx, command, powershell);
     out.push(p);
   }
   return out;
+}
+// D-13 input: the first segment of the call that stands in front of the segment at idx (whitespace collapsed), or '' when the start is the
+// first command. The only segment that does not count is the opener of a bash capture at the very start of the call (`T=$(` / `T="$(`
+// become the segment `T=` / `T=""` in front of the command they capture).
+function frontSegment(list, idx, command, powershell) {
+  for (let k = 0; k < idx; k++) {
+    const t = String(list[k]).trim().replace(/\s+/g, ' ');
+    if (t === '') continue;
+    if (k === 0 && !powershell && /^[A-Za-z_]\w*=(?:"")?$/.test(t) && new RegExp(`^\\s*${t.slice(0, t.indexOf('='))}=(?:\\$\\(|"\\$\\()`).test(String(command))) continue;
+    return t;
+  }
+  return '';
+}
+// D-13: with the profile on, the segment that starts a worker is the first command of its call (any command in front of it could set an
+// environment variable for the client in a way no list of shell forms covers); the commands after it are judged as before.
+const D13 = (front) => `worker profile: a profiled worker start must be the first command of its call (in front of it: ${String(front).slice(0, 60)}); run the other command in a call of its own.`;
+function frontViolation(p, v) {
+  if (!p.front) return;
+  const text = D13(p.front);
+  if (!v.includes(text)) v.push(text);
 }
 
 // The words of a command line with their quotes decoded, for the send checks (cmd.cjs blanks quoted text, but the payload of
@@ -1588,6 +1611,7 @@ function checkProfile(p, ctx, v, fixedArgs, name) {
   }
   const lib = profileLib();
   const e = s.profileEnv;
+  frontViolation(p, v); // D-13
   if (p.type === 'tab-create') {
     // the values of --env, decoded when the command has the canonical one-line shape (else that shape is refused on its own)
     const blanked = optVals(p.opts, '--env');
@@ -1955,6 +1979,7 @@ function checkParsed(p, ctx) {
         const recorded = recordedClaude(ctx.root, profileLib());
         if (!programOk(prog, recorded)) v.push(D10(prog, recorded));
       }
+      frontViolation(p, v); // D-13 (the claude starts get it in checkProfile)
     }
     if (v.length && !p.envBad) { // with an env option that cannot be read a corrected form would only echo it
       let head = tk.slice(0, p.progIdx);
