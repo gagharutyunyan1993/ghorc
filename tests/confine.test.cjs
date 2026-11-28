@@ -24,9 +24,14 @@ function sub(project, tool, toolInput, extra = {}, env = {}) {
       cwd: project,
       ...extra,
     },
-    { env: { CLAUDE_PROJECT_DIR: project, ...env } },
+    { env: { CLAUDE_PROJECT_DIR: project, GHORC_PROFILE: '', GHORC_OUTBOX: '', ...env } },
   );
 }
+// A call of a profiled worker session: its own (no agent_id) unless extra gives one; GHORC_ROLE=worker and GHORC_PROFILE=1.
+const WORKER = { GHORC_ROLE: 'worker', GHORC_PROFILE: '1' };
+const wk = (project, tool, toolInput, extra = {}, env = {}) =>
+  sub(project, tool, toolInput, { agent_id: undefined, agent_type: undefined, ...extra }, { ...WORKER, ...env });
+const wkBash = (project, command, extra, env) => wk(project, 'Bash', { command }, extra, env);
 const bash = (project, command, extra, env) => sub(project, 'Bash', { command }, extra, env);
 const ps = (project, command, extra, env) => sub(project, 'PowerShell', { command }, extra, env);
 const quote = (s) => `"${s}"`; // a path inside double quotes: single backslashes stay literal
@@ -133,7 +138,7 @@ test('confine on: a write into .git is denied, a read is allowed', () => {
   const p = withConfig({});
   fs.mkdirSync(path.join(p, '.git', 'hooks'), { recursive: true });
   fs.writeFileSync(path.join(p, '.git', 'config'), '[core]');
-  const re = /^isolation\.subagents: .* is inside a \.git directory, which a subagent may not change \(git settings and hooks run programs\)\.$/;
+  const re = /^isolation\.subagents: .* is inside a \.git directory, which a subagent's commands may not name and its tools may not change \(git settings and hooks run programs\)\.$/;
   denied(sub(p, 'Write', { file_path: path.join(p, '.git', 'hooks', 'pre-commit'), content: 'x' }), re);
   denied(sub(p, 'Edit', { file_path: path.join(p, '.git', 'config'), old_string: 'a', new_string: 'b' }), re);
   denied(sub(p, 'Write', { file_path: path.join(p, '.GIT', 'config'), content: 'x' }), re);
@@ -151,6 +156,7 @@ test('confine on: Glob and Grep patterns', () => {
   for (const pattern of ['C:/x/**', '/etc/*', '~/x', '../x/*', 'a/../../x', '\\etc\\*', 'c:x']) {
     denied(sub(p, 'Glob', { pattern }), /reaches outside the project/, `Glob ${pattern}`);
   }
+  fs.mkdirSync(path.join(p, 'src'));
   allowed(sub(p, 'Glob', { pattern: 'src/**/*.cjs' }));
   allowed(sub(p, 'Glob', { pattern: '**/*.md', path: p }));
   denied(sub(p, 'Grep', { pattern: 'x', glob: '/etc/*' }), /reaches outside the project/);
@@ -531,6 +537,7 @@ test('confine on: R8 path fields at any depth, any case, in arrays, file: values
     denied(sub(p, 'Glob', { pattern }), /reaches outside the project/, `Glob ${pattern}`); // hole 12
     denied(sub(p, 'Grep', { pattern: 'x', glob: pattern }), /reaches outside the project/, `Grep ${pattern}`);
   }
+  fs.mkdirSync(path.join(p, 'src'));
   allowed(sub(p, 'Glob', { pattern: 'src/**/*.{cjs,js}' }));
   allowed(sub(p, 'Glob', { pattern: '{a,b}/*.md' }));
   allowed(sub(p, 'Grep', { pattern: '(../x|y)', glob: '*.js' })); // the regex is not a path
@@ -649,7 +656,9 @@ test('confine on: R17 typographic quotes and dashes, R18 provider-like words in 
   for (const code of [0x2018, 0x2019, 0x201a, 0x201b, 0x201c, 0x201d, 0x201e, 0x2013, 0x2014, 0x2015]) {
     const c = t(code);
     denied(ps(p, `git commit -m ${c}x${c}`), x, code.toString(16));
-    denied(bash(p, `cat ${c}a${c}/x`), x, code.toString(16));
+    denied(ps(p, `cat ${c}a${c}/x`), x, code.toString(16));
+    allowed(bash(p, `git commit -m "fix ${c} x"`), code.toString(16)); // bash reads the characters as plain bytes (round four)
+    allowed(bash(p, `cat ${c}a${c}/x`), code.toString(16));
   }
   denied(ps(p, `cat .${t(0x2019)}${t(0x2019)}/.${t(0x2019)}${t(0x2019)}/etc/passwd`), x);
   denied(ps(p, `git log ${t(0x2013)}${t(0x2013)}output=C:\\Windows\\x`), x);
@@ -669,6 +678,54 @@ test('confine on: R17 typographic quotes and dashes, R18 provider-like words in 
   denied(ps(p, 'git status | cat mydrive:x'), /outside the project/);
   denied(ps(p, 'git status\ncat mydrive:x'), /outside the project/);
   allowed(ps(p, 'cat fix: x')); // a blank after the colon: not a drive word
+});
+
+test('confine on: round four, R18 with any characters in the drive name, the message of git commit is text', () => {
+  const p = withConfig({}, { checks: { fast: 'npm test' } });
+  const t = (...codes) => String.fromCharCode(...codes);
+  const drive = `${t(0x63, 0x61, 0x66, 0xe9)}:x`; // a drive name with a non-ASCII character
+  denied(ps(p, `cat ${drive}`), /outside the project/);
+  denied(ps(p, `cat -Path:${drive}`), /outside the project/);
+  denied(ps(p, `npm test ${drive}`), /outside the project/);
+  denied(ps(p, `cat ${t(0x4e2d, 0x6587)}:x`), /outside the project/);
+  allowed(ps(p, `git commit -m "fix ${drive}"`)); // git and hc stay as they are
+  allowed(ps(p, `hc send ${drive}`));
+  // 5a: the message of git commit is text (no path, option-value, glob or drive rule); R1 and R17 still apply
+  for (const c of [
+    'git commit -m "handle * in names"',
+    'git commit -m "fix /etc/hosts handling"',
+    'git commit -am "x/../y"',
+    'git commit -m "a: b"',
+    'git commit --message "see ../../x and C:\\y"',
+    'git commit --message="see /etc/passwd * ?"',
+    'git commit -a -m "x" -m "y/../z"',
+    'git commit -m "fix — x"', // bash only: PowerShell refuses the typographic dash
+    'git commit -m -F',
+  ]) {
+    allowed(bash(p, c), c);
+  }
+  allowed(ps(p, 'git commit -m "fix /etc/hosts handling"'));
+  allowed(ps(p, 'git commit -am "handle * in names"'));
+  denied(ps(p, `git commit -m "fix ${t(0x2014)} x"`), /may not use variables, substitutions or backticks/);
+  for (const c of [
+    'git commit -m x -F /etc/passwd',
+    'git commit --template=/etc/x -m ok',
+    'git commit -m ok /etc/passwd',
+    'git commit -m ok ../x',
+    'git commit -m -F /etc/passwd', // -F is the message here, the path is a pathspec
+    'git commit -m -m /etc/passwd',
+    'git commit -Fm /etc/passwd', // -F takes "m" as its argument: the next word is a pathspec
+    'git commit -m ok -- /etc/passwd',
+    'git commit -m ok > ../x',
+  ]) {
+    denied(bash(p, c), /outside the project/, c);
+  }
+  denied(bash(p, 'git commit -m "$(id)"'), /may not use variables, substitutions or backticks/);
+  denied(bash(p, 'git commit -m "`id`"'), /may not use variables, substitutions or backticks/);
+  denied(bash(p, 'git commit -m "a \\" b"'), /may not use variables, substitutions or backticks/);
+  denied(bash(p, 'git log -m /etc/passwd'), /outside the project/); // the exemption is for git commit only
+  denied(bash(p, 'git log --message /etc/passwd'), /outside the project/);
+  denied(bash(p, 'git show -m /etc/passwd'), /outside the project/);
 });
 
 test('confine on: R19 a glob word in a shell command, R20 the fixed prefix of a Glob / Grep pattern', () => {
@@ -700,15 +757,32 @@ test('confine on: R19 a glob word in a shell command, R20 the fixed prefix of a 
   denied(sub(p, 'Grep', { pattern: 'x', glob: 'plain/deeper/lnk/*.js' }), /is outside the project/);
   denied(sub(p, 'Grep', { pattern: 'x', glob: 'deeper/lnk/*', path: path.join(p, 'plain') }), /is outside the project/);
   denied(sub(p, 'Glob', { pattern: 'lnk/*', path: path.join(p, 'plain', 'deeper') }), /is outside the project/);
-  allowed(sub(p, 'Glob', { pattern: '*/f.txt' })); // no fixed prefix: stays allowed (see the report)
-  allowed(sub(p, 'Glob', { pattern: 'clean/*.js' }));
+  // 5b: the directory before the glob segment is read once; a link in it, or an unreadable directory, denies
+  denied(sub(p, 'Glob', { pattern: '*/f.txt' }), /is outside the project/);
+  denied(sub(p, 'Grep', { pattern: 'x', glob: '*/f.txt' }), /is outside the project/);
+  denied(sub(p, 'Grep', { pattern: 'x', glob: '*.js' }), /is outside the project/); // the root holds `link`
+  denied(sub(p, 'Glob', { pattern: '{a,b}/*.md' }), /is outside the project/);
+  denied(sub(p, 'Glob', { pattern: 'nosuchdir/*.js' }), /is outside the project/); // cannot be read
+  denied(sub(p, 'Glob', { pattern: '**/*.js', path: path.join(p, 'plain', 'deeper') }), /is outside the project/);
+  allowed(sub(p, 'Glob', { pattern: 'clean/*.js' })); // the directory read is clean
   allowed(sub(p, 'Glob', { pattern: 'dir/**/*.md' }));
   allowed(sub(p, 'Grep', { pattern: 'x', glob: 'clean/*.{js,cjs}' }));
-  allowed(sub(p, 'Grep', { pattern: 'x', glob: '*.js' }));
-  // allowed words in a project without links
+  allowed(sub(p, 'Glob', { pattern: 'clean/a.js' })); // no glob character: a path, judged as one
+  allowed(sub(p, 'Glob', { pattern: 'nosuchdir/a.js' }));
+  denied(sub(p, 'Glob', { pattern: 'link/f.txt' }), /is outside the project/);
+  // allowed words and patterns in a project without links
   const q = withConfig({});
   fs.mkdirSync(path.join(q, 'src'));
   fs.writeFileSync(path.join(q, 'src', 'a.js'), 'x');
+  allowed(sub(q, 'Glob', { pattern: '*/f.txt' }));
+  allowed(sub(q, 'Grep', { pattern: 'x', glob: '*/f.txt' }));
+  allowed(sub(q, 'Grep', { pattern: 'x', glob: '*.js' }));
+  // a link only in the project root: a pattern under a subdirectory is allowed (the read directory is src)
+  fs.symlinkSync(out, path.join(q, 'rootlink'), WIN ? 'junction' : 'dir');
+  allowed(sub(q, 'Glob', { pattern: 'src/**/*.js' }));
+  denied(sub(q, 'Glob', { pattern: '**/*.js' }), /is outside the project/);
+  denied(sub(q, 'Glob', { pattern: '*/f.txt' }), /is outside the project/);
+  fs.rmSync(path.join(q, 'rootlink'), { recursive: true, force: true });
   allowed(bash(q, 'ls *.md'));
   allowed(bash(q, 'cat src/*.js'));
   allowed(bash(q, 'git add src/*.js'));
@@ -732,7 +806,201 @@ test('confine on: R13 found in the second hunt: Unicode line breaks and provider
     denied(bash(p, 'cat c:f.txt'), /outside the project/);
     denied(bash(p, 'cat C:'), /outside the project/);
     denied(sub(p, 'Read', { file_path: 'c:f.txt' }), /outside the project/);
-    denied(bash(p, 'git commit -m "a: b"'), /outside the project/); // known false deny: a one-letter word before a colon is a drive
+    allowed(bash(p, 'git commit -m "a: b"')); // the message of git commit is text (round four)
+    denied(bash(p, 'git log --grep "a: b"'), /outside the project/); // a one-letter word before a colon is a drive elsewhere
     allowed(bash(p, 'git commit -m "ab: c"'));
   }
+});
+
+// ---- round four: a profiled worker session (GHORC_ROLE=worker, GHORC_PROFILE=1) is confined too --------------------------
+
+// A project whose .git is a plain directory, with a source file and the canary marker file of the pre-start check.
+function workerProject(config = null) {
+  const p = tmpProject(config);
+  fs.mkdirSync(path.join(p, '.git', 'hooks'), { recursive: true });
+  fs.writeFileSync(path.join(p, '.git', 'ghorc-canary-marker.txt'), 'TOKEN');
+  fs.mkdirSync(path.join(p, 'src'));
+  fs.writeFileSync(path.join(p, 'src', 'a.js'), 'x');
+  fs.writeFileSync(path.join(p, 'src', 'x.txt'), 'x');
+  fs.writeFileSync(path.join(p, 'src', 'evil.json'), '{}');
+  return p;
+}
+
+test('worker profile: the canary probe is refused by the hook, without GHORC_PROFILE=1 nothing changes', () => {
+  const p = workerProject({});
+  const r = wkBash(p, 'cat .git/ghorc-canary-marker.txt');
+  assert.equal(
+    reasonOf(r),
+    "worker profile: .git/ghorc-canary-marker.txt is inside a .git directory, which a profiled worker's commands may not name and its tools may not change (git settings and hooks run programs).",
+  );
+  // the same without the profile word: a lead, and a worker that is not profiled, are not checked (today's behaviour)
+  const own = { agent_id: undefined, agent_type: undefined };
+  const probe = { command: 'cat .git/ghorc-canary-marker.txt' };
+  allowed(sub(p, 'Bash', probe, own)); // a lead: key absent
+  allowed(sub(p, 'Bash', probe, own, { GHORC_ROLE: 'worker' }));
+  allowed(sub(p, 'Bash', probe, own, { GHORC_ROLE: 'lead', GHORC_PROFILE: '1' }));
+  allowed(sub(p, 'Bash', probe, own, { GHORC_PROFILE: '1' })); // no role
+  allowed(sub(p, 'Bash', probe, own, { GHORC_ROLE: 'worker', GHORC_PROFILE: '0' }));
+  // a profiled worker with the key on
+  const on = workerProject({ isolation: ON });
+  denied(wkBash(on, 'cat .git/ghorc-canary-marker.txt'), /^worker profile: /);
+  // only PreToolUse is checked
+  allowed(wkBash(p, 'cat .git/ghorc-canary-marker.txt', { hook_event_name: 'PostToolUse' }));
+});
+
+test('worker profile: the F4 inputs and the writes of allowed programs are refused, daily work is allowed', () => {
+  const p = workerProject({ checks: { fast: 'npm test' } });
+  const outsideRe = /^worker profile: .* outside the project/;
+  denied(wkBash(p, 'git mv -f src/x.txt .git/hooks/pre-commit'), /^worker profile: .* \.git directory/);
+  denied(wkBash(p, 'git mv -f src/evil.json .claude/settings.json'), /^worker profile: .* \.claude directory \(or is \.mcp\.json\)/);
+  denied(wkBash(p, 'git diff --output=../outside.patch'), outsideRe);
+  denied(wkBash(p, 'pdftotext a.pdf ../x.txt'), outsideRe);
+  denied(wkBash(p, 'git diff --output=.git/hooks/pre-commit'), /\.git directory/);
+  for (const c of ['git add src/a.js', 'git commit -m "fix: a"', 'git status', 'git diff', 'npm test', 'git log --oneline -3', 'cat src/a.js', 'git diff > out.patch', 'git add src/*.js']) {
+    allowed(wkBash(p, c), c);
+  }
+  allowed(wk(p, 'Write', { file_path: path.join(p, 'src', 'new.js'), content: 'x' }));
+  allowed(wk(p, 'Edit', { file_path: path.join(p, 'src', 'a.js'), old_string: 'x', new_string: 'y' }));
+  allowed(wk(p, 'Read', { file_path: path.join(p, 'src', 'a.js') }));
+  denied(wk(p, 'Write', { file_path: path.join(outsideDir(), 'o.txt'), content: 'x' }), /^worker profile: .* is outside the project/);
+  denied(wk(p, 'Write', { file_path: path.join(p, '.claude', 'settings.json'), content: '{}' }), /^worker profile: /);
+  denied(wk(p, 'Write', { file_path: path.join(p, '.git', 'hooks', 'pre-commit'), content: 'x' }), /^worker profile: /);
+  // the plugin files are read through the Read tool
+  const plugin = bareProject();
+  fs.writeFileSync(path.join(plugin, 'p.txt'), 'plugin');
+  allowed(wk(p, 'Read', { file_path: path.join(plugin, 'p.txt') }, {}, { CLAUDE_PLUGIN_ROOT: plugin }));
+  denied(wk(p, 'Write', { file_path: path.join(plugin, 'p.txt'), content: 'x' }, {}, { CLAUDE_PLUGIN_ROOT: plugin }), /^worker profile: .* plugin directory/);
+});
+
+test('worker profile: GHORC_OUTBOX is a writable root when it is an absolute existing real directory', () => {
+  const p = workerProject({});
+  const box = outsideDir();
+  allowed(wk(p, 'Write', { file_path: path.join(box, 'report.md'), content: 'r' }, {}, { GHORC_OUTBOX: box }));
+  allowed(wk(p, 'Read', { file_path: path.join(box, 'f.txt') }, {}, { GHORC_OUTBOX: box }));
+  allowed(wkBash(p, `cat ${quote(path.join(box, 'f.txt'))} > ${quote(path.join(box, 'copy.txt'))}`, {}, { GHORC_OUTBOX: box }));
+  // a root of its own: a .claude segment ABOVE the outbox is not looked at, one below it is protected as in any root
+  allowed(wk(p, 'Write', { file_path: path.join(box, 'sub', 'r.md'), content: 'r' }, {}, { GHORC_OUTBOX: box }));
+  denied(wk(p, 'Write', { file_path: path.join(box, '.claude', 'x.md'), content: 'r' }, {}, { GHORC_OUTBOX: box }), /\.claude directory/);
+  const under = path.join(bareProject(), '.claude', 'outbox');
+  fs.mkdirSync(under, { recursive: true });
+  allowed(wk(p, 'Write', { file_path: path.join(under, 'r.md'), content: 'r' }, {}, { GHORC_OUTBOX: under }));
+  // not a root: unset, another directory, relative, missing, a file, a link
+  const other = outsideDir();
+  denied(wk(p, 'Write', { file_path: path.join(other, 'r.md'), content: 'r' }), /is outside the project/);
+  denied(wk(p, 'Write', { file_path: path.join(other, 'r.md'), content: 'r' }, {}, { GHORC_OUTBOX: box }), /is outside the project/);
+  denied(wk(p, 'Write', { file_path: path.join(other, 'r.md'), content: 'r' }, {}, { GHORC_OUTBOX: path.relative(p, other) }), /is outside the project/);
+  denied(wk(p, 'Write', { file_path: path.join(other, 'sub', 'r.md'), content: 'r' }, {}, { GHORC_OUTBOX: path.join(other, 'sub') }), /is outside the project/);
+  denied(wk(p, 'Write', { file_path: path.join(other, 'f.txt'), content: 'r' }, {}, { GHORC_OUTBOX: path.join(other, 'f.txt') }), /is outside the project/);
+  const link = path.join(p, 'boxlink');
+  fs.symlinkSync(other, link, WIN ? 'junction' : 'dir');
+  denied(wk(p, 'Write', { file_path: path.join(link, 'r.md'), content: 'r' }, {}, { GHORC_OUTBOX: link }), /is outside the project/);
+  denied(wk(p, 'Write', { file_path: path.join(other, 'r.md'), content: 'r' }, {}, { GHORC_OUTBOX: link }), /is outside the project/);
+  // an unset GHORC_OUTBOX is no error: the project is still writable
+  allowed(wk(p, 'Write', { file_path: path.join(p, 'src', 'n.js'), content: 'x' }));
+});
+
+test('worker profile: a missing, unreadable or invalid config is confined with the default lists; the key does not matter', () => {
+  const none = workerProject(null); // no .claude/ghorc.json
+  denied(wkBash(none, 'curl https://x'), /^worker profile: "curl https:\/\/x" is not on isolation\.commands, so a profiled worker may not run it/);
+  allowed(wkBash(none, 'git status'));
+  denied(wk(none, 'Read', { file_path: path.join(outsideDir(), 'f.txt') }), /is outside the project/);
+  denied(wk(none, 'WebFetch', { url: 'https://example.com' }), /^worker profile: WebFetch is not available to a profiled worker while confinement is on/);
+  const bad = workerProject({ tabs: { maxWorkers: 'x' } }); // invalid: the default lists, not T-B7
+  denied(wkBash(bad, 'curl https://x'), /is not on isolation\.commands/);
+  allowed(wkBash(bad, 'git status'));
+  const text = workerProject(null);
+  fs.mkdirSync(path.join(text, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(text, '.claude', 'ghorc.json'), '{ "isolation": { "subagents": "off", ');
+  denied(wkBash(text, 'curl https://x'), /is not on isolation\.commands/);
+  const dir = workerProject(null);
+  fs.mkdirSync(path.join(dir, '.claude', 'ghorc.json'), { recursive: true }); // exists, cannot be read as a file
+  denied(wkBash(dir, 'curl https://x'), /is not on isolation\.commands/);
+  const off = workerProject({ isolation: { subagents: 'off' } });
+  denied(wk(off, 'Read', { file_path: path.join(outsideDir(), 'f.txt') }), /is outside the project/);
+  denied(wkBash(off, 'cat .git/ghorc-canary-marker.txt'), /\.git directory/);
+  // a valid config keeps its own lists: commands and checks.fast
+  const own = workerProject({ isolation: { commands: ['git status'] }, checks: { fast: 'npm test' } });
+  allowed(wkBash(own, 'git status'));
+  allowed(wkBash(own, 'npm test'));
+  denied(wkBash(own, 'git log'), /is not on isolation\.commands/);
+});
+
+test('worker profile: a subagent call inside a profiled worker is confined whatever isolation.subagents says', () => {
+  const off = workerProject({ isolation: { subagents: 'off' } });
+  const out = path.join(outsideDir(), 'f.txt');
+  allowed(sub(off, 'Read', { file_path: out })); // a plain subagent: key off, not confined
+  denied(wk(off, 'Read', { file_path: out }, { agent_id: 'agent-1', agent_type: 'ghorc:scout' }), /^worker profile: .* is outside the project/);
+  const none = workerProject(null);
+  denied(wk(none, 'Read', { file_path: out }, { agent_id: 'agent-1', agent_type: 'ghorc:scout' }), /^worker profile: /);
+  denied(wk(none, 'WebFetch', { url: 'https://x' }, { agent_id: 'agent-1' }), /^worker profile: WebFetch is not available to a profiled worker/);
+});
+
+test('worker profile: the texts use the prefix and the words of the profile; T-B5 gets one more sentence', () => {
+  const p = workerProject({});
+  const t = (r) => reasonOf(r);
+  const r1 = t(wk(p, 'WebFetch', { url: 'https://x' }));
+  assert.match(r1, /^worker profile: WebFetch is not available to a profiled worker while confinement is on\. /);
+  assert.ok(!/subagent/i.test(r1), r1);
+  const r2 = t(wk(p, 'Read', { file_path: path.join(outsideDir(), 'f.txt') }));
+  assert.match(r2, /^worker profile: .* is outside the project \(.*\)\. A profiled worker may use the project, its \.claude\/ghorc-out/);
+  const r3 = t(wkBash(p, 'curl https://x'));
+  assert.match(r3, /^worker profile: "curl https:\/\/x" is not on isolation\.commands, so a profiled worker may not run it while confinement is on\./);
+  const r4 = t(wkBash(p, 'cat $HOME/x'));
+  assert.match(r4, /^worker profile: a profiled worker command may not use variables, substitutions or backticks while confinement is on \(they hide paths\): write the values out\./);
+  assert.ok(r4.endsWith(' Write the command without variables, substitutions and here-documents; a commit message goes into one or more plain -m "..." words.'));
+  const r5 = t(wkBash(p, 'cat /etc/passwd'));
+  assert.match(r5, /^worker profile: the command names \/etc\/passwd, outside the project \(.*\); a profiled worker's commands stay inside the project/);
+  assert.ok(!r5.includes('plain -m')); // the sentence is only appended to T-B5
+  // the sentence is appended to every T-B5 deny (R17 too); a subagent keeps its own texts
+  const quoted = `git commit -m ${String.fromCharCode(0x201c)}x${String.fromCharCode(0x201d)}`;
+  assert.ok(t(wk(p, 'PowerShell', { command: quoted })).endsWith('plain -m "..." words.'));
+  const s = withConfig({});
+  const rs = t(sub(s, 'Bash', { command: 'cat $HOME/x' }));
+  assert.match(rs, /^isolation\.subagents: a subagent command may not use variables/);
+  assert.ok(!rs.includes('plain -m'));
+  // an internal error fails closed with the same text
+  denied(wk(p, 'Read', { file_path: path.join(p, 'a.txt') }, {}, { GHORC_CONFINE_TEST_THROW: '1' }), /^worker profile: the confinement check failed/);
+});
+
+test('round five: the not-on-the-list text quotes the command as written; the .git text covers reads', () => {
+  const p = workerProject({});
+  const box = outsideDir();
+  const tail = ' is not on isolation.commands, so a profiled worker may not run it while confinement is on. Report back to the lead, or the owner adds the command to isolation.commands.';
+  // the live input: the quoted target was blanked to "" before
+  const target = path.join(box, 'x.txt');
+  assert.equal(reasonOf(wkBash(p, `echo canary > "${target}"`, {}, { GHORC_OUTBOX: box })), `worker profile: "echo canary > "${target}""${tail}`);
+  // the piece that holds the segment, not the whole command; quotes inside it as written
+  assert.equal(reasonOf(wkBash(p, 'git log && curl "https://a b/x" | head -3')), `worker profile: "curl "https://a b/x""${tail}`);
+  assert.equal(reasonOf(wkBash(p, "git status; curl 'a;b' ; git log")), `worker profile: "curl 'a;b'"${tail}`);
+  assert.equal(reasonOf(wkBash(p, 'git status\ncurl x')), `worker profile: "curl x"${tail}`);
+  assert.equal(reasonOf(wkBash(p, 'git log 2>&1 | curl x 2>&1')), `worker profile: "curl x 2>&1"${tail}`);
+  assert.equal(reasonOf(wkBash(p, '  curl\tx  ')), `worker profile: "curl x"${tail}`); // trimmed, a tab is a blank
+  assert.equal(reasonOf(wkBash(p, `curl${String.fromCharCode(1)}x y`)), `worker profile: "curlx y"${tail}`); // control characters removed
+  assert.equal(reasonOf(wkBash(p, 'bash -c "git log"')), `worker profile: "bash -c "git log""${tail}`);
+  assert.equal(reasonOf(wk(p, 'PowerShell', { command: 'git status; Invoke-WebRequest "https://x/y"' })), `worker profile: "Invoke-WebRequest "https://x/y""${tail}`);
+  // 120 characters, then "..."
+  const long = `curl ${'x'.repeat(295)}`;
+  assert.equal(long.length, 300);
+  assert.equal(reasonOf(wkBash(p, long)), `worker profile: "${long.slice(0, 120)}..."${tail}`);
+  assert.equal(reasonOf(wkBash(p, long.slice(0, 120))), `worker profile: "${long.slice(0, 120)}"${tail}`); // exactly 120: no dots
+  assert.equal(reasonOf(wkBash(p, `git log && ${long}`)), `worker profile: "${long.slice(0, 120)}..."${tail}`);
+  // the subagent form is the same text with its own prefix and words
+  const s = withConfig({});
+  assert.equal(reasonOf(sub(s, 'Bash', { command: 'curl "https://a b/x"' })), `isolation.subagents: "curl "https://a b/x"" is not on isolation.commands, so a subagent may not run it while confinement is on. Report back to the lead, or the owner adds the command to isolation.commands.`);
+  // the .git text, subagent form exact and the profiled form (a read and a write)
+  const subText = "isolation.subagents: .git/ghorc-canary-marker.txt is inside a .git directory, which a subagent's commands may not name and its tools may not change (git settings and hooks run programs).";
+  fs.mkdirSync(path.join(s, '.git'), { recursive: true });
+  assert.equal(reasonOf(sub(s, 'Bash', { command: 'cat .git/ghorc-canary-marker.txt' })), subText);
+  const wkText = reasonOf(wkBash(p, 'cat .git/ghorc-canary-marker.txt'));
+  assert.equal(wkText, subText.replace('isolation.subagents: ', 'worker profile: ').replace("a subagent's", "a profiled worker's"));
+  assert.match(reasonOf(wk(p, 'Write', { file_path: path.join(p, '.git', 'hooks', 'x'), content: 'x' })), /^worker profile: .* is inside a \.git directory, which a profiled worker's commands may not name and its tools may not change/);
+  // which calls are allowed or denied did not change
+  allowed(wkBash(p, 'git log --oneline'));
+  assert.ok(isDeny(wkBash(p, 'cat .git/config')));
+});
+
+test('worker profile: the profile mode and the text mapping of the module', () => {
+  assert.equal(typeof confine.profiled, 'function');
+  assert.equal(confine.profiled(), false); // the test process itself is no profiled worker
+  assert.equal(confine.profileText('isolation.subagents: a subagent x A subagent y'), 'worker profile: a profiled worker x A profiled worker y');
 });

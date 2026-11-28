@@ -38,7 +38,8 @@ if (process.argv.includes('--help')) {
       'flag, it only warns (fail-open). The transcript size and unread watchdog alerts are secondary signals ' +
       '(watchdog.warnMiB); they never block. Any internal error allows the call. ' +
       'PreToolUse calls of a subagent (agent_id) are checked by subagent confinement when isolation.subagents is "on" ' +
-      '(lib/confine.cjs; fail-closed).',
+      '(lib/confine.cjs; fail-closed). In a profiled worker session (GHORC_ROLE=worker and GHORC_PROFILE=1) every PreToolUse call, ' +
+      'the session\'s own and its subagents\', is confined the same way whatever isolation.subagents says (texts with the prefix "worker profile: ").',
   );
   process.exit(0);
 }
@@ -109,6 +110,8 @@ run((input) => {
     if (input.hook_event_name === 'PreToolUse') confine.guard(input);
     return;
   }
+  // a profiled worker session (GHORC_ROLE=worker, GHORC_PROFILE=1): its own PreToolUse calls are confined too
+  if (input.hook_event_name === 'PreToolUse' && confine.profiled() && confine.guard(input)) return;
   const worker = isWorker(); // a non-lead session: reminder only, never a deny or a block
   const sid = input.session_id;
   const event = input.hook_event_name;

@@ -102,6 +102,8 @@ run((input) => {
       deny(reason);
       return;
     }
+    // with the profile on, a worker tab that this command created (its environment words passed) is recorded for the D-9 check of agent start
+    if (s.profile) tabs.recordProfileTabs(session || 'unknown', tabs.profileTabNames(command, ps, s));
     // an hc close is checked at the next report: these hc forms are unverified, so a name still listed is reported
     tabs.recordClose(session || 'unknown', tabs.hcCloseNames(command, ps));
     // a task handed to a worker (hc run with a prompt, hc send, herdr pane run|send-text, herdr agent prompt) is recorded for the
