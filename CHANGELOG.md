@@ -30,7 +30,7 @@
   `.mcp.json` at any depth (a walk of at most 3000 directory reads, then refused), and so is `--pathspec-from-file` or a
   `git restore` without a path (`... is a git path pattern or a directory that can reach .claude, .mcp.json or .git ...`);
   `grep -R`, `ls -LR`, `find -L` and `-follow`, and `wc --files0-from` are refused (`... makes grep follow links out of the
-  project ...`, `... reads the names of the files to count from a file ...`); on Windows a stream type (`x.txt::$DATA`) is
+  project ...`, `... reads the names of the files to read from a file ...`); on Windows a stream type (`x.txt::$DATA`) is
   refused (`... has a ":" inside a file name (an NTFS stream name) ...`), a colon name is otherwise judged cut at the colon
   (`npm run test:unit`, `git commit -m fix:x`, `git show HEAD:src/a.js` pass in Bash; `.mcp.json:x` is refused as
   `.mcp.json`); a command not judged within 3 seconds is refused (`the command could not be judged in time ...`; the
@@ -38,6 +38,28 @@
   directory; `git --no-pager <subcommand>` is that subcommand. A session that has seen the key on keeps confining when
   `.claude/ghorc.json` is deleted or the key set to `"off"` (a new session reads the file again); this assumes that a
   subagent's hook calls carry the parent's session id, which was not checked live.
+- Subagent confinement, rules that close further gaps: a here-document tag such as `EOF.x`, `EOF-1` or `a/b` was read
+  differently by the command list and by the word check, so a command line after such a document skipped the command
+  list; one reader of here-documents (Bash rules: the tag is everything up to a blank or one of `; & | ( ) < >`, quote
+  state followed across lines) now serves the command list, the word check and the heavy and tabs guards, and where it is
+  not sure what is a body every line is judged as a command (a command that an unquoted body runs through `$( )` is a
+  command line of its own). `git apply`, `am`, `update-index`, `read-tree`, `checkout-index`, `filter-branch`,
+  `submodule`, `replace` and every writing form of `git config` are refused even when listed (`git <subcommand> changes
+  files or settings that the command does not name ...`); `git config --get` and `--list` pass when listed. `git clean`,
+  `stash`, `checkout`, `switch`, `reset` and `worktree` are judged on every word that is not an option, and with `-s`
+  or a revision `git restore` and `git checkout` take existing files only (a directory, `.` or a missing path is refused
+  with the git path text). Any option named `--files0-from` or `--files-from` or abbreviated to `--files` or longer, and
+  `tar -T`, are refused for every program (`... reads the names of the files to read from a file ...`); `rg -L` and
+  `--follow` join the link-following refusals. `grep --files-with-matches` and `rg --files` pass. A hook run for a role
+  written `Worker` or ` worker ` is a profiled worker like `worker`. The `isolation.subagents is "off"` hint of the
+  internal-error refusal now says that it takes effect in a new session. A path inside a `-o.claude/x` or `CLAUDE~1/...`
+  word is refused with the text of the protected name (it named "outside the project" before); on Windows the 8.3 short
+  names of `.claude`, `.mcp.json` and `.git` are refused like the names.
+- Subagent confinement, fewer false refusals: a letter, a colon and a blank (`grep "a: b" src`) is text on Windows
+  (`x:y` is still read as a drive); a quoted pattern operand of `find` (`-name`, `-iname`, `-path`, `-ipath`,
+  `-wholename`, `-regex`) and a quoted `grep --include=`, `--exclude=` or `--exclude-dir=` value is no path
+  (`find src -name "*.ts" -not -path "*/node_modules/*"` passes; the unquoted form is judged as before); `git config
+  --get`, `--list` and the like pass when `git config` is listed (they were refused as pathless).
 - Worker profile (`isolation.workerProfile`, default `false`): tab workers start inside two layers. The first is Claude
   Code's own rules from a generated settings file: `--permission-mode dontAsk`, an exact allow list (`isolation.commands`
   and `checks.fast`), deny rules (`git * --output*`, `git * --no-index*`, edits of `.git`, `.claude` and `.mcp.json`), file
@@ -55,7 +77,7 @@
   credentials in the lead's environment reach a worker's commands unless named in `isolation.dropEnv`. A project's own
   `.claude/settings.json` that holds widening keys (`permissions.allow`, `permissions.additionalDirectories`,
   `permissions.defaultMode`, `sandbox`, `enableAllProjectMcpServers`, `enabledMcpjsonServers`, an `env` entry named
-  `PATH`, `CLAUDE_CONFIG_DIR`, `GHORC_*` or `CLAUDE_CODE_*`) refuses a start (state `project-settings`: move them to
+  `PATH`, `CLAUDE_CONFIG_DIR`, `NODE_OPTIONS`, `GHORC_*` or `CLAUDE_CODE_*`) refuses a start (state `project-settings`: move them to
   `.claude/settings.local.json`); `hooks`, `enabledPlugins` and `apiKeyHelper` are not named by that scan. A tmp
   directory or outbox that is a link or not private refuses a start (`unsafe-tmp`). `checks.fast` gets one permission
   rule per segment (`npm test && npm run lint` gives two rules; a compound command with a rule for each part ran live);
@@ -67,16 +89,23 @@
   the profile words (an allow-list, so a flag nobody foresaw cannot widen the profile); every environment word, and a
   contradicting one refused (hc `env` words, herdr `--env` on the tab create); no variable or substitution in a worker
   start, the `--cwd` of `hc run` included (except `$HERDR_WORKSPACE_ID` as the `--workspace` value; the quoted task text
-  is not judged); an `hc run` under a worker name runs the word `claude` or the exact program the pre-start check ran
- ; the environment words are a closed list of the profile's own names, also in front of `hc` or `herdr`
-  (`FOO=1 hc run`, `export`, PowerShell `$env:FOO = ...`), except `MSYS_NO_PATHCONV=1` in front of the client in Bash
- ; the start is the first command of its call, with the bash capture of a tab create exempt; worker starts
-  are refused when `.claude/ghorc.json` had the profile on earlier in the session and is now missing or unreadable
- ; on herdr a worker `agent start <n>` needs a `herdr tab create ... --label <n>` that this lead made with the
-  profile's words, a literal `--pane`, and a pane that `herdr pane list` and `herdr tab list` show in the tab labelled
-  `<n>` (anything the guard cannot prove is refused); the guard's own reads share one deadline of 6 s, so a slow `herdr`
-  ends in a refusal and not at Claude Code's 8 s hook timeout. Not seen: a start hidden in `bash -c`, typed into a pane,
-  made without `hc` or `herdr`, or of another program kind.
+  is not judged); the `--cwd` of a profiled `hc run`, like that of `herdr tab create`, lies inside the project (a worktree
+  under `.claude/worktrees` counts), and a start directory other than the project root (also an `hc run` without
+  `--cwd` run from a session that sits in a worktree) must hold a `.claude/settings.json` with the content of the root's
+  file that the pre-start check ran with (`... is not the file the pre-start check ran with ...`); an `hc run` under a
+  worker name runs the word `claude` or the exact program the pre-start check ran; the environment words are a closed
+  list of the profile's own names, also in front of `hc` or `herdr` (`FOO=1 hc run`, `export`, PowerShell
+  `$env:FOO = ...`, and the options of `env` such as `env -i FOO=1`), except `MSYS_NO_PATHCONV=1` in front of the client
+  in Bash; the start is the first command of its call, with the bash capture of a tab create exempt; worker starts are
+  refused when `.claude/ghorc.json` had the profile on earlier in the session and is now missing or unreadable; on herdr
+  a worker `agent start <n>` needs a `herdr tab create ... --label <n>` that this lead made with the profile's words, a
+  literal `--pane`, and a pane that `herdr pane list` and `herdr tab list` show in the tab labelled `<n>` (anything the
+  guard cannot prove is refused; an `agent start` under a worker name without `--kind claude` or `--pane` is judged as a
+  worker start too); the guard's own reads share one deadline of 6 s, and the `claude` search, the start state and the
+  settings read run in a child process under it (60 to 120 ms each), so a slow `herdr` or a loaded machine ends in a
+  refusal and not at Claude Code's 8 s hook timeout. Not seen: a start hidden in `bash -c`, typed into a pane, made
+  without `hc` or `herdr`, or of another program kind; `time`, `command`, `exec`, `nohup`, `builtin`, `sudo` and `timeout`
+  in front of the client pass the first-command rule.
 - Pre-start check: `node scripts/worker-profile.cjs --canary` runs two short Haiku sessions with the profile words,
   one per layer. Session one runs without `GHORC_PROFILE` and `GHORC_OUTBOX`, so only Claude Code's own rules can
   refuse: read a control file and write into the outbox (allowed), read outside, write outside, `cat` and `echo >`
@@ -108,14 +137,25 @@ every `isolation` key absent):
 - **The profiled start rules are stricter.** A worker start must be the first command of its call (no `cd`, `export` or
   PowerShell `$env:...` assignment in front), an `hc run` under a worker name runs `claude` or the checked path, no
   environment word besides the profile's is accepted (also in front of `hc` or `herdr`; `MSYS_NO_PATHCONV=1` in front of
-  the client in Bash stays), and the `--cwd` of `hc run` may not hold a variable. Starts written like the lines of
-  `docs/isolation.md` and the lead skill still pass.
+  the client in Bash stays), the `--cwd` of `hc run` may not hold a variable and must lie inside the project, and a start
+  directory other than the project root needs a `.claude/settings.json` equal to the root's (a worktree whose copy
+  differs, or a subdirectory, is refused until the files are equal or the worker starts in the project directory;
+  `herdr agent start` without `--kind claude` or `--pane` is judged as a worker start). The lines of
+  `docs/isolation.md` and the lead skill still pass when `<dir>` is the project, or a directory whose
+  `.claude/settings.json` equals the root's.
 - **Confinement stays on in a session once seen on.** Deleting `.claude/ghorc.json` or setting the key to `"off"` takes
   effect in the next session, not the running one.
 - **A command that takes more than 3 seconds to judge is refused**, where it used to run past the hook timeout and be
   allowed.
 - **`git restore .` (and any git path word that is a glob or a directory holding `.git`, `.claude` or `.mcp.json`) is
   refused** for a confined session; name the files.
+- **More commands are refused for a confined session.** `git apply`, `am`, `config` that writes and the other
+  content-writing git commands even when listed; `git clean`, `stash`, `checkout`, `switch`, `reset`, `worktree` with a
+  glob, a `:` pathspec or a directory that holds a protected name, or with no path after `--`; `git restore -s <rev>` and
+  `git checkout <rev> -- <path>` with a directory, `.` or a missing file; any `--files...` option that reads a file list
+  and `tar -T`; `rg -L` and `--follow`; an unquoted glob pattern operand of `find` or `grep --include`; a here-document
+  the reader is not sure about (every line is judged as a command). A command that earlier passed because the tag of a
+  here-document hid it from the command list is now refused by name.
 
 ### Known limits
 - On native Windows there is no sandbox: the command list and the blocked paths are a seat belt against mistakes, not a
@@ -123,15 +163,25 @@ every `isolation` key absent):
   your full rights.
 - A hook that crashes or runs out of time lets the call through (Claude Code's rule for a failing hook), except the
   cases that now refuse: a profiled worker's hook that cannot run, and a confined command whose judging takes more than
-  3 seconds. Each entry of `isolation.commands` allows every argument of that program; hard links are not detected.
-- `cd <dir> && ...` and `git -C <dir>` are refused rather than followed; a one-letter name in front of a colon on
-  Windows and the PowerShell provider words are refused although harmless; the git path walk stops at 3000 directory
-  reads and then refuses.
+  3 seconds. Under heavy machine load the hook can run past Claude Code's 5 s timeout (the `timeout` of its entry in
+  `hooks/hooks.json`) and the call goes through, a profiled worker's too; the 3 s count starts with the hook process, not
+  before it. Each entry of `isolation.commands` allows every argument of that program; hard links are not detected.
+- `cd <dir> && ...` and `git -C <dir>` are refused rather than followed; a one-letter name in front of a colon with no
+  blank after it on Windows, the PowerShell provider words, an unquoted pattern operand, an 8.3 short name of a protected
+  name, `git restore -s <rev> -- <a file deleted since>` and every git subcommand outside the plain set with no path are
+  refused although harmless; the git path walk stops at 3000 directory reads and then refuses.
+- Owner-listed git subcommands outside the named sets (`merge`, `pull`, `rebase`, ...) are judged on the words after
+  `--` only; with a revision the operand is judged by the disk, not by the revision.
+- A wrapper such as `time`, `command`, `exec`, `nohup`, `sudo` or `timeout` in front of `hc` passes the first-command
+  rule; a quoted word in `checks.fast` widens the list entry and its permission rule; the files that keep confinement and
+  the refused-start record on (in the ghorc tmp directory) can be deleted by the lead; the comparison of the start
+  directory's settings file reads that one file, not parent directories, `.claude/settings.local.json` or the scripts a
+  hook runs.
 - `CLAUDE.md`, `.vscode`, `.husky` and similar files are outside the protected set; the outbox is shared between
   profiled workers.
 - `hooks`, `enabledPlugins` and `apiKeyHelper` of the project's `.claude/settings.json` are not named by the scan; the
   pre-start check does not load that file, and only the fingerprint hashes it.
-- Other programs with a link-following switch (`rg -L`, `du -L`, `cp -rL`, `tar -h`) are not looked at when an owner
+- Other programs with a link-following switch (`du -L`, `cp -rL`, `tar -h`) are not looked at when an owner
   lists them; a start hidden in a quoted string, typed into a pane or made without `hc` or `herdr` is not seen; with
   `tabs.enabled: false` the whole tabs guard stands aside. The full list of holes and of false refusals is in
   `docs/isolation.md#limits`.
@@ -150,8 +200,9 @@ every `isolation` key absent):
 - The start lines of `docs/isolation.md` and of the lead skill (hc in Bash and PowerShell, herdr in Git Bash and
   PowerShell, 24 lines) were fed to the real tabs guard with the words of `--args` for a scratch project and a fake
   `claude`: all allowed; the refusals for a missing tab create, `--pane $PANE`, `--cwd $PWD` on `hc run` and on
-  `herdr tab create`, a program other than `claude`, an extra environment word, a command in front of the start and a
-  vanished config were seen with their texts.
+  `herdr tab create`, a program other than `claude`, an extra environment word, a command in front of the start, a
+  vanished config, and an `hc run` with `--cwd /work/pkg`, `~` or `..` were seen with their texts (the run was repeated
+  after the last fixes: 24 of 24 allowed).
 
 ### Not run
 - The Linux sandbox block of the settings file and every posix branch (permissions of the private directories, process
@@ -162,6 +213,10 @@ every `isolation` key absent):
 - Subagent confinement ran against recorded hook input only; no live subagent was refused (the session-id assumption of
   the kept record, and the hook-could-not-run refusal, were not run in a real Claude Code session).
 - That Claude Code refuses a compound `checks.fast` when one part has no permission rule: assumed, not shown.
+- That Claude Code lets a call through when a ghorc hook exceeds its timeout (assumed from its documented behaviour), that
+  a worker started in another directory loads that directory's `.claude/settings.json`, and that the `env` of that file
+  reaches hook processes: not run in a real session. The start directory's settings comparison and the `--cwd` rule ran
+  against the tabs guard and its tests only.
 
 ## 0.11.5 - 2026-11-28
 

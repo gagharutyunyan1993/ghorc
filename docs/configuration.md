@@ -222,9 +222,11 @@ a fatal config error.
   (`--canary`: two Haiku sessions, one per layer; two live runs cost 0.004839 and 0.004418 USD) has passed
   ([isolation.md](isolation.md#pre-start-check)); the verdict also depends on the content of the project's
   `.claude/settings.json`, and a verdict stored by an older ghorc reads as stale once. A worker start must run `claude`
-  (or the checked path), carry the profile's environment words only and be the first command of its call. It also
+  (or the checked path), carry the profile's environment words only, be the first command of its call and start in a
+  directory inside the project (the `--cwd` of `hc run` is judged like that of `herdr tab create`; a start directory other
+  than the project root must hold a `.claude/settings.json` with the same content as the root's). It also
   refuses starts while the project's `.claude/settings.json` holds keys that widen the profile (`permissions.allow`, an
-  `env` entry such as `PATH` or `GHORC_*`, and others; they move to `.claude/settings.local.json`). Costs on the hooks
+  `env` entry such as `PATH`, `NODE_OPTIONS` or `GHORC_*`, and others; they move to `.claude/settings.local.json`). Costs on the hooks
   (measured, Windows): [hooks.md](hooks.md). Fatal while `worker.permissionArgs` is not
   `[]`: `isolation.workerProfile: worker.permissionArgs must be [] while the worker profile is on (the profile sets the
   permission mode)`.

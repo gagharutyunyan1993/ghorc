@@ -64,36 +64,68 @@ is added. The main session is never checked (a profiled worker is, see [below](#
   `git <subcommand>`. `cd <dir> && ...` and `git -C <dir> ...` are not on the list: they are refused, not followed (the
   refusal adds `Run the command from the project directory and name paths from there.`), so the command runs from the
   project directory with paths written from there.
-- **Name the files a git command changes.** For `git restore`, `git rm` and `git mv` every word that is not an option is a
-  path; for any other git subcommand except `status`, `diff`, `log`, `show`, `rev-parse`, `ls-files`, `add` and `commit`,
-  the words after `--` are. A path word is refused when it holds `*`, `?` or `[`, when it starts with `:` (git's pathspec
-  magic), or when it names a directory inside the project that holds a `.git`, a `.claude` or a `.mcp.json` at any
-  depth: git would expand such a word onto a file the other rules protect. The directory walk reads at most 3000
-  directories, does not follow links, and refuses when it reaches the limit or cannot read a directory. Also refused:
-  `--pathspec-from-file` and `--pathspec-file-nul` (an abbreviation of 6 or more characters too), and a `git restore`,
-  `git rm` or `git mv` with no path word at all. So `git restore src/a.js` passes, and `git restore .` in a project root
-  is refused (the root holds `.git`).
+- **Name the files a git command changes.** The git subcommands `status`, `diff`, `log`, `show`, `rev-parse`, `ls-files`,
+  `add` and `commit` are not judged this way. For `clean`, `stash`, `checkout`, `switch`, `reset`, `worktree`, `mv`, `rm`
+  and `restore` every word that is not an option is judged as a path word; for `restore`, `rm` and `mv` it also counts
+  as the path of the command, for the others only a word after `--` does (a word before `--` may be a branch name). For
+  any other git subcommand an owner has listed (`merge`, `pull`, `rebase`, ...) only the words after `--` are judged. A
+  path word is refused when it holds `*`, `?` or `[`, when it starts with `:` (git's pathspec magic), or
+  when it names a directory inside the project that holds a `.git`, a `.claude` or a `.mcp.json` at any depth: git would
+  expand such a word onto a file the other rules protect. The directory walk reads at most 3000 directories, does not
+  follow links, and refuses when it reaches the limit or cannot read a directory. Also refused: `--pathspec-from-file`
+  and `--pathspec-file-nul` (an abbreviation of 6 or more characters too), and any git subcommand outside the
+  plain set with no path (`git stash`, `git reset --hard`, `git checkout other-branch`, `git clean -fd src`, `git
+  restore`; the text then shows `git <subcommand>`; `git clean -fd -- src` passes). So `git restore src/a.js` passes, and `git restore .` in a project root is refused (the root holds
+  `.git`). **With a revision the path must be a file that exists.** For `git restore` with `-s` or `--source`, and for
+  `git checkout <revision> -- <path>`, every path operand must be an existing file on disk: a directory, `.` or a path
+  that is missing is refused, because a revision can bring a whole directory back, including a protected file that the
+  disk no longer shows (`git restore -s HEAD~1 -- src/a.js` passes, `git restore -s HEAD~1 -- src` does not).
+- **Git commands that write through content are refused.** `git apply`, `am`, `update-index`, `read-tree`,
+  `checkout-index`, `filter-branch`, `submodule` and `replace` are refused even when the owner lists them, and so is
+  `git config` in every form that writes (a key and a value, `--add`, `--unset`, `--edit`, `set`, `unset`, ...), because a
+  patch, a mailbox or a configuration key can change a protected file or the hooks path without naming it. `git config`
+  reads (`--get`, `--get-all`, `--get-regexp`, `--list`, `get`, `list`, or a key alone) pass when `git config` is listed.
 - **No link-following walks.** `grep` with `-R` (also inside a bundle such as `-Rn`) or `--dereference-recursive` (5 or
   more characters), `ls` with `-L` or `--dereference` together with `-R` or `--recursive`, `find` with `-L` or `-follow`,
-  and `wc` with `--files0-from` (3 or more characters of the option) are refused. `grep -r`, `ls -R`, `ls -L` alone and
-  `find -P` are not. Other listed programs with a link-following switch (`rg -L`, `du -L`, `cp -rL`) are not looked at
-  (see [Limits](#limits)).
+  and `rg` with `-L` (also in a bundle such as `-nL`) or `--follow` are refused. `grep -r`,
+  `ls -R`, `ls -L` alone, `find -P` and `rg --no-follow` are not. Other listed programs with a link-following switch
+  (`du -L`, `cp -rL`, `tar -h`) are not looked at (see [Limits](#limits)).
+- **No option that reads a list of files from a file.** For every program, an option whose name is `--files0-from` or
+  `--files-from`, or an abbreviation of one of them that is at least `--files` long (`--files0=x`, `--files-fr=x`), is
+  refused, and so is `tar -T` (also in a bundle such as `-cT`); `wc` also refuses the shorter abbreviations of
+  `--files0-from` (3 or more characters). The list in the file can name files outside the project. Options that only
+  start with `--files`, such as `grep --files-with-matches`, `grep --files-without-match` and `rg --files`, pass.
 - **A colon in a word (Windows only).** In a shell word a `:` is ordinary text: `npm run test:unit`,
   `pytest tests/a.py::test_x`, `git commit -m fix:x`, `git show HEAD:src/a.js` and `grep "TODO: " src` pass in Bash. The
   word is judged twice, as written and with every path segment cut at its first colon, and the cut form must lie in a
   writable place and not name `.git`, `.claude` or `.mcp.json` (`cat .mcp.json:x` is refused as `.mcp.json`). A stream
   type (`:$DATA`, `:$INDEX_ALLOCATION`, `:$INDEX_ROOT`, `:$BITMAP`, any case) is refused. For the file tools every path
-  with a `:` after the drive prefix is refused. Two ordinary cases are refused although harmless: a word whose name before
-  the colon is one letter (`grep "a: b" src` reads `a:` as a drive), and, in PowerShell, a `name:rest` word of a program
-  other than `git` and `hc` (`npm run test:unit`). On Linux and macOS none of this applies.
+  with a `:` after the drive prefix is refused. A letter, a colon and a blank (`grep "a: b" src`) is text and passes. Two
+  ordinary cases are refused although harmless: a word with one letter in front of a colon and no blank after it
+  (`grep "x:y" src` reads `x:` as a drive), and, in PowerShell, a `name:rest` word of a program other than `git` and `hc`
+  (`npm run test:unit`). On Windows the 8.3 short names of the protected names (`CLAUDE~1`, `MCP~1.JSO`, `GIT~1`) are
+  refused like the names themselves. On Linux and macOS none of this applies.
+- **Pattern operands of `find` and `grep` are not paths when they are quoted.** The word after `-name`, `-iname`,
+  `-path`, `-ipath`, `-wholename` or `-regex` of `find`, and the attached value of `grep --include=`, `--exclude=` and
+  `--exclude-dir=`, is a pattern the program matches names against. It is exempt from the path rules when it is one fully
+  quoted piece without `$` or a backtick: `find src -name "*.test.ts" -not -path "*/node_modules/*"` and
+  `grep -rn --exclude-dir="*/node_modules" foo .` pass. An unquoted operand (`-name {a,/outside/x}`), the separate form
+  `--include "*/x"`, the start directories of `find` and every other program are judged like any other word.
 - **Write a commit message freely, in plain words.** In a `git commit`, the word after `-m`, `--message` or a bundle of
   no-argument flags that ends in `m` (`-am`), and the value of `--message=`, is text when it is written as one fully
   quoted piece, `"..."` or `'...'`, also attached (`-m"fix: x"`, `--message="fix: x"`): it is not judged as a path or a
   glob. An unquoted or partly quoted message word is judged like any other word (`git commit -m fix /etc/hosts` names
   `/etc/hosts`), and a word after `<` is never a message. `$`, a backtick and, in PowerShell, typographic quotes still
   count, so Claude Code's usual `git commit -m "$(cat <<'EOF' ... EOF)"` is refused; use one or more plain `-m "..."`
-  words. In Bash the body of a here-document is not read as words (`git commit -F - <<'EOF'` passes); with a quoted
-  delimiter its body is not judged at all, with an unquoted one the rule about `$` and backticks still covers it.
+  words.
+- **Here-documents (Bash).** The body of a here-document is text, not commands: it is not cut into segments and its
+  words are not judged as paths (`git commit -F - <<'EOF'` passes). With a quoted delimiter (`<<'EOF'`) the body is not
+  judged at all; with an unquoted one a `$` or a backtick in it is refused like anywhere else, so a command that the
+  body would run through `$( )` or backticks never passes. The reader reads the document the way Bash does (the tag is
+  everything up to a blank or one of `; & | ( ) < >`, a quote or `$( )` that runs over a line break is followed), and
+  wherever it is not sure what is a body (a closing line that is missing, a quote left open, `$((`, a tag that holds a
+  `$` or a backtick) it drops nothing: every line is judged as a command line. So an unusual here-document can be refused
+  although its body is harmless; write the text to a file with the Write tool instead.
 - **Be judged within 3 seconds.** The judging of a command runs in a worker thread, and the hook waits for it until 3
   seconds after the hook process started. A command that is not judged by then is refused (`the command could not be
   judged in time`, text below). If the thread cannot be created the call is judged in the hook's own thread, without the
@@ -191,13 +223,21 @@ Every refusal is logged to the denial log. The reader of the tool, path, pattern
   Use the plain file name.
 - `isolation.subagents: <word> is a git path pattern or a directory that can reach .claude, .mcp.json or .git, which a
   subagent may not change; name the files one by one.` The word is a glob, a pathspec starting with `:`, a
-  `--pathspec-from-file` option or a directory that holds `.git`, `.claude` or `.mcp.json` (or `git restore`, `git rm`
-  or `git mv` without a path; then the word shown is `git <subcommand>`). Name each file: `git restore src/a.js`, not
-  `git restore .`.
+  `--pathspec-from-file` option or a directory that holds `.git`, `.claude` or `.mcp.json`; or, with a revision (`git
+  restore -s <rev>`, `git checkout <rev> -- <path>`), a path that is a directory, `.` or a file that does not exist on
+  disk (a file deleted since that revision is refused too); or a git subcommand that changes files (`clean`, `stash`,
+  `checkout`, `switch`, `reset`, `worktree`, `mv`, `rm`, `restore`) with no path (then the word shown is `git
+  <subcommand>`). Name each existing file: `git restore src/a.js`, not `git restore .`.
+- `isolation.subagents: git <subcommand> changes files or settings that the command does not name (a patch, a mailbox, a
+  configuration key), which a subagent may not do.` `<subcommand>` is `apply`, `am`, `update-index`, `read-tree`,
+  `checkout-index`, `filter-branch`, `submodule`, `replace` or `config` (a form of `config` that writes). It is refused
+  even when the owner lists the command. The subagent reports back; the owner or the lead makes the change by hand.
 - `isolation.subagents: <switch> makes <program> follow links out of the project; use <form> instead.` The form is
-  `grep -r`, `ls -R` or `find -P`. Use it, or report back.
-- `isolation.subagents: <word> reads the names of the files to count from a file, which can list files outside the
-  project, so a subagent may not use it; name the files one by one.` The word is the `wc --files0-from` option.
+  `grep -r`, `ls -R`, `find -P` or, for `rg`, `rg without <the switch>` (for example `rg without -L`). Use it, or
+  report back.
+- `isolation.subagents: <word> reads the names of the files to read from a file, which can list files outside the
+  project, so a subagent may not use it; name the files one by one.` The word is the option as written (`--files0-from`,
+  `--files-from` or an abbreviation of one of them, `tar -T`), of any program.
 - `isolation.subagents: the command names <path>, outside the project (<project dir>); a subagent's commands stay
   inside the project, its .claude/ghorc-out, the memory directory and isolation.extraDirs.` Same remedy as the
   outside-path refusal above. It is also the text for a glob word that reaches through a link, a drive-like word
@@ -208,9 +248,10 @@ Every refusal is logged to the denial log. The reader of the tool, path, pattern
   subagent tool call is refused. Fix the file (node scripts/check-config.cjs).` The lead fixes the config; the fix is
   seen at once.
 - `isolation.subagents: the confinement check failed (<message>), so the call is refused (fail-closed while
-  isolation.subagents is "on"). Run node scripts/check-config.cjs; the owner can set isolation.subagents to "off".`
-  The check hit an internal error. Run the config check; if the error stays, the owner sets the key to `"off"` and
-  reports the message.
+  isolation.subagents is "on"). Run node scripts/check-config.cjs; the owner can set isolation.subagents to "off", which
+  takes effect in a new session (a session that has seen it on keeps confining).` The check hit an internal error. Run the
+  config check; if the error stays, the owner sets the key to `"off"` and reports the message; the running session keeps
+  confining (see "Confinement that was on stays on"), so the owner starts a new one.
 - `isolation.subagents: the command could not be judged in time, so it is refused; write it shorter and simpler.` The
   command took more than 3 seconds to judge (a very long line with many repeated options, for example). Write it shorter
   and simpler, or split it.
@@ -369,8 +410,14 @@ is no sandbox block.
 a rule there would widen the profile. The start state `project-settings` refuses a start while that file has any of
 these keys with a value: `permissions.allow`, `permissions.additionalDirectories`, `permissions.defaultMode`,
 `sandbox`, `enableAllProjectMcpServers`, `enabledMcpjsonServers`, a `permissions` that is not an object, an `env`
-entry named `PATH`, `CLAUDE_CONFIG_DIR`, or starting with `GHORC_` or `CLAUDE_CODE_` (shown as `env.<NAME>`, matched
-without case), or content that cannot be read or parsed. Move those keys to `.claude/settings.local.json`, which a
+entry named `PATH`, `CLAUDE_CONFIG_DIR`, `NODE_OPTIONS`, or starting with `GHORC_` or `CLAUDE_CODE_` (shown as
+`env.<NAME>`, matched without case; `NODE_ENV` and `NODE_OPTIONS_X` are not named), or content that cannot be read or
+parsed. A project whose settings hold only `NODE_OPTIONS` in `env` gets `worker profile: .claude/settings.json of this
+project holds env.NODE_OPTIONS (or cannot be read), which a profiled worker would load too and which would widen it. Move
+these keys to .claude/settings.local.json (a profiled worker does not load that file), then start the worker again.`
+(`NODE_OPTIONS` can carry a `--require` of a file the worker may edit, which would run inside ghorc's own hook, if the
+settings `env` reaches hook processes; that was not run.) The scan reads the project root's file; a worker that starts in
+another directory is compared against the verdict instead (see "The directory of a profiled start"). Move those keys to `.claude/settings.local.json`, which a
 profiled worker does not load; your own sessions still read it. Other `env` entries, `hooks`, `enabledPlugins` and
 `apiKeyHelper` are not named by this scan; see [Limits](#limits).
 
@@ -446,6 +493,11 @@ and `herdr env:` lines rather than assembling either by hand.
 3. `herdr pane list` and `herdr tab list` (read by the guard for this one check) show that pane inside the one tab
    labelled `<n>` of your own workspace. Anything the guard cannot prove, an unreadable list included, is refused.
 
+A `herdr agent start` under a worker name is judged as a worker start whatever else it lacks: without `--kind claude`,
+with another kind, or without `--pane`, it gets the refusal of step 1 or 3 (the text about a tab this lead created, below),
+which is not about the kind; the corrected form it shows carries `--kind claude`. A lead name and a long-lived tool tab
+are not judged.
+
 The reason is that the environment words reach the worker through its tab: a worker started in some other pane would run
 without `GHORC_PROFILE=1` and without the outbox, and the hook would not confine it.
 
@@ -453,9 +505,29 @@ without `GHORC_PROFILE=1` and without the outbox, and the hook would not confine
 substitution (`$NAME`, `${NAME}`, `$(...)`, a backtick), because the guard must see every word as it will run. The one
 exception is the value of `--workspace` on `herdr tab create`, which may be `$HERDR_WORKSPACE_ID` (quoted or in
 braces; PowerShell `$env:HERDR_WORKSPACE_ID`). The quoted task text at the end of an hc start is not judged. The `--cwd`
-of `hc run` is judged like every other word (`--cwd .` and `--cwd /work/pkg` pass; `--cwd $PWD`, `--cwd "$PWD"`,
-`--cwd $(pwd)` and PowerShell `--cwd $env:PWD` are refused), and so is `--cwd $PWD` on `herdr tab create`. Write paths,
-names and model words out in full.
+of `hc run` is judged like every other word (`--cwd $PWD`, `--cwd "$PWD"`, `--cwd $(pwd)` and PowerShell `--cwd
+$env:PWD` are refused), and so is `--cwd $PWD` on `herdr tab create`. Write paths, names and model words out in full.
+
+**The directory of a profiled start.** The `--cwd` of a profiled `hc run` is judged by the rule of `herdr tab create`: it
+must lie inside the project, a worktree under `.claude/worktrees` included. `.`, `src`, `./src`, `.claude/worktrees/w1`
+and an absolute path inside the project pass this rule; `~`, `..`, `../other-repo`, the home directory, another drive and
+`/work/pkg` are refused with `--cwd <value> is outside the project (<project dir>): the guard would neither count nor
+watch the tab; start it in the project or a worktree under .claude/worktrees`, and a value with `~` or a shell character
+with `--cwd <value> is a variable, an expansion or ~, so the guard cannot tell where it points: pass a plain absolute or
+relative path inside the project, or $PWD (a worktree under .claude/worktrees counts)`. The worker's confinement roots are
+its start directory, so a start directory outside the project would move them.
+
+A second rule covers the settings file of the start directory. A worker loads the `.claude/settings.json` of the
+directory it starts in, and the pre-start check ran with the one of the project root. So when the start directory is not
+the project root (`--cwd` names a worktree or a subdirectory, or an `hc run` without `--cwd` runs from a session that sits
+in one), the guard compares the content of that directory's `.claude/settings.json` with the root's file as the verdict
+recorded it, and refuses the start when they differ, when the file cannot be read, or when the read does not finish in
+time: `worker profile: <start dir>/.claude/settings.json is not the file the pre-start check ran with (<project
+dir>/.claude/settings.json); make the two the same, or start the worker in the project directory.` Both paths are printed
+with forward slashes. Two files that are both missing count as the same; a subdirectory such as `src` has no settings file
+of its own, so a start there is refused when the root has one. A worktree whose copy of the file is the same as the root's
+passes; a root file that is git-ignored or edited leaves the worktree with none or another content. Make the two files
+equal, or start the worker in the project directory. This rule compares that one file only (see [Limits](#limits)).
 
 **The shape of a profiled start.** Four more rules apply to a worker start (an `hc run` under a worker name, a worker
 `herdr tab create` and a worker `herdr agent start`) while the profile is on:
@@ -470,7 +542,9 @@ names and model words out in full.
   names (`GHORC_ROLE`, `GHORC_PROFILE`, `GHORC_OUTBOX`, the `isolation.dropEnv` names, and the scrub word with
   `isolation.envScrub`); `HTTPS_PROXY`, `PATH`, `CLAUDE_CONFIG_DIR` and the like are refused, one refusal per name. The
   same holds for an assignment that sets the client's own environment: `FOO=1 hc run ...` (also behind `env`),
-  `export FOO=1`, and PowerShell `$env:FOO = '1'` anywhere in the command. The one exception is `MSYS_NO_PATHCONV=1`
+  `export FOO=1`, and PowerShell `$env:FOO = '1'` anywhere in the command; the options of `env` in front of the client are
+  read (`env -i FOO=1 hc run ...`, `env -u PATH ...`, `env --unset=PATH ...`), and a name the profile itself drops
+  (`env -u GH_TOKEN ...`) or `env -i` alone stays allowed. The one exception is `MSYS_NO_PATHCONV=1`
   (that name, the value 1) as a leading word in front of `hc` or `herdr` in Bash, as in the herdr lines above.
 - **The start is the first command of its call.** Any command in front of it, whatever it is (`cd x && ...`,
   `export A=1; ...`, `source f; ...`, PowerShell `$env:A = '1'; ...`, `Set-Item env:A 1; ...`), is refused, because such a
@@ -506,7 +580,9 @@ In order, with the profile on:
    with an empty value (`GH_TOKEN=abc`).
 5. herdr: a worker `tab create` carries `--env <word>` for each set word and `--env NAME=` for each dropped name; the
    same word with another value, or a dropped name with a non-empty value, is refused.
-6. No variable or substitution in the start, `--cwd` of `hc run` included (rule above).
+6. No variable or substitution in the start, `--cwd` of `hc run` included (rule above); the `--cwd` of `hc run` and of
+   `herdr tab create` lies inside the project, and the settings file of the start directory is the one the check ran
+   with (the directory rules above).
 7. The program of an `hc run` under a worker name is `claude` or the recorded path.
 8. No environment word besides the profile's, also in front of the client (the shape rules above).
 9. The start is the first command of its call.
@@ -527,7 +603,13 @@ guard answers before Claude Code's own 8 second hook timeout, which would let th
 fake backends (median of 20 hook runs, other work running on the machine): an ordinary lead command about 200 ms with
 the key absent and about 220 ms with the profile on, a profiled `hc run` about 270 ms, a profiled `tab create` about 275
 ms and an allowed profiled `agent start` about 250 ms. Compared inside that run the profile adds about 20 ms to an
-ordinary command and 50 to 70 ms to a worker start. The two real `herdr` list calls of the start order were not timed on
+ordinary command and 50 to 70 ms to a worker start. Those numbers were taken before three reads moved into child
+processes: the search for the recorded `claude`, the start state (which scans `PATH` for `claude`) and the read of the
+start directory's settings file now each run in a child under the same deadline, because a file read that hangs cannot be
+cut inside the hook's own process. A child costs about 60 to 120 ms per profiled decision (measured on Windows); a
+profiled start is therefore slower than the numbers above. Under heavy load the deadline can refuse a legitimate start
+(`the start state could not be read (<message>), so the start is refused`); the start works when it is repeated. The two
+real `herdr` list calls of the start order were not timed on
 a real herdr; with them a start is expected to take about 0.4 to 0.5 s.
 
 ### Refusals of the tabs guard and what to do
@@ -551,6 +633,16 @@ The reader is the lead. For the first six, run `--args` and copy the words.
   create ... --label <n> with the words of node "<plugin>/scripts/worker-profile.cjs" --args), then start the worker in
   that tab's pane.` Follow the start order above: create the tab with the environment words, then start in the pane
   that create returned (a literal `--pane`).
+- `--cwd <value> is outside the project (<project dir>): the guard would neither count nor watch the tab; start it in the
+  project or a worktree under .claude/worktrees` and `--cwd <value> is a variable, an expansion or ~, so the guard cannot
+  tell where it points: pass a plain absolute or relative path inside the project, or $PWD (a worktree under
+  .claude/worktrees counts)`. The `--cwd` of a profiled `hc run` and of `herdr tab create` must name a directory inside
+  the project; write it as a plain path.
+- `worker profile: <start dir>/.claude/settings.json is not the file the pre-start check ran with (<project
+  dir>/.claude/settings.json); make the two the same, or start the worker in the project directory.` The directory the
+  worker starts in is not the project root and its `.claude/settings.json` differs from the root's, or cannot be read in
+  time. Copy the root's file into it, or start the worker in the project directory; run `--canary` again after any change
+  of the root's file.
 - `worker profile: <program> is not the claude program the pre-start check ran (<recorded path>); start the worker with
   the word claude or with that exact path.` Start the worker with `claude` (`claude.exe` on Windows) or the path
   shown. `<recorded path>` is the program of the last pre-start check (`none recorded` when there is none; with a test
@@ -798,9 +890,11 @@ stale-profile, then the stored verdict.
 These are refusals an ordinary task may meet, in a subagent with the key on or in a profiled worker (they are the same
 rules). The brief to such a session should already avoid them (see skill `ghorc:brief`).
 
-- **A command with `$`, a backtick, `$(...)` or a here-document**, also inside a commit message or single quotes
-  (`grep '^a$' f` is refused). Write the command without them. A commit message goes into one or more plain
-  `-m "..."` words; `git commit -m "$(cat <<EOF ... EOF)"` does not work.
+- **A command with `$`, a backtick or `$(...)`**, also inside a commit message or single quotes (`grep '^a$' f` is
+  refused). Write the command without them. A commit message goes into one or more plain `-m "..."` words;
+  `git commit -m "$(cat <<EOF ... EOF)"` does not work. A Bash here-document with a quoted delimiter (`<<'EOF'`) is
+  accepted, its body is not judged; one with an unquoted delimiter is refused when its body holds `$` or a backtick, and
+  an unusual one (no closing line, an open quote) is judged line by line as commands and may be refused.
 - **An unquoted backslash in Bash** (`cat docs\x.md`). Quote the path or use forward slashes.
 - **A typographic quote or dash in a PowerShell command** (U+2013 to U+2015, U+2018 to U+201E), also in a commit message.
   Write ASCII quotes and `-`. In a Bash call the same characters are allowed.
@@ -823,18 +917,31 @@ rules). The brief to such a session should already avoid them (see skill `ghorc:
   run the command from the project directory). Write paths from the project directory (`git status -- pkg`, not
   `git -C pkg status`).
 - **A git path word that is a glob, starts with `:`, or is a directory holding `.git`, `.claude` or `.mcp.json`**, for
-  `git restore`, `git rm`, `git mv` and the words after `--` of other git commands: `git restore .` in the project
-  root, `git rm -- '*.js'`, `git restore ':/'`. Name the files one by one. `--pathspec-from-file` is refused too.
-- **`grep -R`, `ls -LR`, `find -L` or `-follow`, `wc --files0-from`.** Use `grep -r`, `ls -R`, `find -P` and name the
-  files to count.
+  `git clean`, `stash`, `checkout`, `switch`, `reset`, `worktree`, `mv`, `rm`, `restore` (every word that is not an
+  option) and the words after `--` of other git commands: `git restore .` in the project root, `git rm -- '*.js'`,
+  `git restore ':/'`, `git clean -fd docs` where `docs` holds a `.claude`. Name the files one by one.
+  `--pathspec-from-file` is refused too, and so is a git subcommand of that kind with no path (`git stash`,
+  `git reset --hard`, `git checkout other-branch`).
+- **`git restore -s <rev> -- <path>` or `git checkout <rev> -- <path>` where the path is a directory, `.` or a file that
+  is not on disk** (a file that was deleted since that revision, for example). With a revision, name existing files.
+- **`git apply`, `git am`, `git config` that writes, `git submodule`, `git update-index`, `git read-tree`,
+  `git checkout-index`, `git filter-branch`, `git replace`.** Refused even when listed. `git config --get x` and
+  `git config --list` pass when `git config` is listed.
+- **`grep -R`, `ls -LR`, `find -L` or `-follow`, `rg -L` or `--follow`.** Use `grep -r`, `ls -R`, `find -P`,
+  `rg --no-follow`. **An option that reads file names from a file** (`wc --files0-from`, `sort --files0-from`,
+  `tar --files-from`, `tar -T`): name the files one by one.
 - **A word with `*`, `?` or `[`** (also quoted, except in a `git commit` message) when the directory holds a link or cannot
   be read: `cat *.md` in a project root that holds a symlink, `git log --grep "a.*b"`. For `Glob` and `Grep` patterns the
   same holds, for example `Glob {pattern: "src/**"}` before `src` exists, or `**/*.js` in a root with a link: give a
   directory that exists and holds no link as `path` or as the pattern's prefix. A pattern such as `ls .*` is refused.
 - **`git show HEAD@{1}`** (braces end a word, the rest is judged as a path), **an option value that looks like an outside
   path** (`git log --grep=/x`), **a word that starts with `~`**.
-- **A one-letter word before a colon on Windows** outside a commit message (`git log --grep "a: b"`): it is read as a
-  drive. `"ab: c"` is fine, and a drive-relative `C:x` is refused.
+- **A one-letter word before a colon, with no blank after it, on Windows** outside a commit message (`grep "x:y" src`):
+  it is read as a drive. `grep "a: b" src` and `"ab:c"` are fine, and a drive-relative `C:x` is refused.
+- **A pattern operand that is not quoted as one piece** (`find . -path */node_modules/*`,
+  `grep --include=src/*.js foo .`): the glob is judged as a path word and refused as outside the project. Quote the
+  operand (`-path "*/node_modules/*"`, `--include="src/*.js"`).
+- **The 8.3 short name of a protected name** (`cat CLAUDE~1/settings.json`, `GIT~1/config`) on Windows.
 - **A tool path with a blank at either end**, and a Glob or Grep pattern whose fixed prefix leads outside by a link
   (`link/*`), also when the search would have stayed inside.
 - **Tools outside the list** (WebFetch, WebSearch, MCP tools, Agent): refused unless the owner lists them in
@@ -853,15 +960,36 @@ These are the gaps and the false refusals the checks have today. Everything in "
   start it, `context-guard.cjs` cannot load, Claude Code stops it at its 5 second timeout), with two exceptions that
   refuse: a profiled worker's hook that cannot load or throws, and a confined command whose judging takes more than 3
   seconds. The 3 seconds count from the start of the hook process, so on a very slow machine a legitimate call can be
-  refused; it is never allowed by that limit.
+  refused; it is never allowed by that limit. **Under heavy machine load the hook can exceed its time and the call goes
+  through, a profiled worker's call included.** The 5 seconds are the `timeout` of the `context-guard.cjs` entries in
+  `hooks/hooks.json` (8 seconds for `tabs-guard.cjs`), and what Claude Code does when a hook exceeds it is that it lets
+  the call through (assumed from its documented behaviour, not run in a session). The 3 second limit counts from the start
+  of the hook process, and the slow part of an overloaded machine can be the start of the process itself, before any
+  count begins: with 28 busy processes on a 28-core machine the hook took 4.1 to 7.3 seconds, and with 56 busy processes
+  once 40 seconds; no refusal came from the 3 second limit there. No false refusal by it was seen either.
 - **`cd <dir> && ...` and `git -C <dir> ...` are refused, not followed.** The command is written from the project
   directory.
 - **Files that steer sessions are only partly protected.** `.git`, `.claude` (except `ghorc-out` and `worktrees`) and
   `.mcp.json` are protected. `CLAUDE.md`, `CLAUDE.local.md`, `.vscode/tasks.json`, `.husky/*` and similar files are
   not, and the project is writable by design, so a subagent can leave instructions or hooks there. The profiled workers
   of one project share one outbox, so one worker can rewrite another's brief or report.
-- **Two harmless forms are refused.** A one-letter name in front of a colon on Windows (`grep "a: b" src`: read as a
-  drive), and the PowerShell provider words (`name:rest` for a program other than `git` and `hc`, `env:x`).
+- **Some harmless forms are refused.** A one-letter name in front of a colon with no blank after it on Windows
+  (`grep "x:y" src`: read as a drive), the PowerShell provider words (`name:rest` for a program other than `git` and `hc`,
+  `env:x`), an unquoted pattern operand of `find` or `grep` (`find . -path */node_modules/*`), an 8.3 short name of a
+  protected name on Windows, `git restore -s <rev> -- <a file deleted since>` and every missing path together with a
+  revision, a git subcommand outside the plain set with no path (`git stash`, `git branch`, `git reset --hard`), and a
+  here-document that the reader is not sure about. The list under "What a confined session can no longer do" is the full
+  list.
+- **Owner-listed git subcommands outside the named sets are judged on the words after `--` only.** `merge`, `pull`,
+  `rebase`, `cherry-pick`, `branch`, `format-patch -o`, `archive -o`, `notes`, `bisect` and the like, when the owner puts
+  them on `isolation.commands`, are refused when they name no path, but a form such as `git merge x -- src`, `git stash
+  push -- src`, `git clean -fdx -- src` or `git worktree add -- wt2` with one path after `--` that holds no protected name
+  passes.
+- **With a revision the operand is judged by the disk, not by the revision.** For `git restore -s <rev>` and `git checkout
+  <rev> -- <path>` a path that is an existing file passes, whatever the revision holds at that name. Only the protected
+  names, which have their own rule, are refused there.
+- **8.3 short names are modelled for three names only.** `CLAUDE~N`, `MCP~N` (with `.JSO`) and `GIT~N` as a whole path
+  segment are refused on Windows; another short name that Windows generates for a protected name is not recognised.
 - **The git path rule gives up after 3000 directory reads.** The walk that looks for `.git`, `.claude` or `.mcp.json`
   below a directory named in `git restore`, `git rm` or `git mv` stops at 3000 reads and then refuses the word.
 - **Three keys of the project's `.claude/settings.json` are not named by the project-settings scan:** `hooks`,
@@ -884,18 +1012,20 @@ Subagent confinement and the worker profile's hook layer:
    flags that Claude Code's own Glob and Grep tools pass to it were not checked.
 3. **A link created by the same command line** before the check runs (`git restore link; cat l*/f.txt`) or between the
    check and the run is not seen.
-4. **Link-following switches of other programs.** `grep -R`, `ls -L` with `-R`, `find -L` and `wc --files0-from` are
-   refused (they walked through a junction in Git Bash). A program you put on `isolation.commands` yourself with another
-   such switch (`rg -L` or `--follow`, `du -L`, `tree -l`, `cp -rL`, `rsync -L`, `tar -h`) is not looked at.
+4. **Link-following switches of other programs.** `grep -R`, `ls -L` with `-R`, `find -L`, `rg -L` and `--follow` are
+   refused (the first ones walked through a junction in Git Bash). A program you put on `isolation.commands` yourself with
+   another such switch (`du -L`, `tree -l`, `cp -rL`, `rsync -L`, `tar -h`) is not looked at.
 5. **Git pathspecs of the commands that are not judged as pathspecs, and of directories the walk cannot see.** `git status`,
    `git diff`, `git log`, `git show`, `git rev-parse`, `git ls-files`, `git add` and `git commit` take their words as
-   they are (`git ls-files :/`, `git log -- :/`, `git add -A`), and a `git restore`, `git rm` or `git mv` path word that
-   names a directory that does not exist yet, or was deleted, cannot be walked. `git restore --source=<rev> src` puts
-   committed files of a directory without `.git`, `.claude` and `.mcp.json` back, as the project is writable.
+   they are (`git ls-files :/`, `git log -- :/`, `git add -A`), and a path word that names a directory that does not
+   exist yet, or was deleted, cannot be walked (with a revision it is refused for that reason; without one it passes).
+   `git restore src`, where `src` holds none of `.git`, `.claude` and `.mcp.json`, puts the files of that directory back
+   from the index, as the project is writable.
 6. **Path-like fields whose name does not end in path, file or dir** (`source`, `destination`, `uri`, `target`, `root`,
    `folder`, `location`) are not judged. This matters only for an MCP tool admitted by `isolation.allowTools`.
-7. **8.3 short names** (`GIT~1/hooks/x`, `CLAUDE~1/settings.json`) are expected to be expanded and refused, but this was
-   not verified (short names are disabled on the test machine).
+7. **8.3 short names.** The names `CLAUDE~N`, `MCP~N` and `GIT~N` are refused as words (checked on the text of the word); that
+   Windows itself expands such a name to the protected one was not verified (short names are disabled on the test
+   machine).
 8. **`dangerouslyDisableSandbox: true`** in a Bash or PowerShell input is not looked at; the command text is judged as
    before.
 9. **Windows device names and named streams** inside the project (`cat NUL`, `cat CON`, a Write to `nul`, a shell word
@@ -978,8 +1108,22 @@ The list under "What a confined session can no longer do" is the list of false r
 - Claude Code accepted a compound `checks.fast` when every part had its own permission rule (shown live); that it
   refuses one with a part that has no rule is assumed.
 - The record that keeps a profiled start refused after the config vanished lives in the session's state file in the
-  ghorc tmp directory. A subagent that could delete files there could remove it; whether the confinement keeps the tmp
-  directory out of a subagent's reach was not checked.
+  ghorc tmp directory, and the record that keeps subagent confinement on lives there too (`confine-on.json`). The lead
+  can delete either file, which undoes it; so could a subagent that could delete files there. Whether the confinement
+  keeps the tmp directory out of a subagent's reach was not checked.
+- A quoted word in `checks.fast` widens both the list entry and the permission rule. `npm ""` gives the entry `npm ""`
+  and the rule `Bash(npm "":*)`, and the list check then admits `npm "<anything>"`. It is the same kind of limit as "each
+  entry allows every argument of that program".
+- The settings file of the start directory is compared as one file. The comparison of a worker's start directory with
+  the file the check ran with reads `.claude/settings.json` of that directory only. It does not look at what Claude Code
+  loads from parent directories, at `.claude/settings.local.json` (not loaded under `--setting-sources project`), or at
+  the scripts that the hooks of that file run. Which settings file a worker started in another directory really loads, and
+  whether the `env` of that file reaches hook processes, was not run in a real Claude Code.
+- Three reads of the tabs guard are not bounded by its 6 second deadline: the verdict file, and the private-directory and
+  `claude`-words reads of the profile code. They touch the project and the tmp directory only; a directory on a network
+  share that does not answer would hold the hook past its timeout, and then the call goes through. The `claude` search,
+  the start state and the settings read are bounded.
+- `herdr agent start` has no `--cwd`: the directory of the pane was judged when its tab was created.
 
 ### The tabs guard (what it does not see)
 
@@ -990,6 +1134,9 @@ The profile words are checked on the start line the guard is shown. It does not 
 - a start with another program kind (`herdr agent start --kind` other than `claude`);
 - a start that the parser cannot place in the command text (one hidden in a quoted string that no reading un-hides): the
   other checks judge it, but the rule "the start is the first command of its call" does not;
+- a program that runs another program in front of the client: `time`, `command`, `exec`, `nohup`, `builtin`, `sudo`,
+  `timeout 5`, a quoted `"hc"` and the PowerShell `&` pass the rule "the start is the first command of its call". None of
+  them changes the arguments of `claude` or its environment, except `env -i`, which the environment rule judges;
 - anything at all while `tabs.enabled` is `false` in a present `.claude/ghorc.json`: the whole tabs guard stands aside.
 
 Such a worker runs without the profile and without the second layer. Only the lead's own rules (skill `ghorc:lead`)
