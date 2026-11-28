@@ -76,6 +76,9 @@ run((input) => {
     tabs.markProfileSeen(String(input.session_id || 'unknown'));
     // the profile words, the environment words, the outbox (created here) and the lazy start state; a worker or subagent judges no start
     Object.assign(s, require('./lib/profile.cjs').forGuard(root, cfg));
+    // the start state stats claude on PATH: it runs in a child under the deadline, so a path that does not answer refuses in time (a throw is
+    // the refusal "the start state could not be read")
+    s.state = () => tabs.boundedStartState(root, cfg);
   }
 
   if (event === 'PreToolUse') {

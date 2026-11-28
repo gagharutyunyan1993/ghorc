@@ -905,18 +905,19 @@ function tabCreateLines(command, ctx, missingShown) {
 const PWD_REF = /^(?:\$PWD|\$\{PWD\}|\$\(pwd\))(?=$|[\\/])/;
 const PWD_REF_PS = /^(?:\$PWD|\$\{PWD\}|\$\(pwd\))(?=$|[\\/])/i;
 // -> a deny line for a --cwd value, or '' when it is inside the project. msys: bash with MSYS_NO_PATHCONV=1 (no /d/x rewrite).
-function cwdProblem(val, ctx, msys = false) {
+// -> { abs } the directory a --cwd value names, or { text } the deny line when the guard cannot tell where it points
+function cwdResolve(val, ctx, msys = false) {
   const ask = CWD_ASK;
-  if (val === null || val === '') return `--cwd ${val === null ? '(unreadable)' : '""'} cannot be read by the guard: ${ask}`;
+  if (val === null || val === '') return { text: `--cwd ${val === null ? '(unreadable)' : '""'} cannot be read by the guard: ${ask}` };
   let rel = val;
   let base = /^(?:[A-Za-z]:)?[\\/]/.test(val) ? '' : ctx.cwd || ctx.root;
   const m = (ctx.powershell ? PWD_REF_PS : PWD_REF).exec(val);
   if (m) {
     rel = val.slice(m[0].length).replace(/^[\\/]+/, '') || '.';
     base = ctx.cwd || ctx.root;
-    if (rel.split(/[\\/]/).includes('..')) return `--cwd ${val} leaves the session's directory with "..": ${ask}`;
+    if (rel.split(/[\\/]/).includes('..')) return { text: `--cwd ${val} leaves the session's directory with "..": ${ask}` };
   }
-  if (/^~/.test(rel) || /[$%<>{}`()*?|;&"']/.test(rel)) return `--cwd ${val} is a variable, an expansion or ~, so the guard cannot tell where it points: ${ask}`;
+  if (/^~/.test(rel) || /[$%<>{}`()*?|;&"']/.test(rel)) return { text: `--cwd ${val} is a variable, an expansion or ~, so the guard cannot tell where it points: ${ask}` };
   // an absolute value is normalized before the compare. Git Bash rewrites /d/x to d:/x (not with MSYS_NO_PATHCONV=1); otherwise
   // a rooted path without a drive is on the drive of the session's directory, as Windows reads it.
   let abs;
@@ -927,7 +928,14 @@ function cwdProblem(val, ctx, msys = false) {
     if (/^[\\/](?![\\/])/.test(p) && (ctx.powershell || msys) && drive) p = drive[1] + p;
     abs = /^[A-Za-z]:/.test(p) ? path.win32.normalize(p) : path.posix.normalize(p.replace(/\\/g, '/'));
   }
-  if (!inside(abs, ctx.root)) return `--cwd ${val} is outside the project (${ctx.root}): the guard would neither count nor watch the tab; start it in the project or a worktree under .claude/worktrees`;
+  return { abs };
+}
+// THE rule for a --cwd (step H-1 of d8): inside the project, a worktree under .claude/worktrees included. Called from tabCreateLines
+// (herdr tab create) and from hcCwdProblems (a profiled hc run), one place per start kind.
+function cwdProblem(val, ctx, msys = false) {
+  const r = cwdResolve(val, ctx, msys);
+  if (r.text) return r.text;
+  if (!inside(r.abs, ctx.root)) return `--cwd ${val} is outside the project (${ctx.root}): the guard would neither count nor watch the tab; start it in the project or a worktree under .claude/worktrees`;
   return '';
 }
 
@@ -1481,15 +1489,91 @@ function recordedClaude(root, lib) {
     /* the live lookup below */
   }
   try {
-    const c = lib.findClaude(process.env);
+    // findClaude stats the directories of PATH (a UNC or drive path that does not answer would hold this process past the hook's
+    // timeout, which lets the command through): it runs in a child that the one deadline of the run bounds
+    const c = JSON.parse(inChild('process.stdout.write(JSON.stringify(require(process.argv[1]).findClaude(process.env)))', [require.resolve('./profile.cjs')]));
     if (c && typeof c.id === 'string') return c.id;
   } catch {
-    /* none recorded */
+    /* none recorded (also: no time left, so the start is refused by D-10) */
   }
   return '';
 }
 const programOk = (prog, recorded) => (process.platform === 'win32' ? /^claude(?:\.exe)?$/i : /^claude$/).test(prog) || (recorded !== '' && normPath(prog) === normPath(recorded));
 const D10 = (prog, recorded) => `worker profile: ${prog} is not the claude program the pre-start check ran (${recorded || 'none recorded'}); start the worker with the word claude or with that exact path.`;
+// The --cwd values of a start the profile judges, as the guard reads them: { vals: [string | null], msys }. herdr tab create: the words
+// of its canonical one-line shape (none when the shape does not hold, which is refused on its own); hc run: the decoded reading.
+// msys: bash with MSYS_NO_PATHCONV=1 in front of the client (no /d/x rewrite).
+function startCwdValues(p, ctx) {
+  if (p.type === 'tab-create') {
+    const c = canonicalTabCreate(ctx.command || '', ctx.powershell);
+    if (!c) return { vals: [], msys: false };
+    const t = c.words;
+    const dd = t.indexOf('--');
+    const end = dd < 0 ? t.length : dd;
+    const vals = [];
+    for (let i = 3; i < end; i++) {
+      if (t[i] === '--cwd') vals.push(i + 1 < end ? t[++i] : null);
+      else if (t[i].startsWith('--cwd=')) vals.push(t[i].slice(6));
+    }
+    return { vals, msys: c.msys };
+  }
+  const q = decodedPartner(p, ctx) || p;
+  const msys = !ctx.powershell && clientAssignments(ctx.command || '', false).some((a) => a.front && !a.unset && a.w === 'MSYS_NO_PATHCONV=1');
+  return { vals: optVals(q.opts, '--cwd').map((o) => (o.value === undefined ? null : o.value)), msys };
+}
+// d8 step 1 (H-1): the --cwd of a profiled hc run is judged by the rule of herdr tab create (cwdProblem: inside the project, a worktree
+// under .claude/worktrees included), with its text. Called from checkProfile, once, for hc run (tabCreateLines calls cwdProblem for tab
+// create). A run without --cwd has no value to judge here (the directory it starts in is compared by startSettingsProblems).
+function hcCwdProblems(p, ctx) {
+  const out = [];
+  if (!ctx.root) return out;
+  const { vals, msys } = startCwdValues(p, ctx);
+  for (const val of vals) {
+    const t = cwdProblem(val, ctx, msys);
+    if (t && !out.includes(t)) out.push(t);
+  }
+  return out;
+}
+const D9 = (shown, plugin) => `worker profile: ${shown} has no tab that this lead created with the profile's environment words; create it first (herdr tab create ... --label ${shown} with the words of node "${plugin}/scripts/worker-profile.cjs" --args), then start the worker in that tab's pane.`;
+// D-14: the settings file the worker loads in its directory is not the file the pre-start check ran with.
+const D14 = (cwd, root) => `worker profile: ${cwd}/.claude/settings.json is not the file the pre-start check ran with (${root}/.claude/settings.json); make the two the same, or start the worker in the project directory.`;
+const slashes = (x) => String(x).replace(/\\/g, '/').replace(/\/+$/, '');
+// d8 step 2 (M-3): when the --cwd of a profiled start is a directory other than the project root, the hash of its .claude/settings.json
+// (profile.settingsSha) must be the one the verdict recorded for the root (projectSettingsSha). -> the D-14 texts. The read runs in a child
+// under the deadline of the run; out of time, unreadable, or a verdict that records no hash is a refusal. A value that the cwd rule
+// already refuses is not judged here; no verdict at all is the start state's refusal. Called from checkProfile, for tab create and hc run.
+function startSettingsProblems(p, ctx, lib) {
+  const out = [];
+  if (!ctx.root) return out;
+  const { vals, msys } = startCwdValues(p, ctx);
+  // the directories the worker starts in: each --cwd; a hc run without --cwd starts where the command runs, the hook's cwd (the session may
+  // sit in a worktree), the root only when there is none
+  const targets = vals.map((val) => cwdResolve(val, ctx, msys)).filter((r) => r.abs && inside(r.abs, ctx.root));
+  if (!vals.length && p.type === 'hc-run') targets.push({ abs: ctx.cwd || ctx.root });
+  let stored;
+  for (const r of targets) {
+    if (normPath(path.resolve(r.abs)) === normPath(path.resolve(ctx.root))) continue;
+    if (stored === undefined) {
+      let v = null;
+      try {
+        v = lib.readVerdict(ctx.root);
+      } catch {
+        /* none */
+      }
+      stored = v === null ? null : typeof v.projectSettingsSha === 'string' ? v.projectSettingsSha : '';
+    }
+    if (stored === null) continue;
+    let actual;
+    try {
+      actual = inChild('process.stdout.write(String(require(process.argv[1]).settingsSha(process.argv[2])))', [require.resolve('./profile.cjs'), path.resolve(r.abs)]).trim();
+    } catch {
+      actual = 'unreadable';
+    }
+    const text = D14(slashes(path.resolve(r.abs)), slashes(ctx.root));
+    if ((actual !== stored || actual === 'unreadable') && !out.includes(text)) out.push(text);
+  }
+  return out;
+}
 // D-11: the environment words of a profiled worker start are a closed list: the profile's own set and unset names (a contradicting value
 // of such a name has its own text, D-4 / D-5) and the names on this small allow-list. It is empty: every documented start (skills/lead,
 // docs/isolation.md, docs/workflow.md, docs/with-herdr.md, worker-profile.cjs --args) carries the profile's words only.
@@ -1527,13 +1611,27 @@ function clientAssignments(command, powershell) {
       for (const w of words.slice(1)) if (ASSIGN.test(w)) out.push({ w, front: false });
       continue;
     }
+    // in front of the client: NAME=value words, `env`, and the options of env that parseHc models (-i, -, --ignore-environment, -u NAME,
+    // --unset NAME, --unset=NAME): `env -i FOO=1 hc run ...` puts FOO into the client's environment all the same
     const got = [];
     let i = 0;
-    while (i < words.length && (ASSIGN.test(words[i]) || /^env(?:\.exe)?$/.test(progBase(words[i])))) {
-      if (ASSIGN.test(words[i])) got.push(words[i]);
-      i++;
+    let afterEnv = false;
+    while (i < words.length) {
+      const w = words[i];
+      if (ASSIGN.test(w)) {
+        got.push({ w, front: true });
+        i++;
+      } else if (/^env(?:\.exe)?$/.test(progBase(w))) {
+        afterEnv = true;
+        i++;
+      } else if (afterEnv && envOptWords(w)) {
+        const n = envOptWords(w);
+        const unset = w === '-u' || w === '--unset' ? words[i + 1] : w.startsWith('--unset=') ? w.slice(8) : undefined;
+        if (unset !== undefined) got.push({ w: String(unset), front: true, unset: true });
+        i += n;
+      } else break;
     }
-    if (got.length && /^(?:hc|herdr)(?:\.exe)?$/.test(progBase(words[i] || ''))) out.push(...got.map((w) => ({ w, front: true })));
+    if (got.length && /^(?:hc|herdr)(?:\.exe)?$/.test(progBase(words[i] || ''))) out.push(...got);
   }
   return out;
 }
@@ -1543,7 +1641,12 @@ const CLIENT_FRONT_ALLOW = ['MSYS_NO_PATHCONV=1'];
 // D-11 for the assignments in front of the client: refused for each name unless the name and value are one of the profile's own set words
 function clientEnvNames(command, powershell, e) {
   const out = [];
-  for (const { w, front } of clientAssignments(command, powershell)) {
+  for (const { w, front, unset } of clientAssignments(command, powershell)) {
+    if (unset) {
+      // env -u NAME in front of the client: the profile's own dropped names are fine, any other name is an environment change
+      if (!e.unset.some((u) => sameVar(u, w)) && !out.some((o) => sameVar(o, w))) out.push(w);
+      continue;
+    }
     const n = nameOfWord(w);
     const val = w.slice(n.length + 1);
     if (e.set.some((s) => sameVar(nameOfWord(s), n) && s.slice(nameOfWord(s).length + 1) === val)) continue;
@@ -1710,8 +1813,12 @@ function checkProfile(p, ctx, v, fixedArgs, name) {
       const prog = String(r.tokens[r.progIdx] || '');
       const recorded = recordedClaude(ctx.root, lib);
       if (!hasVar(prog, ctx.powershell) && !programOk(prog, recorded)) v.push(D10(prog, recorded));
+      // d8 step 1 (H-1): the --cwd of the run is inside the project, as herdr tab create judges it (the one call of the rule for hc run)
+      for (const t of hcCwdProblems(p, ctx)) if (!v.includes(t)) v.push(t);
     }
   }
+  // d8 step 2 (M-3, D-14): the one call of the settings rule, for tab create and hc run (agent start has no --cwd: its tab was judged)
+  if (p.type !== 'agent-start') for (const t of startSettingsProblems(p, ctx, lib)) if (!v.includes(t)) v.push(t);
   // D-11: an assignment in front of the client (FOO=1 hc run ..., PowerShell $env:FOO = ...) reaches the client's environment, which the
   // guard cannot tell from the worker's: refused for each name, unless it is one of the profile's own set words (name and value)
   for (const n of clientEnvNames(ctx.command || '', ctx.powershell, e)) {
@@ -1743,7 +1850,7 @@ function checkProfile(p, ctx, v, fixedArgs, name) {
           paneInTabOf(String(name), String(pane.value), String(ctx.workspace || '').toLowerCase(), process.env);
       }
       const shown = name || (p.name && p.name.t) || '<name>';
-      if (!ok) v.push(`worker profile: ${shown} has no tab that this lead created with the profile's environment words; create it first (herdr tab create ... --label ${shown} with the words of node "${lib.pluginRoot()}/scripts/worker-profile.cjs" --args), then start the worker in that tab's pane.`);
+      if (!ok) v.push(D9(shown, lib.pluginRoot()));
     }
   }
   // the start state (the pre-start check) is the last check; its text is the violation
@@ -1888,14 +1995,29 @@ function checkParsed(p, ctx) {
       const w = wsOfPane(paneOpt.value);
       if (w && w !== ownWs) v.push(otherWs(`--pane ${paneOpt.value}`, w));
     }
-    if (isClaude) {
+    // with the profile on, a worker name is a worker start whatever else the line says: without --kind claude (or with another kind)
+    // herdr may still start claude from the words after `--`, and the guard cannot tell, so the line is judged as a claude start and
+    // refused with D-9 (no recorded tab for the start as written: the nearest text); a missing --pane has D-9 anyway
+    const workerStart = Boolean(s.profile) && roleOf(name) === 'worker' && !(known && parseName(name, s.leadPrefix).long);
+    if (isClaude || workerStart) {
       const before = v.length;
+      let shift = 0; // tokens inserted in front of `--` in the corrected form
       let fixedArgs = checkClaudeArgs(p.args, name, known, known ? (roleOf(name) === 'lead' ? s.leadPerm : s.workerPerm) : s.workerPerm, v, s.leadPrefix);
-      if (s.profile && roleOf(name) === 'worker' && !(known && parseName(name, s.leadPrefix).long)) {
+      if (workerStart) {
         const prof = checkProfile(p, ctx, v, fixedArgs, known ? name : null);
         if (prof.args) fixedArgs = prof.args;
+        if (!isClaude) {
+          const shown = name || (p.name && p.name.t) || '<name>';
+          const text = D9(shown, profileLib().pluginRoot());
+          if (!v.includes(text)) v.push(text);
+          if (kinds.length === 0) {
+            tk.splice(p.name ? p.name.i + 1 : p.at, 0, '--kind', 'claude');
+            shift = 2;
+          } else if (kinds[0].inline) tk[kinds[0].i] = '--kind=claude';
+          else tk[kinds[0].i + 1] = 'claude';
+        }
       }
-      if (v.length > before || v.length) fixed = [...(p.dd >= 0 ? tk.slice(0, p.dd + 1) : [...tk, '--']), ...fixedArgs];
+      if (v.length > before || v.length) fixed = [...(p.dd >= 0 ? tk.slice(0, p.dd + shift + 1) : [...tk, '--']), ...fixedArgs];
     } else if (v.length) fixed = tk;
   } else if (p.type === 'herdr-other') {
     if (p.noun === 'workspace') {
@@ -2128,9 +2250,14 @@ const listMs = (env = process.env) => {
 // DECISION_MS after the hook process started, because a hook that Claude Code stops at its own timeout lets the command through. The hook
 // script sets it (setDeadline); without it (library use, tests of single functions) nothing is clamped. A read that has no time left is
 // not started and counts as failed, which the callers already treat as "unreadable" (a profiled agent start is then refused by D-9).
-const DECISION_MS = 6000;
+// GHORC_DECISION_MS (a positive number) replaces the 6000 for the tests of a loaded machine, as GHORC_TOOL_TIMEOUT_MS does for the lists.
+const DEFAULT_DECISION_MS = 6000;
+const decisionMs = (env = process.env) => {
+  const n = Number(env.GHORC_DECISION_MS);
+  return Number.isFinite(n) && n > 0 ? n : DEFAULT_DECISION_MS;
+};
 let DEADLINE_AT = null;
-function setDeadline(at = Date.now() - process.uptime() * 1000 + DECISION_MS) {
+function setDeadline(at = Date.now() - process.uptime() * 1000 + decisionMs()) {
   DEADLINE_AT = at;
 }
 const bounded = (run = execFileSync) => (file, args, o = {}) => {
@@ -2139,6 +2266,23 @@ const bounded = (run = execFileSync) => (file, args, o = {}) => {
   if (left <= 0) throw new Error('the time for this decision is used up');
   return run(file, args, { ...o, timeout: Math.min(Number(o.timeout) > 0 ? Math.floor(Number(o.timeout)) : left, left) });
 };
+// A file-system read of a start decision that a path which does not answer (a UNC share, a dead drive) could hold past the hook's own
+// timeout, run as `node -e <code> <args>` under the deadline of the run: -> stdout, or throws (no time left, timed out, failed).
+// Without a deadline (library use) the child gets the decision time (6 s).
+function inChild(code, args = []) {
+  const out = bounded()(process.execPath, ['-e', code, ...args], { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 1 << 20, timeout: decisionMs() });
+  return String(out);
+}
+// profile.startState(root, cfg) in such a child: the fingerprint stats claude on PATH. -> { ok, state, text }; throws like inChild.
+function boundedStartState(root, cfg) {
+  const out = inChild(
+    'const r = require(process.argv[1]).startState(process.argv[2], JSON.parse(process.argv[3])); process.stdout.write(JSON.stringify({ ok: r.ok, state: r.state, text: r.text }));',
+    [require.resolve('./profile.cjs'), root, JSON.stringify(cfg)],
+  );
+  const r = JSON.parse(out);
+  if (!r || typeof r.ok !== 'boolean' || typeof r.text !== 'string') throw new Error('the start state came back unreadable');
+  return r;
+}
 
 // The terminal backend of this session, 'hc' | 'herdr' | 'none' (the test seams count as a backend); asked only after a match.
 function backendKind(env = process.env, cwd, session) {
@@ -2621,6 +2765,8 @@ module.exports = {
   viewRows,
   paneInTabOf,
   setDeadline,
+  inChild,
+  boundedStartState,
   markProfileSeen,
   profileWasSeen,
   D12,
