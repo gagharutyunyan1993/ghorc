@@ -626,26 +626,90 @@ function hcKeysCommands(command, powershell) {
     if (!c || c.prog !== 'hc') continue;
     const t = c.tokens;
     const { pos } = scan(t, 1, t.length, HC_VALUE_OPTS);
-    if (pos.length > 1 && pos[0].t.toLowerCase() === 'keys') out.push({ verb: 'keys', target: pos[1].t, text: t.slice(pos[1].i + 1).join(' ') });
+    if (pos.length > 1 && pos[0].t.toLowerCase() === 'keys') out.push({ verb: 'keys', target: pos[1].t, text: t.slice(pos[1].i + 1).join(' '), words: t.slice(pos[1].i + 1) });
   }
   return out;
 }
 // d9 (N-3): does a text typed into a pane start a claude program? Its first command word, or the first command word after ; && || |, is
 // claude, claude.exe, claude.cmd (also .bat, .ps1) or a path ending in one of these, with or without env words, options and assignments
 // or the usual wrappers (peelWrappers) in front. A text that cannot be read counts as one (a doubt is a refusal).
+// d10: also through something that runs text or another program: the wrappers and runners the start rules peel (RUNNER_VALUE, with their
+// value options), a shell or interpreter with a command string (the string is judged by this same test), a package runner or `npm exec`
+// style subcommand whose package is claude or @anthropic-ai/claude-code, eval and PowerShell's iex / Invoke-Expression, Start-Process.
+// Not read (a limit): a variable or substitution as the program word, an encoded command, a script file.
 const CLAUDE_TEXT_PROG = /^claude(?:\.exe|\.cmd|\.bat|\.ps1)?$/i;
+const CLAUDE_PKG = /^@anthropic-ai\/claude-code(?:@[\w.-]+)?$/i;
+const claudeProgWord = (x) => CLAUDE_TEXT_PROG.test(String(x).replace(/^.*[\\/]/, ''));
+const claudeWord = (x) => claudeProgWord(x) || CLAUDE_PKG.test(String(x));
+const PKG_SUBCOMMAND = { npm: /^(?:exec|x)$/i, pnpm: /^(?:dlx|exec|x)$/i, yarn: /^(?:dlx|exec)$/i, bun: /^x$/i };
+const INTERP_STRING = /^(?:-[ecrpE]|--eval|--print|-command)$/i;
+const RUNS_PROGRAM = new Set(['start-process', 'saps', 'invoke-command', 'icm', 'wsl']);
+function claudeWords(words, powershell, depth) {
+  if (depth > 4) return true; // a text nested deeper than that cannot be read: a doubt is a refusal
+  let w = words[0] === '&' || /^call$/i.test(words[0] || '') ? words.slice(1) : words.slice();
+  const skip = () => {
+    while (w.length && (SHELL_KEYWORDS.has(w[0]) || /^[({]+$/.test(w[0]))) w = w.slice(1);
+    if (w.length) w[0] = String(w[0]).replace(/^[({]+/, '');
+  };
+  skip();
+  w = peelWrappers(w, RUNNER_VALUE);
+  skip();
+  if (!w.length) return false;
+  if (claudeWord(w[0])) return true;
+  const name = runName(w[0]);
+  const rest = w.slice(1);
+  const text = (s, ps) => textClaude(s, ps, depth + 1);
+  if (name === 'eval' || name === 'iex' || name === 'invoke-expression') return text(rest.join(' '), powershell);
+  if (SHELL_PROGS.has(name)) {
+    const k = rest.findIndex((x) => SHELL_CMD.test(x));
+    return k >= 0 && text(rest.slice(k + 1).join(' '), name === 'powershell' || name === 'pwsh');
+  }
+  if (name === 'busybox') return claudeWords(rest, powershell, depth + 1);
+  if (RUNS_PROGRAM.has(name)) return rest.some(claudeProgWord);
+  if (INTERPRETERS.test(name)) {
+    const k = rest.findIndex((x) => INTERP_STRING.test(x));
+    if (k < 0) return false;
+    const str = rest.slice(k + 1).join(' ');
+    return text(str, false) || /['"`]claude(?:\.exe|\.cmd)?['"`]/i.test(str);
+  }
+  if (Object.hasOwn(PKG_SUBCOMMAND, name) && PKG_SUBCOMMAND[name].test(rest[0] || '')) {
+    return rest.slice(1).some((x) => claudeWord(x) || (x.startsWith('-') && x.includes('=') && claudeWord(x.slice(x.indexOf('=') + 1))));
+  }
+  return false;
+}
+function textClaude(text, powershell, depth) {
+  const raw = rawSegments(String(text), powershell);
+  return (powershell ? splitAmp(raw) : raw).some((words) => claudeWords(words, powershell, depth));
+}
 function startsClaudeText(text, powershell) {
   try {
-    const raw = rawSegments(String(text), powershell);
-    for (const words of powershell ? splitAmp(raw) : raw) {
-      const w = peelWrappers(words[0] === '&' || /^call$/i.test(words[0] || '') ? words.slice(1) : words);
-      if (w.length && CLAUDE_TEXT_PROG.test(String(w[0]).replace(/^.*[\\/]/, ''))) return true;
-    }
-    return false;
+    return textClaude(text, powershell, 0);
   } catch {
     return true;
   }
 }
+// d10 (V-3): the key words of one send-keys / hc keys call typed one after the other: `c l a u d e Enter` types claude and a line end.
+// Two readings, each joined without separators: the words as written (a key name that is none of the three below stays as its letters),
+// and with every word of more than one character that types no white space dropped (a key name the guard does not know between letters
+// of a program name: Escape, Up, F5, C-c). Enter / Return / KPEnter type a line end, Space a space, Tab a tab (herdr documents esc as
+// the canonical Escape name, so Escape and esc are dropped like any other key name). A doubt is a refusal: either reading counts.
+function keyReadings(words) {
+  const lit = [];
+  const bare = [];
+  for (const w of words) {
+    const s = String(w);
+    const typed = /^(?:enter|return|kpenter)$/i.test(s) ? '\n' : /^space$/i.test(s) ? ' ' : /^tab$/i.test(s) ? '\t' : null;
+    if (typed !== null) {
+      lit.push(typed);
+      bare.push(typed);
+    } else {
+      lit.push(s);
+      if ([...s].length === 1) bare.push(s);
+    }
+  }
+  return [lit.join(''), bare.join('')];
+}
+const startsClaudeKeys = (words, powershell) => keyReadings(words).some((t) => startsClaudeText(t, powershell));
 
 // A herdr tab create is allowed only in one shape: a one-line command of its own, `herdr tab create <plain flags>`, with an
 // optional MSYS_NO_PATHCONV=1 in front (bash), an optional capture ($t = ... in PowerShell; VAR=$(...) or VAR="$(...)" in bash,
@@ -981,9 +1045,32 @@ const REAL_DIR_CODE = [
 // is not the project's .git or .claude or inside one (D-15), compared without regard to case on win32 and darwin, except a worktree
 // .claude/worktrees/<name> and what lies inside it (inside it its own .git and .claude are refused again). The project root itself needs
 // no read. A read that fails or has no time left refuses with the "outside the project" text.
+// d10 (V-1, V-5): on win32 a component with trailing dots or spaces is the same directory as the name without them for process creation
+// (`.claude.` is `.claude`), while fs.existsSync and realpath do not find it. So every component below the project root is judged after
+// they are removed, and a component that Windows resolves in a way the guard cannot model is refused with the outside text: nothing left
+// of it, or . / .. only, an 8.3 short name (~ and digits), an alternate data stream colon, a reserved device name (also with an
+// extension), and the \\?\ and \\.\ prefixes. -> the directory with the normalised names, or null (refused).
+const WIN_DEVICE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|conout\$)(?:\..*)?$/i;
+function winDir(abs, shown, root) {
+  if (/^[\\/]{2}[?.][\\/]/.test(String(shown)) || /^[\\/]{2}[?.][\\/]/.test(String(abs))) return null;
+  const base = path.resolve(root);
+  const norm = [];
+  for (const c of path.relative(base, path.resolve(abs)).split(/[\\/]/).filter(Boolean)) {
+    const n = c.replace(/[. ]+$/, '');
+    if (n === '' || n === '.' || n === '..' || /~\d/.test(n) || n.includes(':') || WIN_DEVICE.test(n)) return null;
+    norm.push(n);
+  }
+  return path.join(base, ...norm);
+}
 function dirProblem(abs, shown, ctx) {
   if (!inside(abs, ctx.root)) return outsideText(shown, ctx.root);
   if (!(ctx.s && ctx.s.profile)) return '';
+  let dir = path.resolve(abs);
+  if (process.platform === 'win32') {
+    dir = winDir(abs, shown, ctx.root);
+    if (dir === null) return outsideText(shown, ctx.root);
+  }
+  abs = dir;
   if (normPath(path.resolve(abs)) === normPath(path.resolve(ctx.root))) return '';
   let r = null;
   try {
@@ -1663,6 +1750,52 @@ const D11 = (name, plugin) => `worker profile: ${name} is an environment word th
 // The NAME=value words that the shell puts into the environment of the hc / herdr client itself, which the guard cannot tell from the
 // worker's own environment words: bash `FOO=1 hc run ...` (also behind `env`) and `export FOO=1`, PowerShell `$env:FOO = '1'` anywhere in
 // the command. Values are read decoded (quotes removed). A word whose value cannot be read stays as `NAME=`.
+const wrapName = (w) => String(w).toLowerCase().replace(/^.*[\\/]/, '').replace(/\.exe$/, '');
+const CLIENT_PROG = /^(?:hc|herdr)(?:\.exe)?$/;
+// a later word of the segment is hc or herdr with a start behind it: hc run, herdr tab create, herdr agent start (not a mention: echo herdr)
+const startAhead = (words, from) => words.some((x, j) => j >= from && CLIENT_PROG.test(progBase(x)) && (/^run$/i.test(words[j + 1] || '') || (/^tab$/i.test(words[j + 1] || '') && /^create$/i.test(words[j + 2] || '')) || (/^agent$/i.test(words[j + 1] || '') && /^start$/i.test(words[j + 2] || ''))));
+// words[i] is a wrapper of RUNNER_VALUE: the index after it and its options (with the words they take) and a timeout duration
+function skipWrapper(words, i) {
+  const name = wrapName(words[i]);
+  const table = RUNNER_VALUE[name];
+  i++;
+  while (i < words.length && words[i].startsWith('-') && words[i] !== '--') i += table.includes(words[i]) ? 2 : 1;
+  if (words[i] === '--') i++;
+  if (/^(?:timeout|gtimeout|chrt)$/.test(name) && i < words.length && /^\d/.test(words[i])) i++;
+  return i;
+}
+// d10 (V-4): a start of hc or herdr (hc run, herdr tab create, herdr agent start) with a word in front of it that the guard does not know as
+// a wrapper (the peeling and LEADING know them): such a word may change what the client starts with, and the guard does not read the start
+// behind it at all. -> the words, for D-11. Text programs (echo, grep, git log ...) that only mention the client are not wrappers.
+function unknownWrapperWords(command, powershell) {
+  const out = [];
+  let segs = [];
+  try {
+    const raw = rawSegments(command, powershell);
+    segs = powershell ? splitAmp(raw) : raw;
+  } catch {
+    return out;
+  }
+  const ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
+  for (const first of segs) {
+    if (!startAhead(first, 1)) continue;
+    const words = first.slice(); // envOptLen splices the words of an env -S string into it
+    let i = 0;
+    while (i < words.length) {
+      const w = words[i];
+      const name = wrapName(w);
+      if (name === 'env') {
+        i++;
+        while (i < words.length && words[i].startsWith('-') && words[i] !== '--') i += envOptLen(words, i);
+      } else if (ASSIGN.test(w) || LEADING.test(w) || w.startsWith('-') || /^\$[\w:]+$/.test(w) || w === '=') i++;
+      else if (Object.hasOwn(RUNNER_VALUE, name) && !PKG_RUNNERS.has(name)) i = skipWrapper(words, i);
+      else break;
+    }
+    if (i >= words.length || CLIENT_PROG.test(progBase(words[i])) || !startAhead(words, i + 1) || isTextSegment(words.slice(i))) continue;
+    if (!out.includes(words[i])) out.push(words[i]);
+  }
+  return out;
+}
 function clientAssignments(command, powershell) {
   const out = [];
   let segs = [];
@@ -1711,6 +1844,10 @@ function clientAssignments(command, powershell) {
         const unset = w === '-u' || w === '--unset' ? words[i + 1] : w.startsWith('--unset=') ? w.slice(8) : undefined;
         if (unset !== undefined) got.push({ w: String(unset), front: true, unset: true });
         i += n;
+      } else if (Object.hasOwn(RUNNER_VALUE, wrapName(w)) && !PKG_RUNNERS.has(wrapName(w))) {
+        // d10 (V-4): a wrapper the peeling knows (nice, command, nohup, time, timeout <n>, exec, builtin, ...) with its options: what stands
+        // behind it is read as before, so an `env` after it has its options judged by the rule below
+        i = skipWrapper(words, i);
       } else {
         // an abbreviation (--ignore-env), a bundle (-iv, -vu), -C, --chdir, -S, --split-string, --argv0, --debug, --block-signal, --: the
         // guard cannot say what the client starts with, so a segment that holds the client behind it is refused (D-11 names the word)
@@ -1805,8 +1942,10 @@ function foreignWorkerPane(name, p, ctx) {
   const live = rec && typeof rec === 'object' ? Object.keys(rec).filter((k) => typeof rec[k] === 'number' && now - rec[k] < PROFTAB_KEEP_MS) : [];
   if (!live.length) return '';
   const pane = optVals((decodedPartner(p, ctx) || p).opts, '--pane')[0];
-  if (!pane || unknownValue(pane.value)) return '';
   const text = D9(name || (p.name && p.name.t) || '<name>', profileLib().pluginRoot());
+  // d10: a --pane value the guard cannot read (a variable, a substitution) or no --pane at all (herdr takes only --kind, --pane and
+  // --timeout, and its usage names --pane as required): it can land in a worker's pane, so it is refused while a record exists
+  if (!pane || unknownValue(pane.value)) return text;
   const tabsText = readHerdrView(process.env, 'tab');
   const panesText = tabsText === null ? null : readHerdrView(process.env, 'pane');
   const tabRows = tabsText === null ? null : viewRows(tabsText, 'tabs');
@@ -2285,7 +2424,8 @@ function checkCommand(command, { powershell = false, s, list, root, cwd, self, s
     const cmds = parseCommand(command, powershell);
     const sends = sendCommands(command, powershell);
     const keys = s.profile ? hcKeysCommands(command, powershell) : [];
-    if (!cmds.length && !sends.length && !keys.length && !/\btab\b/i.test(command) && !hiddenSplit(command, powershell)) return null;
+    const strange = s.profile ? unknownWrapperWords(command, powershell) : []; // d10 (V-4)
+    if (!cmds.length && !sends.length && !keys.length && !strange.length && !/\btab\b/i.test(command) && !hiddenSplit(command, powershell)) return null;
     const cache = {};
     const needWs = sends.length > 0 || cmds.some((p) => p.type !== 'hc-run');
     let ws = workspace;
@@ -2340,9 +2480,11 @@ function checkCommand(command, { powershell = false, s, list, root, cwd, self, s
     // no profile word and no recorded tab stands behind, whatever pane or name it addresses: D-9, the text that says how a worker starts
     if (s.profile) {
       const plugin = profileLib().pluginRoot();
-      const typed = [...sends.map((x) => ({ head: `herdr pane ${x.verb}`, target: x.target, text: x.payload.join(' ') })), ...keys.map((x) => ({ head: 'hc keys', target: x.target, text: x.text }))];
+      // d10 (V-4): a word in front of a start that is no wrapper the guard knows: D-11 names it (the start behind it is not read)
+      if (strange.length) lines.push('hc run / herdr start:', ...strange.map((n) => `- ${D11(n, plugin)}`));
+      const typed = [...sends.map((x) => ({ head: `herdr pane ${x.verb}`, target: x.target, text: x.payload.join(' '), words: x.verb === 'send-keys' ? x.payload : null })), ...keys.map((x) => ({ head: 'hc keys', target: x.target, text: x.text, words: x.words }))];
       for (const x of typed) {
-        if (!startsClaudeText(x.text, powershell)) continue;
+        if (!startsClaudeText(x.text, powershell) && !(x.words && startsClaudeKeys(x.words, powershell))) continue;
         lines.push(`${x.head}:`, `- ${D9(x.target && !unknownValue(x.target) ? x.target : '<name>', plugin)}`);
       }
     }
