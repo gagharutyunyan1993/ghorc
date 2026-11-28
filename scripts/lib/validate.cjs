@@ -196,8 +196,22 @@ function checkUnattended(c, problems, data, tpl) {
   }
   const model = (k) => (typeof c[k] === 'string' ? c[k] : tplU[k]);
   const [impl, rev] = [model('implementerModel'), model('reviewerModel')];
-  if (typeof impl === 'string' && typeof rev === 'string' && impl.trim().toLowerCase() === rev.trim().toLowerCase()) {
+  // the same model after the ids are normalised (provider prefix, date and version suffix, context suffix), or an alias next to an id
+  // that holds that word: every review would end "not usable", so the config is refused now
+  if (typeof impl === 'string' && typeof rev === 'string' && require('./review.cjs').sameModel(impl, rev)) {
     problems.push('unattended.reviewerModel: must differ from unattended.implementerModel (the reviewer runs on another model)');
+  }
+  // a criticalPaths entry that can match no path protects nothing (the merge gate would skip every merge)
+  if (Array.isArray(data.criticalPaths)) {
+    data.criticalPaths.forEach((e, i) => {
+      if (typeof e !== 'string') return;
+      let g = e.trim().replace(/\\/g, '/');
+      for (let n = g.replace(/^\.\//, '').replace(/^\/+/, ''); n !== g; n = g.replace(/^\.\//, '').replace(/^\/+/, '')) g = n;
+      g = g.replace(/\/+$/, '');
+      if (!g || g === '.' || g.split('/').includes('..')) {
+        problems.push(`criticalPaths[${i}]: ${shown(e)} can match no path (it is empty after cleaning, or holds ".."); write a path or a glob below the project`);
+      }
+    });
   }
   for (const [k, [lo, hi]] of Object.entries(WHOLE_LIMITS)) {
     const v = c[k];

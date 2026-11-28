@@ -107,8 +107,31 @@ test('cross-key: the two models differ (trimmed, case-insensitive, defaults coun
   assert.deepEqual(un({ reviewerModel: 'sonnet' }), [SAME]); // the default implementer is sonnet
   assert.deepEqual(un({ implementerModel: 'haiku', reviewerModel: 'sonnet' }), []);
   assert.deepEqual(un({ implementerModel: 'opus', reviewerModel: 'sonnet' }), []);
-  assert.deepEqual(un({ implementerModel: 'sonnet', reviewerModel: 'sonnet[1m]' }), []);
+  assert.deepEqual(un({ implementerModel: 'sonnet', reviewerModel: 'sonnet[1m]' }), [SAME]); // the context suffix is not another model
   assert.deepEqual(un({ implementerModel: 'claude-sonnet-4-5', reviewerModel: 'claude-opus-4-5' }), []);
+});
+
+test('p09: the same model in another spelling, or an alias next to an id that holds it, is a config problem', () => {
+  for (const [a, b] of [
+    ['claude-sonnet-5-5', 'claude-sonnet-5-5-20261001'],
+    ['claude-sonnet-5-5', 'claude-sonnet-5-5[1m]'],
+    ['claude-sonnet-5-5', 'anthropic.claude-sonnet-5-5'],
+    ['claude-sonnet-5.5', 'claude-sonnet-5-5'],
+    ['sonnet', 'claude-sonnet-5-5'],
+    ['claude-opus-5-5', 'opus'],
+  ]) {
+    assert.deepEqual(un({ implementerModel: a, reviewerModel: b }), [SAME], `${a} / ${b}`);
+    assert.deepEqual(un({ implementerModel: b, reviewerModel: a }), [SAME], `${b} / ${a}`);
+  }
+  assert.deepEqual(un({ implementerModel: 'claude-sonnet-5-5', reviewerModel: 'claude-opus-5-5' }), []);
+  assert.deepEqual(un({ implementerModel: 'sonnet', reviewerModel: 'claude-opus-5-5' }), []);
+  assert.deepEqual(un({ implementerModel: 'claude-sonnet-5-5', reviewerModel: 'claude-sonnet-4-5' }), []);
+});
+
+test('criticalPaths: an entry that can never match is a config problem with a text', () => {
+  const dead = (i, e) => `criticalPaths[${i}]: ${JSON.stringify(e)} can match no path (it is empty after cleaning, or holds ".."); write a path or a glob below the project`;
+  assert.deepEqual(un({}, { criticalPaths: ['src/auth', '../x', '', './', 'a/../b', '/src/auth/**'] }), [dead(1, '../x'), dead(2, ''), dead(3, './'), dead(4, 'a/../b')]);
+  assert.deepEqual(un({}, { criticalPaths: ['src/auth', 'src/auth/', '/src/auth/**', './src/auth'] }), []);
 });
 
 test('validate: unattended.base', () => {

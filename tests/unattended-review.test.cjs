@@ -379,6 +379,43 @@ test('rule 3: another model than the implementer, in init and in assistant event
   assert.deepEqual(ok.models, ['claude-opus-fake']);
 });
 
+test('p09 model forms: provider prefix, date suffix, version suffix and context suffix name the same model', () => {
+  const same = [
+    ['claude-sonnet-5-5', 'us.anthropic.claude-sonnet-5-5-v1:0'],
+    ['claude-sonnet-5-5', 'anthropic.claude-sonnet-5-5'],
+    ['claude-sonnet-5-5', 'claude-sonnet-5-5-20261001'],
+    ['claude-sonnet-5-5', 'claude-sonnet-5-5@20261001'],
+    ['claude-sonnet-5-5', 'claude-sonnet-5-5-latest'],
+    ['claude-sonnet-5-5', 'claude-sonnet-5-5[1m]'],
+    ['claude-sonnet-5-5', 'claude-sonnet-5.5'],
+    ['sonnet', 'us.anthropic.claude-sonnet-5-5-20261001-v1:0'],
+    ['opus[1m]', 'claude-opus-5-5'],
+  ];
+  for (const [a, b] of same) {
+    assert.equal(R.sameModel(a, b), true, `${a} / ${b}`);
+    notUsable(judge(session({ init: { ...session().init, model: b }, models: [b] }), { implementerModels: [a] }), `the reviewer ran on the implementer's model (${b})`);
+  }
+  for (const [a, b] of [['claude-sonnet-5-5', 'claude-opus-5-5'], ['claude-sonnet-5-5', 'claude-sonnet-4-5'], ['sonnet', 'claude-opus-5-5'], ['claude-haiku-5-5', 'claude-sonnet-5-5']]) {
+    assert.equal(R.sameModel(a, b), false, `${a} / ${b}`);
+  }
+});
+
+test('p06 samemodel: the same model in another spelling is not another model', () => {
+  notUsable(judge(session({ init: { ...session().init, model: 'us.anthropic.claude-sonnet-fake-v1:0' }, models: [] })), "the reviewer ran on the implementer's model (us.anthropic.claude-sonnet-fake-v1:0)");
+});
+
+test('p06 secondanswer: a session with more than one result event is not usable', () => {
+  notUsable(judge(session({ resultCount: 2 })), 'the session reported 2 result events');
+  assert.equal(judge(session({ resultCount: 1 })).approved, true);
+  assert.equal(judge(session({ resultCount: 0 })).approved, true, 'the count is only ever a reason to refuse (the result is what is judged)');
+});
+
+test('p06 tooluse: a tool_use outside the reviewer\'s list is not usable', () => {
+  notUsable(judge(session({ toolUses: ['Read', 'Bash'] })), "the session used a tool outside the reviewer's list (Bash)");
+  assert.equal(judge(session({ toolUses: ['Read', 'Grep', 'Glob', 'StructuredOutput'] })).approved, true);
+  assert.equal(judge(session({ toolUses: [] })).approved, true);
+});
+
 test('rule 4: the answer must pass code\'s own check', () => {
   const why = (answer) => judge(session({ answer })).why;
   notUsable(judge(session({ answer: { verdict: 'yes' } })), 'the answer is not valid (the answer has no summary)');

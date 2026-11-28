@@ -312,7 +312,17 @@ function modelIds(s) {
   return out;
 }
 
-const modelKey = (m) => String(m).trim().toLowerCase().replace(/\[[^\]]*\]\s*$/, '');
+// A model id reduced to the model it names: lower case; a context suffix ("[1m]"), a provider prefix ("us.anthropic.",
+// "anthropic."), a version suffix ("-v1:0"), a date suffix ("-20261001", "@20261001", "-latest") removed; "5.5" read as "5-5".
+function modelKey(m) {
+  let k = String(m).trim().toLowerCase();
+  k = k.replace(/\[[^\]]*\]\s*$/, '').trim();
+  k = k.replace(/^(?:[a-z]{2,8}\.)?anthropic[./]/, '');
+  k = k.replace(/-v\d+(?::\d+)?$/, '');
+  k = k.replace(/@(?:\d{8}|latest)$/, '').replace(/-(?:\d{8}|latest)$/, '');
+  k = k.replace(/(\d)\.(\d)/g, '$1-$2');
+  return k;
+}
 // A bare alias ("sonnet", "opus") is letters only: it names a family, and any full id that carries that family as a
 // word ("claude-<family>-<version>") is the same model for this check.
 const isAlias = (k) => /^[a-z]+$/.test(k);
@@ -355,6 +365,14 @@ function judgeReview(session, opts) {
   let cls = sessionClass(s);
   if (cls === 'ok' && typeof o.class === 'string' && o.class !== 'ok' && CLASSES.includes(o.class)) cls = o.class;
   if (cls !== 'ok') return notUsable(`the session ended with ${cls}`);
+  // one answer, and no tool outside the reviewer's list (defence in depth: the verdict is the last result event's, and init.tools
+  // is what the session announced, not what it did); a session record without these fields is judged as before
+  if (typeof s.resultCount === 'number' && s.resultCount > 1) return notUsable(`the session reported ${s.resultCount} result events`);
+  if (Array.isArray(s.toolUses)) {
+    const allowed = [...INIT_TOOLS];
+    const extra = [...new Set(s.toolUses.map((n) => String(n)).filter((n) => !allowed.includes(n)))];
+    if (extra.length) return notUsable(`the session used a tool outside the reviewer's list (${extra.slice(0, 5).map((n) => n.slice(0, 60)).join(', ')})`);
+  }
 
   // 2. it started read-only: dontAsk, exactly Read, Glob, Grep and StructuredOutput, no MCP server
   const init = isObj(s.init) ? s.init : null;
@@ -411,4 +429,6 @@ module.exports = {
   validateAnswer,
   coverage,
   judgeReview,
+  modelKey,
+  sameModel,
 };

@@ -299,6 +299,66 @@ T('G-7: a changed path matches criticalPaths', () => {
   assert.equal(bad.text, 'merge skipped: the gate failed (criticalPaths is not a list of strings)');
 });
 
+T('p07 crit: src/auth, src/auth/, /src/auth/** and ./src/auth all cover everything under src/auth', () => {
+  for (const entry of ['src/auth', 'src/auth/', '/src/auth/**', './src/auth', 'src\\auth', 'src/auth/**']) {
+    const r = mkRepo({ files: { 'src/auth/deep/login.js': 'x\n' }, critical: [entry] });
+    const g = mergeGate.gate(r.root, r.cfg, r.task);
+    assert.equal(g.ok, false, entry);
+    assert.match(g.text, /^merge skipped: src\/auth\/deep\/login\.js matches criticalPaths \(/, entry);
+    assert.equal(tipOf(r.dir, 'refs/heads/unatt'), r.b0, entry);
+  }
+  // a sibling that only shares the prefix is not covered
+  const s = mkRepo({ files: { 'src/authors/x.js': 'x\n' }, critical: ['src/auth'] });
+  assert.equal(mergeGate.gate(s.root, s.cfg, s.task).ok, true);
+});
+
+T('p07 crit: an entry that can never match is a gate failure with its text', () => {
+  for (const entry of ['../x', 'a/../b', '', './', '/']) {
+    const r = mkRepo({ files: { 'x.txt': 'x\n' } });
+    const g = mergeGate.gate(r.root, { ...r.cfg, criticalPaths: [entry] }, r.task);
+    assert.equal(g.ok, false, JSON.stringify(entry));
+    assert.equal(g.text, `merge skipped: the gate failed (criticalPaths holds an entry that can match no path: ${JSON.stringify(entry)})`, JSON.stringify(entry));
+  }
+});
+
+T('p07 caseinto: a name that differs from an existing branch only by letter case is refused with G-1', () => {
+  const r = mkRepo();
+  const cfg = (into) => ({ ...r.cfg, unattended: { ...r.cfg.unattended, mergeInto: into } });
+  for (const into of ['Unatt', 'UNATT']) {
+    assert.deepEqual(mergeGate.gate(r.root, cfg(into), r.task), { ok: false, text: `merge skipped: ${into} is not a local branch` }, into);
+    assert.equal(mergeGate.fastForward(r.root, cfg(into), r.task).ok, false, into);
+  }
+  assert.equal(tipOf(r.dir, 'refs/heads/unatt'), r.b0);
+  assert.equal(mergeGate.gate(r.root, cfg('unatt'), r.task).ok, true, 'the exact spelling passes');
+});
+
+T('p07 symref: a symbolic ref as mergeInto is refused with G-1', () => {
+  const r = mkRepo();
+  git(r.dir, ['symbolic-ref', 'refs/heads/alias', 'refs/heads/unatt']);
+  const cfg = { ...r.cfg, unattended: { ...r.cfg.unattended, mergeInto: 'alias' } };
+  assert.deepEqual(mergeGate.gate(r.root, cfg, r.task), { ok: false, text: 'merge skipped: alias is not a local branch' });
+  assert.equal(mergeGate.fastForward(r.root, cfg, r.task).ok, false);
+  assert.equal(tipOf(r.dir, 'refs/heads/unatt'), r.b0);
+});
+
+T('G-2: the checked-out branch is compared without regard to case on win32 and darwin, not on linux', () => {
+  const r = mkRepo();
+  const wt = path.join(scratch('wt'), 'w');
+  git(r.dir, ['worktree', 'add', '-q', wt, 'unatt']);
+  // a branch `Unatt` of its own (packed: the working tree of a case-insensitive file system cannot hold both loose refs)
+  const packed = path.join(r.dir, '.git', 'packed-refs');
+  fs.writeFileSync(packed, `# pack-refs with: peeled fully-peeled sorted\n${r.b0} refs/heads/Unatt\n`);
+  const cfg = { ...r.cfg, unattended: { ...r.cfg.unattended, mergeInto: 'Unatt' } };
+  const win = mergeGate.gate(r.root, cfg, r.task, { platform: 'win32' });
+  const mac = mergeGate.gate(r.root, cfg, r.task, { platform: 'darwin' });
+  for (const g of [win, mac]) {
+    assert.equal(g.ok, false);
+    assert.match(g.text, /^merge skipped: Unatt is checked out in .+; updating it would leave that checkout behind/);
+  }
+  const lin = mergeGate.gate(r.root, cfg, r.task, { platform: 'linux' });
+  assert.doesNotMatch(lin.text || '', /is checked out in/, 'case differs on linux');
+});
+
 T('G-8: a changed path is a binary file the reviewer could not read', () => {
   const r = mkRepo({ files: { 'bin/data.dat': Buffer.from([0, 1, 2, 3, 0, 255]), 'ok.txt': 'x\n' } });
   assert.equal(mergeGate.gate(r.root, r.cfg, r.task).text, 'merge skipped: bin/data.dat is a binary file the reviewer could not read');
@@ -414,7 +474,7 @@ T('the code of the gate runs no push, fetch, tag or remote command and starts no
     // the only git subcommands the gate sends are read commands and one update-ref
     if (f.endsWith('merge-gate.cjs')) {
       const subs = [...code.matchAll(/git\(root, \[\s*'([a-z-]+)'/g)].map((m) => m[1]);
-      assert.deepEqual([...new Set(subs)].sort(), ['check-ref-format', 'config', 'diff', 'merge-base', 'rev-parse', 'update-ref', 'worktree']);
+      assert.deepEqual([...new Set(subs)].sort(), ['check-ref-format', 'config', 'diff', 'for-each-ref', 'merge-base', 'rev-parse', 'update-ref', 'worktree']);
     }
   }
 });
@@ -743,10 +803,17 @@ T('crash after the final write of a merged task: the state is final, a later run
   assert.equal(task.runner.step, 'end');
   assert.equal(tipOf(p.dir, 'refs/heads/unatt'), task.runner.head);
   const n0 = sessions(p).length;
+  assert.equal(fs.existsSync(intakeOf(p)), true, 'the crash left the intake and the clone');
+  killLock(p);
   const res = await run(p);
   assert.equal(res.code, 0);
   assert.match(res.lines[0], /no task to run in .+ \(1 tasks, none queued or paused\); no session started\.$/);
   assert.equal(sessions(p).length, n0);
+  // L5: the cleanup the crash cut short is repeated, and the dead run's lock is removed
+  assert.equal(fs.existsSync(intakeOf(p)), false, 'the intake worktree is removed');
+  assert.equal(cloneGone(p), true);
+  assert.equal(fs.existsSync(lockFile(p)), false);
+  assert.equal(tipOf(p.dir, 'refs/heads/ghorc/q-a'), task.runner.head, 'the branch is kept');
 });
 
 T('the key is switched off between the approval and the resume: no gate code runs, a merge that did not happen is not made', async (t) => {
@@ -822,6 +889,25 @@ test('schedule-line win32: a /TR text over 261 characters adds the note with its
   assert.equal(lines[5], `note: the /TR text is ${tr.length} characters; schtasks takes at most 261: put the command into a .cmd file and point /TR at it.`);
   // a short one has no such note
   assert.equal(mergeGate.scheduleLines('C:\\p', { ...WIN_ARGS, node: 'C:\\n.exe', plugin: 'C:\\g' }).length, 5);
+});
+
+test('p08 roots: a project, node or plugin path with a cmd.exe character prints no schtasks line, only a note', () => {
+  for (const c of ['&', '|', '<', '>', '^', '%', '!', '"']) {
+    const root = `C:\\R${c}D\\app`;
+    const lines = mergeGate.scheduleLines(root, WIN_ARGS);
+    assert.equal(lines.length, 1, c);
+    assert.equal(lines[0], `note: the project root ${root.replace(/[\u0000-\u001f]/g, ' ')} holds '${c}', which cmd.exe acts on outside quotes; no schtasks line is printed. Put the command into a .cmd file by hand and point schtasks at that file.`);
+    assert.ok(!lines.some((l) => l.includes('schtasks /Create')), c);
+  }
+  const inj = mergeGate.scheduleLines('C:\\Proj\\a&echo INJECTED&b', WIN_ARGS);
+  assert.ok(inj.every((l) => !l.startsWith('schtasks')) && inj[0].includes("holds '&'"));
+  assert.match(mergeGate.scheduleLines('C:\\p', { ...WIN_ARGS, node: 'C:\\Tools&Co\\node.exe' })[0], /^note: the node path C:\\Tools&Co\\node\.exe holds '&'/);
+  assert.match(mergeGate.scheduleLines('C:\\p', { ...WIN_ARGS, plugin: 'C:\\%USERNAME%\\g' })[0], /^note: the plugin path .* holds '%'/);
+  const two = mergeGate.scheduleLines('C:\\a&b', { ...WIN_ARGS, node: 'C:\\n^x\\node.exe' });
+  assert.equal(two.length, 2, 'one note per path');
+  // a clean set still prints the line, and linux is not affected
+  assert.equal(mergeGate.scheduleLines('C:\\work\\proj', WIN_ARGS).length, 5);
+  assert.equal(mergeGate.scheduleLines('/p&q', LIN_ARGS)[1].includes('/p&q'), true);
 });
 
 test('schedule-line linux: the exact lines, daily at 02:00 by default', () => {

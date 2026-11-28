@@ -17,8 +17,10 @@ const fwd = (p) => String(p).replace(/\\/g, '/');
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const sha7 = (s) => String(s || '').slice(0, 7);
 // Text of git, a path or a task as one printable line: control characters removed, white space folded, cut.
+// (the bidirectional controls and the line separators are removed as well: a path is the worker's text)
+const INVISIBLE = new RegExp(`[${String.fromCharCode(0x202a)}-${String.fromCharCode(0x202e)}${String.fromCharCode(0x2066)}-${String.fromCharCode(0x2069)}${String.fromCharCode(0x200e, 0x200f, 0x061c, 0x2028, 0x2029)}]`, 'g');
 const line = (s, n = 300) => {
-  const t = queue.stripControl(String(s === undefined || s === null ? '' : s)).replace(/\s+/g, ' ').trim();
+  const t = queue.stripControl(String(s === undefined || s === null ? '' : s)).replace(INVISIBLE, '').replace(/\s+/g, ' ').trim();
   return t.length > n ? `${t.slice(0, n - 3)}...` : t;
 };
 
@@ -75,10 +77,38 @@ function worktrees(text) {
   return out;
 }
 
+// A criticalPaths entry as the owner may write it: backslashes as "/", a leading "./" or "/" dropped, a trailing "/" noted.
+// -> { g, dir } | null when nothing can match (empty after the cleaning, ".", or a ".." component).
+function critForm(entry) {
+  let g = fwd(String(entry).trim());
+  for (;;) {
+    const n = g.replace(/^\.\//, '').replace(/^\/+/, '');
+    if (n === g) break;
+    g = n;
+  }
+  const dir = /\/$/.test(g);
+  g = g.replace(/\/+$/, '');
+  if (!g || g === '.' || g.split('/').includes('..')) return null;
+  return { g, dir };
+}
+// One entry against one path: the glob as clone.globMatch reads it, and an entry that is a directory (a trailing "/", or no glob
+// character) also covers everything under it.
+function critMatch(rel, entry) {
+  const f = critForm(entry);
+  if (!f) return false;
+  if (clone.globMatch(rel, f.g)) return true;
+  return (f.dir || !/[*?]/.test(f.g)) && clone.globMatch(rel, `${f.g}/**`);
+}
+
+// The branches checked out in any worktree compare without regard to letter case where the file system does not tell
+// `main` from `Main` (Windows, macOS).
+const foldCase = (platform) => platform === 'win32' || platform === 'darwin';
+
 // The gate rules in the spec's order, with no side effect. task = { id, runner } (a queue task: the runner object holds head, base,
 // check, review, notTaken). cfg is the root's own config (unattended.mergeInto, criticalPaths, isolation.cloneSensitive).
+// opts.platform (default process.platform) chooses the letter case rule of G-2.
 // -> { ok: false, text } | { ok: true, into, from, to, base, branch } (from: the sha `into` is at, read once for the update).
-function evaluate(root, cfg, task) {
+function evaluate(root, cfg, task, opts = {}) {
   const skip = (text) => ({ ok: false, text });
   const failed = (step, res) => skip(G[11](step, res && res.err ? res.err : 'git did not answer'));
   const un = isObj(cfg) && isObj(cfg.unattended) ? cfg.unattended : {};
@@ -94,6 +124,12 @@ function evaluate(root, cfg, task) {
   const fmt = git(root, ['check-ref-format', intoRef]);
   if (fmt.code === null) return failed('git check-ref-format', fmt);
   if (fmt.code !== 0) return skip(G[1](line(into)));
+  // the branch must exist under exactly this spelling (a file system that ignores letter case would otherwise open another
+  // branch's ref file) and must not be a symbolic ref
+  const refs = git(root, ['for-each-ref', '--format=%(refname)%09%(symref)', 'refs/heads']);
+  if (refs.code !== 0) return failed('git for-each-ref', refs);
+  const exact = refs.text.split(/\r?\n/).map((l) => l.split('\t')).find((f) => f[0] === intoRef);
+  if (!exact || (exact[1] || '').trim() !== '') return skip(G[1](line(into)));
   const tipInto = git(root, ['rev-parse', '--verify', '--end-of-options', `${intoRef}^{commit}`]);
   if (tipInto.code === null) return failed('git rev-parse', tipInto);
   if (tipInto.code !== 0) return skip(G[1](line(into)));
@@ -103,7 +139,9 @@ function evaluate(root, cfg, task) {
   // G-2 no worktree holds it
   const wt = git(root, ['worktree', 'list', '--porcelain']);
   if (wt.code !== 0) return failed('git worktree list', wt);
-  const held = worktrees(wt.text).find((w) => w.branch === intoRef);
+  const fold = foldCase(opts.platform || process.platform);
+  const same = (a) => (fold ? String(a).toLowerCase() === intoRef.toLowerCase() : a === intoRef);
+  const held = worktrees(wt.text).find((w) => w.branch !== null && same(w.branch));
   if (held) return skip(G[2](line(into), line(held.dir, 400)));
 
   // G-3 the review and the check are bound to runner.head, and the branch is at it
@@ -141,8 +179,11 @@ function evaluate(root, cfg, task) {
     if (!Array.isArray(cfg.criticalPaths) || !cfg.criticalPaths.every((x) => typeof x === 'string')) return skip(G[11]('the gate', 'criticalPaths is not a list of strings'));
     crit = cfg.criticalPaths;
   }
+  // an entry that cannot match anything is no protection: the merge is skipped, never merged past it silently
+  const dead = crit.find((x) => critForm(x) === null);
+  if (dead !== undefined) return skip(G[11]('the gate', `criticalPaths holds an entry that can match no path: ${JSON.stringify(line(dead, 100))}`));
   for (const p of paths) {
-    const glob = crit.find((x) => clone.globMatch(p, x));
+    const glob = crit.find((x) => critMatch(p, x));
     if (glob !== undefined) return skip(G[7](line(p, 300), line(glob, 200)));
   }
   const num = git(root, ['diff', '--numstat', '-z', '--no-renames', r.base, r.head]);
@@ -160,9 +201,9 @@ function evaluate(root, cfg, task) {
 }
 
 // gate(root, cfg, task) -> { ok, text }: `text` is the G text when a rule fails; otherwise ok true and the branch and the commits.
-function gate(root, cfg, task) {
+function gate(root, cfg, task, opts = {}) {
   try {
-    return evaluate(root, cfg, task);
+    return evaluate(root, cfg, task, opts);
   } catch (e) {
     return { ok: false, text: G[11]('the gate', line(e && e.message, 300)) };
   }
@@ -172,7 +213,7 @@ function gate(root, cfg, task) {
 // to the head with `into`'s sha as the old value. opts.beforeUpdate({ into, from, to }) runs after the gate and just before the
 // update (the runner records its intent there; a test moves the branch there); an exception from it is not caught.
 function fastForward(root, cfg, task, opts = {}) {
-  const g = gate(root, cfg, task);
+  const g = gate(root, cfg, task, opts);
   if (!g.ok) return g;
   if (typeof opts.beforeUpdate === 'function') opts.beforeUpdate({ into: g.into, from: g.from, to: g.to });
   const u = git(root, ['update-ref', '--no-deref', '-m', `ghorc unattended: fast-forward ${g.into} to ${sha7(g.to)} (${g.branch})`, `refs/heads/${g.into}`, g.to, g.from]);
@@ -221,6 +262,16 @@ function scheduleLines(root, opts = {}) {
   const note = `note: ${plugin} holds the plugin version; print this line again after a plugin update.`;
 
   if (win) {
+    // cmd.exe acts on these characters outside quotes, and the \" of the /TR text is an escape for schtasks, not for cmd.exe: a path
+    // that holds one would split or change the pasted line, so no schtasks line is printed for it
+    const notes = [];
+    for (const [label, p] of [['the project root', root], ['the node path', node], ['the plugin path', plugin]]) {
+      const bad = [...new Set(String(p).match(/[&|<>^%!"]/g) || [])];
+      if (bad.length) {
+        notes.push(`note: ${label} ${line(p, 400)} holds ${bad.map((c) => `'${c}'`).join(' ')}, which cmd.exe acts on outside quotes; no schtasks line is printed. Put the command into a .cmd file by hand and point schtasks at that file.`);
+      }
+    }
+    if (notes.length) return notes;
     const name = `ghorc-unattended-${hash}`;
     const tr = `\\"${node}\\" \\"${script}\\" run --cwd \\"${P.normalize(root)}\\"`;
     const when = every === null ? `/SC DAILY /ST ${at}` : `/SC HOURLY /MO ${every}`;
