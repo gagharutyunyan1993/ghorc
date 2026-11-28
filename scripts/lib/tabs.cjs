@@ -1335,9 +1335,156 @@ function decodedPartner(p, ctx) {
   return null;
 }
 
+// D-8: a variable or a substitution among the words of a worker start (the guard cannot see what it becomes). maskSubst swaps each
+// $(...), ${...}, backtick span (bash) and @(...) (PowerShell) outside single quotes for a plain placeholder word, so the word
+// reading below sees it as one word; the table gives the original text back.
+const SUB_MARK = '$__ghorc_sub';
+function maskSubst(command, powershell) {
+  const s = String(command);
+  const subs = [];
+  const close = (at, open, shut) => {
+    let d = 0;
+    for (let k = at; k < s.length; k++) {
+      if (s[k] === open) d++;
+      else if (s[k] === shut && --d === 0) return k;
+    }
+    return s.length - 1;
+  };
+  let out = '';
+  let sq = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (sq) {
+      out += c;
+      if (c === "'") sq = false;
+      continue;
+    }
+    if (c === "'") {
+      sq = true;
+      out += c;
+      continue;
+    }
+    if (((c === '\\' && !powershell) || (c === '`' && powershell)) && i + 1 < s.length) {
+      out += c + s[i + 1];
+      i++;
+      continue;
+    }
+    let end = -1;
+    if (c === '$' && s[i + 1] === '(') end = close(i + 1, '(', ')');
+    else if (c === '$' && s[i + 1] === '{') end = close(i + 1, '{', '}');
+    else if (c === '`' && !powershell) end = s.indexOf('`', i + 1) < 0 ? s.length - 1 : s.indexOf('`', i + 1);
+    else if (c === '@' && powershell && s[i + 1] === '(') end = close(i + 1, '(', ')');
+    if (end >= 0) {
+      out += `${SUB_MARK}${subs.length}__`;
+      subs.push(s.slice(i, end + 1));
+      i = end;
+      continue;
+    }
+    out += c;
+  }
+  return { text: out, subs };
+}
+const VAR_WORD = /\$[A-Za-z_0-9{(@*#?!$^-]|`|%[A-Za-z_][A-Za-z0-9_]*%/;
+const hasVar = (w, powershell) => VAR_WORD.test(w) || (powershell && /^@[A-Za-z_(]/.test(w));
+const progBase = (w) => String(w).replace(/^.*[\\/]/, '').toLowerCase();
+const takesValue = (o) => CLAUDE_VALUE_OPTS.has(o) || CLAUDE_VARIADIC.has(o) || ['-u', '--unset', '-S', '-C'].includes(o); // the option lists are defined further down
+// the words of a claude start judged by D-8 (the environment words and the claude arguments, the quoted task prompt left out), or
+// null when the segment is not a claude start of that kind. quotedLast: the last claude argument is a quoted word (blanked "").
+const WS_EXEMPT = /^(?:\$(?:env:)?HERDR_WORKSPACE_ID|\$\{HERDR_WORKSPACE_ID\})$/i;
+function judgedWords(words, quotedLast, kind) {
+  const lc = words.map(progBase);
+  const cut = (sl) => (quotedLast && sl.length && !sl[sl.length - 1].startsWith('-') && !(sl.length > 1 && takesValue(sl[sl.length - 2])) ? sl.slice(0, -1) : sl);
+  if (kind === 'tab') {
+    // herdr tab create: every word but the value of --workspace when that is the own-workspace variable
+    const tb = lc.findIndex((b, k) => /^herdr(?:\.exe)?$/.test(b) && words[k + 1] === 'tab' && words[k + 2] === 'create');
+    if (tb < 0) return null;
+    const dd = words.indexOf('--', tb + 3);
+    const out = [];
+    for (let k = tb + 3; k < (dd < 0 ? words.length : dd); k++) {
+      const w = words[k];
+      if (w === '--workspace' && WS_EXEMPT.test(words[k + 1] || '')) k++;
+      else if (!(/^--workspace=/.test(w) && WS_EXEMPT.test(w.slice(w.indexOf('=') + 1)))) out.push(w);
+    }
+    return out;
+  }
+  const hc = lc.findIndex((b, k) => /^hc(?:\.exe)?$/.test(b) && words[k + 1] === 'run');
+  if (hc >= 0) {
+    const j = lc.findIndex((b, k) => k > hc + 1 && /^claude(?:\.(?:exe|cmd|bat|ps1))?$/.test(b));
+    if (j < 0) return null;
+    const e = lc.findIndex((b, k) => k > hc + 1 && k < j && /^env(?:\.exe)?$/.test(b));
+    return cut(words.slice(e >= 0 ? e : j));
+  }
+  const ag = lc.findIndex((b, k) => /^herdr(?:\.exe)?$/.test(b) && words[k + 1] === 'agent' && words[k + 2] === 'start');
+  if (ag >= 0) {
+    const kind = words.findIndex((w, k) => k > ag + 2 && (/^--kind=claude$/i.test(w) || (w === '--kind' && /^claude$/i.test(words[k + 1] || ''))));
+    if (kind < 0) return null;
+    const dd = words.indexOf('--', ag + 3);
+    return dd < 0 ? [] : cut(words.slice(dd + 1));
+  }
+  return null;
+}
+function variableWords(command, powershell, quotedLast, kind) {
+  const { text, subs } = maskSubst(command, powershell);
+  const back = (w) => w.replace(/\$__ghorc_sub(\d+)__/g, (_m, n) => subs[Number(n)] || '');
+  const bad = [];
+  try {
+    const raw = rawSegments(text, powershell);
+    for (const words of powershell ? splitAmp(raw) : raw) {
+      const sl = judgedWords(words.map(back), quotedLast, kind);
+      for (const w of sl || []) if (hasVar(w, powershell) && !bad.includes(w)) bad.push(w);
+    }
+  } catch {
+    /* the other checks stand */
+  }
+  return bad;
+}
+const D8 = (w) => `worker profile: ${w} is a variable or substitution in a worker start; while isolation.workerProfile is on the guard must see every word as it will run. Write the value out.`;
+
+// The text of `herdr pane list` or `herdr tab list` (noun 'pane' | 'tab'), or null when it cannot be had: a failed, timed-out or missing
+// program. The seams GHORC_HERDR_PANES_JSON / GHORC_HERDR_TABS_JSON hold the answer (no process is started then). Bounded by listMs
+// like the agent list read, HERDR_BIN_PATH tried as in lib/backend.cjs when herdr is not on PATH.
+function readHerdrView(env, noun) {
+  const seam = env[noun === 'pane' ? 'GHORC_HERDR_PANES_JSON' : 'GHORC_HERDR_TABS_JSON'];
+  if (seam !== undefined) return String(seam);
+  try {
+    let r = backend.runTool(backend.herdrSpec(env), [noun, 'list'], undefined, listMs(env));
+    const alt = String(env.HERDR_BIN_PATH || '').trim();
+    if (r.missing && alt && !String(env.GHORC_HERDR_BIN || '').trim()) r = backend.runTool([alt], [noun, 'list'], undefined, listMs(env));
+    return r.missing || r.status !== 0 ? null : r.stdout;
+  } catch {
+    return null;
+  }
+}
+// The rows under result[key] of an answer that is JSON with that array, else null.
+function viewRows(text, key) {
+  try {
+    const j = JSON.parse(text);
+    const rows = j && j.result && j.result[key];
+    return Array.isArray(rows) ? rows.filter((r) => r && typeof r === 'object') : null;
+  } catch {
+    return null;
+  }
+}
+// D-9, third condition: exactly one pane row has pane_id `pane`; exactly one tab row has label `label` (exact compare; among the own
+// workspace's tabs when that is known, both lists hold every workspace, else among all); that tab's tab_id is the pane's tab_id and
+// its workspace_id the own workspace (the point is skipped when the own workspace is not known). Any failure is false.
+function paneInTabOf(label, pane, ownWs, env) {
+  const tabsText = readHerdrView(env, 'tab');
+  const panesText = tabsText === null ? null : readHerdrView(env, 'pane');
+  if (tabsText === null || panesText === null) return false;
+  const tabRows = viewRows(tabsText, 'tabs');
+  const paneRows = viewRows(panesText, 'panes');
+  if (!tabRows || !paneRows) return false;
+  const panes = paneRows.filter((r) => r.pane_id === pane);
+  const inWs = (r) => !ownWs || String(r.workspace_id == null ? '' : r.workspace_id).toLowerCase() === ownWs;
+  const tabs = tabRows.filter((r) => String(r.label == null ? '' : r.label) === label && inWs(r));
+  if (panes.length !== 1 || tabs.length !== 1) return false;
+  return typeof tabs[0].tab_id === 'string' && tabs[0].tab_id !== '' && tabs[0].tab_id === panes[0].tab_id;
+}
+
 // -> { args: the corrected claude arguments or null, env: words for the corrected form (hc: after env), tail, drop: token indices of
 // contradicting words to leave out of the corrected form }; the violations go to v.
-function checkProfile(p, ctx, v, fixedArgs) {
+function checkProfile(p, ctx, v, fixedArgs, name) {
   const s = ctx.s;
   const out = { args: null, env: [], tail: [], drop: new Set() };
   if (!Array.isArray(s.profileWords) || !s.profileEnv || typeof s.state !== 'function') {
@@ -1375,6 +1522,24 @@ function checkProfile(p, ctx, v, fixedArgs) {
     };
     for (const w of e.set) check(w, nameOfWord(w));
     for (const n of e.unset) check(`${n}=`, n);
+    // D-8: every word but the value of --workspace when that is the own-workspace variable (the decoded words of the one-line shape)
+    if (c) {
+      const dd = c.words.indexOf('--');
+      const end = dd < 0 ? c.words.length : dd;
+      const seen = [];
+      for (let k = 3; k < end; k++) {
+        const w = c.words[k];
+        if (w === '--workspace' && WS_EXEMPT.test(c.words[k + 1] || '')) {
+          k++;
+          continue;
+        }
+        if (/^--workspace=/.test(w) && WS_EXEMPT.test(w.slice(w.indexOf('=') + 1))) continue;
+        if (hasVar(w, ctx.powershell) && !seen.includes(w)) seen.push(w);
+      }
+      for (const w of seen) v.push(D8(w));
+    }
+    // the same on the words as they stand when the one-line shape does not hold (that is refused on its own), deduplicated
+    for (const w of variableWords(ctx.command || '', ctx.powershell, false, 'tab')) if (!v.includes(D8(w))) v.push(D8(w));
   } else {
     const q = decodedPartner(p, ctx);
     const args = q ? q.args : p.args;
@@ -1416,6 +1581,34 @@ function checkProfile(p, ctx, v, fixedArgs) {
         if (!exact) add.push(w);
       }
       out.env = add;
+    }
+  }
+  if (p.type !== 'tab-create') {
+    // D-8: a variable or substitution among the environment words and the claude arguments (the quoted task prompt is not judged)
+    for (const w of variableWords(ctx.command || '', ctx.powershell, p.args[p.args.length - 1] === '""', 'start')) v.push(D8(w));
+    // D-9 (fails closed): herdr agent start of a worker only when ALL hold: a record of an allowed profiled tab create of this label,
+    // --pane with a literal value, and `herdr pane list` + `herdr tab list` (read here, after the two cheap conditions, see
+    // paneInTabOf) showing that pane in the one tab labelled with the name, in the own workspace. Anything else, an unreadable list or
+    // a name the guard cannot resolve included, is D-9.
+    if (p.type === 'agent-start') {
+      let ok = false;
+      if (name) {
+        const low = String(name).toLowerCase();
+        const rec = readTabState(ctx.session || 'unknown').profTabs;
+        const q = decodedPartner(p, ctx);
+        const pane = optVals((q || p).opts, '--pane')[0];
+        // the cheap conditions first; only then the two reads (herdr pane list, herdr tab list)
+        ok =
+          Boolean(rec) &&
+          typeof rec === 'object' &&
+          typeof rec[low] === 'number' &&
+          Date.now() - rec[low] < PROFTAB_KEEP_MS &&
+          Boolean(pane) &&
+          !unknownValue(pane.value) &&
+          paneInTabOf(String(name), String(pane.value), String(ctx.workspace || '').toLowerCase(), process.env);
+      }
+      const shown = name || (p.name && p.name.t) || '<name>';
+      if (!ok) v.push(`worker profile: ${shown} has no tab that this lead created with the profile's environment words; create it first (herdr tab create ... --label ${shown} with the words of node "${lib.pluginRoot()}/scripts/worker-profile.cjs" --args), then start the worker in that tab's pane.`);
     }
   }
   // the start state (the pre-start check) is the last check; its text is the violation
@@ -1564,7 +1757,7 @@ function checkParsed(p, ctx) {
       const before = v.length;
       let fixedArgs = checkClaudeArgs(p.args, name, known, known ? (roleOf(name) === 'lead' ? s.leadPerm : s.workerPerm) : s.workerPerm, v, s.leadPrefix);
       if (s.profile && roleOf(name) === 'worker' && !(known && parseName(name, s.leadPrefix).long)) {
-        const prof = checkProfile(p, ctx, v, fixedArgs);
+        const prof = checkProfile(p, ctx, v, fixedArgs, known ? name : null);
         if (prof.args) fixedArgs = prof.args;
       }
       if (v.length > before || v.length) fixed = [...(p.dd >= 0 ? tk.slice(0, p.dd + 1) : [...tk, '--']), ...fixedArgs];
@@ -1639,6 +1832,10 @@ function checkParsed(p, ctx) {
         prof = checkProfile(p, ctx, v, fixedArgs);
         if (prof.args) fixedArgs = prof.args;
       }
+    } else if (s.profile && role === 'worker' && !(parsed && parsed.long)) {
+      // env followed by a word that is no program (a variable could expand to NAME=value words or to claude itself): when claude stands
+      // further on, the words in front of it are judged by D-8 all the same
+      for (const w of variableWords(ctx.command || '', ctx.powershell, p.tokens[p.tokens.length - 1] === '""', 'start')) v.push(D8(w));
     }
     if (v.length && !p.envBad) { // with an env option that cannot be read a corrected form would only echo it
       let head = tk.slice(0, p.progIdx);
@@ -1897,6 +2094,7 @@ const CLOSE_CHECK_MS = 60 * 60 * 1000;
 // whose tab has not shown up in the list yet is remembered this long
 const NORESULT_GRACE_MS = 60 * 1000;
 const TASK_KEEP_MS = 60 * 60 * 1000;
+const PROFTAB_KEEP_MS = 24 * 60 * 60 * 1000; // a recorded profiled worker tab (isolation.workerProfile) is trusted for this long
 
 // A text that only drives the session (/exit, /clear, /compact ...) is not a task: the closing sequence (result accepted, `/exit`)
 // must not make the delivered result stale. Judged on the decoded text of the send, before quotes are blanked.
@@ -2005,6 +2203,27 @@ function recordTasks(session, names, now = Date.now()) {
   writeTabState(session, st, now);
 }
 
+// The worker labels of the allowed `herdr tab create` commands in a command (lowercase): a worker tab that the profile's environment
+// words were checked on. Recorded after the whole command passed, read by the D-9 check of `herdr agent start`.
+function profileTabNames(command, powershell, s) {
+  const out = [];
+  for (const p of parseCommand(command, powershell)) {
+    if (p.type !== 'tab-create') continue;
+    const l = optVals(p.opts, '--label')[0];
+    if (!l || unknownValue(l.value) || nameViolation(l.value, s.leadPrefix, '--label')) continue;
+    const pn = parseName(l.value, s.leadPrefix);
+    if (pn.ok && pn.role === 'worker' && !pn.long && !out.includes(l.value.toLowerCase())) out.push(l.value.toLowerCase());
+  }
+  return out;
+}
+function recordProfileTabs(session, names, now = Date.now()) {
+  if (!names.length) return;
+  const st = readTabState(session);
+  st.profTabs = { ...(st.profTabs && typeof st.profTabs === 'object' && !Array.isArray(st.profTabs) ? st.profTabs : {}) };
+  for (const n of names) st.profTabs[n] = now;
+  writeTabState(session, st, now);
+}
+
 // Records the names of an hc close in the state of this session, for the CLOSE? check of the next report.
 function recordClose(session, names, now = Date.now()) {
   if (!names.length) return;
@@ -2092,6 +2311,13 @@ function evaluate(live, prevState, now, { root, s, workspace = '', session = '' 
   for (const [key, at] of Object.entries(taskedOld)) {
     if (typeof at !== 'number') continue;
     if (state.workers[key] || (!prevState.workers[key] && !listedNames.has(key) && now - at < TASK_KEEP_MS)) state.tasked = { ...(state.tasked || {}), [key]: at };
+  }
+  // the profiled worker tabs recorded at herdr tab create: kept until the worker they made has come and gone, or for PROFTAB_KEEP_MS
+  if (prevState.profTabs && typeof prevState.profTabs === 'object' && !Array.isArray(prevState.profTabs)) {
+    for (const [key, at] of Object.entries(prevState.profTabs)) {
+      if (typeof at !== 'number' || now - at >= PROFTAB_KEEP_MS || (prevState.workers[key] && !state.workers[key])) continue;
+      state.profTabs = { ...(state.profTabs || {}), [key]: at };
+    }
   }
   const agentCount = rows.filter((r) => !r.long).length;
   const lines = [];
@@ -2216,6 +2442,11 @@ module.exports = {
   recordClose,
   taskNames,
   recordTasks,
+  profileTabNames,
+  recordProfileTabs,
+  readHerdrView,
+  viewRows,
+  paneInTabOf,
   NORESULT_GRACE_MS,
   parseHerdrList,
   parseHcList,

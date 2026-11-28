@@ -91,8 +91,38 @@ function hc(p, o = {}) {
     .join(' ');
 }
 const WS = '--workspace $HERDR_WORKSPACE_ID --no-focus';
+// rows in the shape of the real `herdr tab list` / `herdr pane list` (a fresh plain shell pane has no agent keys); the seams
+// GHORC_HERDR_TABS_JSON / GHORC_HERDR_PANES_JSON carry the text of the two answers
+const tabRow = (label, tab = 'w1:t1', ws = 'w1', extra = {}) => ({ agent_status: 'unknown', focused: false, label, number: 1, pane_count: 1, tab_id: tab, workspace_id: ws, ...extra });
+const paneRow = (pane = 'w1:p1', tab = 'w1:t1', ws = 'w1', extra = {}) => ({
+  agent_status: 'unknown',
+  cwd: '/x',
+  focused: false,
+  pane_id: pane,
+  revision: 0,
+  scroll: { max_offset_from_bottom: 0, offset_from_bottom: 0, viewport_rows: 24 },
+  tab_id: tab,
+  terminal_id: 'term-1',
+  workspace_id: ws,
+  ...extra,
+});
+const tabsText = (rows) => JSON.stringify({ id: 'cli:tab:list', result: { tabs: rows } });
+const panesText = (rows) => JSON.stringify({ id: 'cli:pane:list', result: { panes: rows } });
+// the environment of a hook run: the tab list and the pane list as the two seams carry them (text as is, or rows)
+const viewEnv = (tabRows, paneRows) => ({
+  GHORC_HERDR_TABS_JSON: typeof tabRows === 'string' ? tabRows : tabsText(tabRows),
+  GHORC_HERDR_PANES_JSON: typeof paneRows === 'string' ? paneRows : panesText(paneRows),
+});
+// the usual good view: the tab labelled `name` and its pane w1:p1
+const goodView = (name = 'a-implementer') => viewEnv([tabRow(name)], [paneRow()]);
 const tabCreate = (p, label, env = p.w.herdrEnv) => `herdr tab create ${WS} --label ${label} --cwd . ${env}`.trim();
 const agentStart = (p, name, claude = p.w.claude) => `herdr agent start ${name} --kind claude --pane w1:p1 -- -n ${name} --model sonnet --effort medium ${claude}`.trim();
+// the printed hc environment words: the dropped names (each behind -u) and the set words (NAME=value)
+const unsetOf = (p) => {
+  const t = p.w.hcEnv.split(' ');
+  return t.flatMap((x, k) => (t[k - 1] === '-u' ? [x] : []));
+};
+const setOf = (p) => p.w.hcEnv.split(' ').filter((x, k, t) => x !== '-u' && t[k - 1] !== '-u');
 const without = (text, ...drop) => drop.reduce((t, d) => t.replace(d, ''), text).replace(/\s+/g, ' ').trim();
 const cfgIso = (p) => JSON.parse(fs.readFileSync(path.join(p.cwd, '.claude', 'ghorc.json'), 'utf8'));
 const setCfg = (p, fn) => {
@@ -105,8 +135,13 @@ const setCfg = (p, fn) => {
 
 test('profile on: the printed hc start is allowed', () => {
   const p = ready();
-  assert.match(p.w.hcEnv, /^-u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN GHORC_ROLE=worker$/);
-  assert.match(p.w.claude, /^--setting-sources project --settings \S+ --plugin-dir \S+ --add-dir \S+ --strict-mcp-config --tools Read,Glob,Grep,Edit,Write,Bash --permission-mode dontAsk$/);
+  // the shape comes from the printed words, nothing about their values is typed here: one -u per dropped name, the set words, every
+  // profile option once, the tool list of the config
+  assert.deepEqual(unsetOf(p), DROP);
+  assert.ok(setOf(p).includes('GHORC_ROLE=worker'));
+  const cw = p.w.claude.split(' ');
+  for (const o of profile.SINGLE_WITH_PROFILE) assert.equal(cw.filter((x) => x === o).length, 1, o);
+  assert.equal(cw[cw.indexOf('--tools') + 1], ISO.workerTools.join(','));
   allowed(pre(p, hc(p)));
   allowed(pre(p, hc(p), { tool: 'PowerShell' }), 'PowerShell');
   // the words are plain, so also with no prompt and with another model
@@ -120,7 +155,7 @@ test('profile on: missing profile words are denied with the corrected form', () 
   assert.ok(denied(r));
   const why = reasonOf(r);
   assert.match(why, /the profile words are missing/);
-  assert.ok(why.includes('--permission-mode dontAsk'), why);
+  assert.ok(why.includes(p.w.claude), why);
   assert.ok(why.includes(`node "${profile.pluginRoot()}/scripts/worker-profile.cjs" --args`), why);
   // D-1 verbatim
   assert.ok(why.includes(`worker profile: the profile words are missing or out of order; they go after the other claude arguments as one run: ${p.w.claude} (print them with node`), why);
@@ -144,7 +179,7 @@ test('profile on: words out of order, split or not one run are denied', () => {
   // a word short
   assert.match(reasonOf(pre(p, hc(p, { claude: t.slice(0, -2).join(' ') }))), /the profile words are missing or out of order/);
   // another tool list
-  const tools = p.w.claude.replace('Read,Glob,Grep,Edit,Write,Bash', 'Read,Glob,Grep,Edit,Write,Bash,WebFetch');
+  const tools = p.w.claude.replace(ISO.workerTools.join(','), `${ISO.workerTools.join(',')},WebFetch`);
   assert.match(reasonOf(pre(p, hc(p, { claude: tools }))), /the profile words are missing or out of order/);
   // the corrected form of an out-of-order start has the run once and in order
   const fixed = /Corrected form: (.*)/.exec(reasonOf(r))[1];
@@ -181,10 +216,15 @@ test('profile on: forbidden options (the allow-list of AM-1) and doubled profile
   assert.match(reasonOf(second), d3('--permission-mode'));
   assert.match(reasonOf(pre(p, hc(p, { claude: `${p.w.claude} --permission-mode=bypassPermissions` }))), d3('--permission-mode'));
   assert.match(reasonOf(pre(p, hc(p, { claude: `--permission-mode=bypassPermissions ${p.w.claude}` }))), d3('--permission-mode'));
-  for (const opt of ['--setting-sources', '--settings', '--plugin-dir', '--add-dir', '--tools']) {
-    assert.match(reasonOf(pre(p, hc(p, { claude: `${p.w.claude} ${opt}=x` }))), d3(opt), opt);
+  // every profile option: a second copy of it (its words as printed) and the `--x=y` form
+  const cwords = p.w.claude.split(' ');
+  for (const opt of profile.SINGLE_WITH_PROFILE) {
+    const at = cwords.indexOf(opt);
+    let end = at + 1;
+    while (end < cwords.length && !cwords[end].startsWith('--')) end++;
+    assert.match(reasonOf(pre(p, hc(p, { claude: `${p.w.claude} ${cwords.slice(at, end).join(' ')}` }))), d3(opt), `a copy of ${opt}`);
+    assert.match(reasonOf(pre(p, hc(p, { claude: `${p.w.claude} ${opt}=x` }))), d3(opt), `${opt}=x`);
   }
-  assert.match(reasonOf(pre(p, hc(p, { claude: `${p.w.claude} --strict-mcp-config` }))), d3('--strict-mcp-config'));
   // -n, --model, --effort stay allowed, also in the = form
   allowed(pre(p, hc(p, { claude: p.w.claude }).replace('-n a-implementer --model sonnet --effort medium', '--name=a-implementer --model=sonnet --effort=medium')));
 });
@@ -194,6 +234,7 @@ test('profile on: forbidden options (the allow-list of AM-1) and doubled profile
 test('profile on: hc environment words (envScrub false: the default)', () => {
   const p = ready();
   const set = 'GHORC_ROLE=worker';
+  const sets = setOf(p).join(' '); // every printed set word
   const noRole = pre(p, hc(p, { env: `${ENV} ${without(p.w.hcEnv, set)}` }));
   assert.ok(denied(noRole));
   assert.ok(reasonOf(noRole).includes(`worker profile: ${set} is missing in front of claude (env ${set} claude ...).`), reasonOf(noRole));
@@ -205,9 +246,9 @@ test('profile on: hc environment words (envScrub false: the default)', () => {
   // the corrected form of each is allowed
   for (const r of [noRole, noUnset]) allowed(pre(p, /Corrected form: (.*)/.exec(reasonOf(r))[1]), reasonOf(r));
   // env -i with the set word: allowed, also with PATH; without the set word: denied
-  allowed(pre(p, hc(p, { env: `${ENV} -i ${set}` })));
-  allowed(pre(p, hc(p, { env: `${ENV} --ignore-environment ${set} PATH=/usr/bin` })));
-  allowed(pre(p, hc(p, { env: `${ENV} - ${set}` })));
+  allowed(pre(p, hc(p, { env: `${ENV} -i ${sets}` })));
+  allowed(pre(p, hc(p, { env: `${ENV} --ignore-environment ${sets} PATH=/usr/bin` })));
+  allowed(pre(p, hc(p, { env: `${ENV} - ${sets}` })));
   assert.ok(denied(pre(p, hc(p, { env: `${ENV} -i` }))));
   assert.match(reasonOf(pre(p, hc(p, { env: `${ENV} -i PATH=/usr/bin` }))), /GHORC_ROLE=worker is missing/);
   // no env at all
@@ -217,7 +258,7 @@ test('profile on: hc environment words (envScrub false: the default)', () => {
   assert.match(reasonOf(bare), /GH_TOKEN must be removed/);
   allowed(pre(p, /Corrected form: (.*)/.exec(reasonOf(bare))[1]));
   // --unset NAME and --unset=NAME are read like -u NAME
-  allowed(pre(p, hc(p, { env: `${ENV} --unset GH_TOKEN --unset=GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN ${set}` })));
+  allowed(pre(p, hc(p, { env: `${ENV} --unset GH_TOKEN --unset=GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN ${sets}` })));
   // the scrub word is not asked for while isolation.envScrub is false, and an extra word does not hurt
   allowed(pre(p, hc(p, { env: `${ENV} ${p.w.hcEnv} MYVAR=1` })));
 });
@@ -225,7 +266,7 @@ test('profile on: hc environment words (envScrub false: the default)', () => {
 test('profile on: hc environment words (envScrub true)', () => {
   const p = ready({ envScrub: true });
   const scrub = 'CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1';
-  assert.match(p.w.hcEnv, new RegExp(`GHORC_ROLE=worker ${scrub}$`));
+  assert.ok(setOf(p).includes(scrub), p.w.hcEnv);
   allowed(pre(p, hc(p)));
   const noScrub = pre(p, hc(p, { env: `${ENV} ${without(p.w.hcEnv, scrub)}` }));
   assert.ok(denied(noScrub));
@@ -234,8 +275,8 @@ test('profile on: hc environment words (envScrub true)', () => {
   const noUnset = pre(p, hc(p, { env: `${ENV} ${without(p.w.hcEnv, '-u GH_TOKEN')}` }));
   assert.match(reasonOf(noUnset), /GH_TOKEN must be removed/);
   // env -i with both set words
-  allowed(pre(p, hc(p, { env: `${ENV} -i GHORC_ROLE=worker ${scrub}` })));
-  assert.match(reasonOf(pre(p, hc(p, { env: `${ENV} -i GHORC_ROLE=worker` }))), new RegExp(`${scrub} is missing`));
+  allowed(pre(p, hc(p, { env: `${ENV} -i ${setOf(p).join(' ')}` })));
+  assert.match(reasonOf(pre(p, hc(p, { env: `${ENV} -i ${setOf(p).filter((x) => x !== scrub).join(' ')}` }))), new RegExp(`${scrub} is missing`));
 });
 
 test('profile on: an environment word that is contradicted is denied (AM-2)', () => {
@@ -306,16 +347,298 @@ test('profile on: herdr tab create and agent start', () => {
   // a long-lived tab and a lead tab need no profile words
   allowed(pre(p, tabCreate(p, 'a-runner', '--env GHORC_ROLE=worker')));
   allowed(pre(p, tabCreate(p, 'lead-x', '--env GHORC_ROLE=lead')));
-  // agent start: the words, or D-1; a lead start has no check
-  allowed(pre(p, agentStart(p, 'a-implementer')));
-  const noWords = pre(p, agentStart(p, 'a-implementer', ''));
+  // agent start (the tab above was created and recorded, and the list shows its pane): the words, or D-1; a lead start has no check
+  const env = goodView();
+  allowed(pre(p, agentStart(p, 'a-implementer'), { env }));
+  const noWords = pre(p, agentStart(p, 'a-implementer', ''), { env });
   assert.ok(denied(noWords));
   assert.match(reasonOf(noWords), /the profile words are missing or out of order/);
-  allowed(pre(p, /Corrected form: (.*)/.exec(reasonOf(noWords))[1]));
+  allowed(pre(p, /Corrected form: (.*)/.exec(reasonOf(noWords))[1], { env }));
   allowed(pre(p, 'herdr agent start lead-x --kind claude --pane w1:p1 -- -n lead-x --model opus --effort medium'));
   allowed(pre(p, 'herdr agent start a-runner --kind claude --pane w1:p1 -- -n a-runner --model sonnet --effort medium'));
-  assert.match(reasonOf(pre(p, agentStart(p, 'a-implementer', `${p.w.claude} --dangerously-skip-permissions`))), /--dangerously-skip-permissions is not allowed/);
-  assert.match(reasonOf(pre(p, agentStart(p, 'a-implementer', `${p.w.claude} --permission-mode=bypassPermissions`))), /--permission-mode appears more than once/);
+  assert.match(reasonOf(pre(p, agentStart(p, 'a-implementer', `${p.w.claude} --dangerously-skip-permissions`), { env })), /--dangerously-skip-permissions is not allowed/);
+  assert.match(reasonOf(pre(p, agentStart(p, 'a-implementer', `${p.w.claude} --permission-mode=bypassPermissions`), { env })), /--permission-mode appears more than once/);
+});
+
+// ---- D-9: a worker starts in the pane of a tab that this lead created with the profile's environment words ----
+
+const recorded = (p) => {
+  try {
+    return JSON.parse(fs.readFileSync(tabs.stateFile(p.sid), 'utf8')).profTabs || {};
+  } catch {
+    return {};
+  }
+};
+const d9 = (p, n) => `worker profile: ${n} has no tab that this lead created with the profile's environment words; create it first (herdr tab create ... --label ${n} with the words of node "${profile.pluginRoot()}/scripts/worker-profile.cjs" --args), then start the worker in that tab's pane.`;
+
+test('profile on: herdr agent start needs a recorded profiled tab create of its label (D-9)', () => {
+  const p = ready();
+  const env = goodView();
+  const isD9 = (r, n = 'a-implementer') => {
+    assert.ok(denied(r), r.out);
+    assert.ok(reasonOf(r).includes(d9(p, n)), reasonOf(r));
+  };
+  // no record yet
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env }));
+  // a tab create that is denied leaves no record
+  assert.ok(denied(pre(p, tabCreate(p, 'a-implementer', ''))));
+  assert.deepEqual(recorded(p), {});
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env }));
+  // a record for another label does not count
+  allowed(pre(p, tabCreate(p, 'b-scout')));
+  assert.deepEqual(Object.keys(recorded(p)), ['b-scout']);
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env }));
+  // an allowed tab create of the label: recorded, and the start is allowed
+  allowed(pre(p, tabCreate(p, 'a-implementer')));
+  assert.equal(typeof recorded(p)['a-implementer'], 'number');
+  assert.deepEqual(Object.keys(recorded(p)).sort(), ['a-implementer', 'b-scout']);
+  allowed(pre(p, agentStart(p, 'a-implementer'), { env }));
+  // a lead tab and a long-lived tab are not recorded
+  allowed(pre(p, tabCreate(p, 'lead-y', '--env GHORC_ROLE=lead')));
+  allowed(pre(p, tabCreate(p, 'a-runner', '--env GHORC_ROLE=worker')));
+  assert.deepEqual(Object.keys(recorded(p)).sort(), ['a-implementer', 'b-scout']);
+  // the record survives the monitor events (UserPromptSubmit rewrites the state)
+  mon(p, 'UserPromptSubmit', { GHORC_CAPACITY_HC_JSON: hcl([]) });
+  assert.equal(typeof recorded(p)['a-implementer'], 'number');
+  // another session of the same project has its own records
+  const other = { ...p, sid: sidOf() };
+  isD9(pre(other, agentStart(p, 'a-implementer'), { env }));
+});
+
+test('profile on: D-9 fails closed (no --pane, a variable --pane, unreadable lists, a pane or tab not listed, another tab, an unresolved name)', () => {
+  const p = ready();
+  allowed(pre(p, tabCreate(p, 'a-implementer')));
+  const good = goodView();
+  const isD9 = (r, n = 'a-implementer') => {
+    assert.ok(denied(r), r.out);
+    assert.ok(reasonOf(r).includes(d9(p, n)), reasonOf(r));
+  };
+  allowed(pre(p, agentStart(p, 'a-implementer'), { env: good }));
+  // --pane missing
+  isD9(pre(p, agentStart(p, 'a-implementer').replace(' --pane w1:p1', ''), { env: good }));
+  // --pane with a variable or a quoted-away value is not a literal the guard can match
+  isD9(pre(p, agentStart(p, 'a-implementer').replace('--pane w1:p1', '--pane $PANE'), { env: good }));
+  isD9(pre(p, agentStart(p, 'a-implementer').replace('--pane w1:p1', '--pane $(herdr x)'), { env: good }));
+  // a list is not readable: not JSON, an error object, an empty answer, no array under result (either list, the other one fine)
+  const errObj = JSON.stringify({ id: 'x', error: { code: 'boom' } });
+  const noArr = JSON.stringify({ result: {} });
+  for (const bad of ['garbage', errObj, '', noArr, '[]']) {
+    isD9(pre(p, agentStart(p, 'a-implementer'), { env: viewEnv(bad, [paneRow()]) }));
+    isD9(pre(p, agentStart(p, 'a-implementer'), { env: viewEnv([tabRow('a-implementer')], bad) }));
+    isD9(pre(p, agentStart(p, 'a-implementer'), { env: viewEnv(bad, bad) }));
+  }
+  // the lists are readable but show no pane / no tab (empty lists, another pane id, a pane id that differs by case)
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env: viewEnv([], []) }));
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env: viewEnv([tabRow('a-implementer')], []) }));
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env: viewEnv([], [paneRow()]) }));
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env: viewEnv([tabRow('a-implementer')], [paneRow('w1:p9')]) }));
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env: viewEnv([tabRow('a-implementer')], [paneRow('W1:P1')]) }));
+  // the pane is in another tab: the tab of another label, or the tab of the label is a different tab
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env: viewEnv([tabRow('b-scout')], [paneRow()]) }));
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env: viewEnv([tabRow('b-scout', 'w1:t1'), tabRow('a-implementer', 'w1:t2')], [paneRow('w1:p1', 'w1:t1')]) }));
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env: viewEnv([tabRow('a-implementer', 'w1:t2')], [paneRow('w1:p1', 'w1:t1')]) }));
+  // the label compares exactly (no case folding, no trimming)
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env: viewEnv([tabRow('A-Implementer')], [paneRow()]) }));
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env: viewEnv([tabRow('a-implementer ')], [paneRow()]) }));
+  // two tabs with the label (same workspace): not exactly one
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env: viewEnv([tabRow('a-implementer', 'w1:t1'), tabRow('a-implementer', 'w1:t2')], [paneRow('w1:p1', 'w1:t1')]) }));
+  // two rows for the pane
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env: viewEnv([tabRow('a-implementer')], [paneRow(), paneRow()]) }));
+  // a tab row with no tab_id, a pane row with no tab_id
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env: viewEnv([tabRow('a-implementer', undefined, 'w1', { tab_id: undefined })], [paneRow('w1:p1', undefined, 'w1', { tab_id: undefined })]) }));
+  // the pane and its tab of another workspace (the own workspace is w1)
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env: viewEnv([tabRow('a-implementer', 'w2:t1', 'w2')], [paneRow('w1:p1', 'w2:t1', 'w2')]) }));
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env: viewEnv([tabRow('a-implementer', 'w2:t1', 'w2')], [paneRow('w1:p1', 'w1:t1', 'w1')]) }));
+  // the same label in another workspace does not matter: the tab of the own workspace is the one (both real lists hold every workspace)
+  allowed(pre(p, agentStart(p, 'a-implementer'), { env: viewEnv([tabRow('a-implementer', 'w2:t1', 'w2'), tabRow('a-implementer'), tabRow('x', 'w3:t1', 'w3')], [paneRow('w2:p1', 'w2:t1', 'w2'), paneRow(), paneRow('w3:p1', 'w3:t1', 'w3')]) }));
+  // the workspace id compares without case
+  allowed(pre(p, agentStart(p, 'a-implementer'), { env: viewEnv([tabRow('a-implementer', 'W1:T1', 'W1')], [paneRow('w1:p1', 'W1:T1', 'W1')]) }));
+  // a seam is taken as the answer: no process is started for either list (the herdr binary of this run would leave a marker file)
+  const marker = path.join(p.cwd, 'herdr-was-run.txt');
+  const spy = path.join(p.cwd, 'spy-herdr.cjs');
+  fs.writeFileSync(spy, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, process.argv.slice(2).join(' ') + '\\n', { flag: 'a' });`);
+  const spyEnv = { GHORC_HERDR_BIN: JSON.stringify([process.execPath, spy]) };
+  allowed(pre(p, agentStart(p, 'a-implementer'), { env: { ...good, ...spyEnv } }));
+  assert.equal(fs.existsSync(marker), false, 'a seam is set for both lists: no process');
+  // one seam only: the other list is read by the process (the tab list seam set, the pane list asked from the binary)
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env: { GHORC_HERDR_TABS_JSON: tabsText([tabRow('a-implementer')]), ...spyEnv } }));
+  assert.match(fs.readFileSync(marker, 'utf8'), /^pane list$/m);
+  assert.doesNotMatch(fs.readFileSync(marker, 'utf8'), /tab list/);
+  // a name the guard cannot resolve (a variable, missing): D-9 with the word as written
+  const noName = pre(p, 'herdr agent start --kind claude --pane w1:p1 -- ' + p.w.claude, { env: good });
+  assert.ok(denied(noName));
+  assert.ok(reasonOf(noName).includes(d9(p, '<name>')), reasonOf(noName));
+  const varName = pre(p, agentStart(p, '$NAME'), { env: good });
+  assert.ok(denied(varName));
+  assert.ok(reasonOf(varName).includes(d9(p, '$NAME')), reasonOf(varName));
+  // an invalid name is refused for the name and for D-9
+  const badName = pre(p, agentStart(p, 'Bad_Name'), { env: goodView('Bad_Name') });
+  assert.ok(denied(badName));
+  assert.match(reasonOf(badName), /agent name "Bad_Name" is not allowed|Bad_Name/);
+  assert.ok(reasonOf(badName).includes('has no tab that this lead created'), reasonOf(badName));
+  // an old record is not trusted: the guard keeps 24 hours
+  const st = JSON.parse(fs.readFileSync(tabs.stateFile(p.sid), 'utf8'));
+  st.profTabs['a-implementer'] = Date.now() - 25 * 3600 * 1000;
+  fs.writeFileSync(tabs.stateFile(p.sid), JSON.stringify(st));
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env: good }));
+  // a fresh record again; the lists now come from processes: a missing program, a failing one, one that does not answer in time
+  st.profTabs['a-implementer'] = Date.now();
+  fs.writeFileSync(tabs.stateFile(p.sid), JSON.stringify(st));
+  allowed(pre(p, agentStart(p, 'a-implementer'), { env: good }));
+  const prog = (name, code) => {
+    const f = path.join(p.cwd, name);
+    fs.writeFileSync(f, code);
+    return { GHORC_HERDR_BIN: JSON.stringify([process.execPath, f]) };
+  };
+  const ans = (rows, kind) => JSON.stringify(kind === 'tab' ? { id: 'cli:tab:list', result: { tabs: rows } } : { id: 'cli:pane:list', result: { panes: rows } });
+  const okProg = prog('ok-herdr.cjs', `process.stdout.write(process.argv[2] === 'tab' ? ${JSON.stringify(ans([tabRow('a-implementer')], 'tab'))} : ${JSON.stringify(ans([paneRow()], 'pane'))});`);
+  // the same lists from a process (no seam): allowed, and the process was asked `tab list` and `pane list`
+  allowed(pre(p, agentStart(p, 'a-implementer'), { env: okProg }));
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env: { GHORC_HERDR_BIN: JSON.stringify([path.join(p.cwd, 'no-such-herdr-binary')]) } }));
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env: prog('fail-herdr.cjs', 'process.stderr.write("boom"); process.exit(3);') }));
+  isD9(pre(p, agentStart(p, 'a-implementer'), { env: { ...prog('slow-herdr.cjs', 'setTimeout(() => {}, 20000);'), GHORC_TOOL_TIMEOUT_MS: '300' } }));
+  // the hc backend has no herdr lists (no herdr program at all)
+  const hcOnly = pre(p, agentStart(p, 'a-implementer'), { env: { GHORC_CAPACITY_HERDR_JSON: '', HERDR_WORKSPACE_ID: '', GHORC_CAPACITY_HC_JSON: hcl([]), GHORC_HERDR_BIN: JSON.stringify([path.join(p.cwd, 'no-such-herdr-binary')]) } });
+  assert.ok(denied(hcOnly));
+});
+
+test('profile off: no list is read for an agent start (no process)', () => {
+  const cwd = fs.realpathSync.native(tmpProject({ tabs: {}, worker: { permissionArgs: [] } }));
+  const p = { cwd, sid: sidOf(), bin: BIN };
+  const marker = path.join(cwd, 'herdr-was-run.txt');
+  const spy = path.join(cwd, 'spy-herdr.cjs');
+  fs.writeFileSync(spy, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, process.argv.slice(2).join(' ') + '\\n', { flag: 'a' });`);
+  allowed(pre(p, 'herdr agent start a-implementer --kind claude --pane w1:p1 -- -n a-implementer --model sonnet --effort medium', { env: { GHORC_HERDR_BIN: JSON.stringify([process.execPath, spy]) } }));
+  assert.equal(fs.existsSync(marker), false);
+});
+
+test('profile off: no tab record is written and no agent start needs one', () => {
+  for (const iso of [undefined, { workerProfile: false }]) {
+    const cwd = fs.realpathSync.native(tmpProject({ tabs: {}, ...(iso ? { isolation: iso } : {}), worker: { permissionArgs: [] } }));
+    const p = { cwd, sid: sidOf(), bin: BIN };
+    allowed(pre(p, `herdr tab create --label a-implementer --cwd . --env GHORC_ROLE=worker ${WS}`));
+    assert.deepEqual(recorded(p), {}, JSON.stringify(iso));
+    allowed(pre(p, 'herdr agent start a-implementer --kind claude --pane w1:p1 -- -n a-implementer --model sonnet --effort medium'), JSON.stringify(iso));
+  }
+});
+
+// ---- D-8: a variable or a substitution in a worker start ----
+
+const d8 = (w) => `worker profile: ${w} is a variable or substitution in a worker start; while isolation.workerProfile is on the guard must see every word as it will run. Write the value out.`;
+
+test('profile on: a variable or substitution among the claude arguments or the environment words is denied (D-8)', () => {
+  const p = ready();
+  const env = goodView();
+  const cases = [
+    ['a variable among the claude arguments (hole 1)', { claude: `${p.w.claude} $EXTRA` }, '$EXTRA'],
+    ['a variable among the environment words (hole 2)', { env: `${ENV} ${p.w.hcEnv} $ENVX` }, '$ENVX'],
+    ['${NAME}', { claude: `${p.w.claude} --model \${M}` }, '${M}'],
+    ['$(...)', { claude: `${p.w.claude} --model $(echo sonnet)` }, '$(echo sonnet)'],
+    ['$(...) with nested parentheses', { claude: `${p.w.claude} --model $(echo $(id))` }, '$(echo $(id))'],
+    ['a backtick substitution', { claude: `${p.w.claude} --model \`echo sonnet\`` }, '`echo sonnet`'],
+    ['a quoted variable', { claude: `${p.w.claude} --model "$M"` }, '$M'],
+    ['%NAME%', { claude: `${p.w.claude} --model %M%` }, '%M%'],
+    ['a variable inside a word', { env: `${ENV} ${p.w.hcEnv} X=a$Y` }, 'X=a$Y'],
+    ['a substitution among the environment words', { env: `${ENV} ${p.w.hcEnv} X=$(pwd)` }, 'X=$(pwd)'],
+    ['a variable behind an option that takes a value, no prompt', { claude: `${p.w.claude} --model "$M"`, prompt: '' }, '$M'],
+    ['an unquoted variable as the last word (a prompt is quoted)', { prompt: '$TASK' }, '$TASK'],
+  ];
+  for (const [what, o, word] of cases) {
+    for (const tool of ['Bash']) {
+      const r = pre(p, hc(p, o), { tool });
+      assert.ok(denied(r), what);
+      assert.ok(reasonOf(r).includes(d8(word)), `${what}: ${reasonOf(r)}`);
+    }
+  }
+  // PowerShell: $env:NAME, $(...), @splat, %NAME%
+  const psCases = [
+    ['$env:NAME', { claude: `${p.w.claude} --model $env:M` }, '$env:M'],
+    ['$(...)', { claude: `${p.w.claude} --model $(Get-Date)` }, '$(Get-Date)'],
+    ['@args', { claude: `${p.w.claude} @args` }, '@args'],
+    ['@(...)', { claude: `${p.w.claude} @(1,2)` }, '@(1,2)'],
+    ['%NAME%', { claude: `${p.w.claude} --model %M%` }, '%M%'],
+    ['an environment word', { env: `${ENV} ${p.w.hcEnv} $env:X` }, '$env:X'],
+  ];
+  for (const [what, o, word] of psCases) {
+    const r = pre(p, hc(p, o), { tool: 'PowerShell' });
+    assert.ok(denied(r), `PowerShell ${what}`);
+    assert.ok(reasonOf(r).includes(d8(word)), `PowerShell ${what}: ${reasonOf(r)}`);
+  }
+  // an @ word is no splat in a Bash call, and a backtick is no substitution in PowerShell (an escape)
+  allowed(pre(p, hc(p, { claude: `${p.w.claude} --model sonnet@x` })));
+  // herdr agent start: the same words (the tab is created first)
+  allowed(pre(p, tabCreate(p, 'a-implementer')));
+  allowed(pre(p, agentStart(p, 'a-implementer'), { env }));
+  for (const extra of ['$EXTRA', '$(id)', '`id`', '%X%']) {
+    const r = pre(p, agentStart(p, 'a-implementer', `${p.w.claude} ${extra}`), { env });
+    assert.ok(denied(r), extra);
+    assert.ok(reasonOf(r).includes(d8(extra)), reasonOf(r));
+  }
+  // one line of text per word, not per occurrence
+  const twice = reasonOf(pre(p, hc(p, { claude: `${p.w.claude} $EXTRA $EXTRA` })));
+  assert.equal(twice.split(d8('$EXTRA')).length, 2, twice);
+});
+
+test('profile on: a task prompt with a variable or a substitution inside is not judged, and is recorded as a task send', () => {
+  const p = ready();
+  const tasked = () => {
+    try {
+      return JSON.parse(fs.readFileSync(tabs.stateFile(p.sid), 'utf8')).tasked || {};
+    } catch {
+      return {};
+    }
+  };
+  allowed(pre(p, hc(p, { name: 'a-implementer', prompt: '"Read the brief and spend $5 on it"' })));
+  assert.equal(typeof tasked()['a-implementer'], 'number');
+  allowed(pre(p, hc(p, { name: 'b-scout', prompt: '"today is $(date), user $USER"' })));
+  assert.equal(typeof tasked()['b-scout'], 'number');
+  allowed(pre(p, hc(p, { name: 'c-scout', prompt: "'cost $5 and `x`'" })));
+  assert.equal(typeof tasked()['c-scout'], 'number');
+  allowed(pre(p, hc(p, { name: 'd-scout', prompt: '"a %X% b"' })), 'PowerShell');
+  assert.equal(typeof tasked()['d-scout'], 'number');
+  // the same in PowerShell
+  allowed(pre(p, hc(p, { name: 'e-scout', prompt: '"cost $5 $(Get-Date) $env:X @args"' }), { tool: 'PowerShell' }));
+  assert.equal(typeof tasked()['e-scout'], 'number');
+});
+
+test('profile on: herdr tab create: a variable in any word but the own-workspace value of --workspace is denied (D-8)', () => {
+  const p = ready();
+  // the documented lines stay allowed: the variable bare, quoted, in braces, and the PowerShell form
+  const line = (ws, label = 'a-implementer') => `herdr tab create --workspace ${ws} --no-focus --label ${label} --cwd . ${p.w.herdrEnv}`;
+  for (const ws of ['$HERDR_WORKSPACE_ID', '"$HERDR_WORKSPACE_ID"', '${HERDR_WORKSPACE_ID}']) allowed(pre(p, line(ws)), ws);
+  allowed(pre(p, line('$env:HERDR_WORKSPACE_ID'), { tool: 'PowerShell' }), 'PowerShell');
+  allowed(pre(p, `herdr tab create --workspace=$HERDR_WORKSPACE_ID --no-focus --label a-implementer --cwd . ${p.w.herdrEnv}`));
+  // a variable anywhere else
+  const bad = [
+    ['--env X=$Y', `${tabCreate(p, 'a-implementer')} --env X=$Y`, 'X=$Y'],
+    ['--env with a substitution', `${tabCreate(p, 'a-implementer')} --env X=$(id)`, 'X=$(id)'],
+    ['--cwd $PWD', `herdr tab create ${WS} --label a-implementer --cwd $PWD ${p.w.herdrEnv}`, '$PWD'],
+    ['--cwd backtick', `herdr tab create ${WS} --label a-implementer --cwd \`pwd\` ${p.w.herdrEnv}`, '`pwd`'],
+    ['--workspace of another variable', `herdr tab create --workspace $OTHER --no-focus --label a-implementer --cwd . ${p.w.herdrEnv}`, '$OTHER'],
+  ];
+  for (const [what, cmd, word] of bad) {
+    const r = pre(p, cmd);
+    assert.ok(denied(r), what);
+    assert.ok(reasonOf(r).includes(d8(word)), `${what}: ${reasonOf(r)}`);
+  }
+  // a substitution before the label cuts what the guard parses of the command: refused by the other rules and the one-line shape
+  assert.ok(denied(pre(p, `herdr tab create --workspace $(echo w1) --no-focus --label a-implementer --cwd . ${p.w.herdrEnv}`)));
+  // a label that is a variable cannot be told from a lead's: refused on its own by the one-line shape, no profile words are asked
+  assert.ok(denied(pre(p, `herdr tab create ${WS} --label $LABEL --cwd . ${p.w.herdrEnv}`)));
+  assert.ok(denied(pre(p, `${tabCreate(p, 'a-implementer')} --env X=%Y%`)));
+  assert.ok(denied(pre(p, `herdr tab create --workspace $env:OTHER --no-focus --label a-implementer --cwd . ${p.w.herdrEnv}`, { tool: 'PowerShell' })));
+  // a lead tab and a long-lived tab are not judged by the profile rules
+  allowed(pre(p, tabCreate(p, 'lead-z', '--env GHORC_ROLE=lead')));
+});
+
+test('profile off: variables and substitutions in a worker start are not judged', () => {
+  for (const iso of [undefined, { workerProfile: false }]) {
+    const cwd = fs.realpathSync.native(tmpProject({ tabs: {}, ...(iso ? { isolation: iso } : {}), worker: { permissionArgs: ['--permission-mode', 'bypassPermissions'] } }));
+    const p = { cwd, sid: sidOf(), bin: BIN };
+    const start = (extra) => `hc run --bg --name a-implementer --cwd . ${ENV} GHORC_ROLE=worker ${CLAUDE} -n a-implementer --model sonnet --effort medium --permission-mode bypassPermissions ${extra} "task"`;
+    for (const extra of ['$EXTRA', '--add-dir $(pwd)', '--verbose %X%']) allowed(pre(p, start(extra)), `${JSON.stringify(iso)} ${extra}`);
+    allowed(pre(p, `herdr tab create --label a-implementer --cwd . --env GHORC_ROLE=worker ${WS}`));
+  }
 });
 
 // ---- the start state ----
@@ -634,10 +957,11 @@ test('profile on: the PowerShell tool judges the same hc line the same way', () 
 
 test('profile on: env -i with and without the set words', () => {
   const p = ready({ envScrub: true });
-  const set = 'GHORC_ROLE=worker CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1';
+  const set = setOf(p).join(' '); // every printed set word, the scrub word among them
   allowed(pre(p, hc(p, { env: `${ENV} -i ${set}` })));
   allowed(pre(p, hc(p, { env: `${ENV} -i ${set}` }), { tool: 'PowerShell' }));
-  for (const env of [`${ENV} -i`, `${ENV} -i GHORC_ROLE=worker`, `${ENV} -i CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`, `${ENV} -i PATH=/usr/bin`]) {
+  const alone = setOf(p).flatMap((w) => [`${ENV} -i ${w}`, `${ENV} -i ${setOf(p).filter((x) => x !== w).join(' ')}`]); // one word only, and all but one
+  for (const env of [`${ENV} -i`, ...alone, `${ENV} -i PATH=/usr/bin`]) {
     assert.ok(denied(pre(p, hc(p, { env }))), env);
   }
   // -i in front clears what stands before it, so a set word before -i does not count
@@ -649,7 +973,7 @@ test('profile on: env -i with and without the set words', () => {
 test('profile on: on Windows the case of a variable name does not hide an assignment or an unset', { skip: !WIN }, () => {
   const p = ready();
   // a dropped name written in another case is the same variable on Windows: -u gh_token removes GH_TOKEN
-  allowed(pre(p, hc(p, { env: `${ENV} -u gh_token -u Github_Token -u GH_ENTERPRISE_token -u github_enterprise_TOKEN GHORC_ROLE=worker` })));
+  allowed(pre(p, hc(p, { env: `${ENV} -u gh_token -u Github_Token -u GH_ENTERPRISE_token -u github_enterprise_TOKEN ${setOf(p).join(' ')}` })));
   // and an assignment in another case is an assignment of it
   for (const env of [`${ENV} ${p.w.hcEnv} gh_token=abc`, `${ENV} ${p.w.hcEnv} Github_Token=`]) {
     assert.match(reasonOf(pre(p, hc(p, { env }))), /must be removed from the worker's environment/, env);
