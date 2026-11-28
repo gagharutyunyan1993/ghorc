@@ -1488,18 +1488,20 @@ test('confine on: find -delete and find -files0-from are refused (T-B14, T-B12);
   dNo(dBash(p, 'find src -fprintf .claude/x "%p"'), /inside a \.claude directory/);
   dNo(dBash(p, 'find src -fls .mcp.json'), /\.mcp\.json/);
   for (const c of ['find src -fprint0 out.txt', 'find src -fprint out.txt', 'find src -fls out.txt']) dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
-  // -exec: the command-list rule cuts a command at {} and at \; so every form with {} or a bare \; is refused today by the pieces
-  // (not on the list, or the backslash rule), not by a rule about find. What is judged on purpose is the program of the forms without
-  // {} that end in a quoted ';': findInner holds it to the command list, and findReason refuses a program that is not a reader when
-  // a start directory can reach .claude, .git or .mcp.json (T-B10)
+  // -exec: a bare \; is refused by the backslash rule (T-B5); the inner command of the other forms is judged by shellReason as a
+  // command of its own (b13 step 1 and 2 below pin that), and findReason refuses a program that is not a reader when a start directory
+  // can reach .claude, .git or .mcp.json (T-B10)
   const PIECES = /is not on isolation\.commands|variables, substitutions or backticks/;
-  for (const c of ['find src -exec cat {} \\;', 'find src -exec curl {} \\;', 'find src -exec node {} +', 'find . -exec rm {} \\;', 'find . -execdir rm {} +', 'find . -ok rm {} \\;', 'find -name x -exec rm {} ";"', 'find src/.. -name x -exec git rm -f {} \\;']) {
+  for (const c of ['find src -exec cat {} \\;', 'find src -exec curl {} \\;', 'find src -exec node {} +', 'find . -exec rm {} \\;', 'find . -ok rm {} \\;', 'find src/.. -name x -exec git rm -f {} \\;']) {
     dNo(dBash(p, c), PIECES);
   }
+  dNo(dBash(p, 'find . -execdir rm {} +'), PATHSPEC);
+  dNo(dBash(p, 'find -name x -exec rm {} ";"'), PATHSPEC);
   dNo(dBash(p, "find src -exec curl a.js ';'"), /^isolation\.subagents: "curl a\.js" is not on isolation\.commands/);
   dNo(dBash(p, "find src -exec node a.js ';'"), /^isolation\.subagents: "node a\.js" is not on isolation\.commands/);
   dNo(dBash(p, "find src -ok node a.js ';'"), /"node a\.js" is not on isolation\.commands/);
-  dNo(dBash(p, "find src -execdir node a.js ';'"), /"node a\.js" is not on isolation\.commands/);
+  dNo(dBash(p, "find src -execdir node a.js ';'"), PATHSPEC); // b13: a relative word of -execdir comes first
+  dNo(dBash(p, "find src -execdir node ';'"), /"node" is not on isolation\.commands/);
   dNo(dBash(p, "find src -exec cat a.js ';' -exec node b ';'"), /"node b" is not on isolation\.commands/); // every -exec is judged
   dNo(dBash(p, "find src -exec ';'"), /"find -exec" is not on isolation\.commands/);
   dNo(dBash(p, 'find src -exec'), /"find -exec" is not on isolation\.commands/);
@@ -1511,6 +1513,85 @@ test('confine on: find -delete and find -files0-from are refused (T-B14, T-B12);
   for (const c of ["find src -exec rm a.js ';'", "find src -exec cat a.js ';'", "find . -exec cat a.js ';'", "find . -name x -exec grep -l x a.js ';'", 'find src -name "*.ts"', 'find . -name "*.md" -print', 'find src -type f -newer package.json']) {
     dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
   }
+});
+
+// b13 (V-2): the inner command of find -exec, -execdir, -ok and -okdir is judged by the function that judges a command of its own
+test('confine on: the inner command of find -exec gets the rules and the texts it gets on its own; {} is judged as each start directory (b13)', () => {
+  const p = withConfig({ commands: ['find', 'git', 'cat', 'grep', 'rm', 'ls'] });
+  fs.mkdirSync(path.join(p, 'src'));
+  fs.writeFileSync(path.join(p, 'src', 'a.js'), 'x');
+  fs.mkdirSync(path.join(p, 'lib', '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(p, 'lib', 'b.js'), 'x');
+  fs.mkdirSync(path.join(p, '.claude'), { recursive: true });
+  fs.mkdirSync(path.join(p, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(p, 'list.txt'), 'a.js\n');
+  // every one of these gets, inside find, the text the same command gets on its own
+  for (const inner of ['git rm -rq .', 'git checkout HEAD~1 -- .', 'git restore -s HEAD~1 -- .', 'git clean -fdx -- .', 'git stash push -- .', 'git merge -- other', 'grep --files-from list.txt x', 'find . -delete', 'rm -rf .claude', 'git branch -f -- main other', 'git sparse-checkout set -- src']) {
+    const alone = dBash(p, inner);
+    assert.notEqual(alone, null, `${inner} is refused on its own`);
+    for (const form of [`find src -exec ${inner} ";"`, `find src -execdir ${inner} ";"`, `find src -ok ${inner} ";"`, `find src -okdir ${inner} ";"`]) {
+      const r = dBash(p, form);
+      // -execdir and -okdir may name a relative word first (T-B10 on that word); every other form carries the text of the command alone
+      if (/-(?:execdir|okdir) /.test(form)) assert.notEqual(r, null, form);
+      else assert.equal(r, alone, form);
+    }
+  }
+  assert.equal(dBash(p, 'find src -exec find . -delete ";"'), T_B14_TEXT);
+  for (const c of ['find src -exec cat a.js ";"', 'find src -exec git add -- src/a.js ";"', 'find src -exec git status ";"', 'find src -exec git log -- src ";"', 'find src -exec ls src ";"']) {
+    dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+  }
+  // {} stands for a path below the start directories: the inner command is judged with each start directory in its place
+  for (const c of ['find src -name "*.js" -exec cat {} ";"', 'find src -exec grep -n x {} +', 'find src -exec cat {}.bak ";"', 'find src/.. -exec cat {} ";"', 'find . -exec cat {} ";"', 'find src -exec git add {} ";"', 'find src -exec rm {} ";"', 'find src -exec git rm {} ";"']) {
+    dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+  }
+  dNo(dBash(p, 'find src -exec git rm -rq {}/.. ";"'), PATHSPEC); // src/.. reaches .claude
+  dNo(dBash(p, 'find src lib -exec git rm {} ";"'), PATHSPEC); // the second start directory holds .claude
+  dNo(dBash(p, 'find . -exec rm {} ";"'), PATHSPEC);
+  dNo(dBash(p, 'find . -exec git rm {} +'), PATHSPEC);
+  dNo(dBash(p, 'find -name x -exec rm {} ";"'), PATHSPEC); // no start directory: .
+  dNo(dBash(p, 'find src -exec curl {} ";"'), /^isolation\.subagents: "curl src" is not on isolation\.commands/);
+  dNo(dBash(p, 'find src -exec git rm -f {} ";" -exec node {} ";"'), /is not on isolation\.commands/);
+  // a bare \; stays refused by the backslash rule; an inner find is judged again; the depth is fixed
+  dNo(dBash(p, 'find src -exec cat {} \\;'), /variables, substitutions or backticks/);
+  dOk(dBash(p, 'find src -exec find src -exec cat {} ";" ";"'));
+  dNo(dBash(p, 'find src -exec find src -exec find src -exec find src -exec cat a.js ";"'), /is not on isolation\.commands/);
+  // -execdir and -okdir run in the directory of the match: a program that is not a reader names no relative word
+  for (const c of ['find src -execdir rm a.js ";"', 'find src -okdir rm a.js ";"', 'find src -execdir git add -- src/a.js ";"', 'find src -execdir git rm -rq .. ";"', 'find src -execdir git rm -rq ../.. ";"']) {
+    assert.notEqual(dBash(p, c), null, c);
+  }
+  dNo(dBash(p, 'find src -execdir git rm a.js ";"'), PATHSPEC);
+  for (const c of ['find src -execdir cat {} ";"', 'find src -execdir cat a.js ";"', 'find src -execdir git status ";"', 'find src -execdir rm {} ";"', 'find src -okdir grep -n x {} +']) {
+    dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+  }
+});
+
+// b14: rm, rmdir, mv, unlink (and the PowerShell names) get the directory rule of git clean: an operand that is the project or holds
+// or reaches .claude, .git or .mcp.json is refused with T-B10, also inside find -exec
+test('confine on: rm, rmdir, mv and unlink refuse a directory operand that holds or reaches a protected name (T-B10) (b14)', () => {
+  const p = withConfig({ commands: ['find', 'rm', 'rmdir', 'mv', 'unlink', 'Remove-Item', 'Move-Item', 'del', 'rd'] });
+  fs.mkdirSync(path.join(p, 'src', 'tmp'), { recursive: true });
+  fs.writeFileSync(path.join(p, 'src', 'a.js'), 'x');
+  fs.mkdirSync(path.join(p, 'lib', '.claude'), { recursive: true });
+  fs.mkdirSync(path.join(p, 'other'), { recursive: true });
+  fs.mkdirSync(path.join(p, 'node_modules', '.cache'), { recursive: true });
+  fs.mkdirSync(path.join(p, '.claude'), { recursive: true });
+  fs.mkdirSync(path.join(p, '.git'), { recursive: true });
+  for (const c of ['rm -r .', 'rm -rf ./', 'rm -rf lib', 'rm -rf -- lib', 'rm -rf src lib', 'rmdir lib', 'unlink lib', 'mv lib other', 'mv other lib', 'mv src/a.js lib', 'mv -t lib src/a.js', 'mv --target-directory=lib src/a.js', "find src -exec rm -r . ';'", "find src -exec mv lib other ';'", "find src -exec rm -rf lib ';'"]) {
+    dNo(dBash(p, c), PATHSPEC, c);
+  }
+  // inside find the text is the one of the command alone
+  assert.equal(dBash(p, "find src -exec rm -r . ';'"), dBash(p, 'rm -r .'));
+  assert.equal(dBash(p, 'find lib -exec rm {} ";"'), dBash(p, 'rm lib')); // the start directory takes the place of {}
+  for (const c of ['rm -rf src/tmp', 'rm src/a.js', 'mv src/a.js src/b.js', 'rm -r node_modules/.cache', 'rmdir src/tmp', 'mv src other', 'rm -rf src', 'find src -exec rm {} ";"', 'find src -exec rm -r {} ";"']) {
+    dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+  }
+  // PowerShell judges the words by the same rules; the parameters with a colon are read too
+  for (const c of ['Remove-Item -Recurse -Force lib', 'Remove-Item -Recurse -Path:lib', 'Remove-Item -Recurse -LiteralPath lib', 'rm -r .', 'del lib', 'rd lib', 'Move-Item lib other', 'Move-Item -Path src/a.js -Destination lib']) {
+    dNo(dPs(p, c), PATHSPEC, c);
+  }
+  for (const c of ['Remove-Item src/a.js', 'Remove-Item -Recurse -Force src/tmp', 'Move-Item -Path src/a.js -Destination src/b.js']) dOk(dPs(p, c), `${c} -> ${dPs(p, c)}`);
+  // limits, not fixed: a glob operand is not expanded; cp -r, rsync, tar -x and unzip merge into a tree and are not judged by this rule
+  dOk(dBash(p, 'rm -rf *'), 'a glob operand is not expanded (limit)');
 });
 
 // b12 step 2 (N-4, N-6): the rule "the words after -- are the paths the command changes" holds only for subcommands that take pathspecs

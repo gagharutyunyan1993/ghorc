@@ -469,7 +469,8 @@ function buildWords(text, powershell) {
   // x a quoted part that is not closed (so "-m" 'x' is shape "qq" and -m"x" is "uq")
   let lead = null;
   let shape = '';
-  const end = () => {
+  let from = 0; // where the word began in the text
+  const end = (at) => {
     if (cur !== null) {
       const start = fresh && !pending;
       if (start) {
@@ -477,7 +478,7 @@ function buildWords(text, powershell) {
         fresh = false;
         pos = 0;
       } else if (!pending) pos += 1;
-      words.push({ value: cur, target: pending, prog, start, pos, input: isInput, lead: lead === null ? '' : lead, shape });
+      words.push({ value: cur, target: pending, prog, start, pos, input: isInput, lead: lead === null ? '' : lead, shape, at: from, to: at });
       pending = false;
       cur = null;
       isInput = false;
@@ -498,6 +499,7 @@ function buildWords(text, powershell) {
   };
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
+    if (cur === null && !/\s/.test(c) && !'<>|;(),&{}'.includes(c)) from = i;
     if (c === "'") {
       const j = text.indexOf("'", i + 1);
       add(text.slice(i + 1, j < 0 ? text.length : j), j < 0 ? 'x' : 'q');
@@ -516,10 +518,10 @@ function buildWords(text, powershell) {
       bs = true;
       add(c);
     } else if (/\s/.test(c)) {
-      end();
+      end(i);
       if (c === '\n') fresh = true;
     } else if ('<>|;(),&{}'.includes(c)) {
-      end();
+      end(i);
       if ('|;()&{}'.includes(c)) fresh = true;
       if (c === '<') input = true;
       if (c === '>') {
@@ -533,7 +535,7 @@ function buildWords(text, powershell) {
       add(c);
     }
   }
-  end();
+  end(text.length);
   if (pending) bareRedirect = true;
   return { words, bs, bareRedirect };
 }
@@ -1088,23 +1090,73 @@ function dirReason(word, cwd, roots) {
   return false;
 }
 
+// Programs that delete or move whole directories get the rule of git clean and git rm: an operand that is an existing directory that is
+// the project, or holds or can reach .claude, .git or .mcp.json (dirReason), is refused with T-B10 on that word, for mv the source and
+// the target alike. The words are judged the same way in bash and in PowerShell (the groups of the word machinery; the PowerShell
+// parameters -Path:x and -Destination:x are read through candidates). A glob operand is not expanded, and the programs that write into a
+// tree by merging (cp -r, rsync, tar -x, unzip into the project) are not covered: limits, not fixed here.
+const DIR_CHANGERS = new Set(['rm', 'rmdir', 'mv', 'unlink', 'remove-item', 'del', 'erase', 'rd', 'ri', 'move-item', 'mi', 'move']);
+function dirOperands(ws, cwd, roots) {
+  let dashes = false;
+  for (const w of ws) {
+    const v = w.value;
+    if (!dashes && v === '--') {
+      dashes = true;
+      continue;
+    }
+    for (const x of !dashes && v.startsWith('-') ? candidates(v) : [v]) if (x && dirReason(x, cwd, roots)) return T_B10(x);
+  }
+  return null;
+}
+
 // find -exec, -execdir, -ok and -okdir run a program on every match. The command-list rule does not see that program (cmd.segments
-// does not peel find, and it cuts a command at {} into pieces that are refused as unlisted anyway), so findInner judges it: the words
-// from the program to the terminator (; or +) must be on the command list as one command. Its {} operands are matches below the start
-// directories, which the word rules never see. So when the program is not one that only reads (FIND_READERS) and a start directory
-// holds .git, .claude or .mcp.json (dirReason, the rule of git clean), the command is refused. `ws` are the words after find; the
-// start directories are the words before the first expression word (none: the current directory). A doubt (a word that is no plain
-// start) is refused.
+// does not peel find), so findInner hands the words from the program to the terminator (; or {} +) to the same function that judges a
+// command written on its own (shellReason, one level deeper): the list, the word rules, git, links, text positions, and a find inside
+// is judged again, down to FIND_DEPTH levels. {} stands for a path below the start directories: the inner command is judged once per
+// start directory (none: .) with that directory in the place of {}, also where {} is a part of a larger word. -execdir and -okdir run
+// in the directory of the match, where a relative word does not mean what it means here: a program that is not a reader names none.
+// The {} operands of a program that is not one that only reads (FIND_READERS) are also below the start directories: when one of them
+// holds .git, .claude or .mcp.json (dirReason, the rule of git clean), the command is refused (findReason). `ws` are the words after
+// find; the start directories are the words before the first expression word (none: the current directory). A doubt is refused.
 const FIND_EXEC = new Set(['-exec', '-execdir', '-ok', '-okdir']);
 const FIND_READERS = new Set(['cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'ls', 'file', 'stat', 'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'pdftotext', 'pdftoppm', 'echo', 'printf']);
-function findInner(ws, listed) {
+const FIND_MATCH = 'GHORC-FIND-MATCH-GHORC'; // the word {} is read as while a command with a find action is judged
+const FIND_DEPTH = 3;
+function findStarts(vals) {
+  let k = 0;
+  while (k < vals.length && /^-[HLP]$|^-O\d?$/.test(vals[k])) k++;
+  if (vals[k] === '-D') k += 2;
+  const starts = [];
+  for (; k < vals.length; k++) {
+    if (/^[-!(\\]/.test(vals[k])) break;
+    starts.push(vals[k]);
+  }
+  return starts;
+}
+function findInner(ws, wtext, judge, depth) {
   const vals = ws.map((w) => w.value);
+  const starts = findStarts(vals);
   for (let i = 0; i < vals.length; i++) {
     if (!FIND_EXEC.has(vals[i])) continue;
     let end = i + 1;
-    while (end < vals.length && vals[end] !== ';' && vals[end] !== '+') end++;
-    const line = vals.slice(i + 1, end).join(' ');
-    if (!line || !listed(line)) return T_B4(line || `find ${vals[i]}`);
+    while (end < vals.length && vals[end] !== ';' && !(vals[end] === '+' && vals[end - 1] === FIND_MATCH)) end++;
+    if (end === i + 1) return T_B4(`find ${vals[i]}`);
+    const inner = wtext.slice(ws[i + 1].at, ws[end - 1].to);
+    if (depth >= FIND_DEPTH) return T_B4(inner);
+    if ((vals[i] === '-execdir' || vals[i] === '-okdir') && !FIND_READERS.has(baseName(vals[i + 1]))) {
+      const rest = vals.slice(i + 2, end);
+      if (baseName(vals[i + 1]) === 'git') {
+        const sub = rest.findIndex((v) => !v.startsWith('-')); // the subcommand is no path
+        if (sub >= 0) rest.splice(sub, 1);
+      }
+      const rel = rest.find((v) => !v.startsWith('-') && !v.includes(FIND_MATCH));
+      if (rel !== undefined) return T_B10(rel);
+    }
+    for (const s of inner.includes(FIND_MATCH) ? (starts.length ? starts : ['.']) : [null]) {
+      if (s !== null && !/^[\w./-]+$/.test(s)) return T_B10(s);
+      const r = judge(s === null ? inner : inner.split(FIND_MATCH).join(s));
+      if (r) return r;
+    }
   }
   return null;
 }
@@ -1115,20 +1167,22 @@ function findReason(ws, cwd, roots) {
     if (FIND_EXEC.has(v)) inner.push(vals[i + 1]);
   });
   if (!inner.length || inner.every((p) => p !== undefined && FIND_READERS.has(baseName(p)))) return null;
-  let k = 0;
-  while (k < vals.length && /^-[HLP]$|^-O\d?$/.test(vals[k])) k++;
-  if (vals[k] === '-D') k += 2;
-  const starts = [];
-  for (; k < vals.length; k++) {
-    if (/^[-!(\\]/.test(vals[k])) break;
-    starts.push(vals[k]);
-  }
+  const starts = findStarts(vals);
   for (const s of starts.length ? starts : ['.']) if (dirReason(s, cwd, roots)) return T_B10(s);
   return null;
 }
 
+// null, or the deny text. A bash command with a find action (-exec, -execdir, -ok, -okdir) is read with {} as one plain word
+// (FIND_MATCH), which the texts give back as {}; the inner commands of the action come back through here with `depth` + 1.
+function shellReason(command, powershell, roots, commands, cwd, depth = 0) {
+  const text = String(command);
+  const find = !powershell && depth === 0 && /-(?:exec|execdir|ok|okdir)(?![\w-])/.test(text);
+  const r = shellWords(find ? text.split('{}').join(FIND_MATCH) : text, powershell, roots, commands, cwd, depth);
+  return find && r ? r.split(FIND_MATCH).join('{}') : r;
+}
+
 // null, or the deny text: expansion, the working directory, the command list, then the words.
-function shellReason(command, powershell, roots, commands, cwd) {
+function shellWords(command, powershell, roots, commands, cwd, depth) {
   const text = String(command).replace(LINE_BREAKS, '\n'); // a lone CR and the Unicode line breaks end a line in PowerShell
   const docs = powershell ? { r1: text, words: text } : heredocs(text);
   // the usual stream types (x.txt::$DATA) hold a $, which the next rule refuses as a variable: name them for what they are
@@ -1152,7 +1206,8 @@ function shellReason(command, powershell, roots, commands, cwd) {
       return T_B4(writtenSegment(text, seg, powershell)) + hint;
     }
   }
-  const { words, bs, bareRedirect } = buildWords(docs.words.replace(FD_REDIRECT, ' '), powershell);
+  const wtext = docs.words.replace(FD_REDIRECT, ' ');
+  const { words, bs, bareRedirect } = buildWords(wtext, powershell);
   if (bs) return T_B5;
   if (bareRedirect) return T_B6('a redirect without a target', roots.project);
   // the words of each command: the switches that follow links, the pathspecs of git commands
@@ -1164,7 +1219,7 @@ function shellReason(command, powershell, roots, commands, cwd) {
   const textWords = new Set(); // the words in a position that holds text and never a path
   for (const g of groups) {
     const isFind = g.prog !== 'git' && baseName(g.prog) === 'find';
-    const r = g.prog === 'git' ? gitReason(g.ws, cwd, roots) : linkReason(g.prog, g.ws) || (isFind ? findInner(g.ws, listed) || findReason(g.ws, cwd, roots) : null);
+    const r = g.prog === 'git' ? gitReason(g.ws, cwd, roots) : linkReason(g.prog, g.ws) || (isFind ? findInner(g.ws, wtext, (t) => shellReason(t, powershell, roots, commands, cwd, depth + 1), depth) || findReason(g.ws, cwd, roots) : null) || (DIR_CHANGERS.has(baseName(g.prog)) ? dirOperands(g.ws, cwd, roots) : null);
     if (r) return r;
     markText(g.prog, g.ws, textWords);
   }
