@@ -344,8 +344,10 @@ T('prepare: seeds', () => {
   assert.equal(r2.lines[0], 'clone: seed src is not ignored by git in this checkout; only ignored paths (dependencies, build caches) can be seeded.');
   assert.equal(fs.existsSync(clone.cloneDir(q.root, 'a-implementer')), false);
   // a seed that would leave the project
-  const w = project({ iso: { cloneSeed: ['../x'] }, files: { '.gitignore': 'x\n' } });
-  const r3 = clone.prepare(w.root, w.cfg, { name: 'a-implementer', from: 'HEAD' });
+  // (the config validation now refuses such a seed at load, so the cfg object is built here; prepare must still refuse it)
+  const w = project({ iso: { cloneSeed: ['x'] }, files: { '.gitignore': 'x\n' } });
+  const wcfg = { ...w.cfg, isolation: { ...w.cfg.isolation, cloneSeed: ['../x'] } };
+  const r3 = clone.prepare(w.root, wcfg, { name: 'a-implementer', from: 'HEAD' });
   assert.equal(r3.code, 1);
   assert.match(r3.lines[0], /^clone: seed \.\.\/x is not ignored/);
 });
@@ -755,6 +757,216 @@ T('list', () => {
   const ents = clone.listEntries(p.root);
   assert.deepEqual(ents.entries.map((e) => e.name), ['a-implementer', 'b-reviewer']);
   assert.equal(ents.orphans.length, 1);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// hardening: nested repositories, hook runners, the lock, the hooks directory
+
+// A repository in the clone whose config makes git run a program: core.fsmonitor writes the marker file.
+function plantRepo(dir, marker) {
+  fs.mkdirSync(dir, { recursive: true });
+  git(dir, ['init', '-q']);
+  const script = path.join(dir, '.git', 'fsm.sh');
+  fs.writeFileSync(script, `#!/bin/sh\ntouch "${fwd(marker)}"\n`, { mode: 0o755 });
+  fs.appendFileSync(path.join(dir, '.git', 'config'), `[core]\n\tfsmonitor = "${fwd(script)}"\n`);
+}
+
+T('boundary: a nested repository in the clone is never entered (gitlink in the base, untracked directory)', () => {
+  freshTmp();
+  const p = project();
+  git(p.dir, ['update-index', '--add', '--cacheinfo', `160000,${p.B},sub`]);
+  commit(p.dir, 'gitlink');
+  p.B = git(p.dir, ['rev-parse', 'HEAD']);
+  const { C } = prep(p);
+  const probe = scratch('nest');
+  const marker = path.join(probe, 'ran');
+  fs.rmSync(path.join(C, 'sub'), { recursive: true, force: true });
+  plantRepo(path.join(C, 'sub'), marker);
+  wr(C, 'sub/f.txt', 'f\n');
+  plantRepo(path.join(C, 'x'), marker);
+  wr(C, 'x/f.txt', 'f\n');
+  wr(C, 'a.txt', 'one\nTWO\nthree\n');
+  // the planted config does fire for a plain git command in the clone, so the test can tell
+  git(C, ['-c', 'core.fsmonitor=false', 'status', '--porcelain'], { allowFail: true });
+  git(path.join(C, 'sub'), ['status', '--porcelain'], { allowFail: true });
+  assert.equal(fs.existsSync(marker), true, 'a plain git command run inside the nested repository fires the planted config');
+  fs.rmSync(marker);
+  const r = take(p, 'a-implementer', { branch: 'pkg' });
+  assert.equal(r.code, 0, r.lines.join('\n'));
+  assert.equal(fs.existsSync(marker), false, 'take ran nothing from a nested repository');
+  assert.ok(has(r.lines, '- sub: submodule'), r.lines.join('\n'));
+  assert.ok(has(r.lines, '- x: nested repository'), r.lines.join('\n'));
+  assert.deepEqual(git(intakeOf(p, 'pkg'), ['diff', '--cached', '--name-only']).split('\n'), ['a.txt']);
+  let d = drop(p, 'a-implementer');
+  assert.equal(d.code, 1, 'the not-taken list is not empty');
+  assert.equal(fs.existsSync(marker), false, 'drop ran nothing from a nested repository');
+  d = drop(p, 'a-implementer', { discard: true });
+  assert.equal(d.code, 0, d.lines.join('\n'));
+  assert.equal(fs.existsSync(marker), false, 'drop --discard ran nothing from a nested repository');
+  assert.equal(fs.existsSync(C), false);
+});
+
+T('configPathReason: hook-runner files', () => {
+  const r = (f) => clone.configPathReason(f, {}, null);
+  for (const f of ['.lintstagedrc', '.lintstagedrc.json', 'app/.LintStagedRC.yml', 'lint-staged.config.js', 'lint-staged.config.mjs', '.simple-git-hooks', '.simple-git-hooks.json', 'simple-git-hooks.js', 'commitlint.config.js', 'commitlint.config.cjs', '.commitlintrc', '.commitlintrc.json', '.czrc', '.huskyrc', '.huskyrc.json', 'husky.config.js', '.overcommit.yml', 'a/b/.overcommit.yml']) {
+    assert.equal(r(f), 'session config', f);
+  }
+  for (const f of ['package.json', 'lint-staged.js', 'commitlint.md', 'overcommit.yml', 'czrc', 'husky.js']) {
+    assert.equal(r(f), null, f);
+  }
+});
+
+T('take: hook-runner files are not taken, package.json is, with a note', () => {
+  freshTmp();
+  const p = project({ files: { 'package.json': '{"name":"a"}\n', 'old/package.json': '{}\n', 'keep/package.json': '{}\n' } });
+  const { C } = prep(p);
+  const runners = ['.lintstagedrc.json', 'lint-staged.config.js', '.simple-git-hooks.json', 'simple-git-hooks.js', 'commitlint.config.cjs', '.commitlintrc.json', '.czrc', '.huskyrc', 'husky.config.js', '.overcommit.yml'];
+  for (const f of runners) wr(C, `pkg/${f}`, 'x\n');
+  wr(C, 'package.json', '{"name":"b"}\n');
+  fs.rmSync(path.join(C, 'old', 'package.json'));
+  wr(C, 'new/Package.JSON', '{}\n');
+  wr(C, '.env', 'K=v\n');
+  wr(C, 'a.txt', 'one\nTWO\nthree\n');
+  const r = take(p, 'a-implementer', { branch: 'pkg' });
+  assert.equal(r.code, 0, r.lines.join('\n'));
+  const D = fwd(clone.clonesDir(p.root));
+  const I = fwd(intakeOf(p, 'pkg'));
+  const note = (f) => `clone: note: ${f} changed in this take; its scripts and hook settings run on this machine at the next npm or commit command, so read that diff before running anything.`;
+  assert.equal(r.lines[0], `take a-implementer #1: 3 files written, 1 deleted, staged in ${I} (branch pkg); nothing is committed.`);
+  assert.equal(r.lines[1], `review: git -C ${I} diff --cached`);
+  assert.deepEqual(r.lines.slice(2, 5), [note('new/Package.JSON'), note('old/package.json'), note('package.json')]);
+  assert.equal(r.lines[5], `not taken (tell the owner; the files stay in ${D}/a-implementer until drop): ${runners.length + 1}`);
+  for (const f of runners) assert.ok(has(r.lines, `- pkg/${f}: session config`), f);
+  assert.deepEqual(sorted(git(intakeOf(p, 'pkg'), ['diff', '--cached', '--no-renames', '--name-only'])), ['a.txt', 'new/Package.JSON', 'old/package.json', 'package.json']);
+  assert.equal(r.lines.filter((l) => l.startsWith('clone: note:')).length, 3);
+  // a take without a package.json change has no such line
+  const q = project({ files: { 'package.json': '{"name":"a"}\n' } });
+  wr(prep(q).C, 'c.txt', 'sea2\n');
+  const r2 = take(q, 'a-implementer', { branch: 'pkg2' });
+  assert.equal(r2.code, 0, r2.lines.join('\n'));
+  assert.equal(r2.lines.some((l) => l.startsWith('clone: note:')), false, r2.lines.join('\n'));
+});
+
+const lockOf = (p, name = 'a-implementer') => path.join(clone.metaDir(p.root), `${name}.lock`);
+const deadPid = () => {
+  const r = cp.spawnSync(process.execPath, ['-e', '0']);
+  return r.pid;
+};
+
+T('lock: a live holder refuses take, drop and prepare and nothing changes; a stale or unreadable lock is replaced', () => {
+  freshTmp();
+  const p = project();
+  const { C } = prep(p);
+  wr(C, 'a.txt', 'one\nTWO\nthree\n');
+  const D = fwd(clone.clonesDir(p.root));
+  const when = '2026-01-02T03:04:05.000Z';
+  const held = `${process.pid} ${when}\n`;
+  fs.writeFileSync(lockOf(p), held);
+  const before = fs.readFileSync(clone.entryPath(p.root, 'a-implementer'), 'utf8');
+  const text = (n) => `clone: ${n} is in use by another clone command (pid ${process.pid}, since ${when}); wait for it to end, or remove ${D}/.meta/${n}.lock if that process is gone.`;
+  let r = take(p, 'a-implementer', { branch: 'pkg' });
+  assert.deepEqual(r, { code: 1, lines: [text('a-implementer')] });
+  assert.equal(fs.existsSync(intakeOf(p, 'pkg')), false);
+  r = drop(p, 'a-implementer', { discard: true });
+  assert.deepEqual(r, { code: 1, lines: [text('a-implementer')] });
+  assert.equal(fs.existsSync(C), true);
+  fs.writeFileSync(lockOf(p, 'b-implementer'), `${process.pid} ${when}\n`);
+  r = clone.prepare(p.root, p.cfg, { name: 'b-implementer', from: 'HEAD' });
+  assert.deepEqual(r, { code: 1, lines: [text('b-implementer')] });
+  assert.equal(fs.existsSync(clone.cloneDir(p.root, 'b-implementer')), false);
+  assert.equal(clone.readEntry(p.root, 'b-implementer'), null);
+  fs.rmSync(lockOf(p, 'b-implementer'));
+  assert.equal(fs.readFileSync(lockOf(p), 'utf8'), held, 'the lock of the other command is untouched');
+  assert.equal(fs.readFileSync(clone.entryPath(p.root, 'a-implementer'), 'utf8'), before);
+  // list takes no lock
+  assert.equal(clone.list(p.root).code, 0);
+  assert.equal(fs.readFileSync(lockOf(p), 'utf8'), held);
+  // a lock of a process that is gone
+  fs.writeFileSync(lockOf(p), `${deadPid()} ${when}\n`);
+  r = take(p, 'a-implementer', { branch: 'pkg' });
+  assert.equal(r.code, 0, r.lines.join('\n'));
+  assert.equal(fs.existsSync(lockOf(p)), false, 'removed at the end of an ok run');
+  // a lock whose text cannot be read
+  for (const junk of ['garbage', '', '12x 3\n']) {
+    fs.writeFileSync(lockOf(p), junk);
+    wr(C, 'c.txt', `sea ${junk.length}\n`);
+    r = take(p, 'a-implementer', { branch: `pkg${junk.length}` });
+    assert.equal(r.code, 0, `${JSON.stringify(junk)}: ${r.lines.join('\n')}`);
+    assert.equal(fs.existsSync(lockOf(p)), false);
+  }
+});
+
+T('lock: removed after a refusal too', () => {
+  freshTmp();
+  const p = project();
+  const { C } = prep(p);
+  wr(C, 'a.txt', 'one\nTWO\nthree\n');
+  const r = drop(p, 'a-implementer');
+  assert.equal(r.code, 1);
+  assert.match(r.lines[0], /never taken/);
+  assert.equal(fs.existsSync(lockOf(p)), false, 'a refused drop leaves no lock');
+  const t = take(p, 'a-implementer', { branch: 'bad name with spaces' });
+  assert.equal(t.code, 1, t.lines.join('\n'));
+  assert.equal(fs.existsSync(lockOf(p)), false, 'a refused take leaves no lock');
+  const q = clone.prepare(p.root, p.cfg, { name: 'a-implementer', from: 'HEAD' });
+  assert.equal(q.code, 1);
+  assert.equal(fs.existsSync(lockOf(p)), false, 'a refused prepare leaves no lock');
+  assert.equal(drop(p, 'a-implementer', { discard: true }).code, 0);
+  const p2 = prep(p, 'c-implementer');
+  assert.ok(p2.C);
+  assert.equal(fs.existsSync(lockOf(p, 'c-implementer')), false, 'an ok prepare leaves no lock');
+});
+
+T('nohooks: a file, a link or a missing directory refuses take, drop and prepare', () => {
+  freshTmp();
+  const p = project();
+  const { C } = prep(p);
+  wr(C, 'a.txt', 'one\nTWO\nthree\n');
+  const D = fwd(clone.clonesDir(p.root));
+  const text = `clone: ${D}/.meta/nohooks is not an empty real directory; git is pointed at it for hooks, so it must hold nothing. Empty it and run the command again.`;
+  const nh = path.join(clone.metaDir(p.root), 'nohooks');
+  const marker = path.join(scratch('nh'), 'ran');
+  fs.writeFileSync(path.join(nh, 'pre-commit'), `#!/bin/sh\ntouch "${fwd(marker)}"\n`, { mode: 0o755 });
+  const entryBefore = fs.readFileSync(clone.entryPath(p.root, 'a-implementer'), 'utf8');
+  let r = take(p, 'a-implementer', { branch: 'pkg' });
+  assert.deepEqual(r, { code: 1, lines: [text] });
+  assert.equal(fs.existsSync(marker), false, 'the planted hook was not run');
+  assert.equal(fs.existsSync(intakeOf(p, 'pkg')), false);
+  assert.equal(fs.existsSync(lockOf(p)), false);
+  assert.equal(fs.readFileSync(clone.entryPath(p.root, 'a-implementer'), 'utf8'), entryBefore);
+  assert.deepEqual(drop(p, 'a-implementer', { discard: true }), { code: 1, lines: [text] });
+  assert.equal(fs.existsSync(C), true);
+  assert.deepEqual(clone.prepare(p.root, p.cfg, { name: 'b-implementer', from: 'HEAD' }), { code: 1, lines: [text] });
+  assert.equal(fs.existsSync(clone.cloneDir(p.root, 'b-implementer')), false);
+  assert.equal(fs.existsSync(marker), false);
+  // a directory in it counts as an entry
+  fs.rmSync(path.join(nh, 'pre-commit'));
+  fs.mkdirSync(path.join(nh, 'sub'));
+  assert.deepEqual(take(p, 'a-implementer', { branch: 'pkg' }), { code: 1, lines: [text] });
+  fs.rmdirSync(path.join(nh, 'sub'));
+  // a link in place of the directory
+  const other = scratch('nhl');
+  fs.rmdirSync(nh);
+  link(other, nh);
+  assert.deepEqual(take(p, 'a-implementer', { branch: 'pkg' }), { code: 1, lines: [text] });
+  fs.rmSync(nh, { recursive: true, force: true });
+  assert.equal(fs.existsSync(other), true, 'the link target is not touched');
+  // missing
+  assert.deepEqual(take(p, 'a-implementer', { branch: 'pkg' }), { code: 1, lines: [text] });
+  // empty and real again: the command runs
+  fs.mkdirSync(nh);
+  r = take(p, 'a-implementer', { branch: 'pkg' });
+  assert.equal(r.code, 0, r.lines.join('\n'));
+});
+
+T('drop: the note of an unreadable tab list ends with "drop only after <n>\'s tab is closed."', () => {
+  freshTmp();
+  const p = project();
+  prep(p);
+  process.env.GHORC_CAPACITY_HC_JSON = 'not json';
+  const r = drop(p, 'a-implementer');
+  assert.equal(r.code, 0, r.lines.join('\n'));
+  assert.equal(r.lines[0], "note: the tab list could not be read; drop only after a-implementer's tab is closed.");
 });
 
 // ---------------------------------------------------------------------------------------------------------------------

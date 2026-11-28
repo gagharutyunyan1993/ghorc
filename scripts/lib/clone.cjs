@@ -10,7 +10,7 @@ const crypto = require('node:crypto');
 const cp = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
-const { tmpDir, rootHash, atomicWrite, privateDir } = require('./tmp.cjs');
+const { tmpDir, rootHash, atomicWrite, privateDir, isAlive } = require('./tmp.cjs');
 const { canonPath } = require('./root.cjs');
 
 const CLONE_ROLE_CHOICES = ['implementer', 'reviewer', 'reviewer-critical', 'scout', 'consult', 'media', 'log-reader'];
@@ -20,6 +20,9 @@ const CONFIG_BASENAMES = [
   'claude.md', 'claude.local.md', '.mcp.json', '.gitattributes', '.gitmodules', '.lfsconfig', '.envrc', '.env', '.env.*', '.npmrc',
   '.yarnrc', '.yarnrc.yml', '.pre-commit-config.yaml', '.pre-commit-hooks.yaml', 'lefthook.yml', 'lefthook.yaml', '.lefthook.yml',
   '.lefthook.yaml', 'lefthook-local.yml', 'lefthook-local.yaml',
+  // programs that run at the next commit or install (hook runners and their config)
+  '.lintstagedrc*', 'lint-staged.config.*', '.simple-git-hooks*', 'simple-git-hooks.*', 'commitlint.config.*', '.commitlintrc*', '.czrc',
+  '.huskyrc*', 'husky.config.*', '.overcommit.yml',
 ];
 const TAKE_REF_PREFIX = 'refs/ghorc/takes/';
 const SESSION_CONFIG = 'session config';
@@ -249,10 +252,13 @@ function g(root, args, o = {}) {
   const pre = o.hooks === false ? [] : ['-c', `core.hooksPath=${fwd(nohooksDir(root))}`];
   return runGit([...pre, '-C', root, ...args], { cwd: root, env: o.env, input: o.input });
 }
-// git against the real .git with the work tree elsewhere: never reads the work tree's own config
+// git against the real .git with the work tree elsewhere: never reads the work tree's own config. A path that is a gitlink in the
+// base is never entered (a worker can put a .git there, and a nested repository's config can name programs): submodule.recurse
+// and diff.ignoreSubmodules are fixed here for every call, and the status call adds --ignore-submodules=all.
 function gTrusted(root, common, workTree, args, o = {}) {
   const pre = [
     '--git-dir', common, '-c', `core.hooksPath=${fwd(nohooksDir(root))}`, '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false',
+    '-c', 'submodule.recurse=false', '-c', 'diff.ignoreSubmodules=all',
     '-c', 'core.longpaths=true', ...(o.attrSource ? [`--attr-source=${o.attrSource}`] : []), ...(o.literal ? ['--literal-pathspecs'] : []),
     '--work-tree', workTree,
   ];
@@ -294,6 +300,9 @@ const C = {
   23: (n, k, m, D) => `clone: ${n} has ${k} changed files that were never taken and ${m} paths listed as not taken; take them, or drop --discard once the owner has seen the list (${D}/.meta/${n}.not-taken.txt).`,
   24: (D, n, code) => `clone: could not remove ${D}/${n} (${code}); close programs that use it and run drop again.`,
   25: (n, other) => `clone: the registry entry of ${n} belongs to ${other}; nothing was done.`,
+  26: (p) => `clone: note: ${p} changed in this take; its scripts and hook settings run on this machine at the next npm or commit command, so read that diff before running anything.`,
+  27: (n, pid, time, D) => `clone: ${n} is in use by another clone command (pid ${pid}, since ${time}); wait for it to end, or remove ${D}/.meta/${n}.lock if that process is gone.`,
+  28: (D) => `clone: ${D}/.meta/nohooks is not an empty real directory; git is pointed at it for hooks, so it must hold nothing. Empty it and run the command again.`,
 };
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -376,10 +385,89 @@ function ensureMeta(root) {
   fs.mkdirSync(nohooksDir(root), { recursive: true });
 }
 
+// The lock of one clone name: <D>/.meta/<name>.lock, made with the exclusive flag, holding "<pid> <ISO time>". A lock whose pid is
+// not alive, or whose text cannot be read, is replaced silently. -> { release } | { line }
+const lockFile = (root, name) => path.join(metaDir(root), `${name}.lock`);
+function readLock(file) {
+  try {
+    const m = /^(\d+) (\S+)\s*$/.exec(fs.readFileSync(file, 'utf8'));
+    return m ? { pid: Number(m[1]), time: m[2] } : null;
+  } catch {
+    return null;
+  }
+}
+function acquireLock(root, name) {
+  const file = lockFile(root, name);
+  const busy = () => {
+    const i = readLock(file);
+    return { line: C[27](name, i ? i.pid : '?', i ? i.time : '?', fwd(clonesDir(root))) };
+  };
+  for (let i = 0; i < 2; i++) {
+    try {
+      const fd = fs.openSync(file, 'wx', 0o600);
+      try {
+        fs.writeSync(fd, `${process.pid} ${new Date().toISOString()}\n`);
+      } finally {
+        fs.closeSync(fd);
+      }
+      return {
+        release: () => {
+          const held = readLock(file);
+          if (held && held.pid === process.pid) {
+            try {
+              fs.rmSync(file, { force: true });
+            } catch {
+              /* a stale lock is replaced by the next command */
+            }
+          }
+        },
+      };
+    } catch (e) {
+      if (e.code !== 'EEXIST') return { line: C[21]('locking', oneLine(e && e.message)) };
+    }
+    const held = readLock(file);
+    if (held && isAlive(held.pid)) return busy();
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      /* the second round reports it */
+    }
+  }
+  return busy();
+}
+// <D>/.meta/nohooks is git's hooks directory in every call: it must be a real directory and hold nothing.
+function nohooksProblem(root) {
+  const d = nohooksDir(root);
+  const st = lstatOrNull(d);
+  try {
+    if (st && st.isDirectory() && !st.isSymbolicLink() && fs.readdirSync(d).length === 0) return null;
+  } catch {
+    /* unreadable: refused below */
+  }
+  return C[28](fwd(clonesDir(root)));
+}
+// The start of prepare, take and drop of one name: the lock, then the hooks directory. -> { release } | { line }
+function enter(root, name, create) {
+  if (create) {
+    try {
+      ensureMeta(root);
+    } catch (e) {
+      return { line: C[9](name, 'the clones directory', oneLine(e && e.message) || 'failed') };
+    }
+  }
+  const lock = acquireLock(root, name);
+  if (lock.line) return lock;
+  const prob = nohooksProblem(root);
+  if (prob) {
+    lock.release();
+    return { line: prob };
+  }
+  return lock;
+}
+
 // Config problems of every command that works on a clone, as a refusal line or null.
 function prepare(root, cfg, opts = {}) {
   const name = opts.name;
-  const rev = opts.from;
   const refuse = (line) => ({ code: 1, lines: [line] });
   if (cfg && cfg.invalid) return refuse(C[2](cfg.invalid));
   if (!cloneOn(cfg)) return refuse(C[1]());
@@ -391,7 +479,20 @@ function prepare(root, cfg, opts = {}) {
   if (!parsed || !parsed.ok || parsed.role !== 'worker' || !roles.includes(parsed.kind)) return refuse(C[3](name, roles.join(', ')));
   const ver = gitVersion();
   if (!gitVersionOk(ver)) return refuse(C[4](versionNumber(ver.replace(/^git version\s*/i, ''))));
+  // from here the name is locked and git's hooks directory checked (`git --version` above runs no repository code)
+  const gate = enter(root, name, true);
+  if (gate.line) return refuse(gate.line);
+  try {
+    return prepareRun(root, cfg, opts);
+  } finally {
+    gate.release();
+  }
+}
 
+function prepareRun(root, cfg, opts) {
+  const name = opts.name;
+  const rev = opts.from;
+  const refuse = (line) => ({ code: 1, lines: [line] });
   // 2
   const D = clonesDir(root);
   const clone = cloneDir(root, name);
@@ -569,6 +670,25 @@ function checkCloneDir(root, name) {
   }
 }
 
+// True when the clone holds anything at a gitlink path of the base other than an empty real directory (names only are read).
+function gitlinkUsed(cl, p) {
+  const comps = p.split('/');
+  let cur = cl;
+  for (let i = 0; i < comps.length - 1; i++) {
+    cur = path.join(cur, comps[i]);
+    const st = lstatOrNull(cur);
+    if (!st || st.isSymbolicLink() || !st.isDirectory()) return !!st; // a link on the way: do not look
+  }
+  const st = lstatOrNull(path.join(cur, comps[comps.length - 1]));
+  if (!st) return false;
+  if (st.isSymbolicLink() || !st.isDirectory()) return true;
+  try {
+    return fs.readdirSync(path.join(cur, comps[comps.length - 1])).length > 0;
+  } catch {
+    return true;
+  }
+}
+
 // Phase A of the copy: parents are real directories, the file is a plain unlinked file within the size limit.
 // -> { reason } | { st } (bigint lstat)
 function checkFile(cl, p, maxBytes) {
@@ -654,8 +774,12 @@ function compute(root, cfg, entry, workDir) {
   const lt = g(root, ['ls-tree', '-r', '-z', '--full-tree', B]);
   if (lt.code !== 0) return fail('git ls-tree', lt);
   const baseModes = new Map();
-  for (const e of parseLsTree(lt.out)) baseModes.set(e.path, e.mode);
-  const cr = g(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  const gitlinks = [];
+  for (const e of parseLsTree(lt.out)) {
+    baseModes.set(e.path, e.mode);
+    if (e.mode === '160000') gitlinks.push(e.path);
+  }
+  const cr =g(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
   if (cr.code !== 0) return fail('git rev-parse --git-common-dir', cr);
   const common = text(cr).trim();
   const hp = g(root, ['config', '--get', 'core.hooksPath'], { hooks: false });
@@ -664,7 +788,7 @@ function compute(root, cfg, entry, workDir) {
   const i1 = path.join(workDir, 'i1');
   const rt = gTrusted(root, common, cl, ['read-tree', B], { env: { GIT_INDEX_FILE: i1 } });
   if (rt.code !== 0) return fail('git read-tree', rt);
-  const stR = gTrusted(root, common, cl, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'], { env: { GIT_INDEX_FILE: i1 }, attrSource: B });
+  const stR = gTrusted(root, common, cl, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames', '--ignore-submodules=all'], { env: { GIT_INDEX_FILE: i1 }, attrSource: B });
   if (stR.code !== 0) return fail('git status', stR);
 
   // classify, first match wins
@@ -728,6 +852,11 @@ function compute(root, cfg, entry, workDir) {
     if (untracked || Y === 'M' || Y === 'T') cands.push(p);
     else notTaken.push({ path: p, reason: 'changed while reading' });
   }
+
+  // A gitlink of the base is never entered by git here (--ignore-submodules=all), so a nested repository a worker put there would
+  // not be listed by status: any gitlink path that is not an empty real directory in the clone is listed as a submodule.
+  const listed = new Set(notTaken.map((x) => x.path));
+  for (const gl of gitlinks) if (!listed.has(gl) && gitlinkUsed(cl, gl)) notTaken.push({ path: gl, reason: 'submodule' });
 
   if (cands.length > lim.files) return { ok: false, line: C[13](cands.length, lim.files) };
   let sum = 0;
@@ -874,7 +1003,21 @@ function notTakenLines(root, name, notTaken) {
   ];
 }
 
-function take(root, cfg, opts = {}) {
+// take and drop of an existing entry run under its lock; a name without an entry goes straight on to the refusal (C-10).
+function locked(root, name, run) {
+  if (!readEntry(root, name)) return run();
+  const gate = enter(root, name, false);
+  if (gate.line) return { code: 1, lines: [gate.line] };
+  try {
+    return run();
+  } finally {
+    gate.release();
+  }
+}
+const take = (root, cfg, opts = {}) => locked(root, opts.name, () => takeRun(root, cfg, opts));
+const drop = (root, cfg, opts = {}) => locked(root, opts.name, () => dropRun(root, cfg, opts));
+
+function takeRun(root, cfg, opts = {}) {
   const name = opts.name;
   const refuse = (line, extra = []) => ({ code: 1, lines: [...extra, line] });
   const o = openEntry(root, name);
@@ -999,6 +1142,7 @@ function take(root, cfg, opts = {}) {
         ...pre,
         `take ${name} #${k}: ${c.written.length} files written, ${c.deleted.length} deleted, staged in ${intakeDir} (branch ${intakeBranch}); nothing is committed.`,
         `review: git -C ${intakeDir} diff --cached`,
+        ...[...c.written, ...c.deleted].filter((p) => p.split('/').pop().toLowerCase() === 'package.json').sort().map((p) => C[26](show(p))),
         ...notTakenLines(root, name, c.notTaken),
       ],
     };
@@ -1015,7 +1159,7 @@ function take(root, cfg, opts = {}) {
   }
 }
 
-function drop(root, cfg, opts = {}) {
+function dropRun(root, cfg, opts = {}) {
   const name = opts.name;
   const refuse = (line, extra = []) => ({ code: 1, lines: [...extra, line] });
   const o = openEntry(root, name);
@@ -1026,7 +1170,7 @@ function drop(root, cfg, opts = {}) {
   const pre = [];
   const live = liveRow(root, name);
   if (live.row) return refuse(C[22](name));
-  if (live.unreadable) pre.push(`note: the tab list could not be read; take only after ${name}'s report line.`);
+  if (live.unreadable) pre.push(`note: the tab list could not be read; drop only after ${name}'s tab is closed.`);
 
   if (entry.state !== 'preparing' && !opts.discard) {
     if (cfg && cfg.invalid) return refuse(C[2](cfg.invalid), pre);
