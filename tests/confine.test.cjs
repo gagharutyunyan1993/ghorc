@@ -1565,6 +1565,72 @@ test('confine on: the inner command of find -exec gets the rules and the texts i
   }
 });
 
+// b15: a {} of find -exec is a match below a start directory; a link or junction below it that leaves it is refused (T-B10 on the start)
+test('confine on: find -exec with {} refuses a start directory that holds a link leaving it, or a walk past the limit (T-B10) (b15)', () => {
+  const mk = () => {
+    const p = withConfig({ commands: ['find', 'cat', 'grep', 'rm'] });
+    fs.mkdirSync(path.join(p, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(p, 'src', 'a.js'), 'x');
+    fs.mkdirSync(path.join(p, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(p, '.claude', 'settings.json'), '{}');
+    fs.mkdirSync(path.join(p, '.git'), { recursive: true });
+    return p;
+  };
+  const link = (target, at, kind) => {
+    try {
+      fs.symlinkSync(target, at, kind);
+      return true;
+    } catch {
+      return false; // the platform (or the account) cannot make this kind of link: that case is skipped
+    }
+  };
+  const forms = ["find src -exec cat {} ';'", 'find src -exec grep -n x {} +', "find src -exec rm {} ';'", "find src -exec cat {}.bak ';'"];
+  const refused = (p, label) => {
+    for (const c of forms) dNo(dBash(p, c), PATHSPEC, `${label}: ${c} -> ${dBash(p, c)}`);
+    assert.match(dBash(p, forms[0]), /^isolation\.subagents: src is /);
+  };
+  // a tree with no link: allowed as before
+  const clean = mk();
+  for (const c of forms.slice(0, 3)) dOk(dBash(clean, c), `${c} -> ${dBash(clean, c)}`);
+  // a link or a junction to a directory outside the project
+  const q1 = mk();
+  const out = outsideDir();
+  if (link(out, path.join(q1, 'src', 'out'), WIN ? 'junction' : 'dir')) refused(q1, 'dir out');
+  // a link to a file of the project that is protected
+  const q2 = mk();
+  if (link(path.join(q2, '.claude', 'settings.json'), path.join(q2, 'src', 'cfg'), 'file')) refused(q2, 'file cfg');
+  // a junction (a link on posix) to .git
+  const q3 = mk();
+  if (link(path.join(q3, '.git'), path.join(q3, 'src', 'j'), WIN ? 'junction' : 'dir')) refused(q3, 'junction j');
+  // a deeper link, and a link to a file outside
+  const q4 = mk();
+  fs.mkdirSync(path.join(q4, 'src', 'deep', 'er'), { recursive: true });
+  fs.writeFileSync(path.join(out, 'x.txt'), 'x');
+  if (link(path.join(out, 'x.txt'), path.join(q4, 'src', 'deep', 'er', 'f'), 'file')) refused(q4, 'deep file link');
+  // a link that stays inside the start directory is allowed, a link to a directory inside too
+  const q5 = mk();
+  if (link(path.join(q5, 'src', 'a.js'), path.join(q5, 'src', 'in'), 'file')) for (const c of forms.slice(0, 3)) dOk(dBash(q5, c), `in: ${c} -> ${dBash(q5, c)}`);
+  const q6 = mk();
+  fs.mkdirSync(path.join(q6, 'src', 'sub'));
+  if (link(path.join(q6, 'src', 'sub'), path.join(q6, 'src', 'subl'), WIN ? 'junction' : 'dir')) for (const c of forms.slice(0, 3)) dOk(dBash(q6, c), `in dir: ${c} -> ${dBash(q6, c)}`);
+  // a link that does not resolve is a doubt
+  const q7 = mk();
+  if (link(path.join(q7, 'src', 'gone-target'), path.join(q7, 'src', 'dangling'), 'file')) refused(q7, 'dangling');
+  // -L and -follow are refused (T-B11), -H with {} too; -H without {} is not touched
+  const q8 = mk();
+  for (const c of ["find -L src -exec cat {} ';'", "find src -follow -exec cat {} ';'", "find -H src -exec cat {} ';'", "find -P -H src -exec cat {} ';'"]) {
+    dNo(dBash(q8, c), /makes find follow links out of the project; use find -P instead\.$/, `${c} -> ${dBash(q8, c)}`);
+  }
+  dOk(dBash(q8, "find -H src -exec cat a.js ';'"));
+  dOk(dBash(q8, "find src -exec grep -Hn x {} +")); // grep's -H is not find's
+  // a walk past the limit is refused, a reader too
+  const q9 = mk();
+  for (let i = 0; i < 3010; i++) fs.mkdirSync(path.join(q9, 'src', `d${i}`));
+  dNo(dBash(q9, "find src -exec cat {} ';'"), PATHSPEC);
+  dNo(dBash(q9, 'find src -exec grep -n x {} +'), PATHSPEC);
+  dOk(dBash(q9, "find src -exec cat a.js ';'")); // no {}: no match is named, no walk
+});
+
 // b14: rm, rmdir, mv, unlink (and the PowerShell names) get the directory rule of git clean: an operand that is the project or holds
 // or reaches .claude, .git or .mcp.json is refused with T-B10, also inside find -exec
 test('confine on: rm, rmdir, mv and unlink refuse a directory operand that holds or reaches a protected name (T-B10) (b14)', () => {
