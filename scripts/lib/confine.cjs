@@ -1,20 +1,22 @@
 'use strict';
-// Subagent confinement (isolation.subagents "on"): a PreToolUse call that carries agent_id must stay inside the project.
-// Host: context-guard.cjs. Fail-closed while the key is on: guard() never throws, and every internal error and an invalid
-// project config end in a deny. With the key absent or "off" nothing here changes anything.
+// Subagent confinement (isolation.subagents on): a PreToolUse call that carries agent_id must stay inside the project.
+// Host: context-guard.cjs. Fail-closed while the key confines: guard() never throws, and every internal error and an invalid
+// project config end in a deny. With the key absent, "off", false or null nothing here changes anything.
 // What it checks: the tool name (CONFINED_TOOLS, the consult exemption, isolation.allowTools); every path argument of a tool
 // call against the writable / readable roots (links resolved); Glob and Grep patterns; and, for Bash and PowerShell, the
-// expansion rule, the command list (isolation.commands, then checks.fast) and the paths named in the raw text. It is a seat
-// belt on the subagent, not a sandbox: commands are judged on their text.
+// expansion rule, the command list (isolation.commands, then checks.fast) and the words of the command, built the way the
+// shell builds them, against the roots. It is a seat belt on the subagent, not a sandbox: commands are judged on their text.
 const fs = require('node:fs');
 const path = require('node:path');
+const { fileURLToPath } = require('node:url');
 const { deny, readState, writeState } = require('./hook-io.cjs');
 const { findConfig, load, gitCommonRoot } = require('./config.cjs');
 const { canonPath, envProjectDir, projectRoot } = require('./root.cjs');
 const { segments } = require('./cmd.cjs');
 
 const WIN = process.platform === 'win32';
-const RAW_ON = /"subagents"\s*:\s*"on"/; // read from the raw file text: a file that does not parse still counts as on
+// Read from the raw file text: a file that does not parse still confines, unless the key is plainly off / false / null.
+const RAW_KEY = /"subagents"\s*:\s*(?!\s|"off"|false|null)/;
 const INVALID = '\0invalid'; // a canonical path that is inside no root
 
 const CONFINED_TOOLS = new Set([
@@ -39,6 +41,9 @@ const T_B2 = (p, project) =>
 const T_B2R = (p) => `${P}${p} is in the plugin directory, which a subagent may read but not change.`;
 const T_B2G = (p) =>
   `${P}${p} is inside a .git directory, which a subagent may not change (git settings and hooks run programs).`;
+const T_B2C = (p) =>
+  `${P}${p} is inside a .claude directory (or is .mcp.json), which a subagent may not change outside ghorc-out and worktrees ` +
+  '(settings, hooks and skills there steer sessions).';
 const T_B3 = (field, value) =>
   `${P}the ${field} pattern ${value} reaches outside the project (absolute, ~, .. or a drive letter): pass the directory in ` +
   'path and keep the pattern relative.';
@@ -51,6 +56,7 @@ const T_B5 =
 const T_B6 = (p, project) =>
   `${P}the command names ${p}, outside the project (${project}); a subagent's commands stay inside the project, its ` +
   '.claude/ghorc-out, the memory directory and isolation.extraDirs.';
+const T_B6C = (cwd) => `${P}the command's working directory ${cwd} is outside the directories a subagent may use.`;
 const T_B7 = (reason) =>
   `${P}.claude/ghorc.json is invalid (${reason}), so subagent confinement cannot be trusted and every subagent tool call is ` +
   'refused. Fix the file (node scripts/check-config.cjs).';
@@ -142,9 +148,33 @@ function inside(p, root) {
 
 const within = (variants, roots) => variants.every((v) => roots.some((r) => inside(v, r)));
 
+// A path that starts with a single backslash or with ~ is never inside (the root of the current drive, the home directory); on
+// win32 neither is a drive-relative path (C:x, C:), which depends on the per-drive working directory of the process.
+const neverInside = (p) => /^\\(?!\\)/.test(p) || p.startsWith('~') || (WIN && /^[A-Za-z]:(?![\\/\s])/.test(p));
+
+// Any segment equal to .git, any case: git settings and hooks run programs.
+const inGitDir = (list) => list.some((x) => x.split(/[\\/]/).some((s) => s.toLowerCase() === '.git'));
+
+// The protected part of .claude, judged relative to the longest root the path is inside (so the memory root and the ghorc-out
+// root are roots of their own): the last .claude segment must be directly followed by ghorc-out or worktrees; .mcp.json anywhere.
+function inProtectedClaude(p, rootList) {
+  let best = null;
+  for (const r of rootList) if (inside(p, r) && (best === null || r.length > best.length)) best = r;
+  if (best === null) return false;
+  const rel = p
+    .slice(best.length)
+    .split(/[\\/]/)
+    .filter(Boolean)
+    .map((s) => s.toLowerCase());
+  if (rel.includes('.mcp.json')) return true;
+  const i = rel.lastIndexOf('.claude');
+  return i >= 0 && rel[i + 1] !== 'ghorc-out' && rel[i + 1] !== 'worktrees';
+}
+
 // ---- config ---------------------------------------------------------------------------------------------------------
 
-// isolation.commands (the shipped list when the key is missing), then checks.fast when it is a non-empty string.
+// isolation.commands (the shipped list when the key is missing), then the segments of checks.fast when it is a non-empty
+// string (`npm test && npm run lint` allows both parts).
 function commandList(cfg) {
   const iso = isoOf(cfg);
   const base = Array.isArray(iso.commands) ? iso.commands : DEFAULT_COMMANDS;
@@ -156,16 +186,25 @@ function commandList(cfg) {
   };
   base.forEach(add);
   const fast = cfg && isObj(cfg.checks) ? cfg.checks.fast : null;
-  if (typeof fast === 'string' && fast.trim()) add(fast);
+  if (typeof fast === 'string' && fast.trim()) {
+    for (const ps of [false, true]) for (const s of segments(fast, { powershell: ps })) add(s);
+  }
   return out;
 }
 
-// Whether the key is on, read from the raw text of the project file first (so a file that does not parse still counts as
-// on), then from the parsed file. { on, parseError }. A project without .claude/ghorc.json never opted in: off.
+// Whether the key confines: unless it is absent, "off", false or null, every value does ("on", "ON", true, "maybe": the config
+// is then invalid for check-config and every call is refused with T-B7). Read from the raw text of the project file first (a
+// file that does not parse still confines), then from the parsed file. A file that exists and cannot be read confines too.
+// { on, parseError }. A project without .claude/ghorc.json never opted in: off.
 function readKey(cwd) {
   const file = findConfig(cwd);
   if (!file) return { on: false, parseError: null };
-  const text = fs.readFileSync(file, 'utf8');
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    return { on: !(e && e.code === 'ENOENT'), parseError: null }; // gone between the lookup and the read: not opted in
+  }
   let parsed = null;
   let parseError = null;
   try {
@@ -173,7 +212,11 @@ function readKey(cwd) {
   } catch (e) {
     parseError = e && e.message ? e.message : 'parse error';
   }
-  const on = RAW_ON.test(text) || (isObj(parsed) && isObj(parsed.isolation) && parsed.isolation.subagents === 'on');
+  let on = RAW_KEY.test(text);
+  if (isObj(parsed)) {
+    const v = isObj(parsed.isolation) ? parsed.isolation.subagents : undefined;
+    on = v !== undefined && v !== 'off' && v !== false && v !== null;
+  }
   return { on, parseError };
 }
 
@@ -242,59 +285,208 @@ function toolAllowed(input, cfg) {
   return false;
 }
 
-const isPathField = (k) => k === 'file_path' || k === 'notebook_path' || k === 'path' || /(Path|File|Dir|_path|_file|_dir)$/.test(k);
+// A tool-input field holds a path when its name ends in path, file or dir, any case (file_path, notebook_path, path, filePath,
+// outputDir, in_file, paths, files ...), at any depth; the strings of an array under such a name count one by one.
+const PATH_KEY = /(path|file|dir)s?$/i;
+function pathValues(v, key, depth, out) {
+  if (depth > 16) throw new Error('the tool input is nested too deeply to judge');
+  if (typeof v === 'string') {
+    if (v && PATH_KEY.test(key)) out.push(v);
+  } else if (Array.isArray(v)) {
+    for (const e of v) pathValues(e, key, depth + 1, out);
+  } else if (isObj(v)) {
+    for (const [k, e] of Object.entries(v)) pathValues(e, k, depth + 1, out);
+  }
+  return out;
+}
 
+// A Glob / Grep pattern that reaches outside: absolute, ~, a drive letter, a ".." piece (also inside braces or a group), or a
+// brace / group alternative that starts like that.
 function patternProblem(v) {
   const s = String(v);
-  return /^[\\/]/.test(s) || s.startsWith('~') || /^[A-Za-z]:/.test(s) || s.split(/[\\/]/).includes('..');
+  return (
+    /^[\\/]/.test(s) ||
+    s.startsWith('~') ||
+    /^[A-Za-z]:/.test(s) ||
+    s.split(/[\\/{},()|]/).includes('..') ||
+    /[{,(|](?:[\\/~]|[A-Za-z]:)/.test(s)
+  );
 }
 
 function pathReason(tool, ti, cwd, roots) {
   const needWrite = WRITE_TOOLS.has(tool) || tool.startsWith('mcp__');
-  for (const [k, v] of Object.entries(ti)) {
-    if (typeof v !== 'string' || !v || !isPathField(k)) continue;
-    const vars = readings(v, cwd);
-    // a write into a .git directory (any segment equal to .git, any case): git settings and hooks run programs
-    if (needWrite && [path.resolve(cwd, v), ...vars].some((x) => x.split(/[\\/]/).some((s) => s.toLowerCase() === '.git'))) {
-      return T_B2G(path.resolve(cwd, v));
+  for (const given of pathValues(ti, '', 0, [])) {
+    let value = given;
+    if (/^file:/i.test(value)) {
+      try {
+        value = fileURLToPath(value);
+      } catch {
+        return T_B2(given, roots.project); // a file: URL that cannot be decoded to a path
+      }
     }
-    if (within(vars, needWrite ? roots.write : roots.read)) continue;
-    const shown = path.resolve(cwd, v);
-    return needWrite && within(vars, roots.read) ? T_B2R(shown) : T_B2(shown, roots.project);
+    const shown = path.resolve(cwd, value);
+    // a path with a blank at either end may be trimmed by the tool (" C:\x" would then be C:\x): never inside
+    if (neverInside(value) || value !== value.trim()) return T_B2(shown, roots.project);
+    const vars = readings(value, cwd);
+    if (needWrite && inGitDir([shown, ...vars])) return T_B2G(shown);
+    if (!within(vars, needWrite ? roots.write : roots.read)) {
+      return needWrite && within(vars, roots.read) ? T_B2R(shown) : T_B2(shown, roots.project);
+    }
+    if (needWrite && vars.some((x) => inProtectedClaude(x, roots.write))) return T_B2C(shown);
   }
   return null;
 }
 
 // ---- shell rule -----------------------------------------------------------------------------------------------------
 
-// Path words of the raw command text (quotes included): the words a path check applies to.
-const WORD_SPLIT = /[\s"'=<>|;(),]+/;
-const isPathWord = (w) => w.startsWith('/') || w.startsWith('~') || w.startsWith('\\\\') || /^[A-Za-z]:[\\/]/.test(w) || hasDotDot(w);
+const GLOB_CHARS = /[*?[]/;
+const LINE_BREAKS = new RegExp(`\\r(?!\\n)|[${String.fromCharCode(0x85, 0x2028, 0x2029)}]`, 'g');
+// PowerShell providers read more than files (environment, variables, registry, certificates): a word on one is never inside.
+const PS_PROVIDER = /^(?:env|variable|function|alias|hk(?:lm|cu|cr|u|cc)|cert|wsman):(?=\S|$)|::/i;
 
-function wordInside(w, cwd, roots) {
-  if (w.startsWith('~')) return false; // the home directory is not provably inside
-  let p = w;
-  if (WIN) {
-    const m = /^\/([A-Za-z])(?:\/(.*))?$/.exec(p); // /c/x is C:/x in Git Bash
-    if (m) p = `${m[1].toUpperCase()}:/${m[2] || ''}`;
-  } else if (p.startsWith('\\\\') || /^[A-Za-z]:[\\/]/.test(p)) {
-    return false; // a Windows path in a posix command: not provably inside
+// The words of a command, built the way the shell builds them: a word is a maximal run of unquoted characters and quoted
+// parts with no blank between them, and its value is that run with the quotes removed ( a"b"'c' is abc, ""/etc/x is /etc/x ).
+// Operators (< > | ; ( ) & { } and a comma) end a word. Bash: an unquoted backslash is refused (bs), inside double quotes \\ is
+// one backslash and any other backslash is literal, inside single quotes everything is literal. PowerShell: a backslash is
+// literal everywhere. The word after a > (>> >| &>) is marked as a redirect target; a redirect without one is bareRedirect.
+function buildWords(text, powershell) {
+  const words = [];
+  let cur = null;
+  let pending = false;
+  let bs = false;
+  let bareRedirect = false;
+  const end = () => {
+    if (cur !== null) {
+      words.push({ value: cur, target: pending });
+      pending = false;
+      cur = null;
+    }
+  };
+  const add = (s) => {
+    cur = (cur === null ? '' : cur) + s;
+  };
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === "'") {
+      const j = text.indexOf("'", i + 1);
+      add(text.slice(i + 1, j < 0 ? text.length : j));
+      i = j < 0 ? text.length : j;
+    } else if (c === '"') {
+      let part = '';
+      i++;
+      while (i < text.length && text[i] !== '"') {
+        if (!powershell && text[i] === '\\' && text[i + 1] === '\\') i++; // \\ is one backslash, other backslashes are literal
+        part += text[i];
+        i++;
+      }
+      add(part);
+      if (cur === null) cur = '';
+    } else if (c === '\\' && !powershell) {
+      bs = true;
+      add(c);
+    } else if (/\s/.test(c)) {
+      end();
+    } else if ('<>|;(),&{}'.includes(c)) {
+      end();
+      if (c === '>') {
+        pending = true;
+        while (text[i + 1] === '>' || text[i + 1] === '|') i++;
+      } else if (pending) {
+        bareRedirect = true;
+        pending = false;
+      }
+    } else {
+      add(c);
+    }
   }
-  return within(readings(p, cwd), roots.read);
+  end();
+  if (pending) bareRedirect = true;
+  return { words, bs, bareRedirect };
 }
 
-// null, or the deny text: expansion, then the command list, then the paths in the raw text.
+// The path words one word value holds (R3): a word that starts with - is judged by what follows an =, by what follows the
+// first : of -Name:value, and by the text from the first / \ ~ or drive letter on; any other word is judged by its parts
+// between = signs.
+function candidates(value) {
+  const out = [];
+  if (value.startsWith('-')) {
+    const eq = value.indexOf('=');
+    if (eq >= 0 && value.length > eq + 1) out.push(value.slice(eq + 1));
+    const m = /^-+[A-Za-z][\w-]*:(.+)$/.exec(value);
+    if (m) out.push(m[1]);
+    if (/[\\/]/.test(value)) {
+      const i = value.search(/[\\/~]|[A-Za-z]:/);
+      if (i >= 0) out.push(value.slice(i));
+    }
+  } else {
+    for (const part of value.split('=')) if (part) out.push(part);
+  }
+  return out;
+}
+
+// A shell word as a path to resolve: /c/x is C:/x on win32 (Git Bash); null when it can never be inside (a Windows path in a
+// posix command, a path that starts with a single backslash or ~).
+function wordPath(w) {
+  if (neverInside(w)) return null;
+  if (WIN) {
+    const m = /^\/([A-Za-z])(?:\/(.*))?$/.exec(w);
+    return m ? `${m[1].toUpperCase()}:/${m[2] || ''}` : w;
+  }
+  return w.startsWith('\\\\') || /^[A-Za-z]:[\\/]/.test(w) ? null : w;
+}
+
+// A path word of a command: inside a WRITABLE root (a word can be an output target without a redirect, and the plugin directory
+// is readable only through the Read, Glob and Grep tools), not a glob that can reach the parent (.*), not into .git or the
+// protected part of .claude, whatever the program is.
+function wordReason(w, cwd, roots) {
+  if (w === '/dev/null') return null;
+  if (GLOB_CHARS.test(w) && w.split(/[\\/]/).some((s) => s.startsWith('.') && GLOB_CHARS.test(s))) return T_B6(w, roots.project);
+  const p = wordPath(w);
+  if (p === null) return T_B6(w, roots.project);
+  const vars = readings(p, cwd);
+  if (!within(vars, roots.write)) return within(vars, roots.read) ? T_B2R(w) : T_B6(w, roots.project);
+  if (inGitDir([path.resolve(cwd, p), ...vars])) return T_B2G(w);
+  if (vars.some((x) => inProtectedClaude(x, roots.write))) return T_B2C(w);
+  return null;
+}
+
+// A redirect target is a write: inside a writable root (the plugin directory is not one), not into .git or the protected part
+// of .claude.
+function targetReason(w, cwd, roots) {
+  if (w === '/dev/null') return null;
+  if (!w) return T_B6('a redirect without a target', roots.project);
+  const p = wordPath(w);
+  if (p === null) return T_B6(w, roots.project);
+  const vars = readings(p, cwd);
+  if (!within(vars, roots.write)) return within(vars, roots.read) ? T_B2R(w) : T_B6(w, roots.project);
+  if (inGitDir([path.resolve(cwd, p), ...vars])) return T_B2G(w);
+  if (vars.some((x) => inProtectedClaude(x, roots.write))) return T_B2C(w);
+  return null;
+}
+
+// null, or the deny text: expansion, the working directory, the command list, then the words.
 function shellReason(command, powershell, roots, commands, cwd) {
-  const text = String(command);
-  if (powershell ? /\$[A-Za-z_{(]/.test(text) : /\$[A-Za-z_{(]|`/.test(text)) return T_B5;
-  const clean = text.replace(/\d*>&\d+/g, ' ').replace(/&>/g, ' ');
-  for (const raw of segments(clean, { powershell })) {
+  const text = String(command).replace(LINE_BREAKS, '\n'); // a lone CR and the Unicode line breaks end a line in PowerShell
+  if (/[$`]|\\['"]/.test(text)) return T_B5;
+  if (!within([canonAny(cwd)], roots.read)) return T_B6C(cwd);
+  const noFd = text.replace(/\d*>&\d+/g, ' ');
+  for (const raw of segments(noFd.replace(/&>/g, ' '), { powershell })) {
     const seg = raw.replace(/\s+/g, ' ').trim();
     if (seg && !commands.some((e) => seg === e || seg.startsWith(`${e} `))) return T_B4(seg);
   }
-  for (const w of text.split(WORD_SPLIT)) {
-    if (!w || w === '/dev/null' || !isPathWord(w)) continue;
-    if (!wordInside(w, cwd, roots)) return T_B6(w, roots.project);
+  const { words, bs, bareRedirect } = buildWords(noFd, powershell);
+  if (bs) return T_B5;
+  if (bareRedirect) return T_B6('a redirect without a target', roots.project);
+  for (const { value, target } of words) {
+    if (target) {
+      const r = targetReason(value, cwd, roots);
+      if (r) return r;
+    }
+    for (const w of value ? candidates(value) : []) {
+      if (powershell && PS_PROVIDER.test(w)) return T_B6(w, roots.project);
+      const r = wordReason(w, cwd, roots);
+      if (r) return r;
+    }
   }
   return null;
 }

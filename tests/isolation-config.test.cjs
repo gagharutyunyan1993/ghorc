@@ -38,7 +38,7 @@ test('defaults: isolation keys and values', () => {
   assert.deepEqual(d.allowTools, []);
   assert.deepEqual(d.commands, [
     'git status', 'git diff', 'git log', 'git show', 'git add', 'git commit', 'git restore', 'git mv', 'git rm', 'git rev-parse', 'git ls-files',
-    'git grep', 'ls', 'cat', 'head', 'tail', 'wc', 'sort', 'uniq', 'grep', 'rg', 'pdftotext', 'pdftoppm', 'hc send',
+    'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'pdftotext', 'pdftoppm', 'hc send',
   ]);
   assert.equal(d.workerProfile, false);
   assert.deepEqual(d.workerTools, ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash']);
