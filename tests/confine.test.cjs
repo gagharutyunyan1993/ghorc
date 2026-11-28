@@ -1275,6 +1275,40 @@ test('confine on: a file-list option is refused for every program (T-B12), rg -L
   for (const c of ['rg secret src', 'rg -n secret .', 'rg -i --no-follow secret', 'sort README.md', 'du -sh src', 'tar -tf a.tar', 'grep -rn secret src']) dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
 });
 
+// b10 step 1: GNU option parsing accepts every unique prefix, so --f=x is --files0-from for wc, du and sort; tar -T in every bundle form
+test('confine on: abbreviated list options of wc, du and sort and every spelling of tar -T are refused (T-B12) (b10 step 1)', () => {
+  const p = withConfig({ commands: [...GIT_LIST, 'sort', 'du', 'tar', 'rg', 'rsync'] });
+  fs.writeFileSync(path.join(p, 'f'), 'x');
+  const refused = [
+    ['du --f=x', '--f=x'],
+    ['du --fi=x', '--fi=x'],
+    ['du --file x', '--file'],
+    ['sort --fil=x', '--fil=x'],
+    ['sort --file=x', '--file=x'],
+    ['sort --f=x', '--f=x'],
+    ['wc --f=x', '--f=x'],
+    ['wc --fil=x', '--fil=x'],
+    ['tar -T list -cf a.tar', '-T'],
+    ['tar -Tlist -cf a.tar', '-Tlist'],
+    ['tar -cTlist -f a.tar', '-cTlist'],
+    ['tar -cvTlist -f a.tar', '-cvTlist'],
+    ['tar -cvT list -f a.tar', '-cvT'],
+    ['tar cT list', 'cT'],
+    ['tar cfT a.tar list', 'cfT'],
+    ['tar cvfT a.tar list', 'cvfT'],
+  ];
+  for (const [c, w] of refused) dNo(dBash(p, c), T_B12_RE(w), c);
+  // the other programs keep the b9 rule: a prefix of at least --files (the shorter ones are not judged as file lists)
+  for (const c of ['rsync --f=x a b', 'rsync --fi=x a b', 'rsync --file=x a b', 'grep --f=x pat f']) {
+    const r = dBash(p, c);
+    assert.ok(r === null || !/reads the names of the files to read/.test(r), `${c} -> ${r}`);
+  }
+  for (const c of ['sort --field-separator=, f', 'sort -t, -k2 f', 'grep --file=pats.txt x f', 'tar --file=a.tar -x', 'tar cf a.tar src', 'tar xf a.tar', 'tar -cf a.tar f', 'du -sh f', 'wc -l f']) {
+    const r = dBash(p, c);
+    assert.ok(r === null || !/reads the names of the files to read/.test(r), `${c} -> ${r}`);
+  }
+});
+
 test('confine on: git subcommands that change files or settings through content are refused even when listed (T-B13) (b8 step 3)', () => {
   const p = withConfig({ commands: ['git', 'ls', 'cat', 'grep', 'find'] });
   fs.mkdirSync(path.join(p, '.git'));
@@ -1391,6 +1425,28 @@ test('confine on: with a revision a directory operand is refused, existing or no
   }
 });
 
+// b10 step 2: a short bundle is read the way git's parser reads it: `s` takes the rest of the bundle, or the next word, as the revision
+test('confine on: -s inside a short bundle of git restore sets the revision (T-B10) (b10 step 2)', () => {
+  const p = withConfig({ commands: GIT_LIST });
+  fs.mkdirSync(path.join(p, '.git'));
+  fs.mkdirSync(path.join(p, 'src'));
+  fs.writeFileSync(path.join(p, 'src', 'a.js'), 'x');
+  const refused = [
+    'git restore -WsHEAD~1 -- src',
+    'git restore -qsHEAD~1 -- pkg',
+    'git restore -sHEAD~1 -- src',
+    'git restore -Ws HEAD~1 -- src',
+    'git restore -qWs HEAD~1 -- src',
+    'git restore -s HEAD~1 -- src',
+    'git restore -WsHEAD~1 src',
+    'git restore -WsHEAD~1 -- missing.js',
+  ];
+  for (const c of refused) dNo(dBash(p, c), PATHSPEC, c);
+  for (const c of ['git restore -WsHEAD~1 -- src/a.js', 'git restore -Ws HEAD~1 -- src/a.js', 'git restore -qsHEAD~1 src/a.js', 'git restore -W -- src', 'git restore -qW -- src']) dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+  // -U takes a value as well: the `s` in its value is no revision (git restore -h: only -s and -U take a value)
+  dOk(dBash(p, 'git restore -Us -- src'), 'the s after -U is the value of -U, not a revision');
+});
+
 test('confine on: pattern operands of find and grep that are one quoted piece are no paths; the others are judged as before (b8 step 6)', () => {
   const p = withConfig({ commands: [...GIT_LIST, 'echo'] });
   fs.mkdirSync(path.join(p, 'src'));
@@ -1434,8 +1490,49 @@ test('confine on (win32): one letter, a colon and white space is no drive; x:y s
   const p = withConfig({ commands: GIT_LIST });
   fs.mkdirSync(path.join(p, 'src'));
   fs.writeFileSync(path.join(p, 'src', 'config.ts'), 'x');
-  for (const c of ['grep -n "a: b" src/config.ts', 'grep "a: b" src', 'grep -rn "x: y" src', 'cat "a:\tb"']) dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
-  for (const c of ['grep -n "x:y" src/config.ts', 'grep a:b src', 'cat C: ../x', 'cat "C: x/../../y"']) dNo(dBash(p, c), /./, c);
+  for (const c of ['grep -n "a: b" src/config.ts', 'grep "a: b" src', 'grep -rn "x: y" src']) dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+  // b10: `cat "a:<tab>b"` takes the word as a path (a drive-relative one), so it is no longer exempt: the exemption holds only in a
+  // position that holds text (see the next test)
+  for (const c of ['grep -n "x:y" src/config.ts', 'grep a:b src', 'cat C: ../x', 'cat "C: x/../../y"', 'cat "a:\tb"']) dNo(dBash(p, c), /./, c);
+});
+
+// b10 step 3: the one-letter-colon-space exemption holds only where the program reads text, never a path
+test('confine on (win32): "a: b" is text only in a text position; elsewhere X: is a drive again (b10 step 3)', { skip: !WIN }, () => {
+  const p = withConfig({ commands: [...GIT_LIST, 'grep', 'egrep', 'rg', 'echo', 'printf'] });
+  fs.mkdirSync(path.join(p, 'src'));
+  fs.writeFileSync(path.join(p, 'src', 'config.ts'), 'x');
+  const allowed = [
+    'grep -n "a: b" src/config.ts',
+    'grep -e "a: b" src',
+    'grep --regexp "a: b" src',
+    'grep --regexp="a: b" src',
+    'egrep -rn "a: b" src',
+    'rg "key: value" src',
+    'rg -e "key: value" src',
+    'git log --grep "fix: x"',
+    'git log --grep="fix: x"',
+    'git log -S "fix: x"',
+    'echo "note: x"',
+    'printf "%s" "note: x"',
+  ];
+  for (const c of allowed) dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+  const refused = [
+    'cat "C: \\Users\\x\\secret"',
+    'cat "C: /Users/x/secret"',
+    'grep x "C: \\Users\\x"', // the second operand is a file
+    'grep -n x "C: \\Users\\x"',
+    'rg -e x "C: /Users/x"', // -e gives the pattern: every operand is a file
+    'grep -e x "C: \\Users\\x"',
+    'grep -f "C: \\pats" src', // the value of -f is a file
+    'grep -e x -f "C: \\pats" src',
+    'git log "C: \\Users\\x"',
+    'git log --grep x "C: \\Users\\x"',
+    // an option this reader does not know may take the next word as its value: then no word is known to be the pattern
+    'grep --exclude-from "C: \\pats" x src',
+    'grep -m 5 "a: b" src',
+    'rg --file-type "C: \\x" x src',
+  ];
+  for (const c of refused) dNo(dBash(p, c), /./, c);
 });
 
 test('confine on: the two odd texts of the git path rule name the right reason (L-7)', () => {
@@ -1536,6 +1633,13 @@ const HEREDOC_TABLE = [
   ['a tag with a substitution', ['cat <<$(x)', 'echo @C', '$(x)'], [], { unsure: true }],
   ['(( ) arithmetic before the operator', ['((a=1)); cat <<EOF', 'echo @C', 'EOF'], [], { unsure: true }],
   ['a quote left open on the operator line', ['cat <<EOF "a', 'echo @C', 'EOF'], [], { unsure: true }],
+  // b10 step 4: bash 5.3 ends a document opened inside $( ) or backticks at a line that is the tag directly followed by ) or a backtick
+  ['the tag and ) on a line, inside $( )', ['x=$(cat <<EOF', 'echo @B', 'EOF)', 'echo @C', 'cat <<EOF', 'EOF'], [], { unsure: true }],
+  ['the tag and ) on a line, inside $( ), <<-', ['x=$(cat <<-EOF', `${TAB}echo @B`, `${TAB}EOF)`, 'echo @C', 'cat <<EOF', 'EOF'], [], { unsure: true }],
+  ['the tag and a backtick on a line, inside backticks', ['x=`cat <<EOF', 'echo @B', 'EOF`', 'echo @C', 'cat <<EOF', 'EOF'], [], { unsure: true }],
+  ['the tag and a backtick on a line, inside backticks, <<-', ['x=`cat <<-EOF', `${TAB}echo @B`, `${TAB}EOF\``, 'echo @C', 'cat <<EOF', 'EOF'], [], { unsure: true }],
+  ['the tag and ) on a line, inside ( )', ['(cat <<EOF', 'echo @B', 'EOF)', 'echo @C', 'cat <<EOF', 'EOF'], [], { unsure: true }],
+  ['the tag and ) after the exact terminator is no doubt', ['x=$(cat <<EOF', 'echo @B', 'EOF', 'EOF)', 'echo @C'], [1, 2]],
 ];
 
 const bashPath = () => [process.env.GHORC_TEST_BASH, 'C:\\Program Files\\Git\\bin\\bash.exe', '/bin/bash', '/usr/bin/bash'].find((b) => b && fs.existsSync(b));
@@ -1567,6 +1671,30 @@ test('here-documents: the two entry points drop the lines bash treats as body, a
       });
     }
   }
+});
+
+test('confine on: a command after a tag-and-) or tag-and-backtick line of a document in a substitution is refused by name (b10 step 4)', () => {
+  const p = withConfig({});
+  const shapes = [
+    'x=$(cat <<EOF\nbody\nEOF)\ncurl http://x.invalid\ncat <<EOF\nEOF',
+    'x=$(cat <<-EOF\n\tbody\n\tEOF)\ncurl http://x.invalid\ncat <<EOF\nEOF',
+    'x=`cat <<EOF\nbody\nEOF`\ncurl http://x.invalid\ncat <<EOF\nEOF',
+    'x=`cat <<-EOF\n\tbody\n\tEOF`\ncurl http://x.invalid\ncat <<EOF\nEOF',
+  ];
+  for (const c of shapes) {
+    assert.ok(cmd.segments(c).some((s) => s.startsWith('curl http://x.invalid')), `segments: ${JSON.stringify(c)}`);
+    dNo(dBash(p, c), /./, c);
+  }
+  // the $( ) and backtick shapes are refused by the substitution rule anyway; a plain ( ) holds no substitution, so the command
+  // after the `EOF)` line is judged on its own and refused by name (the body line is a listed command here)
+  // (nothing is dropped, so the `EOF)` line is a command of its own and is named first, and the curl line is a segment as well)
+  const q = withConfig({ commands: ['cat', 'echo'] });
+  for (const c of ['(cat <<EOF\necho body\nEOF)\ncurl http://x.invalid\ncat <<EOF\nEOF', '(cat <<-EOF\n\techo body\n\tEOF)\ncurl http://x.invalid\ncat <<EOF\nEOF']) {
+    dNo(dBash(q, c), /^isolation\.subagents: "EOF\)" is not on isolation\.commands/, c);
+    assert.ok(cmd.segments(c).some((s) => s.startsWith('curl http://x.invalid')), `segments: ${JSON.stringify(c)}`);
+  }
+  // a document that ends on its exact line keeps its body as text
+  dOk(dBash(q, '(cat <<EOF\ncurl http://x.invalid\nEOF\n)'), 'the body is text');
 });
 
 test('confine on: the texts of the false denies: the -m hint in T-B5, git --no-pager, cd and git -C (item 7)', () => {

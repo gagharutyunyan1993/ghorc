@@ -563,7 +563,6 @@ function candidates(value) {
 function wordPath(w) {
   if (neverInside(w)) return null;
   if (WIN) {
-    w = w.replace(/^([A-Za-z]):(?=\s)/, '$1_'); // one letter, a colon and white space is text ("a: b"), not a drive: no drive-relative path
     const m = /^\/([A-Za-z])(?:\/(.*))?$/.exec(w);
     return m ? `${m[1].toUpperCase()}:/${m[2] || ''}` : w;
   }
@@ -725,6 +724,61 @@ function patternOperand(prog, wd, before) {
   return false;
 }
 
+// The words of one command (`ws`, after the program) that sit where the program reads TEXT, never a path: the pattern operand of
+// grep, egrep, fgrep and rg (the first operand, when no -e / --regexp / -f / --file is given), the value of -e / --regexp, git's
+// --grep, -S and -G values, and every operand of echo and printf. They go into `out`. When it is not sure, a word is a path.
+function markText(prog, ws, out) {
+  const name = baseName(prog);
+  if (name === 'echo' || name === 'printf') {
+    for (const w of ws) out.add(w);
+    return;
+  }
+  if (name === 'git') {
+    for (let i = 0; i < ws.length; i++) {
+      const v = ws[i].value;
+      if (v === '--grep' || v === '-S' || v === '-G') {
+        if (ws[i + 1]) out.add(ws[i + 1]);
+        i++;
+      } else if (v.startsWith('--grep=') || /^-[SG]./.test(v)) out.add(ws[i]);
+    }
+    return;
+  }
+  if (!['grep', 'egrep', 'fgrep', 'rg'].includes(name)) return;
+  // Only option words that take no value, or carry it in the word itself (--x=y), are known: an option this reader does not know
+  // may take the NEXT word as its value (--exclude-from FILE, -m 5), and then it cannot tell which word is the pattern, so no
+  // word is text (all are paths).
+  const flags = name === 'rg' ? 'iSsnNFwxvcloqHIuUazLhV' : 'EFGPiIvwxcLlonqsHhbTUuazZrRyV';
+  const longFlags = name === 'rg'
+    ? ['hidden', 'no-ignore', 'files-with-matches', 'files-without-match', 'line-number', 'no-line-number', 'ignore-case', 'smart-case', 'fixed-strings', 'word-regexp', 'line-regexp', 'count', 'only-matching', 'quiet', 'no-follow', 'no-messages', 'heading', 'no-heading', 'with-filename', 'no-filename', 'text', 'invert-match', 'unrestricted', 'multiline', 'pcre2']
+    : ['recursive', 'dereference-recursive', 'line-number', 'ignore-case', 'no-ignore-case', 'invert-match', 'word-regexp', 'line-regexp', 'count', 'files-with-matches', 'files-without-match', 'only-matching', 'quiet', 'silent', 'no-messages', 'with-filename', 'no-filename', 'null', 'text', 'extended-regexp', 'fixed-strings', 'basic-regexp', 'perl-regexp', 'byte-offset', 'initial-tab', 'unix-byte-offsets', 'null-data', 'binary', 'line-buffered'];
+  let patternGiven = false;
+  let sure = true;
+  let dashes = false;
+  const operands = [];
+  const text = [];
+  for (let i = 0; i < ws.length; i++) {
+    const v = ws[i].value;
+    if (!dashes && v === '--') {
+      dashes = true;
+    } else if (!dashes && v.startsWith('-')) {
+      if (v === '--regexp' || /^-[A-Za-z]*e$/.test(v)) {
+        patternGiven = true;
+        if (ws[i + 1]) text.push(ws[i + 1]);
+        i++;
+      } else if (v.startsWith('--regexp=')) {
+        patternGiven = true;
+        text.push(ws[i]);
+      } else if (v === '--file' || /^-[A-Za-z]*f$/.test(v)) {
+        patternGiven = true;
+        i++; // the next word is a file: a path
+      } else if (v.startsWith('--file=') || /^-[A-Za-z]*[ef]./.test(v)) patternGiven = true;
+      else if (v.startsWith('--') ? !(v.includes('=') || longFlags.includes(v.slice(2))) : !new RegExp(`^-[${flags}]+$`).test(v)) sure = false;
+    } else operands.push(ws[i]);
+  }
+  if (!patternGiven && operands.length) text.push(operands[0]);
+  if (sure) for (const w of text) out.add(w);
+}
+
 // The switches that make a listed program walk through links (finding 5), and the ones that read the names of the files to work on
 // from a file (wc --files0-from, and the same switch of sort and du, --files-from of tar and rsync): null or the deny text. `ws` are
 // the words of one command after its program, redirect targets left out.
@@ -746,12 +800,17 @@ function linkReason(prog, ws) {
   }
   // Every program: an option whose name is --files0-from or --files-from, or a prefix of one of them that is at least --files long
   // (getopt takes any unambiguous abbreviation: sort --files0, du --files0-f, rsync --files-fr). --files-with-matches and the like are
-  // no such prefix. rg --files is a complete option (it lists the files rg would search), the one exception. wc also with the shorter
-  // abbreviations it takes (--f); tar -T names a file list as well.
-  const from = vals.find((v) => {
+  // no such prefix. rg --files is a complete option (it lists the files rg would search), the one exception. wc, du and sort also with
+  // the shorter abbreviations their parser takes (--f and longer, a prefix of --files0-from). tar -T names a file list as well: a T
+  // anywhere in a short bundle (-T list, -Tlist, -cvTlist) and in the first word when it has no dash (tar cT list, tar cfT a.tar list).
+  const short3 = name === 'wc' || name === 'du' || name === 'sort';
+  const from = vals.find((v, i) => {
     const k = v.split('=')[0];
     if (k.length >= 7 && ('--files0-from'.startsWith(k) || '--files-from'.startsWith(k))) return !(name === 'rg' && v === '--files');
-    return (name === 'wc' && prefixOf(k, '--files0-from', 3)) || (name === 'tar' && hasFlag(v, 'T'));
+    if (short3 && prefixOf(k, '--files0-from', 3)) return true;
+    if (name !== 'tar') return false;
+    if (/^-[^-]/.test(v)) return v.slice(1).includes('T');
+    return i === 0 && /^[A-Za-z]+$/.test(v) && v.includes('T');
   });
   if (from !== undefined) return T_B12(from);
   return null;
@@ -879,10 +938,17 @@ function gitReason(ws, cwd, roots) {
         if (prefixOf(k, '--source', 4)) {
           source = true;
           skipNext = !v.includes('=');
-        } else if (/^-[A-Za-z]*s$/.test(v)) {
-          source = true;
-          skipNext = true;
-        } else if (/^-s./.test(v)) source = true;
+        } else if (/^-[^-]/.test(v)) {
+          // a short bundle read like git's parser: the letters are walked; s takes the rest of the bundle as its value (the next
+          // word when nothing follows), so -WsHEAD~1 and -qsHEAD~1 name a revision; U (the only other short option of git restore
+          // with a value, git restore -h) takes the rest too, so an s inside its value is no revision
+          for (let i = 1; i < v.length; i++) {
+            if (v[i] !== 's' && v[i] !== 'U') continue;
+            if (v[i] === 's') source = true;
+            skipNext = i === v.length - 1;
+            break;
+          }
+        }
       }
       continue;
     }
@@ -960,9 +1026,11 @@ function shellReason(command, powershell, roots, commands, cwd) {
     if (w.start) groups.push({ prog: w.prog, ws: [] });
     if (!w.target && !w.start && groups.length) groups[groups.length - 1].ws.push(w);
   }
+  const textWords = new Set(); // the words in a position that holds text and never a path
   for (const g of groups) {
     const r = g.prog === 'git' ? gitReason(g.ws, cwd, roots) : linkReason(g.prog, g.ws);
     if (r) return r;
+    markText(g.prog, g.ws, textWords);
   }
   let commit = false; // the command is `git commit`
   let subPos = 1; // the place of the git subcommand: 2 after --no-pager
@@ -996,9 +1064,12 @@ function shellReason(command, powershell, roots, commands, cwd) {
       if (r) return r;
     }
     if (text || pattern) continue;
+    const isText = WIN && textWords.has(wd);
     for (const w of value ? candidates(value) : []) {
       if (powershell && (PS_PROVIDER.test(w) || (prog !== 'git' && prog !== 'hc' && PS_DRIVE.test(w)))) return T_B6(w, roots.project);
-      const r = wordReason(w, cwd, roots);
+      // one letter, a colon and white space is text ("a: b"), not a drive, in a position that holds text; anywhere else it is a
+      // drive-relative path
+      const r = wordReason(isText ? w.replace(/^([A-Za-z]):(?=\s)/, '$1_') : w, cwd, roots);
       if (r) return r;
     }
   }

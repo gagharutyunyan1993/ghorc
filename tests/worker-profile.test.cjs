@@ -1299,6 +1299,25 @@ test('project-settings: the fingerprint holds the hash of the content, and the v
   assert.equal(sha(), 'unreadable');
 });
 
+test('project-settings: an env entry that makes a shell, the loader or a runtime load code is named; HOME, LANG, FOO, NODE_ENV and NODE_EXTRA_CA_CERTS are not (b10 step 6)', () => {
+  freshTmp();
+  const named = [
+    'BASH_ENV', 'ENV', 'IFS', 'GCONV_PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'LD_AUDIT', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH', 'NODE_PATH',
+    'PYTHONPATH', 'PYTHONSTARTUP', 'PYTHONHOME', 'PERL5OPT', 'PERL5LIB', 'RUBYOPT', 'RUBYLIB', 'GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_EXEC_PATH',
+    'GIT_CONFIG', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_KEY_0', 'bash_env', 'Ld_Preload', 'git_config_system',
+  ];
+  for (const name of named) {
+    const p = proj();
+    putProjectSettings(p, { env: { [name]: 'x' } });
+    assert.deepEqual(profile.startState(p.root, p.cfg), { ok: false, state: 'project-settings', text: projectSettingsText(`env.${name}`) }, name);
+  }
+  for (const name of ['HOME', 'LANG', 'FOO', 'NODE_ENV', 'NODE_EXTRA_CA_CERTS', 'ENVIRONMENT', 'IFS_X', 'GIT_AUTHOR_NAME', 'LDX', 'PYTHONUNBUFFERED']) {
+    const p = proj();
+    putProjectSettings(p, { env: { [name]: 'x' } });
+    assert.notEqual(profile.startState(p.root, p.cfg).state, 'project-settings', name);
+  }
+});
+
 test('project-settings: env.NODE_OPTIONS is named with the same note, also next to other keys and in lower case; NODE_ENV is not', () => {
   freshTmp();
   const p = proj();
