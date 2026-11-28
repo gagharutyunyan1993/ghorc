@@ -55,9 +55,15 @@
   bundle or in the first word without a dash (which also refuses the harmless `tar -fTest.tar`), are refused
   (`... reads the names of the files to read from a file ...`); `rg -L` and
   `--follow` join the link-following refusals. `find -delete` is refused (`find -delete removes every match below its start
-  directories, ... delete named files with rm.`), `find -files0-from` like the other file-list options, and the program
-  behind `find -exec`, `-execdir`, `-ok` or `-okdir` must be on the command list (a quoted `';'` ended form passed
-  unjudged before). A git subcommand outside `clean`, `stash push`, `checkout`, `reset`, `worktree add`, `mv`, `rm` and
+  directories, ... delete named files with rm.`), `find -files0-from` like the other file-list options, and the inner
+  command of `find -exec`, `-execdir`, `-ok` or `-okdir` is judged by every rule it meets on its own, with the same
+  texts (a quoted `';'` ended form passed unjudged before; nested `find` to depth 3). In Bash `{}` is judged as each
+  start directory of the `find` (`find src -name "*.js" -exec cat {} ';'` and `find src -exec grep -n x {} +` pass,
+  `find . -exec rm {} ';'` is refused; in PowerShell the `{}` forms stay refused), and `-execdir` and `-okdir` refuse a
+  relative word of a program that is not a reader. `rm`, `rmdir`, `mv`, `unlink` and their PowerShell names refuse a
+  directory operand that is the project or holds or reaches a protected name (`... is a git path pattern or a directory
+  that can reach .claude, .mcp.json or .git ...`); the cost is a directory that holds a nested `.git` or `.claude` or is
+  too large for the directory walk: name the files. A git subcommand outside `clean`, `stash push`, `checkout`, `reset`, `worktree add`, `mv`, `rm` and
   `restore` names no path whatever follows `--` (`git merge -- x`, `git branch -f -- a b`; also `git grep` and `git blame`
   with `--`, a known false refusal), and a missing path of those subcommands is refused. `grep --files-with-matches` and `rg --files` pass. A hook run for a role
   written `Worker` or ` worker ` is a profiled worker like `worker`. The `isolation.subagents is "off"` hint of the
@@ -113,9 +119,15 @@
   worker name runs the word `claude` or the exact program the pre-start check ran; the environment words are a closed
   list of the profile's own names, also in front of `hc` or `herdr`, and the options of `env` in front of the client are
   limited to `-i`, `--ignore-environment`, `-`, `-u` and `--unset` (any other option is refused as an environment word);
-  text that starts `claude` and is typed into a pane (`herdr pane run`, `send-text`, `send-keys`, `hc keys`) and an agent
-  start into a pane of another worker's tab are refused with the text about a tab this lead created; `herdr agent prompt`
-  text is not judged; `GHORC_DECISION_MS` is read as at most 6000 outside a test run (`FOO=1 hc run`, `export`, PowerShell
+  a wrapper in front of `env` does not hide its options and a word in front of the client that the guard does not know
+  as a wrapper is refused naming it; on Windows a start directory is read with trailing dots and spaces removed (so
+  `.claude.` is `.claude`, refused with the `is inside .claude of the project` text) and short names, a colon in a
+  component, device names and the `\\?\` and `\\.\` prefixes are refused as outside the project; text that starts
+  `claude` and is typed into a pane (`herdr pane run`, `send-text`, `send-keys`, `hc keys`), also through a shell with a
+  command string, a runner, a package runner, `eval`, or as single keys of one call, and an agent start into a pane of
+  another worker's tab or, while a worker tab is recorded, with a `--pane` that cannot be read or none, are refused with
+  the text about a tab this lead created; a directory change in front of a start is refused by the first-command rule;
+  `herdr agent prompt` text is not judged; `GHORC_DECISION_MS` is read as at most 6000 outside a test run (`FOO=1 hc run`, `export`, PowerShell
   `$env:FOO = ...`, and the options of `env` such as `env -i FOO=1`), except `MSYS_NO_PATHCONV=1` in front of the client
   in Bash; the start is the first command of its call, with the bash capture of a tab create exempt; worker starts are
   refused when `.claude/ghorc.json` had the profile on earlier in the session and is now missing or unreadable; on herdr
@@ -175,7 +187,8 @@ every `isolation` key absent):
   glob, a `:` pathspec or a directory that holds a protected name, or with no path after `--`; `git restore -s <rev>` and
   `git checkout <rev> -- <path>` with a directory, `.` or a missing file; any `--files...` option that reads a file list
   and `tar -T`; `rg -L` and `--follow`; a letter, a colon and white space outside a text position; an unquoted glob pattern operand of `find` or `grep --include`; a here-document
-  the reader is not sure about (every line is judged as a command). A command that earlier passed because the tag of a
+  the reader is not sure about (every line is judged as a command); `find -delete`; the command inside `find -exec`
+  when it is refused on its own; `rm`, `rmdir`, `mv` and `unlink` of a directory that holds a protected name. A command that earlier passed because the tag of a
   here-document hid it from the command list is now refused by name.
 
 ### Known limits
@@ -191,8 +204,18 @@ every `isolation` key absent):
   space outside a text position on Windows, `tar -fTest.tar`, the PowerShell provider words, an unquoted pattern operand, an 8.3 short name of a protected
   name, `git restore -s <rev> -- <a file deleted since>` and every git subcommand outside the plain set with no path are
   refused although harmless; the git path walk stops at 3000 directory reads and then refuses.
-- Owner-listed git subcommands outside the named sets (`merge`, `pull`, `rebase`, ...) are judged on the words after
-  `--` only; with a revision the operand is judged by the disk, not by the revision.
+- A git subcommand outside the fixed list that names paths (`clean`, `stash push`, `checkout`, `reset`, `worktree add`,
+  `mv`, `rm`, `restore`) is refused with no path, so `git merge -- x`, `git grep` and `git blame` with `--` are false
+  refusals; with a revision the operand is judged by the disk, not by the revision.
+- The directory rule of `rm`, `rmdir`, `mv` and `unlink` does not cover programs that write into a tree by merging
+  (`cp -r`, `rsync`, `tar -x`, `unzip`, `robocopy`, `xcopy`, `dd`, `ln -sf`), a glob operand is not expanded (`rm -rf *`
+  passes), and a directory that gets a protected name from an earlier command of the same line is not seen. In `find
+  -exec` the `{}` is judged as the start directory, not as a deeper match; a nested `find` goes to depth 3.
+- Text typed into a pane is judged for a `claude` start only as far as the guard reads it: the text of `herdr agent
+  prompt`, a program word held in a variable or substitution, an encoded or generated command, a script file, an alias or
+  a copy of `claude` under another name, a start typed in pieces over several calls, keys that edit the typed text and a
+  pane that is not at a shell prompt are not seen. The Windows start-directory rules apply on Windows only, and the 8.3
+  rule was not run (short names are off on the test machine).
 - A wrapper such as `time`, `command`, `exec`, `nohup`, `sudo` or `timeout` in front of `hc` passes the first-command
   rule; a quoted word in `checks.fast` widens the list entry and its permission rule; the files that keep confinement and
   the refused-start record on (in the ghorc tmp directory) can be deleted by the lead; the comparison of the start
@@ -208,7 +231,7 @@ every `isolation` key absent):
 - Other programs with a link-following switch (`du -L`, `cp -rL`, `tar -h`) are not looked at when an owner
   lists them; other programs that read file names from a file (`xargs -a`, `md5sum -c`, `file -f`, `cpio`, `zip -@`, `7z @listfile`,
   `rsync --include-from`) and abbreviations of the file-list options shorter than `--files` (other than for `wc`, `du`,
-  `sort`, `tar`) are not judged; the known-option lists of `grep` and `rg` decide where the pattern is; a start hidden in a quoted string, typed into a pane or made without `hc` or `herdr` is not seen; with
+  `sort`, `tar`) are not judged; the known-option lists of `grep` and `rg` decide where the pattern is; a start hidden in a quoted string, typed into a pane in a form the guard does not read or made without `hc` or `herdr` is not seen; with
   `tabs.enabled: false` the whole tabs guard stands aside. The full list of holes and of false refusals is in
   `docs/isolation.md#limits`.
 

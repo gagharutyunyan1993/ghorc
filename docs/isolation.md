@@ -99,12 +99,29 @@ is added. The main session is never checked (a profiled worker is, see [below](#
   quoted, also with a clean start directory) with `isolation.subagents: find -delete removes every match below its start
   directories, which can reach .claude, .mcp.json or .git, so a subagent may not use it; delete named files with rm.`
   `find -files0-from <file>` is refused with the file-list text below. The program after `-exec`, `-execdir`, `-ok` or
-  `-okdir` (its words up to `;` or `+`) must be on `isolation.commands` like any command (`find src -exec cat a.js ';'`
-  passes with `cat` listed; `find src -exec curl a.js ';'` is refused as not on the list), and a program that is not a
-  plain reader with a start directory that can reach `.claude`, `.mcp.json` or `.git` is refused with the git path text.
-  The file operand of `-fprint`, `-fprint0`, `-fprintf` and `-fls` is judged as a write target: `-fprint out.txt`
-  passes, `-fprint .claude/x` does not. A form with `{}` is refused for every program (the part after `{}` is read as a
-  command of its own and is not listed).
+  `-okdir` (its words up to `;`, or up to a `+` directly after `{}`) is judged as a command of its own, by every rule
+  it meets on its own and with the same texts: it must be on `isolation.commands`, its words are judged as paths,
+  `git rm -rq .`, `git merge -- other`, `grep --files-from list.txt x` and `find . -delete` get the text they get alone
+  (`find src -exec curl a.js ';'` is refused as not on the list). A nested `find` is judged the same way down to depth
+  3; a fourth level is refused with the not-on-the-list text. A program that is not a plain reader with a start
+  directory that can reach `.claude`, `.mcp.json` or `.git` is refused with the git path text. `-execdir` and `-okdir`
+  run the program in the directory of each match, so for a program that is not a plain reader any word that is not an
+  option and holds no `{}` is refused with the git path text (`find src -execdir rm a.js ';'`; `-execdir cat a.js ';'`
+  and `-execdir rm {} ';'` pass). The file operand of `-fprint`, `-fprint0`, `-fprintf` and `-fls` is judged as a write
+  target: `-fprint out.txt` passes, `-fprint .claude/x` does not. In Bash `{}` is judged as each start directory of the
+  `find` (`.` when there is none), also inside a larger word (`{}.bak`, `{}/..`): `find src -name "*.js" -exec cat {}
+  ';'` and `find src -exec grep -n x {} +` pass, `find . -exec rm {} ';'` and `find src -exec git rm -rq {}/.. ';'` are
+  refused with the git path text on `.` and on `src/..`. In PowerShell `{}` has no such reading and those forms stay
+  refused.
+- **`rm`, `rmdir`, `mv` and `unlink` (and `Remove-Item`, `del`, `erase`, `rd`, `ri`, `Move-Item`, `mi`, `move` in
+  PowerShell) may not take a directory that is the project or holds or reaches a protected name.** Every operand
+  (the source and the target of `mv`, the value of `-t lib`, `--target-directory=lib` or `-Path:lib`) that is an existing
+  directory in a writable place and is the project itself, or holds a `.git`, a `.claude` or a `.mcp.json` at any depth,
+  is refused with the git path text, as for `git clean`: `rm -rf lib` where `lib` holds `.claude`, `rm -r .`, `mv lib
+  other`. Files and directories without a protected name pass (`rm -rf src/tmp`, `mv src/a.js src/b.js`). The daily
+  cost is a directory that holds a nested `.git` or `.claude` (a nested repository, a worktree) and a directory that is
+  too large for the walk (3000 directory reads, such as `node_modules`): the directory is refused whole, so name the
+  files instead.
 - **No option that reads a list of files from a file.** For `wc`, `du` and `sort` every abbreviation of
   `--files0-from` from `--f` on is refused (`--f=x`, `--file x`, `--files0-f=x`). For every other program an option
   whose name is `--files0-from` or `--files-from`, or a prefix of one of them that is at least `--files` long
@@ -539,12 +556,19 @@ are not judged.
 
 With the profile on, text that starts `claude` and is typed into a pane is refused with the text about a tab that this lead
 created (`worker profile: <name> has no tab that this lead created ...`): `herdr pane run`, `send-text` or `send-keys`,
-and `hc keys <name>`, when the text, after `;`, `&&`, `||` or `|` or at its start, skips `env` words and assignments
-and then runs `claude`, `claude.exe`, `claude.cmd`, `.bat`, `.ps1` or a path ending in one (also the PowerShell `&`
-form), whatever pane or name is addressed. `npm test`, `echo claude` and `send-keys "y" enter` pass. A `herdr agent
-start` that puts a worker name into a pane of a tab recorded for another worker name is refused with the same text; the
-guard reads the two lists for this only when a fresh worker tab is recorded, and a pane it cannot place then is refused.
-`herdr agent prompt <name> "<text>"` is not judged.
+and `hc keys <name>`, whatever pane or name is addressed. The text is read at its start and after `;`, `&&`, `||` or `|`,
+through `env` words and assignments, the wrappers and runners the guard knows (`nice`, `timeout 5`, `nohup`, `sudo`,
+`xargs`, `exec`, `command`, `time`, ...), `eval` and `Invoke-Expression`, a shell with a command string (`bash -c`,
+`cmd /c`, `powershell -Command`), an interpreter string (`node -e`, `python -c`), a package runner (`npx claude`,
+`npx @anthropic-ai/claude-code`, `npm exec`, `pnpm dlx`, `yarn dlx`, `bunx`), `busybox`, `wsl`, `Start-Process` and
+`Invoke-Command`, to a program that is `claude`, `claude.exe`, `claude.cmd`, `.bat`, `.ps1`, a path ending in one, or the
+`@anthropic-ai/claude-code` package (also the PowerShell `&` form). The keys of one `send-keys` or `hc keys` call are
+also read joined (`c l a u d e Enter` is refused; `c l Escape a u d e Enter` too, since a key name of more than one
+character that types no white space is dropped in the second reading). `npm test`, `echo claude`, `bash -c ls`,
+`npm exec jest`, `y Enter` and `send-keys "y" enter` pass. A `herdr agent start` that puts a worker name into a pane of
+a tab recorded for another worker name is refused with the same text. While a worker tab is recorded for this lead, an
+agent start whose `--pane` cannot be read (a variable, a substitution, quotes, empty) or that has no `--pane` is refused
+with it too; with no record nothing is read. `herdr agent prompt <name> "<text>"` is not judged.
 
 The reason is that the environment words reach the worker through its tab: a worker started in some other pane would run
 without `GHORC_PROFILE=1` and without the outbox, and the hook would not confine it.
@@ -574,7 +598,12 @@ project, which holds the settings and hooks that steer sessions; start the worke
 worktree under .claude/worktrees.` The only exception is a worktree under `.claude/worktrees/<name>` and what lies in
 it, apart from that worktree's own `.git` and `.claude`. An `hc run` without `--cwd` runs from the session's directory,
 which is judged the same way, and the hook's directory stands in for `<value>` in the text. Names are compared without
-case on Windows and macOS.
+case on Windows and macOS. On Windows every component below the project root is first read the way Windows reads it,
+with trailing dots and spaces removed, so `.claude.`, `".claude "` and `.git.` are `.claude` and `.git` and get the
+text above, and `src.` is `src`. These are refused with the outside-the-project text: a component that is empty or only
+dots after that (`...`), an 8.3 short name (`CLAUDE~1`), a colon in a component (an alternate data stream), a device
+name (`CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`, `LPT1` to `LPT9`, `CONIN$`, `CONOUT$`, also with an extension), and a
+value that starts with `\\?\` or `\\.\` (also `//?/` and `//./`). `my.dir` and `.claude/worktrees/w1.2` pass.
 
 A second rule covers the settings file of the start directory. A worker loads the `.claude/settings.json` of the
 directory it starts in, and the pre-start check ran with the one of the project root. So when the start directory is not
@@ -606,10 +635,16 @@ equal, or start the worker in the project directory. This rule compares that one
   `NAME=value` (`env -i FOO=1 hc run ...`, `env -u PATH ...`, `env --unset=PATH ...`). Any other option word in front of the
   client (`--ignore-env`, `-iv`, `-C`, `--chdir`, `-S`, `--argv0`, `--debug`, `--`, ...) is refused as an environment word
   the profile does not set, and the text names that option. A name the profile itself drops (`env -u GH_TOKEN ...`) or
-  `env -i` alone stays allowed. The one exception is `MSYS_NO_PATHCONV=1`
-  (that name, the value 1) as a leading word in front of `hc` or `herdr` in Bash, as in the herdr lines above.
+  `env -i` alone stays allowed. A wrapper that the guard knows in front of `env` (`nice`, `command`, `nohup`, `time`,
+  `timeout 5`, `exec`, `stdbuf`, `sudo`, `xargs`, with its options) does not hide its options: `nice env -C .. hc run`
+  and `command env --chdir=.. hc run` are refused with the same text. A word in front of `hc run`, `herdr tab create`
+  or `herdr agent start` that is not an assignment, `env`, a known wrapper or a text program (`echo`, `git log`) is
+  refused with that text naming the word (`foo hc run ...`, `./wrap.sh hc run ...`, `strace hc run ...`). The one
+  exception is `MSYS_NO_PATHCONV=1` (that name, the value 1) as a leading word in front of `hc` or `herdr` in Bash, as in
+  the herdr lines above.
 - **The start is the first command of its call.** Any command in front of it, whatever it is (`cd x && ...`,
-  `export A=1; ...`, `source f; ...`, PowerShell `$env:A = '1'; ...`, `Set-Item env:A 1; ...`), is refused, because such a
+  `export A=1; ...`, `source f; ...`, `(cd .claude && ...)`, `pushd .claude; ...`, `{ cd .claude; ...; }`, PowerShell
+  `$env:A = '1'; ...`, `Set-Location .claude; ...`, `Set-Item env:A 1; ...`), is refused, because such a
   command could set an environment variable for the client in a way no list of shell forms covers. Commands after a
   start are not judged by this rule (`hc run ... && hc ls` passes; a `herdr tab create` keeps its one-line shape, which
   allows only a trailing comment after it). Two forms in front are not counted: `MSYS_NO_PATHCONV=1` (above) and the
@@ -991,6 +1026,8 @@ rules). The brief to such a session should already avoid them (see skill `ghorc:
   `git config --list` pass when `git config` is listed.
 - **`find -delete`, or a `find -exec` program that is not on the list.** Delete named files with `rm` when it is listed;
   list the program that `-exec` runs or call it directly. `find -files0-from` is refused like the other file-list options.
+- **`rm`, `rmdir`, `mv` or `unlink` of a directory** that is the project or holds a `.git`, `.claude` or `.mcp.json` at
+  any depth, or that is too large for the walk. Name the files one by one.
 - **`git grep`, `git blame`, `git branch`, `git merge` and the other git subcommands that name no pathspec**, also with
   `--` and a path after it. Use `grep`, `git log` or `git show` for reading.
 - **`grep -R`, `ls -LR`, `find -L` or `-follow`, `rg -L` or `--follow`.** Use `grep -r`, `ls -R`, `find -P`,
@@ -1051,7 +1088,8 @@ These are the gaps and the false refusals the checks have today. Everything in "
   `env:x`), an unquoted pattern operand of `find` or `grep` (`find . -path */node_modules/*`), an 8.3 short name of a
   protected name on Windows, `git restore -s <rev> -- <a file deleted since>` and every missing path together with a
   revision, a git subcommand outside the plain set with no path (`git stash`, `git branch`, `git reset --hard`, `git blame
-  -- src/a.js`), `find -delete`, and a
+  -- src/a.js`), `find -delete`, `rm -rf` or `mv` of a directory that holds a nested `.git` or `.claude` or is too large for the
+  directory walk, and a
   here-document that the reader is not sure about. The list under "What a confined session can no longer do" is the full
   list.
 - **A git subcommand outside the fixed lists is refused with no path.** The subcommands that name paths are fixed
@@ -1138,18 +1176,33 @@ Subagent confinement and the worker profile's hook layer:
     from memory, not from the help texts; an option missing from them makes the guard treat no word as text (a refusal,
     never an allowance). A separate word `T` after `tar -c` is judged as a file name. The here-document reader treats
     `( )` like `$( )` and backticks.
-18. **`find -exec` with `{}`** is refused for every program only because the part after `{}` is read as a command of
-    its own and is not on the list; a change of that reading would need its own rule. The program list of plain readers
-    behind the rule for a protected start directory is fixed; a reader missing from it is refused. A `find` of another
-    system (BSD, busybox) may spell `-files0-from` or `-delete` differently.
-19. **Texts typed into a pane that start `claude` through a shell construct** (a variable holding the program name,
-    `eval`, `$(...)`, a script file, `bash -c "claude ..."`, `cmd /c`) are not judged, and neither is the text of
-    `herdr agent prompt`: a running session that is told to start another one is a model decision, not a start the guard
-    sees.
-20. **The real-path check of a start directory is a point-in-time check** (a directory swapped for a junction after the
+18. **`find -exec`: `{}` is judged as the start directory, not as a deeper match.** A reader cannot change anything,
+    and a program that is not a reader is covered by the start-directory rule; this was not measured against a real
+    `find`. In a nested `find` the inner `{}` is judged as the outer start directory. `-execdir` and `-okdir` with a plain
+    reader are not given the relative-word rule. The depth text is the not-on-the-list text although the cause is the
+    depth. The list of plain readers is fixed; a reader missing from it is refused. A `find` of another system (BSD,
+    busybox) may spell `-files0-from` or `-delete` differently.
+19. **Programs that write into a tree by merging are not judged by the directory rule:** `cp -r`, `rsync`, `tar -x`,
+    `unzip` (a name inside the archive or the source tree can overwrite a file below `.claude`, `.git` or `.mcp.json`),
+    `robocopy /MIR`, `xcopy`, `truncate`, `shred`, `dd`, `ln -sf`. Each is a hole only when the owner lists it. A glob
+    operand is not expanded (`rm -rf *` and `mv * x` pass, although `*` can match a directory that holds `.claude`; in
+    PowerShell the same), and the test is made when the command is judged, so a directory that gets a protected name
+    from an earlier command of the same line is not seen.
+20. **Text typed into a pane.** A text that starts `claude` is read through wrappers and runners, `eval`, a shell with a
+    command string, an interpreter string and a package runner (see the worker start rules). What stays open:
+    the text of `herdr agent prompt` (a task text to a running session can ask it to start something); a program word
+    that is a variable or substitution (`$CLAUDE`, `$(which claude)`); an encoded or generated command
+    (`powershell -EncodedCommand`, `bash -c "$(base64 -d ...)"`, a string built inside `node -e`); a program not called
+    `claude` (a script file, an alias, a copy of `claude` under another name, `deno run npm:...`, `uvx`, `docker run`, a
+    wrapper outside the known list); a start typed in pieces over several calls (`send-text "cla"` then `send-text
+    "ude"`; the keys of one call are joined, calls are not); keys that edit what was typed (`BSpace`, cursor moves,
+    `C-u`; an unknown key name between the letters is caught, a deletion or replacement is not); a pane that is not at a
+    shell prompt; `hc send`, which is not judged by this rule. The rules run with the profile on only.
+21. **The real-path check of a start directory is a point-in-time check** (a directory swapped for a junction after the
     hook ran is not seen), a UNC or network path that does not answer is refused with the outside-the-project text, and
-    on Linux a case-insensitive mount is not detected for `.git` and `.claude`. `env` options behind another wrapper
-    (`nice env --debug hc run`) were not probed.
+    on Linux a case-insensitive mount is not detected for `.git` and `.claude`. The Windows name rules below apply on
+    Windows only (elsewhere a trailing dot is an ordinary name); the 8.3 form is refused by rule and was not run, since
+    short names are off on the test machine; what `hc` and `herdr` themselves do with `--cwd .claude.` was not probed.
 
 ### Known limits (false refusals)
 
@@ -1234,8 +1287,8 @@ The list under "What a confined session can no longer do" is the list of false r
 
 The profile words are checked on the start line the guard is shown. It does not see:
 - a start hidden inside a command string (`bash -c "..."`, `powershell -Command "..."`, `eval`, a script file);
-- a start typed into a pane or a terminal by hand (typed text that starts `claude` is refused when it is plain command
-  text; see above);
+- a start typed into a pane or a terminal by hand (typed text that starts `claude` is refused when the guard reads it
+  as a command, through the wrappers, shells, runners and keys listed above; the limits are in the list of holes);
 - a worker made without `hc` or `herdr` (another program, a plain `claude` in a terminal);
 - a start with another program kind (`herdr agent start --kind` other than `claude`);
 - a start that the parser cannot place in the command text (one hidden in a quoted string that no reading un-hides): the

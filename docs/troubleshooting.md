@@ -51,7 +51,9 @@ action are in that page. The beginning of each text is quoted here exactly as th
   confinement is on.` The command is not on the list (the quoted text is cut after 120 characters). The owner adds it to
   `isolation.commands` (for a profiled worker this also changes the generated settings file, so run the pre-start check
   again). When the text ends with `Run the command from the project directory and name paths from there.` the command
-  began with `cd ...` or `git -C ...`: write the paths from the project directory.
+  began with `cd ...` or `git -C ...`: write the paths from the project directory. The quoted text can also be the
+  program after `find -exec`, `-execdir`, `-ok` or `-okdir`, or a fourth level of nested `find` (that text names the
+  inner command although the cause is the depth).
 - `isolation.subagents: a subagent command may not use variables, substitutions or backticks while confinement is on
   (they hide paths): write the values out. Write the command without variables, substitutions and here-documents; a
   commit message goes into one or more plain -m "..." words.` Write the command out in full: no `$`, no backtick, no
@@ -67,7 +69,11 @@ action are in that page. The beginning of each text is quoted here exactly as th
   `stash push`, `checkout`, `reset`, `worktree add`, `mv`, `rm` and `restore` has no path, so `git merge -- x`, `git branch
   -f -- a b`, `git blame -- f` and `git grep x -- src` are refused too), or, with a revision (`git restore -s <rev>`, `-s` inside a
   short bundle too, `git checkout <rev> -- <path>`), a path that is not an existing file. Name the files:
-  `git restore src/a.js`.
+  `git restore src/a.js`. The same text answers `rm`, `rmdir`, `mv` and `unlink` (and `Remove-Item`, `del`, `rd`,
+  `Move-Item`) of a directory that is the project or holds or reaches a protected name (`rm -rf lib` where `lib` holds
+  `.claude`), a directory too large for the walk (`node_modules`), `find -execdir rm a.js ';'` (a relative word of a
+  program that is not a reader), and the inner command of a `find -exec` that is refused by this rule on its own
+  (`find src -exec git rm -rq . ';'`); the word shown is the operand or the start directory of `find`. Name the files.
 - `isolation.subagents: <switch> makes <program> follow links out of the project; use <form> instead.` `grep -R`,
   `ls -LR`, `find -L` and `-follow`, `rg -L` and `--follow` (the text then reads `rg without <switch>`): use `grep -r`,
   `ls -R`, `find -P`, or `rg` without the switch.
@@ -123,11 +129,15 @@ action are in that page. The beginning of each text is quoted here exactly as th
 - `worker profile: --cwd <val> is inside <.git or .claude> of the project, which holds the settings and hooks that steer
   sessions; start the worker in the project directory or in a worktree under .claude/worktrees.` The start directory
   (the `--cwd`, or for an `hc run` without `--cwd` the directory of the session, shown in place of the value) is inside
-  `.git` or `.claude`; only a worktree under `.claude/worktrees/<name>` is allowed there. A start directory with a link
-  or junction on the way, or whose real path leaves the project, gets the `is outside the project` text instead.
+  `.git` or `.claude`; only a worktree under `.claude/worktrees/<name>` is allowed there. On Windows trailing dots and
+  spaces are removed first, so `.claude.` and `".claude "` are `.claude`. A start directory with a link or junction on
+  the way, whose real path leaves the project, or on Windows with an 8.3 short name, a colon in a component, a device
+  name (`NUL`, `CON`) or a `\\?\` or `\\.\` prefix, gets the `is outside the project` text instead.
 - `worker profile: <NAME> is an environment word the profile does not set; a profiled worker starts with the profile's
   words only (node "<plugin>/scripts/worker-profile.cjs" --args prints them).` Remove the word: an extra `env` word, or an option of `env` in front of `hc` other than `-i`, `--ignore-environment`, `-`,
-  `-u NAME`, `--unset NAME` and `--unset=NAME` (the text then names the option, for example `-C` or `--debug`), an
+  `-u NAME`, `--unset NAME` and `--unset=NAME` (the text then names the option, for example `-C` or `--debug`, also
+  behind `nice` or `command`), a word in front of the client that the guard does not know as a wrapper (`foo hc run`,
+  `./wrap.sh hc run`; the text names it), an
   extra `--env` on `herdr tab create`, `FOO=1` in front of `hc` or `herdr`, `export FOO=1`, `$env:FOO = ...`. Only
   `MSYS_NO_PATHCONV=1` directly in front of `hc` or `herdr` in Bash is accepted.
 - `worker profile: a profiled worker start must be the first command of its call (in front of it: <command>); run the
@@ -138,8 +148,10 @@ action are in that page. The beginning of each text is quoted here exactly as th
   profile was seen on in this session. Restore it; only worker starts are refused.
 - `worker profile: <n> has no tab that this lead created with the profile's environment words; create it first (herdr tab
   create ... --label <n> ...), then start the worker in that tab's pane.` On herdr, create the tab with the `herdr env:`
-  words first, then run `herdr agent start <n> ... --pane <pane_id>` with the id the create printed, written out. The same text answers text that starts `claude` and is typed into a pane (`herdr pane run`, `send-text`, `send-keys`,
-  `hc keys <name>`) and an agent start into a pane of a tab recorded for another worker. If the
+  words first, then run `herdr agent start <n> ... --pane <pane_id>` with the id the create printed, written out. The same text answers text that starts `claude` and is typed into a pane (`herdr pane run`, `send-text`,
+  `send-keys`, `hc keys <name>`), also through `bash -c`, `cmd /c`, `eval`, `npx` or as single keys of one call
+  (`c l a u d e Enter`), an agent start into a pane of a tab recorded for another worker, and, while a worker tab is
+  recorded, an agent start with a `--pane` the guard cannot read or with none. If the
   pane is in a tab with another label, or `herdr pane list` or `herdr tab list` cannot be read, the start is refused too.
 - `tabs-guard: .claude/ghorc.json is invalid (<reason>) and isolation.workerProfile is on, so worker starts are refused
   until it is fixed (node scripts/check-config.cjs).` Fix the file.
