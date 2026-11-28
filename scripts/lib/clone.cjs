@@ -109,13 +109,18 @@ const sameDir = (a, b) => (process.platform === 'win32' ? fwd(a).toLowerCase() =
 const pluginRoot = () => fwd(path.resolve(__dirname, '..', '..'));
 const sha1 = (buf) => crypto.createHash('sha1').update(buf).digest('hex');
 // Names from the clone go to a terminal the lead reads: control characters are shown escaped, never raw.
-// C0, DEL and C1 controls as \xNN; the Unicode bidirectional controls (LRM, RLM, ALM, embeddings, overrides, isolates) and the line and
-// paragraph separators as \uNNNN, so a name cannot reorder or break the lines the lead reads.
-const SHOWN = new RegExp('[\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028\\u2029\\u202a-\\u202e\\u2066-\\u2069]', 'g');
+// C0, DEL and C1 controls (\p{Cc}) as \xNN. Every other character that a terminal does not show as a glyph as \uNNNN (\u{N} above
+// U+FFFF): the format characters \p{Cf} (soft hyphen, U+180E, zero-width and bidirectional controls U+200B-U+200F, U+202A-U+202E,
+// U+2060-U+206F, U+FEFF, U+FFF9-U+FFFB, the tag characters), the line and paragraph separators \p{Zl} \p{Zp}, the private-use,
+// unassigned and lone-surrogate code points \p{Co} \p{Cn} \p{Cs}, and U+202F, U+E0000-U+E007F, which \p{Cf} leaves out.
+// A name cannot reorder or break the lines the lead reads, nor look like another name. Letters, marks, symbols and emoji stay.
+const SHOWN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cn}\p{Cs} \u{e0000}-\u{e007f}]/gu;
 const show = (s) =>
   String(s).replace(SHOWN, (c) => {
-    const n = c.charCodeAt(0);
-    return n <= 0xff ? `\\x${n.toString(16).padStart(2, '0')}` : `\\u${n.toString(16).padStart(4, '0')}`;
+    const n = c.codePointAt(0);
+    const hex = n.toString(16);
+    if (n <= 0x9f) return `\\x${hex.padStart(2, '0')}`;
+    return n <= 0xffff ? `\\u${hex.padStart(4, '0')}` : `\\u{${hex}}`;
   });
 const mbText = (bytes) => (bytes / MB).toFixed(1);
 const oneLine = (s) => String(s || '').replace(/\s+/g, ' ').trim();
@@ -1016,7 +1021,11 @@ function compute(root, cfg, entry, workDir) {
   // line). Which files count as changed is decided by the BASE's rules only: what the clone's own .gitignore files hide is looked at below.
   // core.ignorecase=false: with it true (the Windows default) git folds directories that differ only in case on a case-sensitive
   // directory and loses files; the case collisions below are judged by this code, not by git.
-  const stR = gTrusted(root, common, cl, ['-c', 'core.ignorecase=false', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching', '--no-renames', '--ignore-submodules=all'], { env: { GIT_INDEX_FILE: i1 }, attrSource: B });
+  // core.symlinks=false: the lead side decides how a tracked link is read, not the real repository's setting (true where the owner's
+  // git makes links) and not the clone's. With false, git holds a tracked link in the index against a plain file that has the target
+  // text (how a clone made on Windows checks it out) and against a real link alike: it compares the stored target, so an unchanged link
+  // is no change and a retargeted one is M. A tracked link that became another kind of file is still T or M here and is listed below.
+  const stR = gTrusted(root, common, cl, ['-c', 'core.ignorecase=false', '-c', 'core.symlinks=false', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching', '--no-renames', '--ignore-submodules=all'], { env: { GIT_INDEX_FILE: i1 }, attrSource: B });
   if (stR.code !== 0) return fail('git status', stR);
 
   // classify, first match wins
@@ -1245,8 +1254,9 @@ function notTakenFile(root, entry, header, notTaken) {
   atomicWrite(notTakenPath(root, entry.name), `${[header, ...body].join('\n')}\n`);
 }
 
-// C-26: one note naming every taken file (written or deleted) that is on the tool-config lists, grouped by what triggers it; the first
-// 20 names, then a count. null when there is none.
+// C-26: one note naming every taken file (written or deleted) that is on the tool-config lists, grouped by what triggers it; 20 names
+// in all, then a count. The 20 are dealt out one name at a time to the groups that have files, in the order of TOOL_CONFIG, so every
+// such group shows its first names (a group with fewer files than its turn leaves its share to the next ones). null when there is none.
 function toolNote(written, deleted) {
   const groups = new Map();
   for (const p of [...written, ...deleted]) {
@@ -1254,17 +1264,23 @@ function toolNote(written, deleted) {
     if (label) groups.set(label, [...(groups.get(label) || []), p]);
   }
   if (!groups.size) return null;
-  let left = 20;
-  let more = 0;
-  const parts = [];
+  const rows = [];
   for (const [label] of TOOL_CONFIG) {
     const files = (groups.get(label) || []).sort();
-    if (!files.length) continue;
-    const shownFiles = files.slice(0, Math.max(0, left));
-    left -= shownFiles.length;
-    more += files.length - shownFiles.length;
-    if (shownFiles.length) parts.push(`${label}: ${shownFiles.map(show).join(', ')}`);
+    if (files.length) rows.push({ label, files, n: 0 });
   }
+  for (let left = 20, dealt = true; left > 0 && dealt; ) {
+    dealt = false;
+    for (const row of rows) {
+      if (left > 0 && row.n < row.files.length) {
+        row.n += 1;
+        left -= 1;
+        dealt = true;
+      }
+    }
+  }
+  const more = rows.reduce((a, row) => a + row.files.length - row.n, 0);
+  const parts = rows.map((row) => `${row.label}: ${row.files.slice(0, row.n).map(show).join(', ')}`);
   return C[26](`${parts.join('; ')}${more ? ` and ${more} more` : ''}`);
 }
 

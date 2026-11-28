@@ -1637,6 +1637,70 @@ T('prepare and take: a loop of tracked links ends, and a chain longer than the h
   assert.ok(has(t3.lines, '- end/f.md: session config'), t3.lines.join('\n'));
 });
 
+T('take and drop: tracked links in a project with core.symlinks=true, held as plain files by the clone, are not changes', () => {
+  freshTmp();
+  const p = project({ files: { 'real/b/notes.md': 'n\n', 'docs/s.md': 's\n', 'cfg/mcp.json': '{}\n' } });
+  git(p.dir, ['config', 'core.symlinks', 'true']);
+  trackLinks(p.dir, { a: 'real', 'CLAUDE.md': 'a/b/notes.md', 'sub/claude.md': '../docs/s.md', '.mcp.json': 'cfg/mcp.json', '.claude/agents': '../agents-real' }, 'links');
+  const { C } = prep(p);
+  const t = take(p, 'a-implementer');
+  assert.equal(t.code, 0, t.lines.join('\n'));
+  assert.ok(!has(t.lines, 'not taken'), t.lines.join('\n'));
+  assert.match(t.lines[0], /nothing new since the base/);
+  const d = drop(p, 'a-implementer');
+  assert.equal(d.code, 0, d.lines.join('\n'));
+
+  // the same, after a real change elsewhere: only the change is taken, no link is listed
+  const q = project({ files: { 'real/b/notes.md': 'n\n' } });
+  git(q.dir, ['config', 'core.symlinks', 'true']);
+  trackLinks(q.dir, { a: 'real', 'CLAUDE.md': 'a/b/notes.md' }, 'links');
+  const c2 = prep(q).C;
+  wr(c2, 'a.txt', 'one\nTWO\nthree\n');
+  const t2 = take(q, 'a-implementer', { branch: 'ln1' });
+  assert.equal(t2.code, 0, t2.lines.join('\n'));
+  assert.ok(!has(t2.lines, 'not taken'), t2.lines.join('\n'));
+  assert.deepEqual(sorted(git(intakeOf(q, 'ln1'), ['diff', '--cached', '--no-renames', '--name-only'])), ['a.txt']);
+
+  // a link whose stored target the worker changed is listed, a session-config one as session config; an unchanged one is not
+  const s = project({ files: { 'real/b/notes.md': 'n\n', 'docs/s.md': 's\n' } });
+  git(s.dir, ['config', 'core.symlinks', 'true']);
+  trackLinks(s.dir, { a: 'real', b: 'real', 'CLAUDE.md': 'a/b/notes.md', 'sub/claude.md': '../docs/s.md' }, 'links');
+  const c3 = prep(s).C;
+  fs.rmSync(path.join(c3, 'a'), { force: true });
+  wr(c3, 'a', 'docs\n');
+  fs.rmSync(path.join(c3, 'sub', 'claude.md'), { force: true });
+  wr(c3, 'sub/claude.md', '../elsewhere.md\n');
+  const t3 = take(s, 'a-implementer', { branch: 'ln2' });
+  assert.equal(t3.code, 0, t3.lines.join('\n'));
+  assert.ok(has(t3.lines, '- a: symlink'), t3.lines.join('\n'));
+  assert.ok(has(t3.lines, '- sub/claude.md: session config'), t3.lines.join('\n'));
+  assert.ok(!has(t3.lines, '- b:') && !has(t3.lines, '- CLAUDE.md:'), t3.lines.join('\n'));
+  const d3 = drop(s, 'a-implementer');
+  assert.equal(d3.code, 1, 'a changed link is not dropped silently');
+  assert.match(d3.lines[0], /2 paths listed as not taken/);
+});
+
+T('take: a clone that holds a tracked link as a real symlink is judged the same (unchanged: nothing; retargeted: listed)', { skip: canLinkFile ? false : 'no symlinks here' }, () => {
+  freshTmp();
+  const p = project({ files: { 'docs/agent.md': 'x\n', 'docs/other.md': 'y\n' } });
+  git(p.dir, ['config', 'core.symlinks', 'true']);
+  trackLinks(p.dir, { 'CLAUDE.md': 'docs/agent.md', 'sub.md': 'docs/other.md' }, 'links');
+  const { C } = prep(p);
+  for (const [n, t] of [['CLAUDE.md', 'docs/agent.md'], ['sub.md', 'docs/other.md']]) {
+    fs.rmSync(path.join(C, n), { force: true });
+    fs.symlinkSync(t, path.join(C, n));
+  }
+  const t1 = take(p, 'a-implementer');
+  assert.equal(t1.code, 0, t1.lines.join('\n'));
+  assert.ok(!has(t1.lines, 'not taken'), t1.lines.join('\n'));
+  fs.rmSync(path.join(C, 'sub.md'), { force: true });
+  fs.symlinkSync('docs/agent.md', path.join(C, 'sub.md'));
+  const t2 = take(p, 'a-implementer', { branch: 'rs' });
+  assert.equal(t2.code, 0, t2.lines.join('\n'));
+  assert.ok(has(t2.lines, '- sub.md: symlink'), t2.lines.join('\n'));
+  assert.ok(!has(t2.lines, '- CLAUDE.md:'), t2.lines.join('\n'));
+});
+
 T('prepare and take: a real symlink with a session config name (where the platform makes symlinks)', { skip: canLinkFile ? false : 'no symlinks here' }, () => {
   freshTmp();
   const p = project({ files: { 'docs/agent.md': 'rules v1\n' } });
@@ -1684,6 +1748,40 @@ T('take: one note names every taken file that runs or steers tools, by what trig
   const t2 = take(q, 'a-implementer', { branch: 'tc2' });
   const n2 = t2.lines.find((l) => l.startsWith('clone: note:'));
   assert.ok(n2.includes('m19/package.json') && !n2.includes('m20/package.json') && n2.includes(' and 5 more)'), n2);
+});
+
+T('take: C-26 shows every group that has files (the 20 names are dealt out one at a time, in the order of the groups)', () => {
+  freshTmp();
+  // 52 files: 40 test or build, 6 editor, 6 CI
+  const mk = (n, f) => Array.from({ length: n }, (_, i) => f(String(i).padStart(2, '0')));
+  const tb = mk(40, (i) => `pkg${i}/package.json`);
+  const ed = mk(6, (i) => `ed${i}/eslint.config.js`);
+  const ci = mk(6, (i) => `.github/workflows/w${i}.yml`);
+  const p = project({ files: Object.fromEntries([...tb, ...ed, ...ci].map((f) => [f, '0\n'])) });
+  const { C } = prep(p);
+  for (const f of [...tb, ...ed, ...ci]) wr(C, f, '1\n');
+  const t = take(p, 'a-implementer', { branch: 'c26' });
+  assert.equal(t.code, 0, t.lines.join('\n'));
+  const notes = t.lines.filter((l) => l.startsWith('clone: note:'));
+  assert.equal(notes.length, 1);
+  // 6 rounds give each group 6 names; the group with files left (test or build) takes the last two: 8 + 6 + 6 = 20, and 52 - 20 = 32 more
+  const tail = '); it runs or steers programs on this machine when you test or build, open the editor or push, so read that diff before running anything.';
+  assert.equal(
+    notes[0],
+    `clone: note: tool configuration changed in this take (test or build: ${tb.slice(0, 8).join(', ')}; editor: ${ed.join(', ')}; CI: ${ci.join(', ')} and 32 more${tail}`,
+  );
+  // 40 + 12 + 12 files: 20 = 7 + 7 + 6 (one name at a time, so the remainder goes to the first groups); 64 - 20 = 44 more
+  const ed2 = mk(12, (i) => `ed${i}/eslint.config.js`);
+  const ci2 = mk(12, (i) => `.github/workflows/w${i}.yml`);
+  const q = project({ files: Object.fromEntries([...tb, ...ed2, ...ci2].map((f) => [f, '0\n'])) });
+  const c2 = prep(q).C;
+  for (const f of [...tb, ...ed2, ...ci2]) wr(c2, f, '1\n');
+  const t2 = take(q, 'a-implementer', { branch: 'c26b' });
+  assert.equal(t2.code, 0, t2.lines.join('\n'));
+  assert.equal(
+    t2.lines.find((l) => l.startsWith('clone: note:')),
+    `clone: note: tool configuration changed in this take (test or build: ${tb.slice(0, 7).join(', ')}; editor: ${ed2.slice(0, 7).join(', ')}; CI: ${ci2.slice(0, 6).join(', ')} and 44 more${tail}`,
+  );
 });
 
 T('drop: the take directories a killed take left are removed, and a take removes the stale ones of its own clone', () => {
@@ -1874,4 +1972,41 @@ T('show: C0, DEL, C1 and the bidirectional controls are escaped in names printed
   assert.equal(clone.show('\u202a\u202b\u202c\u202d\u2066\u2067\u2068\u2069\u200e\u200f\u061c\u2028\u2029'), '\\u202a\\u202b\\u202c\\u202d\\u2066\\u2067\\u2068\\u2069\\u200e\\u200f\\u061c\\u2028\\u2029');
   assert.equal(clone.show('plain name.txt'), 'plain name.txt');
   assert.equal(clone.show('caf\u00e9 \u4e2d\u6587'), 'caf\u00e9 \u4e2d\u6587', 'ordinary non-ASCII letters stay');
+});
+
+T('show: format characters, separators and the tag block are escaped; letters, marks, symbols and emoji are not', () => {
+  const esc = (n) => `\\u${n.toString(16).padStart(4, '0')}`;
+  // the six of the reviewer's variation, and the rest of the ranges of the brief
+  for (const n of [0x200b, 0x200d, 0x2060, 0xfeff, 0x00ad, 0x180e, 0x200c, 0x202f, 0x2061, 0x2064, 0x2065, 0x206f, 0xfff9, 0xfffb, 0xe000, 0x0600, 0x070f]) {
+    assert.equal(clone.show(`n${String.fromCharCode(n)}x`), `n${esc(n)}x`, `U+${n.toString(16)}`);
+  }
+  assert.equal(clone.show('t\u{e0041}\u{e0000}\u{e007f}x'), 't\\u{e0041}\\u{e0000}\\u{e007f}x', 'tag characters');
+  assert.equal(clone.show('\u{f0000}'), '\\u{f0000}', 'a private-use plane character');
+  assert.equal(clone.show('lone\ud800x'), 'lone\\ud800x', 'a lone surrogate');
+  assert.equal(clone.show('a\u00a0b'), 'a\u00a0b', 'a no-break space is left (it shows as a space)');
+  assert.equal(clone.show('caf\u00e9 \u4e2d\u6587 e\u0301 \u00fc \u2603 \u{1f600} \u0416'), 'caf\u00e9 \u4e2d\u6587 e\u0301 \u00fc \u2603 \u{1f600} \u0416', 'letters, a combining mark, symbols, emoji');
+  assert.equal(clone.show('\u0085\u009b\u001b\u007f'), '\\x85\\x9b\\x1b\\x7f', 'controls keep the \\x form');
+});
+
+T('printed names: the take block and the C-23 list escape an invisible format character (one place, show)', () => {
+  freshTmp();
+  const p = project();
+  const { C } = prep(p);
+  const names = ['\u200b', '\u200d', '\u2060', '\ufeff', '\u00ad', '\u180e'].map((c, i) => `.claude/n${i}-${c}x.md`);
+  for (const n of names) wr(C, n, 'w\n');
+  wr(C, 'caf\u00e9-\u4e2d.txt', 'ok\n');
+  const t = take(p, 'a-implementer', { branch: 'inv' });
+  assert.equal(t.code, 0, t.lines.join('\n'));
+  const want = ['\\u200b', '\\u200d', '\\u2060', '\\ufeff', '\\u00ad', '\\u180e'].map((e, i) => `- .claude/n${i}-${e}x.md: session config`);
+  for (const w of want) assert.ok(t.lines.includes(w), `${w}\n${t.lines.join('\n')}`);
+  assert.ok(!/[\u200b\u200d\u2060\ufeff\u00ad\u180e]/.test(t.lines.join('\n')), 'no raw invisible character is printed by take');
+  assert.ok(has(t.lines, 'caf\u00e9-\u4e2d.txt') === false, 'the ordinary name is taken, not listed');
+  const d = drop(p, 'a-implementer');
+  assert.equal(d.code, 1);
+  for (const w of want) assert.ok(d.lines.includes(w), `${w}\n${d.lines.join('\n')}`);
+  assert.ok(!/[\u200b\u200d\u2060\ufeff\u00ad\u180e]/.test(d.lines.join('\n')), 'no raw invisible character is printed by drop');
+  // an ordinary non-ASCII name that is listed is printed unchanged
+  wr(C, '.claude/caf\u00e9-\u4e2d.md', 'w\n');
+  const t2 = take(p, 'a-implementer', { branch: 'inv2' });
+  assert.ok(t2.lines.includes('- .claude/caf\u00e9-\u4e2d.md: session config'), t2.lines.join('\n'));
 });
