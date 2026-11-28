@@ -1,6 +1,40 @@
 'use strict';
 // Context guard for the lead: SessionStart (compact), UserPromptSubmit, PreToolUse (any tool) and Stop.
 const fs = require('node:fs');
+
+// A profiled worker session (GHORC_ROLE=worker and GHORC_PROFILE=1) has this hook as its second layer, so a hook that cannot load
+// or cannot run must refuse the call, not leave it to the first layer alone. This block depends on node: modules only, on
+// purpose: it has to work when a lib file is broken. Every other session is untouched (a failure there stays a fail-open exit).
+const PROFILED_ENV = process.env.GHORC_ROLE === 'worker' && process.env.GHORC_PROFILE === '1';
+let decisionPrinted = false;
+function refuseBrokenHook(e, input) {
+  if (decisionPrinted) return;
+  decisionPrinted = true;
+  try {
+    let event = input && input.hook_event_name;
+    if (!event) event = JSON.parse(fs.readFileSync(0, 'utf8')).hook_event_name; // a load failure: stdin is still unread
+    if (event && event !== 'PreToolUse') process.exit(0); // the other events have no decision to refuse
+  } catch {
+    /* an unreadable payload: refuse, like a PreToolUse */
+  }
+  const message = String((e && e.message) || e).replace(/\s+/g, ' ').slice(0, 120);
+  const reason = `worker profile: the ghorc hook could not run (${message}), so the call is refused; repair the plugin installation.`;
+  const json = JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } });
+  try {
+    fs.writeSync(1, json);
+  } catch {
+    process.stdout.write(json);
+  }
+  process.exit(0);
+}
+if (PROFILED_ENV) {
+  process.on('uncaughtException', (e) => refuseBrokenHook(e, null)); // a throw while the file loads (a missing or broken lib)
+  const write = process.stdout.write;
+  process.stdout.write = function (...a) {
+    decisionPrinted = true; // something was printed: an error after that must not add a second answer
+    return write.apply(this, a);
+  };
+}
 const path = require('node:path');
 const { run, deny, readState, writeState } = require('./lib/hook-io.cjs');
 const { load, projectRoot, optedIn } = require('./lib/config.cjs');
@@ -105,13 +139,28 @@ function pushGuardCheck(input, cwd, statePath) {
   }
 }
 
-run((input) => {
+// hook-io's run() swallows an error of the callback (fail open); in a profiled worker session that error is a refusal instead
+const refusing = (fn) => {
+  if (!PROFILED_ENV) return fn;
+  return (input) => {
+    try {
+      fn(input);
+    } catch (e) {
+      refuseBrokenHook(e, input);
+    }
+  };
+};
+
+run(refusing((input) => {
+  if (process.env.GHORC_TEST_GUARD_THROW === '1') throw new Error('GHORC_TEST_GUARD_THROW is set'); // test seam
   if (input.agent_id) {
-    if (input.hook_event_name === 'PreToolUse') confine.guard(input);
+    // guardWatched: a confined call is judged in a worker thread and refused when the decision is not ready 3 s after this process
+    // started (T-B9); a call that is not confined (no key, no record) costs no worker
+    if (input.hook_event_name === 'PreToolUse') confine.guardWatched(input);
     return;
   }
   // a profiled worker session (GHORC_ROLE=worker, GHORC_PROFILE=1): its own PreToolUse calls are confined too
-  if (input.hook_event_name === 'PreToolUse' && confine.profiled() && confine.guard(input)) return;
+  if (input.hook_event_name === 'PreToolUse' && confine.profiled() && confine.guardWatched(input)) return;
   const worker = isWorker(); // a non-lead session: reminder only, never a deny or a block
   const sid = input.session_id;
   const event = input.hook_event_name;
@@ -346,4 +395,4 @@ run((input) => {
       `Handoff threshold reached (context ${kTokens(tokens)}). Before stopping, update ${stateName} ` +
       `(and ${handoffName}) with the in-flight work and open owner messages: ghorc:handoff. Then stop; the owner runs /clear.`,
   });
-}, 'context-guard');
+}), 'context-guard');

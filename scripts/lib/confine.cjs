@@ -51,9 +51,10 @@ const T_B3 = (field, value) =>
 const T_B4 = (seg) =>
   `${P}"${seg}" is not on isolation.commands, so a subagent may not run it while confinement is on. Report back ` +
   'to the lead, or the owner adds the command to isolation.commands.';
+const T_B2N = (p) => `${P}${p} has a ":" inside a file name (an NTFS stream name), which a subagent may not use.`;
 const T_B5 =
   `${P}a subagent command may not use variables, substitutions or backticks while confinement is on (they hide paths): write ` +
-  'the values out.';
+  'the values out. Write the command without variables, substitutions and here-documents; a commit message goes into one or more plain -m "..." words.';
 const T_B6 = (p, project) =>
   `${P}the command names ${p}, outside the project (${project}); a subagent's commands stay inside the project, its ` +
   '.claude/ghorc-out, the memory directory and isolation.extraDirs.';
@@ -65,6 +66,16 @@ const T_B8 = (message) =>
   `${P}the confinement check failed (${message}), so the call is refused (fail-closed while isolation.subagents is "on"). Run ` +
   'node scripts/check-config.cjs; the owner can set isolation.subagents to "off".';
 
+const T_B9 = `${P}the command could not be judged in time, so it is refused; write it shorter and simpler.`;
+const T_B10 = (w) =>
+  `${P}${w} is a git path pattern or a directory that can reach .claude, .mcp.json or .git, which a subagent may not change; ` +
+  'name the files one by one.';
+const T_B11 = (sw, prog, form) => `${P}${sw} makes ${prog} follow links out of the project; use ${form} instead.`;
+const T_B12 = (w) =>
+  `${P}${w} reads the names of the files to count from a file, which can list files outside the project, so a subagent may not ` +
+  'use it; name the files one by one.';
+const HINT_DIR = ' Run the command from the project directory and name paths from there.';
+
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isoOf = (cfg) => (cfg && isObj(cfg.isolation) ? cfg.isolation : {});
 const lower = (s) => (WIN ? s.toLowerCase() : s);
@@ -74,8 +85,39 @@ const lower = (s) => (WIN ? s.toLowerCase() : s);
 // A Windows path segment as the OS reads it: trailing dots and spaces dropped. null when nothing sensible is left ("...",
 // ".. " become "" or a dot segment), so such a path is never taken for an inside one.
 function winSegment(seg) {
-  const s = seg.replace(/[. ]+$/, '');
+  let n = seg.length; // a loop, not /[. ]+$/: that one is quadratic on a long run of dots and blanks that ends in another character
+  while (n > 0 && (seg[n - 1] === '.' || seg[n - 1] === ' ')) n--;
+  const s = seg.slice(0, n);
   return s === '' || s === '.' || s === '..' ? null : s;
+}
+
+// win32 only: a ":" in a path after the drive (an NTFS alternate data stream: .mcp.json::$DATA names the file itself, a:b a stream of a).
+function streamName(p) {
+  if (!WIN) return false;
+  return String(p).replace(/^\\\\[?.]\\/, '').replace(/^[A-Za-z]:/, '').includes(':');
+}
+
+// win32 only, for the words of a shell command, where a ":" alone is ordinary text (grep "TODO: ", npm run test:unit, pytest x::y):
+// a stream type after a colon (x.txt::$DATA, d::$INDEX_ALLOCATION, any case).
+function streamType(p) {
+  return WIN && /:\$/.test(String(p).replace(/^\\\\[?.]\\/, '').replace(/^[A-Za-z]:/, ''));
+}
+
+// win32 only: the word with every path segment cut at its first ":" (after the drive prefix), which is the file the OS opens for
+// .mcp.json:x or sub\.claude:x\settings.json; null when nothing is cut. A segment that starts with ":" stays as it is.
+function colonCut(w) {
+  if (!WIN) return null;
+  const head = /^(?:\\\\[?.]\\)?(?:[A-Za-z]:)?/.exec(w)[0];
+  const rest = w.slice(head.length);
+  if (!rest.includes(':')) return null;
+  const cut = rest
+    .split(/([\\/])/)
+    .map((s) => {
+      const i = s.indexOf(':');
+      return i > 0 ? s.slice(0, i) : s;
+    })
+    .join('');
+  return cut === rest ? null : head + cut;
 }
 
 // One lexical reading of p against cwd (".." folded away), links resolved, lower case on win32. A path with a segment the OS
@@ -297,7 +339,7 @@ function toolAllowed(input, cfg) {
     for (const re of list) {
       if (typeof re !== 'string') continue;
       try {
-        if (new RegExp(re).test(tool)) return true;
+        if (new RegExp(`^(?:${re})$`).test(tool)) return true; // the whole tool name (mcp__docs does not admit mcp__docs_admin__write)
       } catch {
         /* an invalid expression admits nothing (the config check reports it) */
       }
@@ -378,6 +420,7 @@ function pathReason(tool, ti, cwd, roots) {
     const shown = path.resolve(cwd, value);
     // a path with a blank at either end may be trimmed by the tool (" C:\x" would then be C:\x): never inside
     if (neverInside(value) || value !== value.trim()) return T_B2(shown, roots.project);
+    if (streamName(value)) return T_B2N(shown);
     const vars = readings(value, cwd);
     if (needWrite && inGitDir([shown, ...vars])) return T_B2G(shown);
     if (!within(vars, needWrite ? roots.write : roots.read)) {
@@ -391,6 +434,8 @@ function pathReason(tool, ti, cwd, roots) {
 // ---- shell rule -----------------------------------------------------------------------------------------------------
 
 const GLOB_CHARS = /[*?[]/;
+// 2>&1: a descriptor redirect. The lookbehind keeps it linear: \d*>&\d+ alone is tried again from every digit of a long run of digits.
+const FD_REDIRECT = /(?<![0-9])[0-9]*>&[0-9]+/g;
 const LINE_BREAKS = new RegExp(`\\r(?!\\n)|[${String.fromCharCode(0x85, 0x2028, 0x2029)}]`, 'g');
 // PowerShell reads U+2018-U+201B as ', U+201C-U+201E as " and U+2013-U+2015 as -; the word builder does not, so they are refused.
 const TYPOGRAPHIC = new RegExp(`[${String.fromCharCode(0x2013)}-${String.fromCharCode(0x2015)}${String.fromCharCode(0x2018)}-${String.fromCharCode(0x201e)}]`);
@@ -412,26 +457,45 @@ function buildWords(text, powershell) {
   let bareRedirect = false;
   let fresh = true; // the next word that is not a redirect target is the program of a command
   let prog = '';
+  let pos = 0; // the place of a word in its command, 0 is the program
+  let input = false; // the next word follows a < (a file read, a here-document delimiter or a here-string)
+  let isInput = false;
+  // how the word was written: `lead` is its unquoted start, `shape` has one letter per run: u unquoted, q a closed quoted part,
+  // x a quoted part that is not closed (so "-m" 'x' is shape "qq" and -m"x" is "uq")
+  let lead = null;
+  let shape = '';
   const end = () => {
     if (cur !== null) {
       const start = fresh && !pending;
       if (start) {
         prog = cur;
         fresh = false;
-      }
-      words.push({ value: cur, target: pending, prog, start });
+        pos = 0;
+      } else if (!pending) pos += 1;
+      words.push({ value: cur, target: pending, prog, start, pos, input: isInput, lead: lead === null ? '' : lead, shape });
       pending = false;
       cur = null;
+      isInput = false;
+      lead = null;
+      shape = '';
     }
   };
-  const add = (s) => {
+  const add = (s, kind = 'u') => {
+    if (kind === 'u') {
+      if (!/[qx]/.test(shape)) lead = (lead === null ? '' : lead) + s;
+      if (!shape.endsWith('u')) shape += 'u';
+    } else shape += kind;
+    if (input && cur === null) {
+      isInput = true;
+      input = false;
+    }
     cur = (cur === null ? '' : cur) + s;
   };
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (c === "'") {
       const j = text.indexOf("'", i + 1);
-      add(text.slice(i + 1, j < 0 ? text.length : j));
+      add(text.slice(i + 1, j < 0 ? text.length : j), j < 0 ? 'x' : 'q');
       i = j < 0 ? text.length : j;
     } else if (c === '"') {
       let part = '';
@@ -441,7 +505,7 @@ function buildWords(text, powershell) {
         part += text[i];
         i++;
       }
-      add(part);
+      add(part, i < text.length ? 'q' : 'x');
       if (cur === null) cur = '';
     } else if (c === '\\' && !powershell) {
       bs = true;
@@ -452,6 +516,7 @@ function buildWords(text, powershell) {
     } else if ('<>|;(),&{}'.includes(c)) {
       end();
       if ('|;()&{}'.includes(c)) fresh = true;
+      if (c === '<') input = true;
       if (c === '>') {
         pending = true;
         while (text[i + 1] === '>' || text[i + 1] === '|') i++;
@@ -524,37 +589,56 @@ function globReason(w, cwd, roots) {
 // A path word of a command: inside a WRITABLE root (a word can be an output target without a redirect, and the plugin directory
 // is readable only through the Read, Glob and Grep tools), not a glob that can reach the parent (.*) or a link (globReason), not
 // into .git or the protected part of .claude, whatever the program is.
+// On win32 a ":" in a word is judged twice (the shell words, unlike the file tools, are full of ordinary colons): as written, and
+// cut at the first ":" of every segment (colonCut), the file the OS opens for .mcp.json:x. A stream type (:$) is refused at once.
 function wordReason(w, cwd, roots) {
   if (w === '/dev/null') return null;
+  if (streamType(w)) return T_B2N(w);
+  const r = wordCore(w, w, cwd, roots);
+  if (r) return r;
+  const cut = colonCut(w);
+  return cut ? wordCore(cut, w, cwd, roots) : null;
+}
+
+// `shown` is the word as written, for the texts.
+function wordCore(w, shown, cwd, roots) {
   if (GLOB_CHARS.test(w)) {
-    if (w.split(/[\\/]/).some((s) => s.startsWith('.') && GLOB_CHARS.test(s))) return T_B6(w, roots.project);
+    if (w.split(/[\\/]/).some((s) => s.startsWith('.') && GLOB_CHARS.test(s))) return T_B6(shown, roots.project);
     const g = globReason(w, cwd, roots);
     if (g) return g;
   }
   const p = wordPath(w);
-  if (p === null) return T_B6(w, roots.project);
+  if (p === null) return T_B6(shown, roots.project);
   const vars = readings(p, cwd);
-  if (!within(vars, roots.write)) return within(vars, roots.read) ? T_B2R(w) : T_B6(w, roots.project);
-  if (inGitDir([path.resolve(cwd, p), ...vars])) return T_B2G(w);
-  if (vars.some((x) => inProtectedClaude(x, roots.write))) return T_B2C(w);
+  if (!within(vars, roots.write)) return within(vars, roots.read) ? T_B2R(shown) : T_B6(shown, roots.project);
+  if (inGitDir([path.resolve(cwd, p), ...vars])) return T_B2G(shown);
+  if (vars.some((x) => inProtectedClaude(x, roots.write))) return T_B2C(shown);
   return null;
 }
 
 // A redirect target is a write: inside a writable root (the plugin directory is not one), not into .git or the protected part
-// of .claude.
+// of .claude; a ":" is judged as in wordReason.
 function targetReason(w, cwd, roots) {
   if (w === '/dev/null') return null;
   if (!w) return T_B6('a redirect without a target', roots.project);
+  if (streamType(w)) return T_B2N(w);
+  const r = targetCore(w, w, cwd, roots);
+  if (r) return r;
+  const cut = colonCut(w);
+  return cut ? targetCore(cut, w, cwd, roots) : null;
+}
+
+function targetCore(w, shown, cwd, roots) {
   if (GLOB_CHARS.test(w)) {
     const g = globReason(w, cwd, roots);
     if (g) return g;
   }
   const p = wordPath(w);
-  if (p === null) return T_B6(w, roots.project);
+  if (p === null) return T_B6(shown, roots.project);
   const vars = readings(p, cwd);
-  if (!within(vars, roots.write)) return within(vars, roots.read) ? T_B2R(w) : T_B6(w, roots.project);
-  if (inGitDir([path.resolve(cwd, p), ...vars])) return T_B2G(w);
-  if (vars.some((x) => inProtectedClaude(x, roots.write))) return T_B2C(w);
+  if (!within(vars, roots.write)) return within(vars, roots.read) ? T_B2R(shown) : T_B6(shown, roots.project);
+  if (inGitDir([path.resolve(cwd, p), ...vars])) return T_B2G(shown);
+  if (vars.some((x) => inProtectedClaude(x, roots.write))) return T_B2C(shown);
   return null;
 }
 
@@ -582,7 +666,7 @@ function writtenSegment(text, seg, powershell) {
   pieces.push(cur);
   let shown = text;
   for (const piece of pieces) {
-    const blanked = piece.replace(/\d*>&\d+/g, ' ').replace(/&>/g, ' ');
+    const blanked = piece.replace(FD_REDIRECT, ' ').replace(/&>/g, ' ');
     if (segments(blanked, { powershell }).some((s) => s.replace(/\s+/g, ' ').trim() === seg)) {
       shown = piece;
       break;
@@ -592,35 +676,258 @@ function writtenSegment(text, seg, powershell) {
   return t.length > 120 ? `${t.slice(0, 120)}...` : t;
 }
 
+// Bash here-documents (<<TAG, <<-TAG, <<'TAG'): { r1, words } = the command text for the expansion rule (the bodies of quoted-
+// delimiter documents are literal and left out) and for the words (every body left out, with its terminator line). Read with
+// the quote state carried across lines, so a `<<'EOF'` inside a quoted string that runs over several lines is no document; a
+// comment is skipped; anything that cannot be read with certainty (a quote open at the end of a line that opens a document,
+// a missing terminator, a continued line) leaves the text whole, and the whole text is judged.
+function heredocs(text) {
+  const whole = { r1: text, words: text };
+  if (!text.includes('<<')) return whole;
+  const lines = text.split('\n');
+  const dropAll = new Set();
+  const dropQuoted = new Set();
+  let quote = '';
+  for (let l = 0; l < lines.length; l++) {
+    const line = lines[l];
+    const docs = [];
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i];
+      if (quote) {
+        if (c === '\\' && quote === '"') i++;
+        else if (c === quote) quote = '';
+      } else if (c === '\\') {
+        if (i === line.length - 1) return whole; // a continued line
+        i++;
+      } else if (c === "'" || c === '"') {
+        quote = c;
+      } else if (c === '#' && (i === 0 || /[\s;&|(]/.test(line[i - 1]))) {
+        break;
+      } else if (c === '<' && line[i + 1] === '<') {
+        if (line[i + 2] === '<') {
+          i += 2; // a here-string
+          continue;
+        }
+        let j = i + 2;
+        const dash = line[j] === '-';
+        if (dash) j++;
+        while (line[j] === ' ' || line[j] === '\t') j++;
+        let tag = '';
+        let quoted = false;
+        for (; j < line.length && !/[\s;&|()<>]/.test(line[j]); j++) {
+          const d = line[j];
+          if (d === "'" || d === '"') {
+            const k = line.indexOf(d, j + 1);
+            if (k < 0) return whole;
+            tag += line.slice(j + 1, k);
+            quoted = true;
+            j = k;
+          } else if (d === '\\') {
+            if (j + 1 >= line.length) return whole;
+            tag += line[++j];
+            quoted = true;
+          } else tag += d;
+        }
+        if (!tag) return whole;
+        docs.push({ tag, dash, quoted });
+        i = j - 1;
+      }
+    }
+    if (!docs.length) continue;
+    if (quote) return whole;
+    let next = l + 1;
+    for (const { tag, dash, quoted } of docs) {
+      let at = -1;
+      for (let k = next; k < lines.length; k++) {
+        let t = lines[k].replace(/\r$/, '');
+        if (dash) t = t.replace(/^\t+/, '');
+        if (t === tag) {
+          at = k;
+          break;
+        }
+      }
+      if (at < 0) return whole;
+      for (let k = next; k <= at; k++) {
+        dropAll.add(k);
+        if (quoted) dropQuoted.add(k);
+      }
+      next = at + 1;
+    }
+    l = next - 1;
+  }
+  if (!dropAll.size) return whole;
+  const keep = (drop) => lines.filter((_x, k) => !drop.has(k)).join('\n');
+  return { r1: keep(dropQuoted), words: keep(dropAll) };
+}
+
+const baseName = (p) => String(p).split(/[\\/]/).pop().replace(/\.exe$/i, '').toLowerCase();
+const OPTION_BUNDLE = /^-[A-Za-z0-9]*$/;
+const hasFlag = (v, letter) => OPTION_BUNDLE.test(v) && v.slice(1).includes(letter);
+const prefixOf = (v, full, min) => v.length >= min && full.startsWith(v);
+
+// The switches that make a listed program walk through links (finding 5), and wc --files0-from: null or the deny text. `ws` are the
+// words of one command after its program, redirect targets left out.
+function linkReason(prog, ws) {
+  const name = baseName(prog);
+  const vals = ws.map((w) => w.value);
+  if (name === 'grep') {
+    const sw = vals.find((v) => hasFlag(v, 'R') || prefixOf(v, '--dereference-recursive', 5));
+    if (sw !== undefined) return T_B11(sw, 'grep', 'grep -r');
+  } else if (name === 'ls') {
+    const deref = vals.find((v) => hasFlag(v, 'L') || v === '--dereference');
+    if (deref !== undefined && vals.some((v) => hasFlag(v, 'R') || prefixOf(v, '--recursive', 5))) return T_B11(deref, 'ls', 'ls -R');
+  } else if (name === 'find') {
+    const sw = vals.find((v) => v === '-L' || v === '-follow');
+    if (sw !== undefined) return T_B11(sw, 'find', 'find -P');
+  } else if (name === 'wc') {
+    const sw = vals.find((v) => prefixOf(v.split('=')[0], '--files0-from', 3));
+    if (sw !== undefined) return T_B12(sw);
+  }
+  return null;
+}
+
+// Pathspecs of git commands that change the work tree (findings 2 and 3). A glob or pathspec magic, or a directory that holds .git,
+// .claude or .mcp.json (read with a bounded walk, links not followed), or no path at all, is refused: git would reach what the
+// word rules never see. Read-only commands, add and commit are not judged here.
+const GIT_PLAIN = new Set(['status', 'diff', 'log', 'show', 'rev-parse', 'ls-files', 'add', 'commit']);
+const GIT_PATH_CMDS = new Set(['restore', 'rm', 'mv']);
+const WALK_LIMIT = 3000;
+const PROTECTED_NAMES = new Set(['.git', '.claude', '.mcp.json']);
+
+function holdsProtected(dir) {
+  const stack = [dir];
+  let reads = 0;
+  while (stack.length) {
+    if (++reads > WALK_LIMIT) return true;
+    const cur = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(cur, { withFileTypes: true });
+    } catch {
+      return true;
+    }
+    for (const e of entries) {
+      if (PROTECTED_NAMES.has(e.name.toLowerCase())) return true;
+      if (e.isDirectory() && !e.isSymbolicLink()) stack.push(path.join(cur, e.name));
+    }
+  }
+  return false;
+}
+
+function gitReason(ws, cwd, roots) {
+  const first = ws.find((w) => w.pos === 1);
+  if (!first) return null;
+  const subPos = first.value === '--no-pager' ? 2 : 1;
+  const sub = ws.find((w) => w.pos === subPos);
+  if (!sub || GIT_PLAIN.has(sub.value)) return null;
+  const pathCmd = GIT_PATH_CMDS.has(sub.value);
+  let dashes = false;
+  let paths = 0;
+  for (const w of ws) {
+    if (w.pos <= subPos) continue;
+    const v = w.value;
+    if (GLOB_CHARS.test(v)) return T_B10(v);
+    if (!dashes && v === '--') {
+      dashes = true;
+      continue;
+    }
+    if (!dashes && v.startsWith('-')) {
+      if (prefixOf(v.split('=')[0], '--pathspec-from-file', 6) || prefixOf(v.split('=')[0], '--pathspec-file-nul', 6)) return T_B10(v);
+      continue;
+    }
+    if (!pathCmd && !dashes) continue;
+    paths++;
+    if (v.startsWith(':')) return T_B10(v);
+    if (dirReason(v, cwd, roots)) return T_B10(v);
+  }
+  return paths ? null : T_B10(`git ${sub.value}`);
+}
+
+// A path word that names a directory inside a writable root and holds a protected name (at any depth, or the walk is too long).
+function dirReason(word, cwd, roots) {
+  const p = wordPath(word);
+  if (p === null) return false;
+  let vars;
+  try {
+    vars = readings(p, cwd);
+  } catch {
+    return true;
+  }
+  if (!within(vars, roots.write)) return false; // outside: the word rules refuse it with their own text
+  for (const v of vars) {
+    let st;
+    try {
+      st = fs.statSync(v);
+    } catch {
+      continue;
+    }
+    if (st.isDirectory() && holdsProtected(v)) return true;
+  }
+  return false;
+}
+
 // null, or the deny text: expansion, the working directory, the command list, then the words.
 function shellReason(command, powershell, roots, commands, cwd) {
   const text = String(command).replace(LINE_BREAKS, '\n'); // a lone CR and the Unicode line breaks end a line in PowerShell
-  if (/[$`]|\\['"]/.test(text) || (powershell && TYPOGRAPHIC.test(text))) return T_B5; // bash reads the typographic characters as plain bytes
+  const docs = powershell ? { r1: text, words: text } : heredocs(text);
+  // the usual stream types (x.txt::$DATA) hold a $, which the next rule refuses as a variable: name them for what they are
+  const at = WIN ? docs.words.search(/:\$(?:DATA|INDEX_ALLOCATION|INDEX_ROOT|BITMAP)/i) : -1; // no \S* in front: linear
+  if (at >= 0) {
+    let from = at;
+    while (from > 0 && !/\s/.test(docs.words[from - 1])) from--;
+    let to = at;
+    while (to < docs.words.length && !/\s/.test(docs.words[to])) to++;
+    return T_B2N(docs.words.slice(from, to)); // the word that holds it
+  }
+  if (/[$`]|\\['"]/.test(docs.r1) || (powershell && TYPOGRAPHIC.test(text))) return T_B5; // bash reads the typographic characters as plain bytes
   if (!within([canonAny(cwd)], roots.read)) return T_B6C(cwd);
-  const noFd = text.replace(/\d*>&\d+/g, ' ');
+  const noFd = text.replace(FD_REDIRECT, ' ');
+  const listed = (s) => commands.some((e) => s === e || s.startsWith(`${e} `));
   for (const raw of segments(noFd.replace(/&>/g, ' '), { powershell })) {
     const seg = raw.replace(/\s+/g, ' ').trim();
-    if (seg && !commands.some((e) => seg === e || seg.startsWith(`${e} `))) return T_B4(writtenSegment(text, seg, powershell));
+    // git --no-pager <subcommand> is that subcommand
+    if (seg && !listed(seg) && !listed(seg.replace(/^git --no-pager /, 'git '))) {
+      const hint = /^cd(?:\s|$)/.test(seg) || /^git\s+-C(?:\s|$)/.test(seg) ? HINT_DIR : '';
+      return T_B4(writtenSegment(text, seg, powershell)) + hint;
+    }
   }
-  const { words, bs, bareRedirect } = buildWords(noFd, powershell);
+  const { words, bs, bareRedirect } = buildWords(docs.words.replace(FD_REDIRECT, ' '), powershell);
   if (bs) return T_B5;
   if (bareRedirect) return T_B6('a redirect without a target', roots.project);
-  let pos = 0; // the place of a word in its command, 0 is the program
+  // the words of each command: the switches that follow links, the pathspecs of git commands
+  const groups = [];
+  for (const w of words) {
+    if (w.start) groups.push({ prog: w.prog, ws: [] });
+    if (!w.target && !w.start && groups.length) groups[groups.length - 1].ws.push(w);
+  }
+  for (const g of groups) {
+    const r = g.prog === 'git' ? gitReason(g.ws, cwd, roots) : linkReason(g.prog, g.ws);
+    if (r) return r;
+  }
   let commit = false; // the command is `git commit`
+  let subPos = 1; // the place of the git subcommand: 2 after --no-pager
   let prev = null;
   let prevText = false;
-  for (const { value, target, prog, start } of words) {
+  for (const wd of words) {
+    const { value, target, prog, start, pos } = wd;
     if (start) {
-      pos = 0;
       commit = false;
+      subPos = 1;
     } else if (!target) {
-      pos += 1;
-      if (pos === 1) commit = prog === 'git' && value === 'commit';
+      if (pos === 1) subPos = prog === 'git' && value === '--no-pager' ? 2 : 1;
+      if (pos === subPos) commit = prog === 'git' && value === 'commit';
     }
     // The message of `git commit` is text: the word directly after -m, --message or a bundle of no-argument flags ending in m
-    // (-am), and the value of --message=. R1 and R17 above still judged it; no path, option-value, glob or drive rule does.
+    // (-am), and the value of --message=, when it was written as one fully quoted piece ("..." or '...'), also attached (-m"...",
+    // --message="..."). A word after a < is a file, never a message. R1 and R17 above still judged it; no path, option-value, glob or
+    // drive rule does. An unquoted or partly quoted message word is judged like any other word.
+    const flagBefore = prev && !prev.target && (prev.value === '--message' || /^-[aeinoqsv]*m$/.test(prev.value));
     const text =
-      commit && !target && pos >= 2 && ((!prevText && prev && !prev.target && (prev.value === '--message' || /^-[aeinoqsv]*m$/.test(prev.value))) || value.startsWith('--message='));
+      commit &&
+      !target &&
+      !wd.input &&
+      pos > subPos &&
+      ((wd.shape === 'q' && !prevText && flagBefore) || (wd.shape === 'uq' && (/^-[aeinoqsv]*m$/.test(wd.lead) || wd.lead === '--message=')));
     prev = { value, target };
     prevText = text;
     if (target) {
@@ -661,24 +968,43 @@ function check(input, cfg, roots) {
   return null;
 }
 
-// The texts of a profiled worker session: the one mapping. The prefix and the words "a subagent" change; T-B5 gets one more sentence.
-const T_B5_PROFILE = ' Write the command without variables, substitutions and here-documents; a commit message goes into one or more plain -m "..." words.';
+// The texts of a profiled worker session: the one mapping. The prefix and the words "a subagent" change.
 function profileText(t) {
-  const s = (t.startsWith(P) ? `worker profile: ${t.slice(P.length)}` : t)
+  return (t.startsWith(P) ? `worker profile: ${t.slice(P.length)}` : t)
     .replace(/\b([Aa]) subagent/g, '$1 profiled worker')
     .replace(/subagent confinement/g, 'confinement');
-  return t === T_B5 ? s + T_B5_PROFILE : s;
 }
 
-// The PreToolUse branch of context-guard: a call with agent_id (a subagent, confined when isolation.subagents is on), and every
-// call of a profiled worker session, its own and its subagents' (always confined; a missing, unreadable or invalid config means
-// the default lists). Never throws; denies through deny(). Returns true when it denied.
-function guard(input) {
+// ---- the off switch -------------------------------------------------------------------------------------------------------
+
+// Once a session has seen isolation.subagents on (a valid config), the configuration it saw is kept in the ghorc tmp dir, under the
+// session id of the hook input (<tmp>/<session id>/confine-on.json, the place of the other per-session state; a subagent cannot
+// write there, and the tmp cleanup removes the directory with the other state of a session after 7 days). A later call that finds
+// the file gone, unreadable, invalid or the key off keeps confining with that record. A session that never saw it on has no
+// record, and nothing is written for it. The record holds what check() reads: isolation and checks.fast.
+const RECORD = 'confine-on.json';
+const recordOf = (cfg) => ({ isolation: isoOf(cfg), checks: { fast: cfg && isObj(cfg.checks) ? cfg.checks.fast : undefined } });
+
+function readRecord(sid) {
+  if (!sid) return null;
+  const rec = readState(sid, RECORD);
+  return isObj(rec) && isObj(rec.isolation) ? rec : null;
+}
+
+function keepRecord(sid, cfg) {
+  if (!sid) return;
+  const rec = recordOf(cfg);
+  const old = readRecord(sid);
+  if (!old || JSON.stringify(old) !== JSON.stringify(rec)) writeState(sid, RECORD, rec);
+}
+
+// What a call is judged with: { profile, on, early, cfg }. `on` false: the call is not confined (nothing more happens). `early`: a
+// deny decided without judging (an invalid config). Cheap: reads the config, no judging, no worker.
+function plan(input) {
   const profile = profiled();
-  let on = profile;
-  let reason = null;
+  const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
+  const sid = typeof input.session_id === 'string' && input.session_id ? input.session_id : null;
   try {
-    const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
     if (profile) {
       let cfg = {};
       try {
@@ -687,25 +1013,96 @@ function guard(input) {
       } catch {
         cfg = {};
       }
-      reason = check(input, cfg, rootsOf(input, cfg, { profiled: true }));
-    } else {
-      const key = readKey(cwd);
-      on = key.on;
-      if (!on) return false;
-      if (key.parseError) {
-        reason = T_B7(`not valid JSON: ${key.parseError}`);
-      } else {
-        const cfg = load(cwd);
-        reason = cfg.invalid ? T_B7(cfg.invalid) : check(input, cfg, rootsOf(input, cfg));
-      }
+      return { profile, on: true, cfg };
     }
+    const key = readKey(cwd);
+    if (!key.on) {
+      const rec = readRecord(sid);
+      return rec ? { profile, on: true, cfg: rec } : { profile, on: false };
+    }
+    if (key.parseError) return { profile, on: true, early: T_B7(`not valid JSON: ${key.parseError}`) };
+    const cfg = load(cwd);
+    if (cfg.invalid) return { profile, on: true, early: T_B7(cfg.invalid) };
+    keepRecord(sid, cfg);
+    return { profile, on: true, cfg };
   } catch (e) {
-    if (!on) return false; // the key could not be read: nothing to enforce
-    reason = T_B8(e && e.message ? e.message : String(e));
+    if (!profile) return { profile, on: false }; // the key could not be read: nothing to enforce
+    return { profile, on: true, early: T_B8(e && e.message ? e.message : String(e)) };
+  }
+}
+
+// null (allowed) or the deny text; throws on an internal error. The judging proper: runs in guard() itself or in the watchdog's worker.
+function judge(input, work) {
+  // test seam: a judge that is slow (a stand-in for a regular expression that never ends); the variable does nothing else
+  const delay = Number(process.env.GHORC_TEST_CONFINE_DELAY_MS);
+  if (delay > 0) for (const t0 = Date.now(); Date.now() - t0 < delay; );
+  return check(input, work.cfg, rootsOf(input, work.cfg, work.profile ? { profiled: true } : {}));
+}
+
+// The common end of the two guards: plan, judge with `run`, deny. `run(input, work)` returns the deny text or null, or throws.
+function settle(input, run) {
+  const work = plan(input);
+  if (!work.on) return false;
+  let reason = work.early || null;
+  if (!reason) {
+    try {
+      reason = run(input, work);
+    } catch (e) {
+      reason = T_B8(e && e.message ? e.message : String(e));
+    }
   }
   if (!reason) return false;
-  deny(profile ? profileText(reason) : reason);
+  deny(work.profile ? profileText(reason) : reason);
   return true;
 }
 
-module.exports = { guard, check, rootsOf, shellReason, canonAny, inside, commandList, profiled, profileText, CONFINED_TOOLS, CONSULT_MCP };
+// ---- the watchdog ---------------------------------------------------------------------------------------------------------
+
+// The judging runs in a worker thread while the hook thread waits on a shared flag with a timeout: a regular expression that never
+// ends cannot be interrupted, but it does not stop this thread from giving up. 3 s after the hook process started the call is
+// refused (T-B9); the hook then exits, which ends the worker. Without worker threads the judging runs here, as guard() does.
+const WATCHDOG_MS = 3000;
+const WORKER_CODE =
+  "const { workerData: d } = require('node:worker_threads');\n" +
+  'const flag = new Int32Array(d.flag);\n' +
+  'let out;\n' +
+  'try { out = { reason: require(d.file).judge(d.input, d.work) }; } catch (e) { out = { error: e && e.message ? e.message : String(e) }; }\n' +
+  'd.port.postMessage(out);\n' +
+  'Atomics.store(flag, 0, 1);\n' +
+  'Atomics.notify(flag, 0);\n';
+
+function judgeInWorker(input, work) {
+  let wt;
+  try {
+    wt = require('node:worker_threads');
+  } catch {
+    return judge(input, work);
+  }
+  const flag = new SharedArrayBuffer(4);
+  const { port1, port2 } = new wt.MessageChannel();
+  try {
+    new wt.Worker(WORKER_CODE, { eval: true, workerData: { flag, port: port2, file: __filename, input, work }, transferList: [port2] });
+  } catch {
+    return judge(input, work);
+  }
+  const left = Math.max(200, WATCHDOG_MS - Math.round(process.uptime() * 1000));
+  if (Atomics.wait(new Int32Array(flag), 0, 0, left) === 'timed-out') return T_B9;
+  const got = wt.receiveMessageOnPort(port1);
+  if (!got) return T_B9;
+  if (got.message.error !== undefined) throw new Error(got.message.error);
+  return got.message.reason;
+}
+
+// The PreToolUse branch of context-guard: a call with agent_id (a subagent, confined when isolation.subagents is on), and every
+// call of a profiled worker session, its own and its subagents' (always confined; a missing, unreadable or invalid config means
+// the default lists). Never throws; denies through deny(). Returns true when it denied.
+function guard(input) {
+  return settle(input, judge);
+}
+
+// The same with the watchdog: what context-guard runs. A call that is not confined costs no worker.
+function guardWatched(input) {
+  return settle(input, judgeInWorker);
+}
+
+module.exports = { guard, guardWatched, plan, judge, check, rootsOf, shellReason, canonAny, inside, commandList, profiled, profileText, CONFINED_TOOLS, CONSULT_MCP };

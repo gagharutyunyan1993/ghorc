@@ -4,8 +4,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { runScript, isDeny, tmpProject, bareProject, sid } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, bareProject, sid, TEST_TMP } = require('./helpers.cjs');
 const confine = require('../scripts/lib/confine.cjs');
+const config = require('../scripts/lib/config.cjs');
 
 const WIN = process.platform === 'win32';
 const ON = { subagents: 'on' };
@@ -42,6 +43,20 @@ function denied(r, re, msg) {
   assert.match(reasonOf(r), re);
 }
 const withConfig = (isolation, rest = {}) => tmpProject({ isolation: { ...ON, ...isolation }, ...rest });
+// The same calls judged in this process (confine.check, as decide() below does), in the shape of a hook result, for the tables of
+// cases: every `sub`/`bash`/`ps` call above starts a node process (about 70 ms alone, several times that under load), which made the
+// tables of R17, R18, R19 and the PowerShell test the slowest tests of the file. A few end-to-end cases stay in each of them (E2E).
+const fast = (project, tool, toolInput, env, extra) => {
+  const reason = decide(project, tool, toolInput, env, extra);
+  const out = reason ? JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }) : '';
+  return { code: 0, out, err: '' };
+};
+const FAST = {
+  sub: (project, tool, toolInput, extra, env) => fast(project, tool, toolInput, env, extra),
+  bash: (project, command, extra, env) => fast(project, 'Bash', { command }, env, extra),
+  ps: (project, command, extra, env) => fast(project, 'PowerShell', { command }, env, extra),
+};
+const E2E = { sub, bash, ps };
 // A directory outside every project, with a file in it.
 function outsideDir() {
   const dir = bareProject();
@@ -168,8 +183,11 @@ test('confine on: Glob and Grep patterns', () => {
 });
 
 test('confine on: tools', () => {
+  const { sub } = FAST;
   const p = withConfig({});
   const inside = path.join(p, 'shot.png');
+  denied(E2E.sub(p, 'WebFetch', { url: 'https://example.com' }), /^isolation\.subagents: WebFetch is not available to a subagent/);
+  allowed(E2E.sub(p, 'mcp__chrome-devtools__take_screenshot', { filePath: inside }, { agent_type: 'ghorc:consult' }));
   for (const [tool, ti] of [['WebFetch', { url: 'https://example.com' }], ['mcp__x__y', {}], ['Monitor', {}], ['Agent', { prompt: 'x' }], ['WebSearch', { query: 'x' }], ['SomethingNew', {}]]) {
     denied(sub(p, tool, ti), /^isolation\.subagents: .+ is not available to a subagent while subagent confinement is on/, tool);
   }
@@ -186,14 +204,18 @@ test('confine on: tools', () => {
   allowed(sub(q, 'WebFetch', { url: 'https://example.com' }));
   denied(sub(q, 'WebSearch', { query: 'x' }), /is not available to a subagent/);
   // an MCP tool admitted by allowTools writes: its path arguments need a writable root
-  const r = withConfig({ allowTools: ['^mcp__x__'] });
+  const r = withConfig({ allowTools: ['^mcp__x__.*'] });
   allowed(sub(r, 'mcp__x__y', { outputPath: path.join(r, 'o.txt') }));
   denied(sub(r, 'mcp__x__y', { outputPath: path.join(outsideDir(), 'o.txt') }), /is outside the project/);
 });
 
 test('confine on: shell commands', () => {
+  const { bash } = FAST;
   const out = outsideDir();
   const p = withConfig({}, { checks: { fast: 'npm test' } });
+  allowed(E2E.bash(p, 'git log --oneline -3'));
+  denied(E2E.bash(p, 'curl https://x'), /^isolation\.subagents: "curl https:\/\/x" is not on isolation\.commands/);
+  denied(E2E.bash(p, 'cat ../../outside.txt'), /outside the project/);
   for (const c of ['git log --oneline -3', 'git log --oneline 2>&1 | head -5', 'git commit -m "fix: a"', 'npm test', 'npm test -- --grep x', 'git status', 'ls -la', 'cat README.md > /dev/null']) {
     allowed(bash(p, c), c);
   }
@@ -219,7 +241,10 @@ test('confine on: shell commands', () => {
 });
 
 test('confine on: command separators and the entry boundary', () => {
+  const { bash } = FAST;
   const p = withConfig({});
+  denied(E2E.bash(p, 'git log && curl https://x'), /is not on isolation\.commands/);
+  allowed(E2E.bash(p, 'git log; git status'));
   allowed(bash(p, 'git log && git status'));
   allowed(bash(p, 'git log; git status'));
   allowed(bash(p, 'git log\ngit status'));
@@ -233,9 +258,12 @@ test('confine on: command separators and the entry boundary', () => {
 });
 
 test('confine on: a path glued to an option, a here-string and a redirect', () => {
+  const { bash } = FAST;
   const out = outsideDir();
   const o = path.join(out, 'f.txt');
   const p = withConfig({});
+  denied(E2E.bash(p, `git log --output=${quote(o)}`), /outside the project/);
+  allowed(E2E.bash(p, 'git log --oneline > log.txt'));
   denied(bash(p, `grep --file=${quote(o)} x`), /outside the project/);
   denied(bash(p, `grep --file=${quote(o)} x`), /outside the project/);
   denied(bash(p, `git log --output=${quote(o)}`), /outside the project/);
@@ -251,7 +279,10 @@ test('confine on: a path glued to an option, a here-string and a redirect', () =
 });
 
 test('confine on: PowerShell', () => {
+  const { ps } = FAST;
   const p = withConfig({});
+  allowed(E2E.ps(p, 'git status'));
+  denied(E2E.ps(p, 'cat $env:USERPROFILE'), /may not use variables, substitutions or backticks/);
   allowed(ps(p, 'git status'));
   allowed(ps(p, 'git log --oneline -3'));
   denied(ps(p, 'Get-Content C:\\Windows\\win.ini'), /is not on isolation\.commands/);
@@ -650,7 +681,12 @@ test('confine on: R16 every path word of a command is inside a writable root; th
 });
 
 test('confine on: R17 typographic quotes and dashes, R18 provider-like words in PowerShell', () => {
+  const { bash, ps } = FAST; // judged in this process; the end-to-end cases are E2E.*
   const p = withConfig({}, { checks: { fast: 'npm test' } });
+  denied(E2E.ps(p, `git commit -m ${String.fromCharCode(0x2018)}x${String.fromCharCode(0x2018)}`), /may not use variables, substitutions or backticks/);
+  allowed(E2E.bash(p, `cat ${String.fromCharCode(0x2018)}a${String.fromCharCode(0x2018)}/x`));
+  denied(E2E.ps(p, 'cat mydrive:x'), /outside the project/);
+  allowed(E2E.ps(p, 'git show HEAD:src/a.js'));
   const t = (...codes) => String.fromCharCode(...codes);
   const x = /may not use variables, substitutions or backticks/;
   for (const code of [0x2018, 0x2019, 0x201a, 0x201b, 0x201c, 0x201d, 0x201e, 0x2013, 0x2014, 0x2015]) {
@@ -677,11 +713,14 @@ test('confine on: R17 typographic quotes and dashes, R18 provider-like words in 
   denied(ps(p, 'git status; cat mydrive:x'), /outside the project/);
   denied(ps(p, 'git status | cat mydrive:x'), /outside the project/);
   denied(ps(p, 'git status\ncat mydrive:x'), /outside the project/);
-  allowed(ps(p, 'cat fix: x')); // a blank after the colon: not a drive word
+  allowed(ps(p, 'cat fix: x')); // a blank after the colon: not a drive word (and a colon alone is no stream mark in a shell word, b7)
 });
 
 test('confine on: round four, R18 with any characters in the drive name, the message of git commit is text', () => {
+  const { bash, ps } = FAST;
   const p = withConfig({}, { checks: { fast: 'npm test' } });
+  denied(E2E.bash(p, 'git commit -m ok /etc/passwd'), /outside the project/);
+  allowed(E2E.bash(p, 'git commit -am "x/../y"'));
   const t = (...codes) => String.fromCharCode(...codes);
   const drive = `${t(0x63, 0x61, 0x66, 0xe9)}:x`; // a drive name with a non-ASCII character
   denied(ps(p, `cat ${drive}`), /outside the project/);
@@ -729,6 +768,7 @@ test('confine on: round four, R18 with any characters in the drive name, the mes
 });
 
 test('confine on: R19 a glob word in a shell command, R20 the fixed prefix of a Glob / Grep pattern', () => {
+  const { sub, bash, ps } = FAST;
   const out = outsideDir();
   const p = withConfig({});
   fs.symlinkSync(out, path.join(p, 'link'), WIN ? 'junction' : 'dir');
@@ -738,6 +778,9 @@ test('confine on: R19 a glob word in a shell command, R20 the fixed prefix of a 
   fs.mkdirSync(path.join(p, 'clean'));
   fs.writeFileSync(path.join(p, 'clean', 'a.js'), 'x');
   // the three inputs of "Holes left" item 2 of round two, and the neighbours
+  denied(E2E.bash(p, 'cat plain/deeper/*'), /outside the project/);
+  allowed(E2E.bash(p, 'cat clean/*.js'));
+  denied(E2E.sub(p, 'Glob', { pattern: 'link/*' }), /is outside the project/);
   denied(bash(p, 'cat l*/f.txt'), /outside the project/);
   denied(bash(p, 'cat li[n]k/f.txt'), /outside the project/);
   denied(bash(p, 'cat l?nk/f.txt'), /outside the project/);
@@ -950,14 +993,14 @@ test('worker profile: the texts use the prefix and the words of the profile; T-B
   assert.ok(r4.endsWith(' Write the command without variables, substitutions and here-documents; a commit message goes into one or more plain -m "..." words.'));
   const r5 = t(wkBash(p, 'cat /etc/passwd'));
   assert.match(r5, /^worker profile: the command names \/etc\/passwd, outside the project \(.*\); a profiled worker's commands stay inside the project/);
-  assert.ok(!r5.includes('plain -m')); // the sentence is only appended to T-B5
-  // the sentence is appended to every T-B5 deny (R17 too); a subagent keeps its own texts
+  assert.ok(!r5.includes('plain -m')); // the sentence is only part of T-B5
+  // the sentence ends every T-B5 deny (R17 too), a subagent's as well
   const quoted = `git commit -m ${String.fromCharCode(0x201c)}x${String.fromCharCode(0x201d)}`;
   assert.ok(t(wk(p, 'PowerShell', { command: quoted })).endsWith('plain -m "..." words.'));
   const s = withConfig({});
   const rs = t(sub(s, 'Bash', { command: 'cat $HOME/x' }));
   assert.match(rs, /^isolation\.subagents: a subagent command may not use variables/);
-  assert.ok(!rs.includes('plain -m'));
+  assert.ok(rs.endsWith(' Write the command without variables, substitutions and here-documents; a commit message goes into one or more plain -m "..." words.'), rs);
   // an internal error fails closed with the same text
   denied(wk(p, 'Read', { file_path: path.join(p, 'a.txt') }, {}, { GHORC_CONFINE_TEST_THROW: '1' }), /^worker profile: the confinement check failed/);
 });
@@ -1003,4 +1046,364 @@ test('worker profile: the profile mode and the text mapping of the module', () =
   assert.equal(typeof confine.profiled, 'function');
   assert.equal(confine.profiled(), false); // the test process itself is no profiled worker
   assert.equal(confine.profileText('isolation.subagents: a subagent x A subagent y'), 'worker profile: a profiled worker x A profiled worker y');
+});
+
+// ---- the fix round after the review of 0.12.0 (b6): in-process decisions, the real hook only where a process matters ----------
+
+// The decision of check() for a subagent call in `project`: the deny text or null. The environment is set for the call only.
+function decide(project, tool, toolInput, env = {}, extra = {}) {
+  const set = { CLAUDE_PROJECT_DIR: project, GHORC_PROFILE: '', GHORC_OUTBOX: '', GHORC_ROLE: '', GHORC_TMP: TEST_TMP, ...env };
+  const saved = {};
+  for (const [k, v] of Object.entries(set)) {
+    saved[k] = process.env[k];
+    process.env[k] = v;
+  }
+  try {
+    const input = { tool_name: tool, tool_input: toolInput, cwd: project, session_id: sid(), agent_id: 'agent-1', agent_type: 'ghorc:scout', ...extra };
+    const cfg = config.load(project);
+    return confine.check(input, cfg, confine.rootsOf(input, cfg, env.GHORC_PROFILE === '1' ? { profiled: true } : {}));
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+const dBash = (p, command, env) => decide(p, 'Bash', { command }, env);
+const dPs = (p, command, env) => decide(p, 'PowerShell', { command }, env);
+const dOk = (reason, msg) => assert.equal(reason, null, msg || `expected an allow, got: ${reason}`);
+const dNo = (reason, re, msg) => {
+  assert.ok(reason, msg || 'expected a deny, got an allow');
+  assert.match(reason, re, msg);
+};
+const PATHSPEC = /^isolation\.subagents: .+ is a git path pattern or a directory that can reach \.claude, \.mcp\.json or \.git, which a subagent may not change; name the files one by one\.$/;
+const GIT_LIST = ['git status', 'git diff', 'git log', 'git show', 'git add', 'git commit', 'git restore', 'git mv', 'git rm', 'git rev-parse', 'git ls-files', 'git checkout', 'git stash', 'ls', 'cat', 'grep', 'wc', 'find'];
+
+test('confine on: git pathspecs of commands that change the work tree (findings 2 and 3)', () => {
+  const p = withConfig({ commands: GIT_LIST }, { checks: { fast: 'npm test' } });
+  fs.mkdirSync(path.join(p, '.git'));
+  fs.writeFileSync(path.join(p, '.claude', 'settings.json'), '{}');
+  fs.writeFileSync(path.join(p, '.mcp.json'), '{}');
+  fs.mkdirSync(path.join(p, 'src'));
+  fs.writeFileSync(path.join(p, 'src', 'a.js'), 'x');
+  fs.mkdirSync(path.join(p, 'lib', 'deep'), { recursive: true });
+  fs.mkdirSync(path.join(p, 'docs', 'nested', '.claude'), { recursive: true });
+  const refused = [
+    "git rm -q -- '*settings.json'",
+    "git rm -q -r --cached -- '*'",
+    'git rm -r -q .',
+    "git restore --source=HEAD~1 -- '*settings.json'",
+    "git restore --source=HEAD -- '*mcp.json'",
+    "git restore --source=HEAD -- ':(top).mcp.json'",
+    'git restore .',
+    'git restore -- .',
+    'git restore :/',
+    'git restore src/a?.js',
+    'git restore src/[a].js',
+    'git mv src/*.js lib',
+    'git rm -r docs', // a .claude directory further down
+    `git restore ${p.split(path.sep).join('/')}`, // the project root by its absolute name
+    'git restore --pathspec-from-file=list.txt',
+    'git rm --pathspec-from-file=- ',
+    'git restore', // no path: acts on nothing or on the whole tree
+    'git rm',
+    'git checkout main', // an owner-listed command that changes the work tree: a path only after --
+    'git checkout -- .',
+    "git checkout -- '*'",
+    'git stash',
+  ];
+  for (const c of refused) {
+    const r = dBash(p, c);
+    assert.ok(r, `${c} was allowed`);
+    assert.match(r, PATHSPEC, `${c} -> ${r}`);
+  }
+  assert.match(dBash(p, 'git rm -r -q .'), /^isolation\.subagents: \. is a git path pattern/);
+  assert.match(dBash(p, 'git restore'), /^isolation\.subagents: git restore is a git path pattern/);
+  assert.match(dBash(p, 'git stash'), /^isolation\.subagents: git stash is a git path pattern/);
+  // the literal names keep their own refusals
+  dNo(dBash(p, 'git rm .mcp.json'), /\.claude directory \(or is \.mcp\.json\)/);
+  dNo(dBash(p, 'git restore .claude/settings.json'), /inside a \.claude directory/);
+  const allowedCmds = [
+    'git restore --source=HEAD~1 -- src/a.js',
+    'git restore src/a.js',
+    'git restore -s HEAD~1 src/a.js',
+    'git rm src/a.js',
+    'git rm -r lib', // a directory without a protected name below it
+    'git mv src/a.js src/b.js',
+    'git add -A',
+    'git add .',
+    "git add -- '*.js'",
+    "git diff -- '*.md'",
+    "git log -- 'src/*'",
+    "git ls-files -- '*.js'",
+    'git status',
+    'git checkout -- src/a.js',
+    'git --no-pager log -5',
+  ];
+  for (const c of allowedCmds) dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+  // the same text with the profile of a worker
+  const q = confine.profileText(dBash(p, 'git rm -r -q .'));
+  assert.match(q, /^worker profile: \. is a git path pattern or a directory .* which a profiled worker may not change; name the files one by one\.$/);
+});
+
+test('confine on: a link-following walk is refused (finding 5), in-tree links included', () => {
+  const out = outsideDir();
+  const p = withConfig({ commands: GIT_LIST });
+  fs.symlinkSync(out, path.join(p, 'link'), WIN ? 'junction' : 'dir');
+  const T = (sw, prog, form) => new RegExp(`^isolation\\.subagents: ${sw.replace(/[-.]/g, '\\$&')} makes ${prog} follow links out of the project; use ${form.replace(/[-.]/g, '\\$&')} instead\\.$`);
+  dNo(dBash(p, 'grep -R secret .'), T('-R', 'grep', 'grep -r'));
+  dNo(dBash(p, 'grep -iR secret .'), T('-iR', 'grep', 'grep -r'));
+  dNo(dBash(p, 'grep -Rn secret src'), T('-Rn', 'grep', 'grep -r'));
+  dNo(dBash(p, 'grep --dereference-recursive secret .'), T('--dereference-recursive', 'grep', 'grep -r'));
+  dNo(dBash(p, 'grep --deref secret .'), /makes grep follow links/);
+  dNo(dBash(p, 'ls -LR .'), T('-LR', 'ls', 'ls -R'));
+  dNo(dBash(p, 'ls -RL'), T('-RL', 'ls', 'ls -R'));
+  dNo(dBash(p, 'ls -L -R'), T('-L', 'ls', 'ls -R'));
+  dNo(dBash(p, 'ls -R -l -L'), T('-L', 'ls', 'ls -R'));
+  dNo(dBash(p, 'ls --dereference --recursive'), T('--dereference', 'ls', 'ls -R'));
+  dNo(dBash(p, 'find . -L -name x'), T('-L', 'find', 'find -P'));
+  dNo(dBash(p, 'find . -follow'), T('-follow', 'find', 'find -P'));
+  dNo(dBash(p, 'wc --files0-from=list.txt'), /^isolation\.subagents: --files0-from=list\.txt reads the names of the files to count from a file, which can list files outside the project, so a subagent may not use it; name the files one by one\.$/);
+  dNo(dBash(p, 'wc --files0 list.txt'), /reads the names of the files to count/);
+  for (const c of ['grep -r secret src', 'grep -rn secret .', 'ls -R', 'ls -L', 'ls -lR', 'find . -name x', 'wc -l README.md', 'grep -i -n x README.md']) dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+  // the in-tree link itself, named: the canonical check still refuses it
+  dNo(dBash(p, 'grep -r secret link'), /outside the project/);
+  dNo(dPs(p, 'grep -R secret .'), T('-R', 'grep', 'grep -r'));
+  assert.match(confine.profileText(dBash(p, 'grep -R x .')), /^worker profile: -R makes grep follow links out of the project; use grep -r instead\.$/);
+});
+
+test('confine on: the message of git commit is exempt only as one fully quoted piece (finding 10, item 6)', () => {
+  const p = withConfig({});
+  const okCmds = [
+    'git commit -m "fix: parse /etc style paths"',
+    "git commit -m 'it names /etc/passwd'",
+    'git commit -m"fix: parse /etc style paths"',
+    "git commit -m'a /etc/b'",
+    'git commit --message="a /etc/b"',
+    'git commit -am "x /etc/y"',
+    'git commit -m "a" -m "b /etc/x"',
+    'git commit -m ""',
+    'git --no-pager commit -m "fix /etc/x"',
+  ];
+  for (const c of okCmds) if (!(WIN && c.includes('"fix:'))) dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+  dOk(dBash(p, 'git commit -m "fix: x"'), 'a colon inside a quoted message is text');
+  dOk(dPs(p, 'git commit -m "fix: x"'));
+  const out = path.join(outsideDir(), 'f.txt').split(path.sep).join('/');
+  const refused = [
+    'git commit -m /etc/passwd', // not quoted: judged as a path word
+    'git commit -m {x,-F,/etc/passwd}',
+    'git commit --message=/etc/passwd',
+    'git commit -m "x"/../../etc/passwd', // partly quoted
+    'git commit -m "x" /etc/passwd', // the word after a message is a word of its own
+    'git commit -m "x" -F /etc/passwd',
+    'git commit -m < /etc/passwd', // the word after a < is a file, never the message
+    `git commit -m < ${out}`,
+    'git commit -m "x" < /etc/passwd',
+    'git commit -m"" /etc/passwd', // -m"" is -m: the next word is the message, and it is not quoted
+  ];
+  for (const c of refused) dNo(dBash(p, c), /./, c);
+  dNo(dBash(p, 'git commit -m /etc/passwd'), /outside the project/);
+});
+
+test('confine on: here-document bodies are not words; expansions in an unquoted-delimiter body still refuse (item 7b)', () => {
+  const p = withConfig({});
+  dOk(dBash(p, "git commit -F - <<'EOF'\nfix: x /tmp/y\nEOF"));
+  dOk(dBash(p, "cat <<'EOF'\nsee /etc/passwd and $HOME\nEOF"), 'a quoted delimiter: the body is literal');
+  dOk(dBash(p, "cat <<EOF\nsee /etc/passwd\nEOF"));
+  dOk(dBash(p, "cat <<-'EOF'\n\tsee /etc/passwd\n\tEOF"));
+  dOk(dBash(p, "cat <<\"EOF\"\n/etc/passwd\nEOF\ncat README.md"));
+  dNo(dBash(p, 'cat <<EOF\nvalue $HOME\nEOF'), /may not use variables, substitutions or backticks/);
+  dNo(dBash(p, 'cat <<EOF\nvalue `id`\nEOF'), /may not use variables, substitutions or backticks/);
+  // the document is read like the shell reads it: these are no documents, so the words are judged
+  dNo(dBash(p, 'cat "a\n<<\'EOF\'\n" /etc/passwd\nEOF'), /./, 'a <<EOF inside a quoted string that runs over lines');
+  dNo(dBash(p, 'cat "a\n<<\'EOF\'\n" ; curl http://x.invalid\nEOF'), /is not on isolation\.commands/, 'the command after a fake document is still on the list check');
+  dNo(dBash(p, 'cat README.md # <<EOF\n/etc/passwd\nEOF'), /./, 'a <<EOF in a comment');
+  dNo(dBash(p, "cat <<'EOF'\n/etc/passwd"), /./, 'no terminator: no document');  dNo(dBash(p, "cat <<'EOF'; cat /etc/passwd\nbody\nEOF"), /outside the project/, 'the rest of the opening line is judged');
+  dNo(dBash(p, "cat <<'EOF' > /etc/x\nbody\nEOF"), /outside the project/);
+  dOk(dBash(p, 'cat <<< "a /etc/b"'), 'a here-string is a quoted word, not a document');
+});
+
+test('confine on: the texts of the false denies: the -m hint in T-B5, git --no-pager, cd and git -C (item 7)', () => {
+  const p = withConfig({});
+  const hint = ' Write the command without variables, substitutions and here-documents; a commit message goes into one or more plain -m "..." words.';
+  const r = dBash(p, "git commit -m \"$(cat <<'EOF'\nfix: x\nEOF\n)\"");
+  assert.ok(r.startsWith('isolation.subagents: a subagent command may not use variables, substitutions or backticks while confinement is on (they hide paths): write the values out.'), r);
+  assert.ok(r.endsWith(hint), r);
+  for (const c of ['git --no-pager log -5', 'git --no-pager status', 'git --no-pager diff HEAD~1 -- src', 'git --no-pager show HEAD']) dOk(dBash(p, c), c);
+  dNo(dBash(p, 'git --no-pager push'), /^isolation\.subagents: "git --no-pager push" is not on isolation\.commands/);
+  dNo(dBash(p, 'git --no-pager --no-pager log'), /is not on isolation\.commands/);
+  const add = ' Run the command from the project directory and name paths from there.';
+  for (const c of ['cd sub && git status', 'cd sub', 'git -C sub status', 'git -C sub log -1']) {
+    const t = dBash(p, c);
+    assert.match(t, /^isolation\.subagents: ".*" is not on isolation\.commands, so a subagent may not run it while confinement is on\. Report back to the lead, or the owner adds the command to isolation\.commands\./);
+    assert.ok(t.endsWith(add), `${c} -> ${t}`);
+  }
+  const plain = dBash(p, 'curl https://x');
+  assert.ok(plain.endsWith('the owner adds the command to isolation.commands.'), plain);
+  assert.ok(!plain.includes('Run the command from'));
+  assert.ok(confine.profileText(dBash(p, 'git -C sub status')).endsWith(add));
+});
+
+test('confine on: allowTools patterns match the whole tool name (finding 13)', () => {
+  const p = withConfig({ allowTools: ['mcp__docs', 'mcp__wiki__.*', 'WebFetch|WebSearch'] });
+  dOk(decide(p, 'mcp__docs', {}));
+  dNo(decide(p, 'mcp__docs_admin__write', {}), /is not available to a subagent/);
+  dNo(decide(p, 'x_mcp__docs', {}), /is not available to a subagent/);
+  dOk(decide(p, 'mcp__wiki__read', {}));
+  dOk(decide(p, 'mcp__wiki__', {}));
+  dNo(decide(p, 'mcp__wikix__read', {}), /is not available to a subagent/);
+  dOk(decide(p, 'WebFetch', { url: 'https://x' }));
+  dOk(decide(p, 'WebSearch', { query: 'x' }));
+  dNo(decide(p, 'WebSearchX', { query: 'x' }), /is not available to a subagent/);
+});
+
+test('confine on (win32): a ":" in a path after the drive is refused for tools; a stream type or a cut protected name for words (finding 4, b7)', { skip: !WIN }, () => {
+  const p = withConfig({ commands: [...GIT_LIST, 'echo', 'type', 'npm run test:unit', 'pytest'] });
+  const T = /^isolation\.subagents: .+ has a ":" inside a file name \(an NTFS stream name\), which a subagent may not use\.$/;
+  for (const rel of ['.mcp.json::$DATA', 'sub\\.mcp.json::$DATA', '.mcp.json:x', 'a.txt:s', '.claude\\ghorc.json::$DATA', 'x::$INDEX_ALLOCATION\\y']) {
+    dNo(decide(p, 'Write', { file_path: path.join(p, rel), content: '{}' }), T, rel);
+    dNo(decide(p, 'Read', { file_path: path.join(p, rel) }), T, `Read ${rel}`);
+  }
+  dNo(decide(p, 'Write', { file_path: `${p}\\.mcp.json::$DATA`.replace(/\\/g, '/'), content: '{}' }), T);
+  dNo(decide(p, 'Write', { file_path: `\\\\?\\${p}\\.mcp.json:x`, content: '{}' }), T);
+  dNo(decide(p, 'Write', { file_path: `file:///${p.replace(/\\/g, '/')}/.mcp.json:x`, content: '{}' }), T);
+  // plain Windows paths: backslashes and forward slashes
+  dOk(decide(p, 'Write', { file_path: path.join(p, 'a.txt'), content: 'x' }));
+  dOk(decide(p, 'Write', { file_path: `${p.replace(/\\/g, '/')}/a.txt`, content: 'x' }));
+  dOk(decide(p, 'Read', { file_path: `\\\\?\\${path.join(p, 'a.txt')}` }));
+  // shell words and redirect targets (b7): a ":" alone is text; a stream type is refused as a stream name, a ":" cut off a protected or
+  // outside name is refused as that name
+  const PROT = /is inside a \.claude directory \(or is \.mcp\.json\)/;
+  const GITD = /is inside a \.git directory/;
+  for (const c of ['cat > x.txt::$DATA', 'type nul > x.txt::$DATA', 'cat a::$data', 'cat d::$INDEX_ALLOCATION', 'cat > sub\\.mcp.json::$DATA', 'git diff --output=x.txt::$DATA']) {
+    dNo(dBash(p, c), T, c);
+    dNo(dPs(p, c), T, `ps ${c}`);
+  }
+  for (const c of ['cat .mcp.json:x', 'cat > .mcp.json:x', 'echo x > .mcp.json:x', 'cat sub/.mcp.json:s', 'git restore .mcp.json:x', 'git diff --output=.mcp.json:x', 'git diff --output .mcp.json:x', 'cat > .claude:x/settings.json', 'cat > .claude:x/ghorc.json']) {
+    dNo(dBash(p, c), PROT, c);
+    dNo(dPs(p, c), /./, `ps ${c}`); // PowerShell may refuse a name:rest word earlier, as a provider drive (R18, unchanged): any deny
+  }
+  dNo(dBash(p, 'cat > .git:x/config'), GITD);
+  dNo(dBash(p, 'git restore .git:x/config'), GITD);
+  dNo(dBash(p, 'grep a:b ../x'), /outside the project/); // the cut form leaves the project
+  dNo(dBash(p, 'cat ..:x/..'), /outside the project/);
+  dNo(dBash(p, 'grep "a: b" src'), /outside the project/); // unchanged: a one-letter name before the colon is a drive (drive-relative path)
+  assert.match(dBash(p, 'cat > .mcp.json:x'), /^isolation\.subagents: \.mcp\.json:x is inside/, 'the text shows the word as written');
+  // ordinary colons
+  for (const c of [
+    'grep "TODO: " src',
+    'grep "ab: b" src',
+    'npm run test:unit',
+    'pytest tests/a.py::test_x',
+    'git commit -m fix:x',
+    'git commit -m "fix: x"',
+    'git show HEAD:src/a.js',
+    'git show HEAD:.mcp.json',
+    'git log --format=fix:x',
+    'git log --pretty=format:%h',
+    'cat a/b:c/d.txt',
+    'cat > ab:c.txt',
+  ]) {
+    dOk(dBash(p, c), c);
+    // in PowerShell test:unit and ab:c.txt are provider-drive words and :: is a provider path mark (R18, unchanged)
+    if (!['npm run test:unit', 'cat > ab:c.txt'].includes(c) && !c.includes('::')) dOk(dPs(p, c), `ps ${c}`);
+  }
+  assert.match(confine.profileText(dBash(p, 'cat > x.txt::$DATA')), /^worker profile: .+ has a ":" inside a file name \(an NTFS stream name\), which a profiled worker may not use\.$/);
+});
+
+test('confine on (posix): a ":" in a file name stays allowed (finding 4, the other platform)', { skip: WIN }, () => {
+  const p = withConfig({});
+  dOk(decide(p, 'Write', { file_path: path.join(p, 'a:b.txt'), content: 'x' }));
+  dOk(decide(p, 'Read', { file_path: path.join(p, 'a:b.txt') }));
+  dOk(dBash(p, 'cat a:b.txt'));
+  dNo(decide(p, 'Write', { file_path: path.join(p, '.mcp.json'), content: '{}' }), /\.mcp\.json/); // the real name keeps its refusal
+});
+
+test('confine on: no process is spawned for a subagent call in a project that never opted in (finding 11)', () => {
+  const preload = path.join(TEST_TMP, 'count-spawns.cjs');
+  const logFile = path.join(TEST_TMP, `spawns-${process.pid}.txt`);
+  fs.writeFileSync(
+    preload,
+    "const cp = require('node:child_process');\nlet n = 0;\n" +
+      "for (const k of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {\n  const o = cp[k];\n  cp[k] = function (...a) {\n    n++;\n    return o.apply(this, a);\n  };\n}\n" +
+      "process.on('exit', () => require('node:fs').appendFileSync(process.env.SPAWN_LOG, String(n) + '\\n'));\n",
+  );
+  const count = (project, extraEnv = {}) => {
+    fs.rmSync(logFile, { force: true });
+    const r = runScript(
+      'context-guard.cjs',
+      { hook_event_name: 'PreToolUse', session_id: sid(), agent_id: 'a1', tool_name: 'Read', tool_input: { file_path: path.join(project, 'x.txt') }, cwd: project },
+      { env: { CLAUDE_PROJECT_DIR: '', NODE_OPTIONS: `--require ${JSON.stringify(preload.split(path.sep).join('/'))}`, SPAWN_LOG: logFile, ...extraEnv } },
+    );
+    allowed(r);
+    return Number(fs.readFileSync(logFile, 'utf8').trim().split('\n').pop());
+  };
+  const bare = bareProject();
+  assert.equal(count(bare), 0, 'no .git, no config');
+  const withGit = bareProject();
+  fs.mkdirSync(path.join(withGit, '.git'));
+  assert.equal(count(withGit), 0, 'a .git directory, no config');
+  fs.mkdirSync(path.join(withGit, 'sub'));
+  assert.equal(count(path.join(withGit, 'sub')), 0, 'a subdirectory of such a repository');
+  const linked = bareProject();
+  fs.writeFileSync(path.join(linked, '.git'), 'gitdir: /nonexistent/.git/worktrees/x\n');
+  assert.ok(count(linked) >= 1, 'a linked worktree (.git is a file) still asks git for the main checkout');
+});
+
+test('confine on: the off switch: a session that saw the key on stays confined (finding 2)', () => {
+  const out = outsideDir();
+  const read = { file_path: path.join(out, 'f.txt') };
+  const rec = (s) => path.join(TEST_TMP, s, 'confine-on.json');
+  // the config file is deleted
+  const p = withConfig({});
+  const s1 = sid();
+  denied(sub(p, 'Read', read, { session_id: s1 }), /is outside the project/);
+  assert.ok(fs.existsSync(rec(s1)), 'the record is in the ghorc tmp dir, under the session id');
+  const stored = JSON.parse(fs.readFileSync(rec(s1), 'utf8'));
+  assert.equal(stored.isolation.subagents, 'on');
+  fs.rmSync(path.join(p, '.claude', 'ghorc.json'));
+  denied(sub(p, 'Read', read, { session_id: s1 }), /is outside the project/);
+  denied(sub(p, 'WebFetch', { url: 'https://x' }, { session_id: s1 }), /is not available to a subagent/);
+  allowed(sub(p, 'Read', read, { session_id: sid() })); // a new session never saw it on
+  // the key is set to "off"
+  const q = withConfig({});
+  const s2 = sid();
+  denied(sub(q, 'Read', read, { session_id: s2 }), /is outside the project/);
+  fs.writeFileSync(path.join(q, '.claude', 'ghorc.json'), JSON.stringify({ isolation: { subagents: 'off' } }));
+  denied(sub(q, 'Read', read, { session_id: s2 }), /is outside the project/);
+  allowed(sub(q, 'Read', read, { session_id: sid() }));
+  // the file is replaced by one that does not parse, or is empty
+  fs.writeFileSync(path.join(q, '.claude', 'ghorc.json'), '{ not json');
+  denied(sub(q, 'Read', read, { session_id: s2 }), /is outside the project/);
+  fs.writeFileSync(path.join(q, '.claude', 'ghorc.json'), '');
+  denied(sub(q, 'Read', read, { session_id: s2 }), /is outside the project/);
+  // the record keeps the configuration that was seen on: its command list
+  const w = withConfig({ commands: ['cat'] });
+  const s3 = sid();
+  allowed(bash(w, 'cat a.txt', { session_id: s3 }));
+  fs.rmSync(path.join(w, '.claude', 'ghorc.json'));
+  allowed(bash(w, 'cat a.txt', { session_id: s3 }));
+  denied(bash(w, 'ls', { session_id: s3 }), /is not on isolation\.commands/);
+  // an invalid file with the key on is still T-B7
+  const v = withConfig({});
+  const s4 = sid();
+  denied(sub(v, 'Read', read, { session_id: s4 }), /is outside the project/);
+  fs.writeFileSync(path.join(v, '.claude', 'ghorc.json'), '{"isolation":{"subagents":"on"},"tabs":{"maxWorkers":"x"}}');
+  denied(sub(v, 'Read', read, { session_id: s4 }), /\.claude\/ghorc\.json is invalid/);
+  // never on: no state file at all
+  const n1 = tmpProject({});
+  const s5 = sid();
+  allowed(sub(n1, 'Read', read, { session_id: s5 }));
+  const n2 = tmpProject({ isolation: { subagents: 'off' } });
+  const s6 = sid();
+  allowed(sub(n2, 'Read', read, { session_id: s6 }));
+  const n3 = bareProject();
+  const s7 = sid();
+  allowed(sub(n3, 'Read', read, { session_id: s7 }));
+  for (const s of [s5, s6, s7]) assert.ok(!fs.existsSync(rec(s)) && !fs.existsSync(path.join(TEST_TMP, s)), `no state for a session that never saw the key on (${s})`);
+  // a call without a session id keeps no record and is confined only while the file says so
+  const x = withConfig({});
+  denied(sub(x, 'Read', read, { session_id: undefined }), /is outside the project/);
+  fs.rmSync(path.join(x, '.claude', 'ghorc.json'));
+  allowed(sub(x, 'Read', read, { session_id: undefined }));
 });
