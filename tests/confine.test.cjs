@@ -448,8 +448,11 @@ test('confine on: R5 relative words, links, a glob that reaches .., the working 
   denied(bash(p, 'cat .*/f.txt'), /outside the project/);
   denied(bash(p, 'cat ./.?/f.txt'), /outside the project/);
   denied(bash(p, 'cat .[.]/f.txt'), /outside the project/);
-  allowed(bash(p, 'cat *.md'));
-  allowed(bash(p, 'cat src/*.cjs'));
+  denied(bash(p, 'cat *.md'), /outside the project/); // R19: the project root holds a link, so a glob there is refused
+  const clean = withConfig({});
+  fs.mkdirSync(path.join(clean, 'src'));
+  allowed(bash(clean, 'cat *.md'));
+  allowed(bash(clean, 'cat src/*.cjs'));
   const r = bash(p, 'cat passwd', { cwd: out });
   denied(r, /^isolation\.subagents: the command's working directory .+ is outside the directories a subagent may use\.$/);
   assert.ok(reasonOf(r).includes(out));
@@ -637,6 +640,82 @@ test('confine on: R16 every path word of a command is inside a writable root; th
   allowed(sub(p, 'Grep', { pattern: 'plugin', path: plugin }, {}, env));
   denied(sub(p, 'Write', { file_path: path.join(plugin, 'x.txt'), content: 'x' }, {}, env), r);
   allowed(bash(p, 'pdftotext a.pdf a.txt', {}, env));
+});
+
+test('confine on: R17 typographic quotes and dashes, R18 provider-like words in PowerShell', () => {
+  const p = withConfig({}, { checks: { fast: 'npm test' } });
+  const t = (...codes) => String.fromCharCode(...codes);
+  const x = /may not use variables, substitutions or backticks/;
+  for (const code of [0x2018, 0x2019, 0x201a, 0x201b, 0x201c, 0x201d, 0x201e, 0x2013, 0x2014, 0x2015]) {
+    const c = t(code);
+    denied(ps(p, `git commit -m ${c}x${c}`), x, code.toString(16));
+    denied(bash(p, `cat ${c}a${c}/x`), x, code.toString(16));
+  }
+  denied(ps(p, `cat .${t(0x2019)}${t(0x2019)}/.${t(0x2019)}${t(0x2019)}/etc/passwd`), x);
+  denied(ps(p, `git log ${t(0x2013)}${t(0x2013)}output=C:\\Windows\\x`), x);
+  allowed(ps(p, 'git commit -m "plain x"')); // the ASCII forms stay
+  // R18: a word name:rest (a name of two characters or more, a non-blank after the colon) in a program other than git and hc
+  for (const w of ['mydrive:x', 'Temp:\\x', 'http://x/y', 'a.b-c:d', 'ab:c']) {
+    denied(ps(p, `cat ${w}`), /outside the project/, w);
+    denied(ps(p, `cat -Path:${w}`), /outside the project/, w);
+    denied(ps(p, `npm test ${w}`), /outside the project/, w);
+  }
+  allowed(ps(p, 'git show HEAD:src/a.js'));
+  allowed(ps(p, 'git commit -m "fix: x"'));
+  allowed(ps(p, 'git log --format=fix:x'));
+  allowed(ps(p, 'hc send fix:x'));
+  allowed(ps(p, 'git status; cat README.md')); // the program of each command is judged on its own
+  denied(ps(p, 'git status; cat mydrive:x'), /outside the project/);
+  denied(ps(p, 'git status | cat mydrive:x'), /outside the project/);
+  denied(ps(p, 'git status\ncat mydrive:x'), /outside the project/);
+  allowed(ps(p, 'cat fix: x')); // a blank after the colon: not a drive word
+});
+
+test('confine on: R19 a glob word in a shell command, R20 the fixed prefix of a Glob / Grep pattern', () => {
+  const out = outsideDir();
+  const p = withConfig({});
+  fs.symlinkSync(out, path.join(p, 'link'), WIN ? 'junction' : 'dir');
+  fs.mkdirSync(path.join(p, 'dir'));
+  fs.mkdirSync(path.join(p, 'plain', 'deeper'), { recursive: true });
+  fs.symlinkSync(out, path.join(p, 'plain', 'deeper', 'lnk'), WIN ? 'junction' : 'dir');
+  fs.mkdirSync(path.join(p, 'clean'));
+  fs.writeFileSync(path.join(p, 'clean', 'a.js'), 'x');
+  // the three inputs of "Holes left" item 2 of round two, and the neighbours
+  denied(bash(p, 'cat l*/f.txt'), /outside the project/);
+  denied(bash(p, 'cat li[n]k/f.txt'), /outside the project/);
+  denied(bash(p, 'cat l?nk/f.txt'), /outside the project/);
+  denied(bash(p, 'cat plain/*/lnk'), /outside the project/); // a glob in a segment that is not the last
+  denied(bash(p, 'cat plain/deeper/*'), /outside the project/); // the directory before the last segment holds a link
+  denied(bash(p, 'cat *'), /outside the project/); // the root holds `link`
+  denied(bash(p, 'cat *.md'), /outside the project/);
+  denied(bash(p, 'cat nosuchdir/*.md'), /outside the project/); // a directory that cannot be read
+  denied(bash(p, 'cat > l*.txt'), /outside the project/); // a redirect target is a glob word too
+  denied(ps(p, 'cat l*/f.txt'), /outside the project/);
+  allowed(bash(p, 'cat clean/*.js')); // the directory holds no link
+  allowed(bash(p, 'git add clean/*.js'));
+  denied(sub(p, 'Glob', { pattern: 'link/*' }), /is outside the project/);
+  denied(sub(p, 'Glob', { pattern: 'link/**/*.txt' }), /is outside the project/);
+  denied(sub(p, 'Glob', { pattern: 'link/*', path: p }), /is outside the project/);
+  denied(sub(p, 'Grep', { pattern: 'x', glob: 'link/**' }), /is outside the project/);
+  denied(sub(p, 'Grep', { pattern: 'x', glob: 'plain/deeper/lnk/*.js' }), /is outside the project/);
+  denied(sub(p, 'Grep', { pattern: 'x', glob: 'deeper/lnk/*', path: path.join(p, 'plain') }), /is outside the project/);
+  denied(sub(p, 'Glob', { pattern: 'lnk/*', path: path.join(p, 'plain', 'deeper') }), /is outside the project/);
+  allowed(sub(p, 'Glob', { pattern: '*/f.txt' })); // no fixed prefix: stays allowed (see the report)
+  allowed(sub(p, 'Glob', { pattern: 'clean/*.js' }));
+  allowed(sub(p, 'Glob', { pattern: 'dir/**/*.md' }));
+  allowed(sub(p, 'Grep', { pattern: 'x', glob: 'clean/*.{js,cjs}' }));
+  allowed(sub(p, 'Grep', { pattern: 'x', glob: '*.js' }));
+  // allowed words in a project without links
+  const q = withConfig({});
+  fs.mkdirSync(path.join(q, 'src'));
+  fs.writeFileSync(path.join(q, 'src', 'a.js'), 'x');
+  allowed(bash(q, 'ls *.md'));
+  allowed(bash(q, 'cat src/*.js'));
+  allowed(bash(q, 'git add src/*.js'));
+  allowed(ps(q, 'git add src/*.js'));
+  allowed(ps(q, 'git show HEAD:src/a.js'));
+  allowed(ps(q, 'git commit -m "fix: x"'));
+  if (WIN) allowed(ps(q, 'cat docs\\x.md'));
 });
 
 test('confine on: R13 found in the second hunt: Unicode line breaks and providers in PowerShell, drive-relative paths', () => {

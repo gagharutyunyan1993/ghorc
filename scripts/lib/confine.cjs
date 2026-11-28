@@ -313,6 +313,20 @@ function patternProblem(v) {
   );
 }
 
+// The fixed prefix of a Glob / Grep pattern (the segments before the first one that holds a glob character or a brace), when it
+// is not empty, is a path under the tool's path argument (or the cwd): link/* is judged as link, with links followed.
+function prefixReason(pattern, base, cwd, roots) {
+  const fixed = [];
+  for (const s of String(pattern).split(/[\\/]/)) {
+    if (/[*?[\]{}(),|]/.test(s)) break;
+    fixed.push(s);
+  }
+  const prefix = fixed.filter(Boolean).join('/');
+  if (!prefix) return null;
+  const full = `${path.resolve(cwd, base)}${path.sep}${prefix}`;
+  return within(readings(full, cwd), roots.read) ? null : T_B2(full, roots.project);
+}
+
 function pathReason(tool, ti, cwd, roots) {
   const needWrite = WRITE_TOOLS.has(tool) || tool.startsWith('mcp__');
   for (const given of pathValues(ti, '', 0, [])) {
@@ -341,6 +355,10 @@ function pathReason(tool, ti, cwd, roots) {
 
 const GLOB_CHARS = /[*?[]/;
 const LINE_BREAKS = new RegExp(`\\r(?!\\n)|[${String.fromCharCode(0x85, 0x2028, 0x2029)}]`, 'g');
+// PowerShell reads U+2018-U+201B as ', U+201C-U+201E as " and U+2013-U+2015 as -; the word builder does not, so they are refused.
+const TYPOGRAPHIC = new RegExp(`[${String.fromCharCode(0x2013)}-${String.fromCharCode(0x2015)}${String.fromCharCode(0x2018)}-${String.fromCharCode(0x201e)}]`);
+// A word like name:rest can be a drive of a provider, also one the user defined (PowerShell, programs other than git and hc).
+const PS_DRIVE = /^[A-Za-z][\w.-]+:(?=\S)/;
 // PowerShell providers read more than files (environment, variables, registry, certificates): a word on one is never inside.
 const PS_PROVIDER = /^(?:env|variable|function|alias|hk(?:lm|cu|cr|u|cc)|cert|wsman):(?=\S|$)|::/i;
 
@@ -355,9 +373,15 @@ function buildWords(text, powershell) {
   let pending = false;
   let bs = false;
   let bareRedirect = false;
+  let fresh = true; // the next word that is not a redirect target is the program of a command
+  let prog = '';
   const end = () => {
     if (cur !== null) {
-      words.push({ value: cur, target: pending });
+      if (fresh && !pending) {
+        prog = cur;
+        fresh = false;
+      }
+      words.push({ value: cur, target: pending, prog });
       pending = false;
       cur = null;
     }
@@ -386,8 +410,10 @@ function buildWords(text, powershell) {
       add(c);
     } else if (/\s/.test(c)) {
       end();
+      if (c === '\n') fresh = true;
     } else if ('<>|;(),&{}'.includes(c)) {
       end();
+      if ('|;()&{}'.includes(c)) fresh = true;
       if (c === '>') {
         pending = true;
         while (text[i + 1] === '>' || text[i + 1] === '|') i++;
@@ -435,12 +461,38 @@ function wordPath(w) {
   return w.startsWith('\\\\') || /^[A-Za-z]:[\\/]/.test(w) ? null : w;
 }
 
+// A word with a glob character reaches through links the canonical check never sees (l*/f.txt, link a junction). It is allowed
+// only when its last segment alone holds the glob characters, the directory before it passes the path rules, and that directory
+// (read once, with file types) holds no symbolic link and no junction. A directory that cannot be read denies.
+function globReason(w, cwd, roots) {
+  const cut = Math.max(w.lastIndexOf('/'), w.lastIndexOf('\\'));
+  const dir = w.slice(0, cut + 1);
+  if (GLOB_CHARS.test(dir)) return T_B6(w, roots.project);
+  const where = dir || '.';
+  const r = wordReason(where, cwd, roots);
+  if (r) return r;
+  const p = wordPath(where);
+  if (p === null) return T_B6(w, roots.project);
+  for (const v of readings(p, cwd)) {
+    try {
+      if (v === INVALID || fs.readdirSync(v, { withFileTypes: true }).some((e) => e.isSymbolicLink())) return T_B6(w, roots.project);
+    } catch {
+      return T_B6(w, roots.project);
+    }
+  }
+  return null;
+}
+
 // A path word of a command: inside a WRITABLE root (a word can be an output target without a redirect, and the plugin directory
-// is readable only through the Read, Glob and Grep tools), not a glob that can reach the parent (.*), not into .git or the
-// protected part of .claude, whatever the program is.
+// is readable only through the Read, Glob and Grep tools), not a glob that can reach the parent (.*) or a link (globReason), not
+// into .git or the protected part of .claude, whatever the program is.
 function wordReason(w, cwd, roots) {
   if (w === '/dev/null') return null;
-  if (GLOB_CHARS.test(w) && w.split(/[\\/]/).some((s) => s.startsWith('.') && GLOB_CHARS.test(s))) return T_B6(w, roots.project);
+  if (GLOB_CHARS.test(w)) {
+    if (w.split(/[\\/]/).some((s) => s.startsWith('.') && GLOB_CHARS.test(s))) return T_B6(w, roots.project);
+    const g = globReason(w, cwd, roots);
+    if (g) return g;
+  }
   const p = wordPath(w);
   if (p === null) return T_B6(w, roots.project);
   const vars = readings(p, cwd);
@@ -455,6 +507,10 @@ function wordReason(w, cwd, roots) {
 function targetReason(w, cwd, roots) {
   if (w === '/dev/null') return null;
   if (!w) return T_B6('a redirect without a target', roots.project);
+  if (GLOB_CHARS.test(w)) {
+    const g = globReason(w, cwd, roots);
+    if (g) return g;
+  }
   const p = wordPath(w);
   if (p === null) return T_B6(w, roots.project);
   const vars = readings(p, cwd);
@@ -467,7 +523,7 @@ function targetReason(w, cwd, roots) {
 // null, or the deny text: expansion, the working directory, the command list, then the words.
 function shellReason(command, powershell, roots, commands, cwd) {
   const text = String(command).replace(LINE_BREAKS, '\n'); // a lone CR and the Unicode line breaks end a line in PowerShell
-  if (/[$`]|\\['"]/.test(text)) return T_B5;
+  if (/[$`]|\\['"]/.test(text) || TYPOGRAPHIC.test(text)) return T_B5;
   if (!within([canonAny(cwd)], roots.read)) return T_B6C(cwd);
   const noFd = text.replace(/\d*>&\d+/g, ' ');
   for (const raw of segments(noFd.replace(/&>/g, ' '), { powershell })) {
@@ -477,13 +533,13 @@ function shellReason(command, powershell, roots, commands, cwd) {
   const { words, bs, bareRedirect } = buildWords(noFd, powershell);
   if (bs) return T_B5;
   if (bareRedirect) return T_B6('a redirect without a target', roots.project);
-  for (const { value, target } of words) {
+  for (const { value, target, prog } of words) {
     if (target) {
       const r = targetReason(value, cwd, roots);
       if (r) return r;
     }
     for (const w of value ? candidates(value) : []) {
-      if (powershell && PS_PROVIDER.test(w)) return T_B6(w, roots.project);
+      if (powershell && (PS_PROVIDER.test(w) || (prog !== 'git' && prog !== 'hc' && PS_DRIVE.test(w)))) return T_B6(w, roots.project);
       const r = wordReason(w, cwd, roots);
       if (r) return r;
     }
@@ -502,8 +558,12 @@ function check(input, cfg, roots) {
   const ti = isObj(input.tool_input) ? input.tool_input : {};
   const bad = pathReason(tool, ti, cwd, roots);
   if (bad) return bad;
-  if (tool === 'Glob' && typeof ti.pattern === 'string' && patternProblem(ti.pattern)) return T_B3('Glob', ti.pattern);
-  if (tool === 'Grep' && typeof ti.glob === 'string' && patternProblem(ti.glob)) return T_B3('glob', ti.glob);
+  for (const [name, field] of [['Glob', 'pattern'], ['Grep', 'glob']]) {
+    if (tool !== name || typeof ti[field] !== 'string') continue;
+    if (patternProblem(ti[field])) return T_B3(field === 'glob' ? 'glob' : 'Glob', ti[field]);
+    const bad2 = prefixReason(ti[field], typeof ti.path === 'string' && ti.path ? ti.path : '.', cwd, roots);
+    if (bad2) return bad2;
+  }
   if (tool === 'Bash' || tool === 'PowerShell') {
     if (typeof ti.command !== 'string') throw new Error(`${tool} call without a command string`);
     return shellReason(ti.command, tool === 'PowerShell', roots, commandList(cfg), cwd);
