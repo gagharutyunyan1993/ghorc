@@ -175,6 +175,8 @@
     "runBudgetUsd": 30,
     "fixRounds": 1,
     "reviewMaxDiffLines": 4000,
-    "pauseMinutes": 60
+    "pauseMinutes": 60,
+    "autoMerge": false,
+    "mergeInto": ""
   }
 }

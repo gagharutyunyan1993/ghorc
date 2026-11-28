@@ -171,6 +171,11 @@ const WHOLE_LIMITS = {
   pauseMinutes: [5, 1440],
 };
 const MONEY_LIMITS = { taskBudgetUsd: [0.1, 1000], runBudgetUsd: [0.1, 10000] };
+// A local branch name as unattended.mergeInto: the spec's rules (no white space, not starting with "-", not HEAD, no "..") and,
+// stricter, the characters and shapes git refuses in a ref name, so that no value reaches `update-ref` that git would read otherwise.
+const BRANCH_NAME = (s) =>
+  !/[\s\u0000-\u001f\u007f~^:?*[\\]/.test(s) && !s.startsWith('-') && !s.startsWith('/') && s !== 'HEAD' && !s.includes('..') && !s.includes('@{') &&
+  !s.includes('//') && !s.endsWith('/') && !s.endsWith('.') && !s.endsWith('.lock') && !s.includes('/.') && !s.startsWith('.') && s !== '@';
 function checkUnattended(c, problems, data, tpl) {
   const shown = (v) => (typeof v === 'string' ? JSON.stringify(v) : String(v));
   if (typeof c.base === 'string' && (c.base === '' || /[\s\u0000-\u001f\u007f]/.test(c.base) || c.base.startsWith('-'))) {
@@ -182,6 +187,13 @@ function checkUnattended(c, problems, data, tpl) {
     }
   }
   const tplU = isObj(tpl.unattended) ? tpl.unattended : {};
+  if (typeof c.mergeInto === 'string' && c.mergeInto !== '' && !BRANCH_NAME(c.mergeInto)) {
+    problems.push(`unattended.mergeInto: expected a local branch name (no spaces, not starting with "-", not HEAD, no ".."), got ${shown(c.mergeInto)}`);
+  }
+  if (c.autoMerge === true) {
+    const into = typeof c.mergeInto === 'string' ? c.mergeInto : tplU.mergeInto;
+    if (typeof into !== 'string' || into === '') problems.push('unattended.autoMerge: needs unattended.mergeInto (the local branch to merge into)');
+  }
   const model = (k) => (typeof c[k] === 'string' ? c[k] : tplU[k]);
   const [impl, rev] = [model('implementerModel'), model('reviewerModel')];
   if (typeof impl === 'string' && typeof rev === 'string' && impl.trim().toLowerCase() === rev.trim().toLowerCase()) {

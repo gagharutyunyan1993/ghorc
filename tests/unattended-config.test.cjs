@@ -200,3 +200,44 @@ test('check-config: a bad unattended value exits non-zero, a good one exits zero
   const g = runScript('check-config.cjs', '', { args: ['--cwd', good] });
   assert.equal(g.code, 0, g.out + g.err);
 });
+
+// ----- package M: autoMerge and mergeInto
+const NEEDS_INTO = 'unattended.autoMerge: needs unattended.mergeInto (the local branch to merge into)';
+const INTO = (v) => `unattended.mergeInto: expected a local branch name (no spaces, not starting with "-", not HEAD, no ".."), got ${JSON.stringify(v)}`;
+
+test('merge keys: the defaults are autoMerge false and mergeInto ""', () => {
+  assert.equal(DEFAULTS.unattended.autoMerge, false);
+  assert.equal(DEFAULTS.unattended.mergeInto, '');
+  assert.deepEqual(Object.keys(DEFAULTS.unattended).slice(-2), ['autoMerge', 'mergeInto']);
+  const cfg = config.load(tmpProject({}));
+  assert.equal(cfg.unattended.autoMerge, false);
+  assert.equal(cfg.unattended.mergeInto, '');
+});
+
+test('merge keys: absent or off change no problem and no other key', () => {
+  assert.deepEqual(un({}), []);
+  assert.deepEqual(un({ autoMerge: false }), []);
+  assert.deepEqual(un({ autoMerge: false, mergeInto: '' }), []);
+  assert.deepEqual(un({ mergeInto: 'unatt' }), []);
+  const cfg = config.load(tmpProject({ unattended: { autoMerge: true, mergeInto: 'unatt' } }));
+  assert.equal(cfg.invalid, undefined);
+  assert.equal(cfg.unattended.maxTurns, 80);
+  assert.equal(cfg.unattended.enabled, false);
+});
+
+test('merge keys: autoMerge true needs mergeInto (cross-key text)', () => {
+  assert.deepEqual(un({ autoMerge: true }), [NEEDS_INTO]);
+  assert.deepEqual(un({ autoMerge: true, mergeInto: '' }), [NEEDS_INTO]);
+  assert.deepEqual(un({ autoMerge: true, mergeInto: 'unatt' }), []);
+  assert.deepEqual(un({ autoMerge: true, mergeInto: 'feature/unatt-1' }), []);
+  assert.deepEqual(un({ autoMerge: true, mergeInto: 5 }), ['unattended.mergeInto: expected string, got number', NEEDS_INTO]);
+  assert.deepEqual(un({ autoMerge: 'yes' }), ['unattended.autoMerge: expected boolean, got string']);
+});
+
+test('merge keys: mergeInto is a local branch name', () => {
+  for (const ok of ['unatt', 'main', 'feature/x', 'a-b_c.d', 'v1.0']) assert.deepEqual(un({ mergeInto: ok }), [], ok);
+  const bad = ['a b', ' main', 'main ', '-x', '--help', 'HEAD', 'a..b', 'a\tb', 'a\nb', 'a~1', 'a^', 'a:b', 'a?b', 'a*b', 'a[b', 'a\\b', 'a@{1}', '/a', 'a/', 'a//b', 'a.', 'a.lock', '.hidden', 'a/.b', '@'];
+  for (const b of bad) assert.deepEqual(un({ mergeInto: b }), [INTO(b)], JSON.stringify(b));
+  // a bad name with autoMerge on is one problem (the name), not two
+  assert.deepEqual(un({ autoMerge: true, mergeInto: 'a b' }), [INTO('a b')]);
+});

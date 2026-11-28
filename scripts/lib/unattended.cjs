@@ -16,6 +16,7 @@ const clone = require('./clone.cjs');
 const headless = require('./headless.cjs');
 const profile = require('./profile.cjs');
 const review = require('./review.cjs');
+const mergeGate = require('./merge-gate.cjs');
 const ledger = require('../ledger.cjs');
 const { atomicWrite, privateDir, tmpDir, rootHash } = require('./tmp.cjs');
 const DEFAULTS = require('./defaults.json').unattended;
@@ -546,13 +547,11 @@ class Run {
     try {
       this.begin(t);
       while (!t.over) {
-        const fn = { prepare: 'stepPrepare', implement: 'stepImplement', take: 'stepTake', check: 'stepCheck', review: 'stepReview', merge: 'stepReview' }[t.r.step];
+        const fn = { prepare: 'stepPrepare', implement: 'stepImplement', take: 'stepTake', check: 'stepCheck', review: 'stepReview', merge: 'stepMerge' }[t.r.step];
         if (!fn) {
           this.finish(t, 'failed', X.atEnd());
           break;
         }
-        // package M: a task at step merge resumes there; without the merge step the approval is not trusted and the review runs again
-        if (t.r.step === 'merge') t.r.step = 'review';
         await this[fn](t);
       }
     } catch (e) {
@@ -608,6 +607,7 @@ class Run {
     const rep = t.rep;
     rep.state = state;
     rep.reason = reason;
+    if (state === 'merged') this.removeIntake(t);
     if (state === 'done' || state === 'merged') {
       const d = clone.drop(this.root, this.cfg, { name: t.names.clone, noLiveCheck: true });
       if (d.code === 0) rep.clone = 'dropped';
@@ -724,8 +724,10 @@ class Run {
   }
 
   baseFor(task) {
-    // package M: the base of a task without `from` is unattended.mergeInto when unattended.autoMerge is on
-    return task.from || this.un.base;
+    // the base of a task without `from` is unattended.mergeInto when unattended.autoMerge is on, so that tasks of one run chain as
+    // fast-forwards; otherwise unattended.base
+    if (task.from) return task.from;
+    return this.un.autoMerge === true && typeof this.un.mergeInto === 'string' && this.un.mergeInto ? this.un.mergeInto : this.un.base;
   }
 
   // ----- step prepare
@@ -1155,10 +1157,66 @@ class Run {
     if (tip !== r.head) return this.finish(t, 'waiting', X.approvedMoved(r.head, tip));
     const lacking = doneProblem(r);
     if (lacking) return this.finish(t, 'failed', X.notDone(lacking));
-    const outcome = await mergeStep(this, t);
+    // with unattended.autoMerge the approval goes on to the merge gate; the step is written first, so a crash resumes there
+    if (un.autoMerge === true) return this.advance(t, 'merge');
+    return this.finish(t, 'done', this.doneReason(t, ''));
+  }
+
+  doneReason(t, suffix) {
+    const { r, names } = t;
     const checkText = r.check && r.check.result === 'pass' ? 'pass' : `not run (${(r.check && r.check.why) || 'no check'})`;
-    const reason = `committed on ${names.branch} (${sha7(r.head)}) in ${r.intake}; review approve; check ${checkText}; waiting for the owner${outcome.suffix || ''}`;
-    return this.finish(t, outcome.state || 'done', outcome.reason || reason);
+    return `committed on ${names.branch} (${sha7(r.head)}) in ${r.intake}; review approve; check ${checkText}; waiting for the owner${suffix}`;
+  }
+
+  // ----- step merge (package M; reached only with unattended.autoMerge): the gate, then one local fast-forward by `git update-ref`.
+  // The queue says `merge` with the intent (into, from, to) before the update, so a crash after the update resumes to `merged`: the
+  // branch holds the recorded commit, and nothing is merged twice or reported skipped.
+  async stepMerge(t) {
+    const { root, cfg } = this;
+    const { r } = t;
+    const bad = this.verifyHead(t);
+    if (bad) return this.finish(t, 'failed', bad);
+    const lacking = doneProblem(r);
+    if (lacking) return this.finish(t, 'failed', X.notDone(lacking));
+
+    const rec = r.merge;
+    if (isObj(rec) && typeof rec.into === 'string' && rec.into && rec.to === r.head) {
+      const tip = git([...hooksArg(root), '-C', root, 'rev-parse', '--verify', '--end-of-options', `refs/heads/${rec.into}^{commit}`]);
+      if (tip.code === 0 && tip.text.trim() === rec.to) return this.mergedEnd(t, rec);
+    }
+    // the key is off now (it was on when the review ended): nothing is merged, no gate code runs
+    if (this.un.autoMerge !== true) {
+      r.merge = null;
+      return this.finish(t, 'done', this.doneReason(t, ''));
+    }
+    const res = mergeGate.fastForward(root, cfg, { id: t.id, runner: r }, {
+      beforeUpdate: (intent) => {
+        r.merge = { into: intent.into, from: intent.from, to: intent.to };
+        this.saveTask(t, 'running');
+        this.crashPoint(t, 'mergeIntent');
+      },
+    });
+    if (res.ok) {
+      this.crashPoint(t, 'updated');
+      return this.mergedEnd(t, { into: res.into, from: res.from, to: res.to });
+    }
+    r.merge = { skipped: text1(res.text, 1000) };
+    t.rep.merge = { skipped: r.merge.skipped };
+    return this.finish(t, 'done', this.doneReason(t, `; ${r.merge.skipped}`));
+  }
+
+  mergedEnd(t, rec) {
+    t.r.merge = { into: rec.into, from: rec.from, to: rec.to };
+    t.rep.merge = { into: rec.into, from: rec.from, to: rec.to };
+    return this.finish(t, 'merged', `${rec.into} fast-forwarded ${sha7(rec.from)}..${sha7(rec.to)}; branch ${t.names.branch} kept`);
+  }
+
+  // After a merge the intake worktree is not needed: the branch stays. A refusal (a dirty worktree) is a report note.
+  removeIntake(t) {
+    const dir = t.r.intake;
+    if (!dir || !fs.existsSync(dir)) return;
+    const res = git([...hooksArg(this.root), '-C', this.root, 'worktree', 'remove', '--', dir]);
+    if (res.code !== 0) t.rep.notes.push(`the intake worktree was not removed: ${text1(res.err, 300)}`);
   }
 
   // ----- the report
@@ -1218,6 +1276,10 @@ class Run {
       const body = [`summary: ${v.summary}`, ...v.findings.map((f) => `[${f.severity}] ${f.file}: ${f.text}`)];
       lines.push(queue.fence(body.join('\n')));
     }
+    if (rep.merge) {
+      const m = rep.merge;
+      lines.push(typeof m.skipped === 'string' ? `merge: skipped: ${text1(m.skipped.replace(/^merge skipped: /, ''), 600)}` : `merge: ${text1(m.into, 200)} ${sha7(m.from)}..${sha7(m.to)}`);
+    }
     if (rep.clone === 'dropped') lines.push('clone: dropped');
     else if (rep.clone === 'stays') lines.push(`clone: stays at ${D}/${names.clone}: node "${pluginRoot()}/scripts/clone.cjs" drop --name ${names.clone} [--discard after reading]`);
     else if (rep.clone === 'none') lines.push('clone: none');
@@ -1248,13 +1310,6 @@ function resumeReason(prior) {
   if (/session ended without a result/.test(p)) return 'the session ended without a result';
   if (/^the run's bound/.test(p)) return "the run's bound ended";
   return 'the run was interrupted';
-}
-
-// Package M: the merge gate and the local fast-forward after an approved review. Not part of 0.14.0's runner: an approval ends
-// `done`, waiting for the owner. M returns { state: 'done' | 'merged', suffix, reason } here, from the task `t` (t.r holds the runner
-// object: head, check, review, notTaken) and the run (run.root, run.cfg, run.un).
-async function mergeStep() {
-  return { state: 'done', suffix: '' };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

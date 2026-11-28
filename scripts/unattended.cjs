@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { load, projectRoot } = require('./lib/config.cjs');
 const unattended = require('./lib/unattended.cjs');
+const mergeGate = require('./lib/merge-gate.cjs');
 
 const USAGE = unattended.USAGE;
 const HELP = [
@@ -15,6 +16,7 @@ const HELP = [
   'run      works through the queue (queued, paused and interrupted tasks) until it is empty or a bound ends the run.',
   'status   shows the queue, the pause, the lock and the last report; reads files only.',
   'add      appends a queued task: --id (a-z, 0-9, "-"; at most 18), --title (one line), --text or --file (UTF-8), --from <rev>.',
+  'schedule-line [--at HH:MM | --every <hours>]   prints the Task Scheduler line (Windows) or the cron line; it writes nothing into a scheduler.',
   'Exit code: 0 done (also: nothing to do, paused), 1 refused or stopped by a problem, 2 usage, 3 stopped at a usage limit or an',
   'interrupted session.',
 ].join('\n');
@@ -25,7 +27,7 @@ if (args.includes('--help')) {
   process.exit(0);
 }
 
-const VALUE = ['--id', '--title', '--text', '--file', '--from', '--cwd'];
+const VALUE = ['--id', '--title', '--text', '--file', '--from', '--cwd', '--at', '--every'];
 const FLAG = [];
 // One entry per command; a later package adds its own commands here (name -> allowed options, handler).
 const COMMANDS = {
@@ -52,6 +54,15 @@ const COMMANDS = {
       const input = { id: opt['--id'], title: opt['--title'], text };
       if (opt['--from'] !== undefined) input.from = opt['--from'];
       return unattended.add(ctx.root, ctx.cfg, input);
+    },
+  },
+  // prints the scheduler lines only; nothing is written into a scheduler and no scheduler command is started
+  'schedule-line': {
+    allowed: ['--at', '--every', '--cwd'],
+    check: (opt) => mergeGate.scheduleProblem({ at: opt['--at'], every: opt['--every'] }),
+    handle: (ctx) => {
+      const lines = mergeGate.scheduleLines(ctx.root, { at: ctx.opt['--at'], every: ctx.opt['--every'] });
+      return Array.isArray(lines) ? { code: 0, lines } : { code: 2, lines: [lines.problem] };
     },
   },
 };
