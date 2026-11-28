@@ -14,8 +14,8 @@ const HELP = [
   '--args    prints five lines: "claude:" (the claude words, one run, copied after the other claude arguments), "hc env:" (words in',
   '          front of claude in an hc start), "herdr env:" (the --env words of herdr tab create), "outbox:" (where a profiled worker',
   '          reads its brief and writes its report) and "check:" (whether worker starts are allowed now).',
-  '--status  prints "check: <text>" and a warning when the project\'s .claude/settings.json allows rules (a profiled worker loads',
-  '          them too). Exit code 0 only when worker starts are allowed.',
+  '--status  prints "check: <text>", a note when GHORC_CLAUDE_BIN is set and a warning when the project\'s .claude/settings.json',
+  '          allows rules (a profiled worker loads them too). Exit code 0 only when worker starts are allowed.',
   '--canary  writes the settings file, then runs one short Haiku session with the profile that tries to read and write outside,',
   '          to run a command that is not on the list and to write into the outbox; code decides the verdict from the session\'s',
   '          events, its permission denials and the disk. Time limit: GHORC_CANARY_TIMEOUT_MS (default 300000). The last line is',
@@ -51,8 +51,18 @@ if (cfg.invalid) {
   process.exit(1);
 }
 
+const NOTE = 'note: GHORC_CLAUDE_BIN is set; the verdict is about that program, not the claude on PATH.';
+const binSet = () => String(process.env.GHORC_CLAUDE_BIN || '').trim() !== '';
+
 if (mode === '--args') {
   const g = profile.forGuard(root, cfg);
+  if (!g.outbox) {
+    const s = g.state();
+    if (s.state === 'unsafe-tmp') {
+      console.log(s.text);
+      process.exit(1);
+    }
+  }
   const env = g.profileEnv;
   console.log(`claude: ${g.profileWords.join(' ')}`);
   console.log(`hc env: ${[...env.unset.flatMap((n) => ['-u', n]), ...env.set].join(' ')}`);
@@ -65,6 +75,7 @@ if (mode === '--args') {
 if (mode === '--status') {
   const s = profile.startState(root, cfg);
   console.log(`check: ${s.text}`);
+  if (binSet()) console.log(NOTE);
   try {
     const allow = JSON.parse(fs.readFileSync(path.join(root, '.claude', 'settings.json'), 'utf8')).permissions.allow;
     if (Array.isArray(allow) && allow.length) {
@@ -78,6 +89,7 @@ if (mode === '--status') {
 
 // A first session that ends `silent` (a model may skip a step) is repeated once; ok, failed and error never are.
 async function canary() {
+  if (binSet()) console.log(NOTE);
   const first = await profile.runCanary(root, cfg, {
     onStart: (i) => {
       console.log(`worker profile: settings ${i.settings}`);

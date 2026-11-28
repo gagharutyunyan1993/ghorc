@@ -8,6 +8,7 @@ const { isWorker } = require('./lib/role.cjs');
 const { projectRoot, sessionRoot } = require('./lib/root.cjs');
 const { handoffSentBy } = require('./lib/ctxguard.cjs');
 const tabs = require('./lib/tabs.cjs');
+const { matches, AGENT_START } = require('./lib/cmd.cjs');
 
 if (process.argv.includes('--help')) {
   console.log(
@@ -19,6 +20,7 @@ if (process.argv.includes('--help')) {
       '-n equal to the tab name, worker.permissionArgs / handoff.candidatePermissionArgs; no live name twice; at most tabs.maxWorkers agent workers; ' +
       '--outlive-parent for full/runner/train. The reason shows the corrected form. Internal errors and unreadable lists allow the command. ' +
       'tabs.devCommands (regexes; every session, backend hc or herdr): dev servers and watchers are denied outside a <pkg>-runner tab. '+
+      'With isolation.workerProfile true a worker start (hc run, herdr agent start, herdr tab create of a worker tab) must also carry the profile words and environment words of scripts/worker-profile.cjs --args and a passed pre-start check, and reports are read from the outbox too. '+
       'The other events list the project\'s worker tabs (`tabs: N live (name status minutes, ...)`) with a flag line for BLOCKED, FINISHED ' +
       '(report file has a result line, tab still open), NORESULT (a tasked worker is idle or done with no fresh result line; blocks Stop once), STALLED (idle >= tabs.idleMin, no fresh result), OVERTIME (>= tabs.overtimeMin), OVER_LIMIT and RESULT? (a result line at the first sighting, never blocks Stop), ' +
       'GONE (a worker seen before left the whole list without a fresh result line; not for long-lived tabs; kept until a report reaches the lead) and CLOSE? (a name still in hc ls after the lead ran hc kill / hc rm). ' +
@@ -42,10 +44,21 @@ run((input) => {
   // ghorc is installed at user scope: a project that has no .claude/ghorc.json never opted in, so nothing is denied or reported there
   if (!found(cwd)) return;
   const cfg = load(cwd);
-  if (cfg.invalid) return; // fail open
+  if (cfg.invalid) {
+    // fail open, except that with isolation.workerProfile on a start of claude is refused (D-7): the profile cannot be judged
+    if (event === 'PreToolUse' && (input.tool_name === 'Bash' || input.tool_name === 'PowerShell') && tabs.settings(cfg).profile) {
+      const cmd = input.tool_input && input.tool_input.command;
+      if (typeof cmd === 'string' && matches(cmd, AGENT_START, { powershell: input.tool_name === 'PowerShell' })) {
+        deny(`tabs-guard: .claude/ghorc.json is invalid (${cfg.invalid}) and isolation.workerProfile is on, so worker starts are refused until it is fixed (node scripts/check-config.cjs).`);
+      }
+    }
+    return;
+  }
   const s = tabs.settings(cfg);
   if (!s.enabled) return;
   const root = projectRoot(cwd);
+  // the profile words, the environment words, the outbox (created here) and the lazy start state; a worker or subagent judges no start
+  if (s.profile && !sub) Object.assign(s, require('./lib/profile.cjs').forGuard(root, cfg));
 
   if (event === 'PreToolUse') {
     if (input.tool_name !== 'Bash' && input.tool_name !== 'PowerShell') return;

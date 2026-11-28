@@ -62,6 +62,8 @@ function settings(cfg) {
     leadPrefix: lead.toLowerCase(),
     workerPerm: strs(cfg && cfg.worker && cfg.worker.permissionArgs, []),
     leadPerm: strs(cfg && cfg.handoff && cfg.handoff.candidatePermissionArgs, []),
+    // isolation.workerProfile (same predicate as profile.profileOn; lib/profile.cjs is loaded only when this is true)
+    profile: Boolean(cfg && cfg.isolation && typeof cfg.isolation === 'object' && !Array.isArray(cfg.isolation) && cfg.isolation.workerProfile === true),
   };
 }
 
@@ -77,10 +79,21 @@ function resultRegex(name) {
 
 const reportFile = (root, name) => path.join(root, '.claude', 'ghorc-out', `${name}.md`);
 
-// The result line of a tab's report (its last non-empty line, when it has the result form): { line, mtimeMs } or null.
-function resultLine(root, name) {
+// The report a worker's guard texts name: with the worker profile on (s.profile, s.outbox from profile.forGuard) the outbox file
+// <O>/<name>.md, else .claude/ghorc-out/<name>.md.
+const reportPath = (root, name, s) => path.resolve(s && s.profile && s.outbox ? path.join(s.outbox, `${name}.md`) : reportFile(root, name));
+
+// The result line of a tab's report (its last non-empty line, when it has the result form): { line, mtimeMs } or null. With an
+// outbox (the worker profile is on) the report is also read from <outbox>/<name>.md; of the files that have a result line the
+// newer one wins. The freshness rule of the callers (written at or after the last task send) applies to whichever file is read.
+function resultLine(root, name, outbox) {
+  const a = readResultLine(reportFile(root, name), name);
+  if (!outbox) return a;
+  const b = readResultLine(path.join(outbox, `${name}.md`), name);
+  return a && b ? (b.mtimeMs > a.mtimeMs ? b : a) : a || b;
+}
+function readResultLine(f, name) {
   try {
-    const f = reportFile(root, name);
     const st = fs.statSync(f);
     const fd = fs.openSync(f, 'r');
     let text;
@@ -229,6 +242,9 @@ function parseHc(tokens, low) {
   let envIdx = -1;
   let envBad = null;
   const assigns = [];
+  const allAssigns = []; // every NAME=value word of env, also those a later -u / -i removes from `assigns` (env applies -u first)
+  const unsets = []; // the names of -u NAME / --unset NAME / --unset=NAME (the worker profile asks for them)
+  let cleared = false; // -i, -, --ignore-environment seen
   for (; i < tokens.length; i++) {
     const t = tokens[i];
     if (t === '--') continue;
@@ -248,6 +264,7 @@ function parseHc(tokens, low) {
     }
     if (envIdx >= 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) {
       assigns.push({ t, i });
+      allAssigns.push({ t, i });
       continue;
     }
     // an option of env in front of the program: skipped when modelled, else the program cannot be told (checkParsed denies)
@@ -256,6 +273,8 @@ function parseHc(tokens, low) {
       if (n) {
         // -i empties the environment, so a GHORC_ROLE set before it is gone; -u NAME / --unset=NAME drops that one name
         const unset = t === '-u' || t === '--unset' ? tokens[i + 1] : t.startsWith('--unset=') ? t.slice(8) : undefined;
+        if (unset !== undefined) unsets.push(String(unset));
+        else if (t === '-i' || t === '-' || t === '--ignore-environment') cleared = true;
         for (let k = assigns.length - 1; k >= 0; k--) {
           if (unset === undefined || assigns[k].t.slice(0, assigns[k].t.indexOf('=')).toLowerCase() === String(unset).toLowerCase()) assigns.splice(k, 1);
         }
@@ -268,7 +287,7 @@ function parseHc(tokens, low) {
   }
   if (opts.some(isHelp)) return null;
   const prog = i < tokens.length ? tokens[i] : null;
-  return { type: 'hc-run', tokens, run, opts, envIdx, envBad, assigns, progIdx: i, claude: Boolean(prog && CLAUDE.test(prog)), args: tokens.slice(i + 1) };
+  return { type: 'hc-run', tokens, run, opts, envIdx, envBad, assigns, allAssigns, unsets, cleared, progIdx: i, claude: Boolean(prog && CLAUDE.test(prog)), args: tokens.slice(i + 1) };
 }
 
 // cmd.cjs blanks quoted text and cuts at braces, so the values this guard judges are made readable first: ${HERDR_WORKSPACE_ID}
@@ -1241,6 +1260,174 @@ function rawRunReasons(command, powershell, cmds) {
   return out;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Worker profile (isolation.workerProfile). lib/profile.cjs derives the words from the config and this machine (tabs-guard puts
+// them into the settings as profileWords, profileEnv, outbox and state); this part only compares the command with them. It runs
+// for a worker start (hc run of claude, herdr agent start) and for the herdr tab create of a worker tab, never for a lead
+// (lead-*) or a long-lived tab. With the profile on a start that cannot be proven right is refused: the claude words as one run
+// (D-1), no option outside the allow-list (D-2, AM-1), each profile option once (D-3), the environment words (D-4, D-5, D-6, AM-2),
+// and last the start state (the pre-start check), whose text is the violation.
+const profileLib = () => require('./profile.cjs');
+const sameVar = (a, b) => (process.platform === 'win32' ? String(a).toUpperCase() === String(b).toUpperCase() : a === b);
+const nameOfWord = (w) => (String(w).includes('=') ? String(w).slice(0, String(w).indexOf('=')) : String(w));
+const optNameOf = (t) => (t.startsWith('--') && t.includes('=') ? t.slice(0, t.indexOf('=')) : t);
+const isOptWord = (t) => t.length > 1 && t[0] === '-';
+
+// The claude options of an argument list: [{ i, end, name, inline }], `end` the last word that belongs to the option. The profile
+// options take what they take (--tools is variadic: words up to the next one that starts with -, the flag none, the rest one);
+// -n, --name, --model, --effort take one; any other option takes one word when claudeHasPrompt knows it does, else none.
+function walkClaudeOpts(args, lib) {
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    const t = args[i];
+    if (!isOptWord(t)) continue;
+    const name = optNameOf(t);
+    const inline = name !== t;
+    let end = i;
+    if (!inline) {
+      if (name === '--strict-mcp-config') end = i;
+      else if (name === '--tools') while (end + 1 < args.length && !args[end + 1].startsWith('-')) end++;
+      else if (lib.ALLOWED_WITH_PROFILE.includes(name) || lib.SINGLE_WITH_PROFILE.includes(name) || CLAUDE_VALUE_OPTS.has(name) || CLAUDE_VARIADIC.has(name)) end = Math.min(i + 1, args.length - 1);
+    }
+    out.push({ i, end, name, inline });
+    i = end;
+  }
+  return out;
+}
+
+// The arguments of the corrected form: every profile option and every option outside the allow-list is taken out, then the claude
+// words go in before the first positional word (the task prompt), or at the end.
+function withProfileWords(args, words, lib) {
+  const entries = walkClaudeOpts(args, lib);
+  const drop = new Set();
+  const covered = new Set();
+  for (const e of entries) {
+    const bad = lib.SINGLE_WITH_PROFILE.includes(e.name) || !lib.ALLOWED_WITH_PROFILE.includes(e.name);
+    for (let k = e.i; k <= e.end; k++) {
+      covered.add(k);
+      if (bad) drop.add(k);
+    }
+  }
+  const kept = [];
+  let at = -1;
+  for (let i = 0; i < args.length; i++) {
+    if (drop.has(i)) continue;
+    if (at < 0 && !covered.has(i)) at = kept.length;
+    kept.push(args[i]);
+  }
+  if (at < 0) at = kept.length;
+  return [...kept.slice(0, at), ...words, ...kept.slice(at)];
+}
+
+// The decoded reading (quotes read, cmd.cjs blanks them) of the same start as p: a quoted word that is an option for claude
+// ("--dangerously-skip-permissions") is a positional word in the blanked tokens. null when none pairs with p.
+function decodedPartner(p, ctx) {
+  if (!ctx.command) return null;
+  try {
+    const raw = rawSegments(ctx.command, ctx.powershell);
+    for (const words of ctx.powershell ? splitAmp(raw) : raw) {
+      const q = parseSegment(words) || parseSegment(peelWrappers(words));
+      if (q && q.type === p.type && sameRun(q.tokens, p.tokens)) return q;
+    }
+  } catch {
+    /* the blanked reading stands */
+  }
+  return null;
+}
+
+// -> { args: the corrected claude arguments or null, env: words for the corrected form (hc: after env), tail, drop: token indices of
+// contradicting words to leave out of the corrected form }; the violations go to v.
+function checkProfile(p, ctx, v, fixedArgs) {
+  const s = ctx.s;
+  const out = { args: null, env: [], tail: [], drop: new Set() };
+  if (!Array.isArray(s.profileWords) || !s.profileEnv || typeof s.state !== 'function') {
+    v.push('worker profile: the profile words are not available (internal error), so the start is refused.');
+    return out;
+  }
+  const lib = profileLib();
+  const e = s.profileEnv;
+  if (p.type === 'tab-create') {
+    // the values of --env, decoded when the command has the canonical one-line shape (else that shape is refused on its own)
+    const blanked = optVals(p.opts, '--env');
+    const c = canonicalTabCreate(ctx.command || '', ctx.powershell);
+    let vals = blanked.map((o) => o.value);
+    if (c) {
+      const dd = c.words.indexOf('--');
+      const dec = optVals(scan(c.words, 3, dd < 0 ? c.words.length : dd, HERDR_VALUE_OPTS).opts, '--env').map((o) => o.value);
+      if (dec.length === blanked.length) vals = dec;
+    }
+    const check = (word, name) => {
+      const contra = [];
+      let present = false;
+      vals.forEach((x, k) => {
+        if (x === word) present = true;
+        else if (x !== undefined && sameVar(nameOfWord(x), name)) contra.push(k);
+      });
+      if (!present || contra.length) v.push(`worker profile: a worker tab needs --env ${word} on herdr tab create.`);
+      if (!present) out.tail.push('--env', word);
+      for (const k of contra) {
+        const o = blanked[k];
+        if (o && vals.length === blanked.length) {
+          out.drop.add(o.i);
+          if (!o.inline) out.drop.add(o.i + 1);
+        }
+      }
+    };
+    for (const w of e.set) check(w, nameOfWord(w));
+    for (const n of e.unset) check(`${n}=`, n);
+  } else {
+    const q = decodedPartner(p, ctx);
+    const args = q ? q.args : p.args;
+    const words = s.profileWords;
+    // D-1: the claude words as one run, in this order
+    let found = false;
+    for (let i = 0; i + words.length <= args.length && !found; i++) found = words.every((w, k) => args[i + k] === w);
+    if (!found) v.push(`worker profile: the profile words are missing or out of order; they go after the other claude arguments as one run: ${words.join(' ')} (print them with node "${lib.pluginRoot()}/scripts/worker-profile.cjs" --args).`);
+    // D-2: only -n, --name, --model, --effort and the profile words (AM-1); anything else that starts with - could widen the profile
+    const seen = new Set();
+    for (const o of walkClaudeOpts(args, lib)) {
+      if (lib.ALLOWED_WITH_PROFILE.includes(o.name) || lib.SINGLE_WITH_PROFILE.includes(o.name) || seen.has(o.name)) continue;
+      seen.add(o.name);
+      v.push(`worker profile: ${o.name} is not allowed in a worker start while isolation.workerProfile is on: only -n, --model, --effort and the profile words are (anything else could widen or replace the profile).`);
+    }
+    // D-3: each profile option once, `--x=y` included
+    for (const opt of lib.SINGLE_WITH_PROFILE) {
+      if (args.filter((t) => t === opt || t.startsWith(`${opt}=`)).length > 1) v.push(`worker profile: ${opt} appears more than once; only the profile's own value is allowed.`);
+    }
+    out.args = withProfileWords(fixedArgs || p.args, words, lib);
+    if (p.type === 'hc-run') {
+      // D-4: each `set` word among the assignments, and no other value for its name (AM-2); D-5: each `unset` name removed by -u or
+      // -i, and never assigned (env applies -u while it reads its options and the assignments after them: an assignment counts
+      // wherever it stands)
+      const add = [];
+      for (const n of e.unset) {
+        const assigned = p.allAssigns.filter((a) => sameVar(nameOfWord(a.t), n));
+        if (assigned.length) assigned.forEach((a) => out.drop.add(a.i));
+        if (assigned.length || !(p.cleared || p.unsets.some((u) => sameVar(u, n)))) {
+          v.push(`worker profile: ${n} must be removed from the worker's environment: env -u ${n} ... claude (or env -i).`);
+          if (!p.cleared && !p.unsets.some((u) => sameVar(u, n))) add.push('-u', n);
+        }
+      }
+      for (const w of e.set) {
+        const same = p.allAssigns.filter((a) => sameVar(nameOfWord(a.t), nameOfWord(w)));
+        const exact = p.assigns.some((a) => a.t === w);
+        if (!exact || same.some((a) => a.t !== w)) v.push(`worker profile: ${w} is missing in front of claude (env ${w} claude ...).`);
+        same.filter((a) => a.t !== w).forEach((a) => out.drop.add(a.i));
+        if (!exact) add.push(w);
+      }
+      out.env = add;
+    }
+  }
+  // the start state (the pre-start check) is the last check; its text is the violation
+  try {
+    const st = ctx.profState || (ctx.profState = s.state());
+    if (!st.ok) v.push(st.text);
+  } catch (err) {
+    v.push(`worker profile: the start state could not be read (${err && err.message}), so the start is refused.`);
+  }
+  return out;
+}
+
 // ctx: { s: settings, list: (kind) => entries|null (memoised), root, self, session, workspace (own herdr workspace id or ''), powershell,
 //        devRe (compiled tabs.devCommands), pending: [{ name, agent }] }.
 // -> { violations: string[], fixed: string|null }
@@ -1310,7 +1497,13 @@ function checkParsed(p, ctx) {
       if (!bad && !hasRole && !envs.some((o) => unknownValue(o.value))) {
         v.push(`a ${role} tab needs --env GHORC_ROLE=${role} on herdr tab create (a variable set in front of herdr agent start never reaches the session)`);
       }
-      if (v.length && !hasRole) tail.push('--env', `GHORC_ROLE=${role}`);
+      // the worker profile: the environment words of a worker tab (a lead or a long-lived tab gets no profile check)
+      const prof = s.profile && role === 'worker' && !(pn.ok && pn.long) ? checkProfile(p, ctx, v) : null;
+      if (prof) {
+        tail.push(...prof.tail);
+        if (prof.drop.size) tk.splice(0, tk.length, ...tk.filter((_, k) => !prof.drop.has(k)));
+      }
+      if (v.length && !hasRole && !(prof && prof.tail.includes(`GHORC_ROLE=${role}`))) tail.push('--env', `GHORC_ROLE=${role}`);
       valid = !bad;
     }
     // the own workspace and the owner's focus
@@ -1369,7 +1562,11 @@ function checkParsed(p, ctx) {
     }
     if (isClaude) {
       const before = v.length;
-      const fixedArgs = checkClaudeArgs(p.args, name, known, known ? (roleOf(name) === 'lead' ? s.leadPerm : s.workerPerm) : s.workerPerm, v, s.leadPrefix);
+      let fixedArgs = checkClaudeArgs(p.args, name, known, known ? (roleOf(name) === 'lead' ? s.leadPerm : s.workerPerm) : s.workerPerm, v, s.leadPrefix);
+      if (s.profile && roleOf(name) === 'worker' && !(known && parseName(name, s.leadPrefix).long)) {
+        const prof = checkProfile(p, ctx, v, fixedArgs);
+        if (prof.args) fixedArgs = prof.args;
+      }
       if (v.length > before || v.length) fixed = [...(p.dd >= 0 ? tk.slice(0, p.dd + 1) : [...tk, '--']), ...fixedArgs];
     } else if (v.length) fixed = tk;
   } else if (p.type === 'herdr-other') {
@@ -1429,6 +1626,7 @@ function checkParsed(p, ctx) {
     }
     let envRole = null;
     let fixedArgs = null;
+    let prof = null;
     if (p.claude) {
       // also when the name is missing or invalid: the corrected form carries a worker name, so it must carry the worker role too
       if ((name !== null || !nm) && !p.assigns.some((a) => /^GHORC_ROLE=/i.test(a.t) && a.t.slice(11).toLowerCase() === role)) {
@@ -1436,12 +1634,20 @@ function checkParsed(p, ctx) {
         envRole = role;
       }
       fixedArgs = checkClaudeArgs(p.args, name, known, role === 'lead' ? s.leadPerm : s.workerPerm, v, s.leadPrefix);
+      // the worker profile: claude words, environment words and the start state (a lead or a long-lived tab gets none of it)
+      if (s.profile && role === 'worker' && !(parsed && parsed.long)) {
+        prof = checkProfile(p, ctx, v, fixedArgs);
+        if (prof.args) fixedArgs = prof.args;
+      }
     }
     if (v.length && !p.envBad) { // with an env option that cannot be read a corrected form would only echo it
       let head = tk.slice(0, p.progIdx);
-      if (envRole) {
-        if (p.envIdx >= 0) head.splice(p.envIdx + 1, 0, `GHORC_ROLE=${envRole}`);
-        else head = [...head, ENV_EXAMPLE, `GHORC_ROLE=${envRole}`];
+      if (prof && prof.drop.size) head = head.filter((_, k) => !prof.drop.has(k)); // contradicting assignments: after env, so no index in front moves
+      // the profile's own environment words include GHORC_ROLE=worker, so they replace the one the role check adds
+      const envAdd = prof ? prof.env : envRole ? [`GHORC_ROLE=${envRole}`] : [];
+      if (envAdd.length) {
+        if (p.envIdx >= 0) head.splice(p.envIdx + 1, 0, ...envAdd);
+        else head = [...head, ENV_EXAMPLE, ...envAdd];
       }
       head.splice(p.run + 1, 0, ...inserts);
       fixed = fixedArgs ? [...head, tk[p.progIdx], ...fixedArgs] : [...head, ...tk.slice(p.progIdx)];
@@ -1504,7 +1710,7 @@ function checkCommand(command, { powershell = false, s, list, root, cwd, self, s
         ws = '';
       }
     }
-    const ctx = { s, root, cwd, self, session, workspace: ws, envWorkspace: String(envWorkspace || '').toLowerCase(), powershell, devRe: compile(s.devCommands), pending: [], list: (kind) => (kind in cache ? cache[kind] : (cache[kind] = list(kind))) };
+    const ctx = { s, command, root, cwd, self, session, workspace: ws, envWorkspace: String(envWorkspace || '').toLowerCase(), powershell, devRe: compile(s.devCommands), pending: [], list: (kind) => (kind in cache ? cache[kind] : (cache[kind] = list(kind))) };
     const lines = [];
     for (const p of cmds) {
       let r;
@@ -1705,7 +1911,10 @@ const PROMPT_OPTS = new Set([...HERDR_VALUE_OPTS, '--until']);
 // value of an option. An option that takes exactly one value consumes the next word; a flag takes none; a variadic option (--allowedTools
 // ...) or one this list does not know may take the next words, so a word after it is not taken for the prompt. Where it cannot tell
 // it answers false: the start then records nothing (the seen-working signal still covers the worker).
-const CLAUDE_VALUE_OPTS = new Set(['--model', '--effort', '-n', '--name', '--permission-mode', '--append-system-prompt', '--system-prompt', '--append-system-prompt-file', '--system-prompt-file', '--settings', '--session-id', '--agent', '--agents', '--fallback-model', '--output-format', '--input-format', '--max-turns', '--max-budget-usd', '--setting-sources', '--permission-prompt-tool']);
+const CLAUDE_VALUE_OPTS = new Set(['--model', '--effort', '-n', '--name', '--permission-mode', '--append-system-prompt', '--system-prompt', '--append-system-prompt-file', '--system-prompt-file', '--settings', '--session-id', '--agent', '--agents', '--fallback-model', '--output-format', '--input-format', '--max-turns', '--max-budget-usd', '--setting-sources', '--permission-prompt-tool', '--plugin-dir']);
+// variadic: the words run up to the next word that starts with - (the worker profile ends its run with --permission-mode), so a word
+// after one of these is not taken for the prompt
+const CLAUDE_VARIADIC = new Set(['--tools', '--add-dir', '--mcp-config', '--allowedTools', '--allowed-tools', '--disallowedTools', '--disallowed-tools']);
 const CLAUDE_FLAGS = new Set(['--dangerously-skip-permissions', '--allow-dangerously-skip-permissions', '--verbose', '--continue', '-c', '--print', '-p', '--strict-mcp-config', '--fork-session', '--bare', '--include-partial-messages', '--no-session-persistence', '--chrome', '--no-chrome']);
 function claudeHasPrompt(args) {
   let unsure = false; // after an option that may take several or unknown values: until the next option word
@@ -1715,7 +1924,8 @@ function claudeHasPrompt(args) {
     if (t.startsWith('-') && t !== '-' && t !== '""') {
       unsure = false;
       if (t.includes('=') || CLAUDE_FLAGS.has(t)) continue;
-      if (CLAUDE_VALUE_OPTS.has(t)) i++;
+      if (CLAUDE_VARIADIC.has(t)) unsure = true;
+      else if (CLAUDE_VALUE_OPTS.has(t)) i++;
       else unsure = true;
       continue;
     }
@@ -1818,7 +2028,7 @@ function evaluate(live, prevState, now, { root, s, workspace = '', session = '' 
     const isNew = !(prev && typeof prev === 'object' && typeof prev.firstSeen === 'number');
     const w = isNew ? { firstSeen: now, status: e.status, statusSince: now, notified: false } : { ...prev };
     const taskAt = typeof taskedOld[key] === 'number' ? taskedOld[key] : 0; // the last recorded task send to this worker
-    const res0 = isNew ? resultLine(root, key) : null;
+    const res0 = isNew ? resultLine(root, key, s.outbox) : null;
     if (isNew && res0 && !taskAt && e.status !== 'working' && e.status !== 'blocked') w.rq = true; // first seen with a result line of an unplaced round (no recorded send): quiet until its status changes
     if (w.status !== e.status) {
       w.status = e.status;
@@ -1835,7 +2045,7 @@ function evaluate(live, prevState, now, { root, s, workspace = '', session = '' 
       w.notified = true;
     }
     const long = e.parsed.long;
-    const res = resultLine(root, key);
+    const res = resultLine(root, key, s.outbox);
     const since = freshSince(w.firstSeen, taskAt);
     const fresh = res && res.mtimeMs >= since ? res : null;
     const stale = res && !fresh ? staleNote(res, since, taskAt > 0) : ''; // a result line that is there but not fresh, said in the NORESULT and STALLED texts
@@ -1863,7 +2073,7 @@ function evaluate(live, prevState, now, { root, s, workspace = '', session = '' 
     const grace = taskAt > 0 && now - taskAt < NORESULT_GRACE_MS && !(typeof w.wAt === 'number' && w.wAt > taskAt);
     const noResult = !long && !fresh && IDLE.has(e.status) && (w.worked === true || taskAt > 0) && !soft && !grace;
     if (noResult) {
-      flags.push(['NORESULT', `${e.name} is ${e.status} and has no fresh result line${stale}, so its package is NOT delivered. Expected report: ${path.resolve(reportFile(root, key))}. Read its screen (${readCmd(live, e)}), ask the same worker once to write the file with the result line last, and do not continue without it.`]);
+      flags.push(['NORESULT', `${e.name} is ${e.status} and has no fresh result line${stale}, so its package is NOT delivered. Expected report: ${reportPath(root, key, s)}. Read its screen (${readCmd(live, e)}), ask the same worker once to write the file with the result line last, and do not continue without it.`]);
     }
     // a status that is none of the four herdr and hc are known to report is shown, so a renamed status cannot hide a dialog
     if (!KNOWN_STATUS.has(e.status)) flags.push(['UNKNOWN', `${e.name} reports status ${JSON.stringify(e.status)}: read its screen`]);
@@ -1911,10 +2121,10 @@ function evaluate(live, prevState, now, { root, s, workspace = '', session = '' 
   for (const [key, w] of Object.entries({ ...goneOld, ...(prevState.workers || {}) })) {
     if (listed.has(key) || !w || typeof w !== 'object' || typeof w.firstSeen !== 'number') continue;
     if (parseName(key, s.leadPrefix).long) continue;
-    const res = resultLine(root, key);
+    const res = resultLine(root, key, s.outbox);
     if (res && res.mtimeMs >= freshSince(w.firstSeen, typeof taskedOld[key] === 'number' ? taskedOld[key] : 0)) continue;
     state.gone = { ...(state.gone || {}), [key]: w };
-    lines.push(`tabs GONE: ${key} left ${live.kind === 'hc' ? 'hc ls' : 'herdr agent list'} without a result line: its tab was closed or its session ended. Read its report file (${path.resolve(reportFile(root, key))}) if there is one, then re-brief or drop the package.`);
+    lines.push(`tabs GONE: ${key} left ${live.kind === 'hc' ? 'hc ls' : 'herdr agent list'} without a result line: its tab was closed or its session ended. Read its report file (${reportPath(root, key, s)}) if there is one, then re-brief or drop the package.`);
   }
   // an hc close (hc kill / hc rm, recorded by the PreToolUse check) whose name is still listed: these hc forms are not verified
   // against a live hc, so the close is checked here once and reported, never repeated
@@ -1997,6 +2207,7 @@ module.exports = {
   settings,
   resultLine,
   reportFile,
+  reportPath,
   parseCommand,
   parseSegment,
   rawSegments,
