@@ -421,41 +421,235 @@ function stripQuotes(command, ps = false) {
   });
 }
 
-// Heredoc operators on one line, outside quotes and comments: [{ tag, dash }]. <<< (a here-string) and \<< are not one.
-function heredocTags(line) {
-  const masked = line.replace(new RegExp(`${BASH_DQ}|${SQ}`, 'g'), (q) => ' '.repeat(q.length)).replace(/(^|\s)#.*$/, (m) => ' '.repeat(m.length));
-  const out = [];
-  const re = /<<(-?)[ \t]*(?:'([^']+)'|"([^"]+)"|\\?(\w+))/g;
-  let m;
-  while ((m = re.exec(line))) {
-    if (masked.slice(m.index, m.index + 2) !== '<<' || line[m.index - 1] === '<' || line[m.index - 1] === '\\') continue;
-    out.push({ tag: m[2] || m[3] || m[4], dash: m[1] === '-' });
+// ---- here-documents: ONE reader, bash's rules (b8) ------------------------------------------------------------------------
+// Every guard that drops the body of a here-document from the command lines (segments, stripHeredocs) and the confinement word
+// builder (confine.cjs heredocs()) read them here, so the two can never disagree about which lines are body. The rules:
+//  - the operator is << or <<- (<<< is a here-string, \<< is no operator), seen only outside quotes and comments, in a command
+//    context: the top level, inside $( ), ( ) and backticks, also when those sit inside double quotes;
+//  - the tag is every character up to a blank or one of ; & | ( ) < >, with the quotes removed ('EOF', "EOF", \EOF, E"O"F are EOF);
+//    a quoted part makes the body literal (no expansion); a tag that holds $ or a backtick (a substitution, $'..') is not sure;
+//  - the quote state (' " $' backslash, $( ) ${ } and backticks) is carried across lines, so a << inside a string that runs over
+//    a line break opens nothing; a backslash at the end of a line continues the line;
+//  - the body starts after the line end that follows the operator, one body after the other when a line opens several, and ends
+//    at the first line that is exactly the tag (<<-: after leading tabs; a CR at the end of the line is ignored);
+//  - NOT SURE -> nothing is dropped, every line stays a command line: no closing line, a quote or a $( ) left open, a newline inside a
+//    quote while a document is pending, $(( and ((, an unmatched ), a backslash-CR, an empty tag.
+// Returns { all, quoted, docs }: the sets of dropped line numbers (all: every body and terminator line, quoted: those of
+// documents with a quoted tag) and docs [{ from, to, quoted }] (body lines from..to-1, terminator to).
+const NO_DOCS = () => ({ all: new Set(), quoted: new Set(), docs: [] });
+
+// The tag word of a here-document that starts at s[from]: { tag, quoted, end } or null (empty or not sure).
+function heredocTag(s, from) {
+  let tag = '';
+  let quoted = false;
+  let j = from;
+  for (; j < s.length && !/[ \t\r;&|()<>]/.test(s[j]); j++) {
+    const d = s[j];
+    if (d === "'") {
+      const k = s.indexOf("'", j + 1);
+      if (k < 0) return null;
+      tag += s.slice(j + 1, k);
+      quoted = true;
+      j = k;
+    } else if (d === '"') {
+      let k = j + 1;
+      let part = '';
+      while (k < s.length && s[k] !== '"') {
+        if (s[k] === '$' || s[k] === '`') return null;
+        if (s[k] === '\\' && k + 1 < s.length && '"\\'.includes(s[k + 1])) k++;
+        part += s[k];
+        k++;
+      }
+      if (k >= s.length) return null;
+      tag += part;
+      quoted = true;
+      j = k;
+    } else if (d === '\\') {
+      if (j + 1 >= s.length) return null;
+      tag += s[++j];
+      quoted = true;
+    } else if (d === '$' || d === '`') return null;
+    else tag += d;
   }
-  return out;
+  return tag ? { tag, quoted, end: j } : null;
 }
 
-// Drops heredoc bodies and their terminator lines; the command line that opens a heredoc stays.
-function stripHeredocs(text) {
-  if (!text.includes('<<')) return text;
+function readHeredocs(text) {
+  if (!text.includes('<<')) return NO_DOCS();
   const lines = text.split('\n');
-  const out = [];
-  for (let i = 0; i < lines.length; i++) {
-    out.push(lines[i]);
-    for (const { tag, dash } of heredocTags(lines[i])) {
-      let end = -1;
-      for (let j = i + 1; j < lines.length; j++) {
-        let l = lines[j].replace(/\r$/, '');
-        if (dash) l = l.replace(/^\t+/, '');
-        if (l === tag) {
-          end = j;
+  const all = new Set();
+  const quoted = new Set();
+  const docs = [];
+  const stack = []; // 'sq', 'ansi' ($'..'), 'dq', 'paren', 'bt', 'brace'
+  let pending = [];
+  for (let l = 0; l < lines.length; l++) {
+    const s = lines[l];
+    let cont = false;
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      const top = stack.length ? stack[stack.length - 1] : '';
+      if (top === 'sq') {
+        if (c === "'") stack.pop();
+        continue;
+      }
+      if (top === 'ansi') {
+        if (c === '\\') i++;
+        else if (c === "'") stack.pop();
+        continue;
+      }
+      if (c === '\\') {
+        if (i === s.length - 1) cont = true;
+        else if (s[i + 1] === '\r' && i + 2 === s.length) return NO_DOCS();
+        else if (top === 'bt' && s[i + 1] === '`') return NO_DOCS();
+        else i++;
+        continue;
+      }
+      if (top === 'dq') {
+        if (c === '"') stack.pop();
+        else if (c === '$' && s[i + 1] === '(') {
+          if (s[i + 2] === '(') return NO_DOCS();
+          stack.push('paren');
+          i++;
+        } else if (c === '$' && s[i + 1] === '{') {
+          stack.push('brace');
+          i++;
+        } else if (c === '`') stack.push('bt');
+        continue;
+      }
+      // a command context: the top level, $( ), ( ), backticks, and ${ } (where only quotes and substitutions count)
+      if (c === "'") stack.push('sq');
+      else if (c === '"') stack.push('dq');
+      else if (c === '$' && s[i + 1] === "'") {
+        stack.push('ansi');
+        i++;
+      } else if (c === '$' && s[i + 1] === '"') {
+        stack.push('dq');
+        i++;
+      } else if (c === '$' && s[i + 1] === '(') {
+        if (s[i + 2] === '(') return NO_DOCS();
+        stack.push('paren');
+        i++;
+      } else if (c === '$' && s[i + 1] === '{') {
+        stack.push('brace');
+        i++;
+      } else if (c === '`') {
+        if (top === 'bt') stack.pop();
+        else stack.push('bt');
+      } else if (top === 'brace') {
+        if (c === '}') stack.pop();
+      } else if (c === '(') {
+        if (s[i + 1] === '(') return NO_DOCS();
+        stack.push('paren');
+      } else if (c === ')') {
+        if (top !== 'paren') return NO_DOCS();
+        stack.pop();
+      } else if (c === '#' && (i === 0 || /[\s;&|()<>]/.test(s[i - 1]))) {
+        break; // a comment to the end of the line
+      } else if (c === '<' && s[i + 1] === '<') {
+        if (s[i + 2] === '<') {
+          i += 2; // a here-string
+          continue;
+        }
+        let j = i + 2;
+        const dash = s[j] === '-';
+        if (dash) j++;
+        while (s[j] === ' ' || s[j] === '\t') j++;
+        const t = heredocTag(s, j);
+        if (!t) return NO_DOCS();
+        pending.push({ tag: t.tag, dash, quoted: t.quoted });
+        i = t.end - 1;
+      }
+    }
+    if (cont || l === lines.length - 1 || !pending.length) continue; // a continued line has no line end yet
+    const top = stack.length ? stack[stack.length - 1] : '';
+    if (top && top !== 'paren' && top !== 'bt') return NO_DOCS(); // the line end is inside a quote or ${ }
+    let next = l + 1;
+    for (const d of pending) {
+      let at = -1;
+      for (let k = next; k < lines.length; k++) {
+        let t = lines[k].replace(/\r$/, '');
+        if (d.dash) t = t.replace(/^\t+/, '');
+        if (t === d.tag) {
+          at = k;
           break;
         }
       }
-      if (end < 0) break; // unterminated: bash would not read a body either, so the lines stay matchable
-      i = end;
+      if (at < 0) return NO_DOCS();
+      for (let k = next; k <= at; k++) {
+        all.add(k);
+        if (d.quoted) quoted.add(k);
+      }
+      docs.push({ from: next, to: at, quoted: d.quoted });
+      next = at + 1;
+    }
+    pending = [];
+    l = next - 1;
+  }
+  if (pending.length || stack.length) return NO_DOCS();
+  return { all, quoted, docs };
+}
+
+// The commands an unquoted-tag document runs (bash expands $( ) and backticks in its body): the text inside each substitution, or
+// null when that cannot be read with certainty (a quote, a backslash or a nested ( ) or backtick inside one).
+function bodySubstitutions(body) {
+  const out = [];
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (c === '\\') {
+      if (body[i + 1] === '$' || body[i + 1] === '`') return null; // an escaped $ or backtick: say nothing, keep the lines
+      continue;
+    }
+    if (c === '$' && body[i + 1] === '(') {
+      const j = body.indexOf(')', i + 2);
+      if (j < 0) return null;
+      out.push(body.slice(i + 2, j));
+      i = j;
+    } else if (c === '`') {
+      const j = body.indexOf('`', i + 1);
+      if (j < 0) return null;
+      out.push(body.slice(i + 1, j));
+      i = j;
     }
   }
+  return out.every((t) => !/["'\\()`$]/.test(t)) ? out : null;
+}
+
+// Drops here-document bodies and their terminator lines; the command line that opens a document stays. The commands an unquoted-
+// tag body runs ($(..), backticks) stay as lines of their own; a body whose substitutions cannot be read keeps all its lines.
+function stripHeredocs(text) {
+  const { all, docs } = readHeredocs(text);
+  if (!all.size) return text;
+  const lines = text.split('\n');
+  const keep = new Set();
+  const extra = new Map(); // first body line -> the lines that stand for the substitutions of its document
+  for (const d of docs) {
+    if (d.quoted) continue;
+    const subs = bodySubstitutions(lines.slice(d.from, d.to).join('\n'));
+    if (subs === null) for (let k = d.from; k <= d.to; k++) keep.add(k);
+    else if (subs.length) extra.set(d.from, subs);
+  }
+  const out = [];
+  for (let k = 0; k < lines.length; k++) {
+    if (extra.has(k)) out.push(...extra.get(k));
+    if (!all.has(k) || keep.has(k)) out.push(lines[k]);
+  }
   return out.join('\n');
+}
+
+// Per line, for stdinScripts: the heredoc operators of one line, outside quotes and comments: [{ tag, dash }]. The tag is read
+// by the rule above; an operator whose tag is not sure is left out.
+function heredocTags(line) {
+  const masked = line.replace(new RegExp(`${BASH_DQ}|${SQ}`, 'g'), (q) => ' '.repeat(q.length)).replace(/(^|\s)#.*$/, (m) => ' '.repeat(m.length));
+  const out = [];
+  const re = /<<(-?)[ \t]*/g;
+  let m;
+  while ((m = re.exec(line))) {
+    if (masked.slice(m.index, m.index + 2) !== '<<' || line[m.index - 1] === '<' || line[m.index - 1] === '\\') continue;
+    if (line[m.index + 2] === '<') continue;
+    const t = heredocTag(line, m.index + m[0].length);
+    if (t) out.push({ tag: t.tag, dash: m[1] === '-', at: m.index });
+  }
+  return out;
 }
 
 const cut = (text, ps) =>
@@ -551,13 +745,7 @@ function stdinScripts(text) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].replace(/\r$/, '');
     const masked = line.replace(new RegExp(`${BASH_DQ}|${SQ}`, 'g'), (q) => ' '.repeat(q.length));
-    const ops = heredocTags(line).map((h, k) => ({ ...h, at: -1, k }));
-    // positions of the operators in the masked line, in order
-    let from = 0;
-    for (const o of ops) {
-      o.at = masked.indexOf('<<', from);
-      from = o.at + 2;
-    }
+    const ops = heredocTags(line).map((h, k) => ({ ...h, k })); // each operator carries its position in the line
     // units (cut at && || ; & ( ) { } and backticks) and their pipe stages
     const noRedir = masked.replace(/\d*>&\d*|&>>?|>\|/g, (m) => ' '.repeat(m.length));
     const stages = [];
@@ -762,6 +950,7 @@ function hcSendTargets(command, opts = {}) {
 module.exports = {
   inlineWrapped,
   stripHeredocs,
+  readHeredocs,
   stdinScripts,
   encodedScripts,
   BUILTIN_SUBAGENT_DENY,

@@ -5,7 +5,8 @@ const fs = require('node:fs');
 // A profiled worker session (GHORC_ROLE=worker and GHORC_PROFILE=1) has this hook as its second layer, so a hook that cannot load
 // or cannot run must refuse the call, not leave it to the first layer alone. This block depends on node: modules only, on
 // purpose: it has to work when a lib file is broken. Every other session is untouched (a failure there stays a fail-open exit).
-const PROFILED_ENV = process.env.GHORC_ROLE === 'worker' && process.env.GHORC_PROFILE === '1';
+// Read like lib/role.cjs and confine.profiled() read them (trimmed, the role lower case), written out here for the same reason.
+const PROFILED_ENV = String(process.env.GHORC_ROLE || '').trim().toLowerCase() === 'worker' && String(process.env.GHORC_PROFILE || '').trim() === '1';
 let decisionPrinted = false;
 function refuseBrokenHook(e, input) {
   if (decisionPrinted) return;

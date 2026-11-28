@@ -12,7 +12,7 @@ const { fileURLToPath } = require('node:url');
 const { deny, readState, writeState } = require('./hook-io.cjs');
 const { findConfig, load, gitCommonRoot } = require('./config.cjs');
 const { canonPath, envProjectDir, projectRoot } = require('./root.cjs');
-const { segments } = require('./cmd.cjs');
+const { segments, readHeredocs } = require('./cmd.cjs');
 const { roleOf } = require('./role.cjs');
 
 const WIN = process.platform === 'win32';
@@ -64,7 +64,7 @@ const T_B7 = (reason) =>
   'refused. Fix the file (node scripts/check-config.cjs).';
 const T_B8 = (message) =>
   `${P}the confinement check failed (${message}), so the call is refused (fail-closed while isolation.subagents is "on"). Run ` +
-  'node scripts/check-config.cjs; the owner can set isolation.subagents to "off".';
+  'node scripts/check-config.cjs; the owner can set isolation.subagents to "off", which takes effect in a new session (a session that has seen it on keeps confining).';
 
 const T_B9 = `${P}the command could not be judged in time, so it is refused; write it shorter and simpler.`;
 const T_B10 = (w) =>
@@ -72,8 +72,10 @@ const T_B10 = (w) =>
   'name the files one by one.';
 const T_B11 = (sw, prog, form) => `${P}${sw} makes ${prog} follow links out of the project; use ${form} instead.`;
 const T_B12 = (w) =>
-  `${P}${w} reads the names of the files to count from a file, which can list files outside the project, so a subagent may not ` +
+  `${P}${w} reads the names of the files to read from a file, which can list files outside the project, so a subagent may not ` +
   'use it; name the files one by one.';
+const T_B13 = (sub) =>
+  `${P}git ${sub} changes files or settings that the command does not name (a patch, a mailbox, a configuration key), which a subagent may not do.`;
 const HINT_DIR = ' Run the command from the project directory and name paths from there.';
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -543,6 +545,9 @@ function candidates(value) {
     if (eq >= 0 && value.length > eq + 1) out.push(value.slice(eq + 1));
     const m = /^-+[A-Za-z][\w-]*:(.+)$/.exec(value);
     if (m) out.push(m[1]);
+    // a short option with its value attached (-o.claude/x): the value as written comes first, so a refusal names it
+    const short = /^-[A-Za-z]([^\s=].*[\\/].*)$/.exec(value);
+    if (short) out.push(short[1]);
     if (/[\\/]/.test(value)) {
       const i = value.search(/[\\/~]|[A-Za-z]:/);
       if (i >= 0) out.push(value.slice(i));
@@ -558,6 +563,7 @@ function candidates(value) {
 function wordPath(w) {
   if (neverInside(w)) return null;
   if (WIN) {
+    w = w.replace(/^([A-Za-z]):(?=\s)/, '$1_'); // one letter, a colon and white space is text ("a: b"), not a drive: no drive-relative path
     const m = /^\/([A-Za-z])(?:\/(.*))?$/.exec(w);
     return m ? `${m[1].toUpperCase()}:/${m[2] || ''}` : w;
   }
@@ -601,6 +607,16 @@ function wordReason(w, cwd, roots) {
 }
 
 // `shown` is the word as written, for the texts.
+// win32 only: the 8.3 short names of the protected names (CLAUDE~1 for .claude, GIT~1 for .git, MCP~1.JSO for .mcp.json) reach them too.
+const shortAlias = (w, shown) => {
+  if (!WIN) return null;
+  for (const seg of w.split(/[\\/]/)) {
+    if (/^(?:claude|mcp)~\d+(?:\.jso)?$/i.test(seg)) return T_B2C(shown);
+    if (/^git~\d+$/i.test(seg)) return T_B2G(shown);
+  }
+  return null;
+};
+
 function wordCore(w, shown, cwd, roots) {
   if (GLOB_CHARS.test(w)) {
     if (w.split(/[\\/]/).some((s) => s.startsWith('.') && GLOB_CHARS.test(s))) return T_B6(shown, roots.project);
@@ -613,7 +629,7 @@ function wordCore(w, shown, cwd, roots) {
   if (!within(vars, roots.write)) return within(vars, roots.read) ? T_B2R(shown) : T_B6(shown, roots.project);
   if (inGitDir([path.resolve(cwd, p), ...vars])) return T_B2G(shown);
   if (vars.some((x) => inProtectedClaude(x, roots.write))) return T_B2C(shown);
-  return null;
+  return shortAlias(w, shown);
 }
 
 // A redirect target is a write: inside a writable root (the plugin directory is not one), not into .git or the protected part
@@ -639,7 +655,7 @@ function targetCore(w, shown, cwd, roots) {
   if (!within(vars, roots.write)) return within(vars, roots.read) ? T_B2R(shown) : T_B6(shown, roots.project);
   if (inGitDir([path.resolve(cwd, p), ...vars])) return T_B2G(shown);
   if (vars.some((x) => inProtectedClaude(x, roots.write))) return T_B2C(shown);
-  return null;
+  return shortAlias(w, shown);
 }
 
 // The segments are read from a text with the quoted parts blanked, which is not what the worker wrote. For the not-on-the-list
@@ -676,88 +692,16 @@ function writtenSegment(text, seg, powershell) {
   return t.length > 120 ? `${t.slice(0, 120)}...` : t;
 }
 
-// Bash here-documents (<<TAG, <<-TAG, <<'TAG'): { r1, words } = the command text for the expansion rule (the bodies of quoted-
-// delimiter documents are literal and left out) and for the words (every body left out, with its terminator line). Read with
-// the quote state carried across lines, so a `<<'EOF'` inside a quoted string that runs over several lines is no document; a
-// comment is skipped; anything that cannot be read with certainty (a quote open at the end of a line that opens a document,
-// a missing terminator, a continued line) leaves the text whole, and the whole text is judged.
+// Bash here-documents: { r1, words } = the command text for the expansion rule (the bodies of quoted-delimiter documents are
+// literal and left out) and for the words (every body left out, with its terminator line). The documents are read by the ONE reader
+// of cmd.cjs (readHeredocs, rules there), the same that cmd.segments uses for the command list, so the two never disagree; where it
+// is not sure it drops nothing and the whole text is judged.
 function heredocs(text) {
-  const whole = { r1: text, words: text };
-  if (!text.includes('<<')) return whole;
+  const { all, quoted } = readHeredocs(text);
+  if (!all.size) return { r1: text, words: text };
   const lines = text.split('\n');
-  const dropAll = new Set();
-  const dropQuoted = new Set();
-  let quote = '';
-  for (let l = 0; l < lines.length; l++) {
-    const line = lines[l];
-    const docs = [];
-    for (let i = 0; i < line.length; i++) {
-      const c = line[i];
-      if (quote) {
-        if (c === '\\' && quote === '"') i++;
-        else if (c === quote) quote = '';
-      } else if (c === '\\') {
-        if (i === line.length - 1) return whole; // a continued line
-        i++;
-      } else if (c === "'" || c === '"') {
-        quote = c;
-      } else if (c === '#' && (i === 0 || /[\s;&|(]/.test(line[i - 1]))) {
-        break;
-      } else if (c === '<' && line[i + 1] === '<') {
-        if (line[i + 2] === '<') {
-          i += 2; // a here-string
-          continue;
-        }
-        let j = i + 2;
-        const dash = line[j] === '-';
-        if (dash) j++;
-        while (line[j] === ' ' || line[j] === '\t') j++;
-        let tag = '';
-        let quoted = false;
-        for (; j < line.length && !/[\s;&|()<>]/.test(line[j]); j++) {
-          const d = line[j];
-          if (d === "'" || d === '"') {
-            const k = line.indexOf(d, j + 1);
-            if (k < 0) return whole;
-            tag += line.slice(j + 1, k);
-            quoted = true;
-            j = k;
-          } else if (d === '\\') {
-            if (j + 1 >= line.length) return whole;
-            tag += line[++j];
-            quoted = true;
-          } else tag += d;
-        }
-        if (!tag) return whole;
-        docs.push({ tag, dash, quoted });
-        i = j - 1;
-      }
-    }
-    if (!docs.length) continue;
-    if (quote) return whole;
-    let next = l + 1;
-    for (const { tag, dash, quoted } of docs) {
-      let at = -1;
-      for (let k = next; k < lines.length; k++) {
-        let t = lines[k].replace(/\r$/, '');
-        if (dash) t = t.replace(/^\t+/, '');
-        if (t === tag) {
-          at = k;
-          break;
-        }
-      }
-      if (at < 0) return whole;
-      for (let k = next; k <= at; k++) {
-        dropAll.add(k);
-        if (quoted) dropQuoted.add(k);
-      }
-      next = at + 1;
-    }
-    l = next - 1;
-  }
-  if (!dropAll.size) return whole;
   const keep = (drop) => lines.filter((_x, k) => !drop.has(k)).join('\n');
-  return { r1: keep(dropQuoted), words: keep(dropAll) };
+  return { r1: keep(quoted), words: keep(all) };
 }
 
 const baseName = (p) => String(p).split(/[\\/]/).pop().replace(/\.exe$/i, '').toLowerCase();
@@ -765,24 +709,51 @@ const OPTION_BUNDLE = /^-[A-Za-z0-9]*$/;
 const hasFlag = (v, letter) => OPTION_BUNDLE.test(v) && v.slice(1).includes(letter);
 const prefixOf = (v, full, min) => v.length >= min && full.startsWith(v);
 
-// The switches that make a listed program walk through links (finding 5), and wc --files0-from: null or the deny text. `ws` are the
-// words of one command after its program, redirect targets left out.
+// The operands of find (-name -iname -path -ipath -wholename -regex) and the attached values of grep (--include= --exclude=
+// --exclude-dir=) are patterns the program matches names against, not paths it opens: the path rules do not judge them (a glob in
+// the directory part is the usual form: -path "*/node_modules/*"). Only when the operand is ONE fully quoted piece ("..." or '...',
+// the shape test of the commit message) that holds no $ and no backtick: an unquoted operand can become several words in the shell
+// (-name {a,/outside/x}, a glob, a variable) before the program sees it, so it is judged as any other word. `before` is the word
+// in front of this one, `wd` the word record.
+const FIND_PATTERN_OPTS = new Set(['-name', '-iname', '-path', '-ipath', '-wholename', '-regex']);
+const GREP_PATTERN_LEAD = new Set(['--include=', '--exclude=', '--exclude-dir=']);
+function patternOperand(prog, wd, before) {
+  if (/[$`]/.test(wd.value)) return false;
+  const name = baseName(prog);
+  if (name === 'find') return wd.shape === 'q' && Boolean(before) && !before.target && FIND_PATTERN_OPTS.has(before.value);
+  if (name === 'grep') return wd.shape === 'uq' && GREP_PATTERN_LEAD.has(wd.lead) && wd.value.startsWith(wd.lead);
+  return false;
+}
+
+// The switches that make a listed program walk through links (finding 5), and the ones that read the names of the files to work on
+// from a file (wc --files0-from, and the same switch of sort and du, --files-from of tar and rsync): null or the deny text. `ws` are
+// the words of one command after its program, redirect targets left out.
 function linkReason(prog, ws) {
   const name = baseName(prog);
   const vals = ws.map((w) => w.value);
   if (name === 'grep') {
     const sw = vals.find((v) => hasFlag(v, 'R') || prefixOf(v, '--dereference-recursive', 5));
     if (sw !== undefined) return T_B11(sw, 'grep', 'grep -r');
+  } else if (name === 'rg') {
+    const sw = vals.find((v) => hasFlag(v, 'L') || v === '--follow');
+    if (sw !== undefined) return T_B11(sw, 'rg', `rg without ${sw}`);
   } else if (name === 'ls') {
     const deref = vals.find((v) => hasFlag(v, 'L') || v === '--dereference');
     if (deref !== undefined && vals.some((v) => hasFlag(v, 'R') || prefixOf(v, '--recursive', 5))) return T_B11(deref, 'ls', 'ls -R');
   } else if (name === 'find') {
     const sw = vals.find((v) => v === '-L' || v === '-follow');
     if (sw !== undefined) return T_B11(sw, 'find', 'find -P');
-  } else if (name === 'wc') {
-    const sw = vals.find((v) => prefixOf(v.split('=')[0], '--files0-from', 3));
-    if (sw !== undefined) return T_B12(sw);
   }
+  // Every program: an option whose name is --files0-from or --files-from, or a prefix of one of them that is at least --files long
+  // (getopt takes any unambiguous abbreviation: sort --files0, du --files0-f, rsync --files-fr). --files-with-matches and the like are
+  // no such prefix. rg --files is a complete option (it lists the files rg would search), the one exception. wc also with the shorter
+  // abbreviations it takes (--f); tar -T names a file list as well.
+  const from = vals.find((v) => {
+    const k = v.split('=')[0];
+    if (k.length >= 7 && ('--files0-from'.startsWith(k) || '--files-from'.startsWith(k))) return !(name === 'rg' && v === '--files');
+    return (name === 'wc' && prefixOf(k, '--files0-from', 3)) || (name === 'tar' && hasFlag(v, 'T'));
+  });
+  if (from !== undefined) return T_B12(from);
   return null;
 }
 
@@ -791,6 +762,12 @@ function linkReason(prog, ws) {
 // word rules never see. Read-only commands, add and commit are not judged here.
 const GIT_PLAIN = new Set(['status', 'diff', 'log', 'show', 'rev-parse', 'ls-files', 'add', 'commit']);
 const GIT_PATH_CMDS = new Set(['restore', 'rm', 'mv']);
+// Judged by the path rule on every word that is not an option (a branch name is judged too, but counts as no path): the commands that
+// change the work tree. The ones that change files or settings through content the command does not name are refused outright.
+const GIT_JUDGED = new Set(['clean', 'stash', 'checkout', 'switch', 'reset', 'worktree', 'mv', 'rm', 'restore']);
+const GIT_REFUSED = new Set(['apply', 'am', 'update-index', 'read-tree', 'checkout-index', 'filter-branch', 'submodule', 'replace']);
+const CONFIG_WRITE_OPTS = ['--add', '--unset', '--unset-all', '--replace-all', '--edit', '--rename-section', '--remove-section'];
+const CONFIG_READ_OPTS = ['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--get-color', '--get-colorbool', '--list'];
 const WALK_LIMIT = 3000;
 const PROTECTED_NAMES = new Set(['.git', '.claude', '.mcp.json']);
 
@@ -814,31 +791,114 @@ function holdsProtected(dir) {
   return false;
 }
 
+// git config: true when the words write (a key and a value, --add, --unset, --edit, set, ...); a read (--get, --list, get, list, or a
+// key alone) is false. `vals` are the words after the subcommand. Abbreviations of the long options count as written ones.
+function configWrites(vals) {
+  let dashes = false;
+  let words = 0;
+  let read = false;
+  for (const v of vals) {
+    if (!dashes && v === '--') {
+      dashes = true;
+      continue;
+    }
+    if (!dashes && v.startsWith('-')) {
+      const k = v.split('=')[0];
+      if (v.startsWith('--')) {
+        if (CONFIG_WRITE_OPTS.some((x) => prefixOf(k, x, 4))) return true;
+        if (CONFIG_READ_OPTS.some((x) => prefixOf(k, x, 4))) read = true;
+      } else {
+        if (hasFlag(v, 'e')) return true;
+        if (hasFlag(v, 'l')) read = true;
+      }
+      continue;
+    }
+    words++;
+    if (words === 1 && !dashes) {
+      if (/^(?:set|unset|edit|rename-section|remove-section)$/.test(v)) return true;
+      if (v === 'get' || v === 'list') read = true;
+    }
+  }
+  return read ? false : words > 1;
+}
+
+// A path operand that exists on disk as a file: with a revision (restore -s <rev>, checkout <rev> -- <path>) a directory, a missing
+// path or . can stand for a whole tree of the revision, which the disk does not show. A word outside the project is left to the word rules.
+function fileOperand(word, cwd, roots) {
+  const p = wordPath(word);
+  if (p === null) return true;
+  let vars;
+  try {
+    vars = readings(p, cwd);
+  } catch {
+    return false;
+  }
+  if (!within(vars, roots.write)) return true;
+  return vars.every((v) => {
+    try {
+      return fs.statSync(v).isFile();
+    } catch {
+      return false;
+    }
+  });
+}
+
 function gitReason(ws, cwd, roots) {
   const first = ws.find((w) => w.pos === 1);
   if (!first) return null;
   const subPos = first.value === '--no-pager' ? 2 : 1;
   const sub = ws.find((w) => w.pos === subPos);
   if (!sub || GIT_PLAIN.has(sub.value)) return null;
+  if (GIT_REFUSED.has(sub.value)) return T_B13(sub.value);
+  if (sub.value === 'config') return configWrites(ws.filter((w) => w.pos > subPos).map((w) => w.value)) ? T_B13('config') : null;
   const pathCmd = GIT_PATH_CMDS.has(sub.value);
+  const judged = GIT_JUDGED.has(sub.value);
+  const restore = sub.value === 'restore';
   let dashes = false;
   let paths = 0;
+  let skipNext = false; // the value of -s / --source
+  let source = false;
+  let revision = false; // checkout: a word before -- (a revision)
+  const operands = []; // the words a revision is applied to
   for (const w of ws) {
     if (w.pos <= subPos) continue;
     const v = w.value;
     if (GLOB_CHARS.test(v)) return T_B10(v);
+    if (skipNext) {
+      skipNext = false;
+      continue;
+    }
     if (!dashes && v === '--') {
       dashes = true;
       continue;
     }
     if (!dashes && v.startsWith('-')) {
-      if (prefixOf(v.split('=')[0], '--pathspec-from-file', 6) || prefixOf(v.split('=')[0], '--pathspec-file-nul', 6)) return T_B10(v);
+      const k = v.split('=')[0];
+      if (prefixOf(k, '--pathspec-from-file', 6) || prefixOf(k, '--pathspec-file-nul', 6)) return T_B10(v);
+      if (restore) {
+        if (prefixOf(k, '--source', 4)) {
+          source = true;
+          skipNext = !v.includes('=');
+        } else if (/^-[A-Za-z]*s$/.test(v)) {
+          source = true;
+          skipNext = true;
+        } else if (/^-s./.test(v)) source = true;
+      }
       continue;
     }
-    if (!pathCmd && !dashes) continue;
-    paths++;
+    const counts = pathCmd || dashes;
+    if (!judged && !counts) continue;
+    if (counts) paths++;
     if (v.startsWith(':')) return T_B10(v);
     if (dirReason(v, cwd, roots)) return T_B10(v);
+    if (restore || (sub.value === 'checkout' && dashes)) operands.push(v);
+    if (sub.value === 'checkout' && !dashes) revision = true;
+  }
+  if ((restore && source) || (sub.value === 'checkout' && revision && dashes)) {
+    for (const v of operands) {
+      if (fileOperand(v, cwd, roots)) continue;
+      return wordReason(v, cwd, roots) || T_B10(v); // a protected path keeps its own text
+    }
   }
   return paths ? null : T_B10(`git ${sub.value}`);
 }
@@ -928,13 +988,14 @@ function shellReason(command, powershell, roots, commands, cwd) {
       !wd.input &&
       pos > subPos &&
       ((wd.shape === 'q' && !prevText && flagBefore) || (wd.shape === 'uq' && (/^-[aeinoqsv]*m$/.test(wd.lead) || wd.lead === '--message=')));
+    const pattern = !start && !target && patternOperand(prog, wd, prev);
     prev = { value, target };
     prevText = text;
     if (target) {
       const r = targetReason(value, cwd, roots);
       if (r) return r;
     }
-    if (text) continue;
+    if (text || pattern) continue;
     for (const w of value ? candidates(value) : []) {
       if (powershell && (PS_PROVIDER.test(w) || (prog !== 'git' && prog !== 'hc' && PS_DRIVE.test(w)))) return T_B6(w, roots.project);
       const r = wordReason(w, cwd, roots);
@@ -1105,4 +1166,4 @@ function guardWatched(input) {
   return settle(input, judgeInWorker);
 }
 
-module.exports = { guard, guardWatched, plan, judge, check, rootsOf, shellReason, canonAny, inside, commandList, profiled, profileText, CONFINED_TOOLS, CONSULT_MCP };
+module.exports = { guard, guardWatched, plan, judge, check, rootsOf, shellReason, canonAny, inside, commandList, profiled, profileText, heredocs, CONFINED_TOOLS, CONSULT_MCP };

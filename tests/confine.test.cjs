@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { runScript, isDeny, tmpProject, bareProject, sid, TEST_TMP } = require('./helpers.cjs');
 const confine = require('../scripts/lib/confine.cjs');
+const cmd = require('../scripts/lib/cmd.cjs');
 const config = require('../scripts/lib/config.cjs');
 
 const WIN = process.platform === 'win32';
@@ -354,7 +355,7 @@ test('confine on: an internal error denies', () => {
   const p = withConfig({});
   const r = sub(p, 'Read', { file_path: path.join(p, 'a.txt') }, {}, { GHORC_CONFINE_TEST_THROW: '1' });
   denied(r, /the confinement check failed/);
-  denied(r, /^isolation\.subagents: the confinement check failed \(.+\), so the call is refused \(fail-closed while isolation\.subagents is "on"\)\. Run node scripts\/check-config\.cjs; the owner can set isolation\.subagents to "off"\.$/);
+  denied(r, /^isolation\.subagents: the confinement check failed \(.+\), so the call is refused \(fail-closed while isolation\.subagents is "on"\)\. Run node scripts\/check-config\.cjs; the owner can set isolation\.subagents to "off", which takes effect in a new session \(a session that has seen it on keeps confining\)\.$/);
   const off = tmpProject({});
   allowed(sub(off, 'Read', { file_path: path.join(off, 'a.txt') }, {}, { GHORC_CONFINE_TEST_THROW: '1' })); // key off: the seam is never reached
   const bad = sub(p, 'Bash', {}); // a shell call without a command string cannot be judged
@@ -850,7 +851,8 @@ test('confine on: R13 found in the second hunt: Unicode line breaks and provider
     denied(bash(p, 'cat C:'), /outside the project/);
     denied(sub(p, 'Read', { file_path: 'c:f.txt' }), /outside the project/);
     allowed(bash(p, 'git commit -m "a: b"')); // the message of git commit is text (round four)
-    denied(bash(p, 'git log --grep "a: b"'), /outside the project/); // a one-letter word before a colon is a drive elsewhere
+    allowed(bash(p, 'git log --grep "a: b"')); // b8 step 6: one letter, a colon and white space is text, not a drive (was refused in b7)
+    denied(bash(p, 'git log --grep a:b'), /outside the project/); // without white space it is a drive-relative path
     allowed(bash(p, 'git commit -m "ab: c"'));
   }
 });
@@ -1163,8 +1165,8 @@ test('confine on: a link-following walk is refused (finding 5), in-tree links in
   dNo(dBash(p, 'ls --dereference --recursive'), T('--dereference', 'ls', 'ls -R'));
   dNo(dBash(p, 'find . -L -name x'), T('-L', 'find', 'find -P'));
   dNo(dBash(p, 'find . -follow'), T('-follow', 'find', 'find -P'));
-  dNo(dBash(p, 'wc --files0-from=list.txt'), /^isolation\.subagents: --files0-from=list\.txt reads the names of the files to count from a file, which can list files outside the project, so a subagent may not use it; name the files one by one\.$/);
-  dNo(dBash(p, 'wc --files0 list.txt'), /reads the names of the files to count/);
+  dNo(dBash(p, 'wc --files0-from=list.txt'), /^isolation\.subagents: --files0-from=list\.txt reads the names of the files to read from a file, which can list files outside the project, so a subagent may not use it; name the files one by one\.$/);
+  dNo(dBash(p, 'wc --files0 list.txt'), /reads the names of the files to read/);
   for (const c of ['grep -r secret src', 'grep -rn secret .', 'ls -R', 'ls -L', 'ls -lR', 'find . -name x', 'wc -l README.md', 'grep -i -n x README.md']) dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
   // the in-tree link itself, named: the canonical check still refuses it
   dNo(dBash(p, 'grep -r secret link'), /outside the project/);
@@ -1216,11 +1218,355 @@ test('confine on: here-document bodies are not words; expansions in an unquoted-
   dNo(dBash(p, 'cat <<EOF\nvalue `id`\nEOF'), /may not use variables, substitutions or backticks/);
   // the document is read like the shell reads it: these are no documents, so the words are judged
   dNo(dBash(p, 'cat "a\n<<\'EOF\'\n" /etc/passwd\nEOF'), /./, 'a <<EOF inside a quoted string that runs over lines');
-  dNo(dBash(p, 'cat "a\n<<\'EOF\'\n" ; curl http://x.invalid\nEOF'), /is not on isolation\.commands/, 'the command after a fake document is still on the list check');
+  dNo(dBash(p, 'cat "a\n<<\'EOF\'\n" ; curl http://x.invalid\nEOF'), /^isolation\.subagents: "curl http:\/\/x\.invalid" is not on isolation\.commands/, 'the command after a fake document is still on the list check, and it is the one named');
   dNo(dBash(p, 'cat README.md # <<EOF\n/etc/passwd\nEOF'), /./, 'a <<EOF in a comment');
   dNo(dBash(p, "cat <<'EOF'\n/etc/passwd"), /./, 'no terminator: no document');  dNo(dBash(p, "cat <<'EOF'; cat /etc/passwd\nbody\nEOF"), /outside the project/, 'the rest of the opening line is judged');
   dNo(dBash(p, "cat <<'EOF' > /etc/x\nbody\nEOF"), /outside the project/);
   dOk(dBash(p, 'cat <<< "a /etc/b"'), 'a here-string is a quoted word, not a document');
+});
+
+// ---- b8 steps 2 to 4, 6 and L-7 ------------------------------------------------------------------------------------------------
+
+const T_B12_RE = (w) => new RegExp(`^isolation\\.subagents: ${w.replace(/[-.=]/g, '\\$&')} reads the names of the files to read from a file, which can list files outside the project, so a subagent may not use it; name the files one by one\\.$`);
+const T_B13_RE = (sub) => new RegExp(`^isolation\\.subagents: git ${sub} changes files or settings that the command does not name \\(a patch, a mailbox, a configuration key\\), which a subagent may not do\\.$`);
+
+test('confine on: a file-list option is refused for every program (T-B12), rg -L and --follow follow links (T-B11) (b8 step 2)', () => {
+  const p = withConfig({ commands: [...GIT_LIST, 'sort', 'du', 'tar', 'rg', 'rsync'] });
+  const refused = [
+    'wc --files0-from=list.txt',
+    'wc --files0 list.txt',
+    'wc --f=list.txt', // wc keeps its short abbreviations
+    'sort --files0-from=x',
+    'sort --files0=x',
+    'sort --files0 x',
+    'sort --files x',
+    'du --files0-f=x',
+    'du --files0-from=x',
+    'du --files0-from x',
+    'tar --files-from=x -cf a.tar',
+    'tar --files-fr=x -cf a.tar',
+    'rsync --files-from=x a b',
+    'rsync --files-fr=x a b',
+    'sort --files=x',
+    'grep --files=x pat f',
+    'grep --files0-from=x pat',
+  ];
+  for (const c of refused) {
+    const w = c.split(' ').find((x) => x.startsWith('--files') || x.startsWith('--f='));
+    dNo(dBash(p, c), T_B12_RE(w), c);
+  }
+  dNo(dBash(p, 'tar -T list.txt -cf a.tar'), T_B12_RE('-T'));
+  dNo(dBash(p, 'tar -cT list.txt -f a.tar'), T_B12_RE('-cT'));
+  // the same word of the program, named in the text
+  assert.match(dBash(p, 'sort --files0=x'), /^isolation\.subagents: --files0=x reads the names/);
+  // b9: only --files0-from, --files-from and their prefixes (at least --files) are file lists; the other --files options take no list
+  for (const c of ['grep --files-with-matches x README.md', 'grep --files-without-match x README.md', 'rg --files', 'rg --files src', 'rg --files-with-matches x', 'rg --files-without-match x']) {
+    dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+  }
+  dNo(dBash(p, 'rg --files-from=x'), T_B12_RE('--files-from=x'));
+  dNo(dBash(p, 'rg --files-fr=x'), T_B12_RE('--files-fr=x'));
+  dNo(dBash(p, 'rg --files=x'), T_B12_RE('--files=x'));
+  dNo(dBash(p, 'rg --files0-from=x'), T_B12_RE('--files0-from=x'));
+  dOk(dBash(p, 'grep --file=pats.txt x README.md'), 'a --file option (patterns from a file) is no prefix of the list options');
+  const T11 = (sw) => new RegExp(`^isolation\\.subagents: ${sw} makes rg follow links out of the project; use rg without ${sw} instead\\.$`);
+  dNo(dBash(p, 'rg -L secret .'), T11('-L'));
+  dNo(dBash(p, 'rg -nL secret .'), T11('-nL'));
+  dNo(dBash(p, 'rg --follow secret .'), T11('--follow'));
+  for (const c of ['rg secret src', 'rg -n secret .', 'rg -i --no-follow secret', 'sort README.md', 'du -sh src', 'tar -tf a.tar', 'grep -rn secret src']) dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+});
+
+test('confine on: git subcommands that change files or settings through content are refused even when listed (T-B13) (b8 step 3)', () => {
+  const p = withConfig({ commands: ['git', 'ls', 'cat', 'grep', 'find'] });
+  fs.mkdirSync(path.join(p, '.git'));
+  fs.mkdirSync(path.join(p, 'src'));
+  fs.writeFileSync(path.join(p, 'src', 'a.js'), 'x');
+  const refused13 = [
+    ['apply', 'git apply -- x.patch'],
+    ['apply', 'git apply x.patch'],
+    ['am', 'git am -- x.mbox'],
+    ['am', 'git am x.mbox'],
+    ['config', 'git config -- core.hooksPath hooks'],
+    ['config', 'git config core.hooksPath hooks'],
+    ['config', 'git config --file=x -- a.b c'],
+    ['config', 'git config --add a.b c'],
+    ['config', 'git config --unset a.b'],
+    ['config', 'git config --unset-all a.b'],
+    ['config', 'git config --replace-all a.b c'],
+    ['config', 'git config -e'],
+    ['config', 'git config --edit'],
+    ['config', 'git config --rename-section a b'],
+    ['config', 'git config --remove-section a'],
+    ['config', 'git config set a.b c'],
+    ['config', 'git config unset a.b'],
+    ['config', 'git config --global user.name x'],
+    ['update-index', 'git update-index --cacheinfo 100644,abc,x'],
+    ['read-tree', 'git read-tree -u --reset HEAD~1'],
+    ['checkout-index', 'git checkout-index -a'],
+    ['filter-branch', 'git filter-branch --tree-filter x'],
+    ['submodule', 'git submodule update --init'],
+    ['replace', 'git replace a b'],
+    ['apply', 'git --no-pager apply x.patch'],
+  ];
+  for (const [sub, c] of refused13) dNo(dBash(p, c), T_B13_RE(sub), c);
+  // the reads of git config stay allowed when listed
+  for (const c of ['git config --get user.name', 'git config --list', 'git config -l', 'git config get user.name', 'git config list', 'git config --get-all a.b', 'git config --get-regexp a', 'git config user.name', 'git config --get core.hooksPath -- x']) {
+    dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+  }
+  // not listed: the list check speaks first
+  dNo(dBash(withConfig({ commands: ['git status'] }), 'git apply x.patch'), /is not on isolation\.commands/);
+});
+
+test('confine on: clean, stash, checkout, switch, reset, worktree are judged on every non-option word (b8 step 3)', () => {
+  const p = withConfig({ commands: ['git', 'ls', 'cat', 'grep', 'find'] });
+  fs.mkdirSync(path.join(p, '.git'));
+  fs.mkdirSync(path.join(p, 'src'));
+  fs.writeFileSync(path.join(p, 'src', 'a.js'), 'x');
+  fs.mkdirSync(path.join(p, 'docs', 'nested', '.claude'), { recursive: true }); // a directory that reaches a protected name
+  const refused = [
+    'git checkout HEAD~1 -- .',
+    'git checkout HEAD~1 . -- src',
+    'git checkout HEAD~1',
+    'git checkout -f',
+    'git checkout other-branch',
+    'git switch -f other',
+    'git switch -c x',
+    'git reset --hard HEAD~1',
+    'git reset --hard',
+    'git stash',
+    'git stash pop',
+    'git stash list',
+    'git clean -fdx',
+    'git clean -n',
+    'git worktree add -- ../wt', // outside: the word rules
+    'git cherry-pick HEAD~1',
+    'git merge other',
+    'git clean -fd docs', // a word before -- that reaches .claude
+    'git clean -fd -- docs',
+    'git stash push docs -- src',
+    'git checkout docs -- src',
+    'git reset docs -- src',
+    'git switch docs -- src',
+    'git worktree add docs -- wt2',
+    'git stash push -- :/',
+    'git checkout other -- :/',
+  ];
+  for (const c of refused) dNo(dBash(p, c), /./, c);
+  assert.match(dBash(p, 'git checkout other-branch'), /^isolation\.subagents: git checkout is a git path pattern/);
+  assert.match(dBash(p, 'git clean -fd docs'), PATHSPEC);
+  for (const c of ['git stash push -- src', 'git clean -fdx -- src', 'git worktree add -- wt2', 'git checkout -- src/a.js', 'git checkout -- src', 'git reset -- src/a.js', 'git mv src/a.js src/b.js']) {
+    dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+  }
+});
+
+test('confine on: with a revision a directory operand is refused, existing or not (T-B10) (b8 step 4)', () => {
+  const p = withConfig({ commands: GIT_LIST });
+  fs.mkdirSync(path.join(p, '.git'));
+  fs.mkdirSync(path.join(p, 'src'));
+  fs.writeFileSync(path.join(p, 'src', 'a.js'), 'x');
+  const refused = [
+    'git restore -s HEAD~1 -- pkg', // gone from the disk, held a .mcp.json in the revision
+    'git restore -s HEAD~1 -- src',
+    'git restore -s HEAD~1 src',
+    'git restore --source HEAD~1 pkg',
+    'git restore --source=HEAD~1 -- pkg',
+    "git restore '--source=HEAD~1' -- src",
+    'git restore -sHEAD~1 -- pkg',
+    'git restore -Ws HEAD~1 -- pkg',
+    'git restore --sour=HEAD~1 -- pkg',
+    'git restore -s HEAD~1 -- missing.js', // a missing path may be a tree of the revision
+    'git restore -s HEAD~1',
+    'git restore -s HEAD~1 -- .',
+    'git checkout HEAD~1 -- pkg',
+    'git checkout HEAD~1 -- src',
+    'git checkout HEAD~1 -- src/a.js pkg',
+  ];
+  for (const c of refused) dNo(dBash(p, c), PATHSPEC, c);
+  assert.match(dBash(p, 'git restore -s HEAD~1 -- pkg'), /^isolation\.subagents: pkg is a git path pattern/);
+  // a protected name keeps its own text
+  dNo(dBash(p, 'git restore -s HEAD~1 -- .claude/settings.json'), /inside a \.claude directory/);
+  dNo(dBash(p, 'git restore -s HEAD~1 -- .mcp.json'), /\.claude directory \(or is \.mcp\.json\)/);
+  // single files that exist and are not protected stay allowed; no revision: as before
+  for (const c of ['git restore -s HEAD~1 -- src/a.js', 'git restore --source=HEAD~1 -- src/a.js', 'git restore -s HEAD~1 src/a.js', 'git checkout HEAD~1 -- src/a.js', 'git checkout -- src', 'git restore src', 'git restore -- src', 'git restore -W -- src']) {
+    dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+  }
+});
+
+test('confine on: pattern operands of find and grep that are one quoted piece are no paths; the others are judged as before (b8 step 6)', () => {
+  const p = withConfig({ commands: [...GIT_LIST, 'echo'] });
+  fs.mkdirSync(path.join(p, 'src'));
+  fs.writeFileSync(path.join(p, 'src', 'config.ts'), 'x');
+  const allowed = [
+    'find src -name "*.test.ts" -not -path "*/node_modules/*"',
+    "find src -name '*.test.ts' -not -path '*/node_modules/*'",
+    'find . -path "*/node_modules" -prune -o -name "*.ts" -print',
+    'find . -path "*/node_modules" -prune -o -name "*.ts" -print',
+    'find src ! -name "*.js"',
+    'find src -iname "*.TS" -ipath "*/Docs/*"',
+    'find src -wholename "*/a/*" -o -regex ".*/b/.*"',
+    'find . -not -path "*/.git/*" -name "*.md"',
+    'grep -rn --include="*.ts" foo src',
+    "grep -rn --exclude-dir='*/node_modules' foo .",
+    'grep -rn --exclude="*/x/*.js" foo .',
+    'grep -rn --exclude-dir=node_modules foo .',
+    'grep -rn --include=*.ts foo src',
+  ];
+  for (const c of allowed) dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+  const refused = [
+    'find src -name {a,../outside/x}', // brace expansion makes several words
+    'find src -name {a,/outside/x}',
+    'find src -not -path */node_modules/*', // unquoted: judged as before (a glob in the directory part)
+    'find . -path */node_modules -prune',
+    'find src -name /outside/x',
+    'find src -name ../outside',
+    'find "*/src" -name "*.ts"', // the start directory is judged as before
+    'find ../x -name "*.ts"',
+    'grep -rn --include=*/x/*.js foo .',
+    'grep -rn --exclude-dir=*/node_modules foo .',
+    'grep -rn --include=src/*.js foo .',
+    'grep --include "*/x" foo .', // the separate value is no attached one
+    'echo -name "*/x/*"', // not find
+    'cat -name "*/x/*"',
+  ];
+  for (const c of refused) dNo(dBash(p, c), /./, c);
+});
+
+test('confine on (win32): one letter, a colon and white space is no drive; x:y stays refused (b8 step 6)', { skip: !WIN }, () => {
+  const p = withConfig({ commands: GIT_LIST });
+  fs.mkdirSync(path.join(p, 'src'));
+  fs.writeFileSync(path.join(p, 'src', 'config.ts'), 'x');
+  for (const c of ['grep -n "a: b" src/config.ts', 'grep "a: b" src', 'grep -rn "x: y" src', 'cat "a:\tb"']) dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+  for (const c of ['grep -n "x:y" src/config.ts', 'grep a:b src', 'cat C: ../x', 'cat "C: x/../../y"']) dNo(dBash(p, c), /./, c);
+});
+
+test('confine on: the two odd texts of the git path rule name the right reason (L-7)', () => {
+  const p = withConfig({});
+  fs.mkdirSync(path.join(p, 'src'));
+  dNo(dBash(p, 'git show -o.claude/x'), /^isolation\.subagents: \.claude\/x is inside a \.claude directory \(or is \.mcp\.json\)/);
+  dNo(dBash(p, 'git log -o.git/x'), /^isolation\.subagents: \.git\/x is inside a \.git directory/);
+  // still refused, as before (any attached value with a slash is judged by what follows the first slash too)
+  dNo(dBash(p, 'git show -osrc/x'), /./);
+  dNo(dBash(p, 'git diff --output=src/x'), /./);
+  if (WIN) {
+    dNo(dBash(p, 'git log --output=CLAUDE~1/settings.json'), /^isolation\.subagents: CLAUDE~1\/settings\.json is inside a \.claude directory/);
+    dNo(dBash(p, 'cat CLAUDE~1/settings.json'), /inside a \.claude directory/);
+    dNo(dBash(p, 'cat MCP~1.JSO'), /\.mcp\.json/);
+    dNo(dBash(p, 'cat GIT~1/config'), /inside a \.git directory/);
+    dOk(dBash(p, 'cat notes~1.txt'));
+  }
+});
+
+// b8 C-1: ONE reader of here-documents (cmd.readHeredocs) for the command list and for the words. These are the reviewer's inputs
+// (n1, n1b, n10): bash runs the second command, so the list check must see it.
+test('confine on: a here-document the old two readers disagreed about no longer hides a command (C-1: n1, n1b, n10)', () => {
+  const p = withConfig({});
+  const NOT_LISTED = (c) => new RegExp(`^isolation\\.subagents: "${c.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}" is not on isolation\\.commands`);
+  const cases = [
+    ['cat <<EOF.x\nEOF.x\nnode evil.js\nEOF', 'node evil.js'],
+    ['cat <<EOF-1\nEOF-1\nnode evil.js\nEOF', 'node evil.js'],
+    ['grep "x\n<<EOF" in.txt\nnode evil.js\nEOF', 'node evil.js'],
+    ['cat <<a/b\na/b\ncurl http://x.invalid\na', 'curl http://x.invalid'],
+    ['cat in.txt # <<EOF\ncurl http://x.invalid\nEOF', 'curl http://x.invalid'],
+    ['cat "a\n<<\'EOF\'\n" ; curl http://x.invalid\nEOF', 'curl http://x.invalid'],
+    ['cat "a\n<<\'EOF\'\n"\ncurl http://x.invalid\nEOF', 'curl http://x.invalid'],
+    ['grep "x\n<<EOF" in.txt\ncurl http://x.invalid\nEOF', 'curl http://x.invalid'],
+    ['cat <<EOF.x\nnotes\nEOF.x\nnode -e "require(\'fs\').writeFileSync(\'x\',\'y\')"\nEOF', 'node -e', /^node -e/],
+    ['cat <<E"O"F\nEOF\ncurl http://x.invalid\nEOF.y', 'curl http://x.invalid'],
+    ['cat <<A <<B\na\nA\nb\nB\ncurl http://x.invalid\nA', 'curl http://x.invalid'],
+  ];
+  for (const [c, named, seg] of cases) {
+    dNo(dBash(p, c), seg ? /^isolation\.subagents: "node -e .* is not on isolation\.commands/ : NOT_LISTED(named), c);
+    assert.ok(cmd.segments(c).some((s) => (seg ? seg.test(s) : s === named)), `segments sees ${named}: ${c}`);
+  }
+  // `#` after ) starts a comment in bash: the line after it is a command line (the refusal names the odd `#<<EOF` segment first)
+  assert.ok(cmd.segments('(ls)#<<EOF\nnode evil.js\nEOF').includes('node evil.js'));
+  dNo(dBash(p, '(ls)#<<EOF\nnode evil.js\nEOF'), /./);
+  // a real document is still a document: its body is no command
+  dOk(dBash(p, 'cat <<EOF.x\ncurl http://x.invalid\nEOF.x'), 'tag EOF.x holds the body');
+  dOk(dBash(p, 'cat <<a/b\ncurl http://x.invalid\na/b'));
+  dOk(dBash(p, 'cat <<EOF-1\nnode evil.js\nEOF-1\ncat README.md'));
+  dOk(dBash(p, 'cat <<-EOF\n\tcurl http://x.invalid\n\tEOF'));
+});
+
+// The table of here-document shapes: lines (@B = a body line that bash must not run, @C = a command line it runs, each replaced by
+// its line number), and the line numbers bash treats as body or terminator (written by hand). `unsure` shapes are those the reader
+// declines to judge: nothing is dropped there, whatever bash does. `bash: false` shapes are not run through bash. `variant`: one of the extra texts
+// of cmd.extraTexts (a line ending in a backtick joined to the next, quotes dropped) breaks the quote balance, the reader is not sure
+// there and keeps the body lines as command lines, so segments() may show them (the safe side); the two readers still agree.
+const TAB = '\t';
+const HEREDOC_TABLE = [
+  ['plain', ['cat <<EOF', 'echo @B', 'EOF', 'echo @C'], [1, 2]],
+  ['single-quoted tag', ["cat <<'EOF'", 'echo @B $(x)', 'EOF', 'echo @C'], [1, 2]],
+  ['double-quoted tag', ['cat <<"EOF"', 'echo @B', 'EOF', 'echo @C'], [1, 2]],
+  ['backslash tag', ['cat <<\\EOF', 'echo @B', 'EOF', 'echo @C'], [1, 2]],
+  ['a blank between << and the tag', ['cat << EOF', 'echo @B', 'EOF', 'echo @C'], [1, 2]],
+  ['<<- strips leading tabs of the terminator', ['cat <<-EOF', `${TAB}${TAB}echo @B`, `${TAB}EOF`, 'echo @C'], [1, 2]],
+  ['<<- does not strip spaces', ['cat <<-EOF', 'echo @B', '  EOF', 'echo @B', 'EOF', 'echo @C'], [1, 2, 3, 4]],
+  ['a terminator with a trailing blank is no terminator', ['cat <<EOF', 'echo @B', 'EOF ', 'echo @B', 'EOF', 'echo @C'], [1, 2, 3, 4]],
+  ['tag with a dot', ['cat <<EOF.x', 'EOF.x', 'echo @C', 'EOF'], [1]],
+  ['tag with a dash', ['cat <<EOF-1', 'EOF-1', 'echo @C', 'EOF'], [1]],
+  ['tag with a slash', ['cat <<a/b', 'a/b', 'echo @C', 'a'], [1]],
+  ['quote removal in the tag', ['cat <<E"O"F', 'echo @B', 'EOF', 'echo @C'], [1, 2]],
+  ['an empty line in the body', ['cat <<EOF', '', 'echo @B', 'EOF', 'echo @C'], [1, 2, 3]],
+  ['two documents on one line', ['cat <<A <<B', 'echo @B', 'A', 'echo @B', 'B', 'echo @C'], [1, 2, 3, 4]],
+  ['<<- and << on one line', ['cat <<-A <<B', `${TAB}echo @B`, `${TAB}A`, 'echo @B', 'B', 'echo @C'], [1, 2, 3, 4]],
+  ['a document in a pipeline', ['cat <<EOF | cat', 'echo @B', 'EOF', 'echo @C'], [1, 2]],
+  ['a command after the operator on its line', ['cat <<EOF && echo @C', 'echo @B', 'EOF'], [1, 2]],
+  ['a command before the operator on its line', ['echo @C; cat <<EOF', 'echo @B', 'EOF'], [1, 2]],
+  ['a redirect before the operator', ['cat >/dev/null <<EOF', 'echo @B', 'EOF', 'echo @C'], [1, 2]],
+  ['a file descriptor before the operator', ['cat 0<<EOF', 'echo @B', 'EOF', 'echo @C'], [1, 2]],
+  ['inside $( )', ['x=$(cat <<EOF', 'echo @B', 'EOF', ')', 'echo @C'], [1, 2]],
+  ['inside backticks', ['x=`cat <<EOF', 'echo @B', 'EOF', '`', 'echo @C'], [1, 2], { variant: true }],
+  ['inside ( )', ['(cat <<EOF', 'echo @B', 'EOF', ')', 'echo @C'], [1, 2]],
+  ['inside $( ) in double quotes', ['echo "$(cat <<EOF', 'echo @B', 'EOF', ')"', 'echo @C'], [1, 2]],
+  ['after then', ['if true; then cat <<EOF', 'echo @B', 'EOF', 'fi', 'echo @C'], [1, 2]],
+  ['the body holds another operator', ['cat <<EOF', 'cat <<EOF2 @B', 'EOF', 'echo @C'], [1, 2]],
+  ['an unbalanced quote in a quoted body', ["cat <<'EOF'", 'echo "@B', 'EOF', 'echo @C'], [1, 2]],
+  ['a continued opening line', ['cat <<EOF \\', '  | cat', 'echo @B', 'EOF', 'echo @C'], [2, 3]],
+  ['an ANSI-C string before the operator', ["cat $'it\\'s' <<EOF", 'echo @B', 'EOF', 'echo @C'], [1, 2], { variant: true }],
+  ['an operator in double quotes, then a real one', ['echo "<<X" <<EOF', 'echo @B', 'EOF', 'echo @C'], [1, 2]],
+  ['CRLF line ends', ['cat <<EOF\r', 'echo @B\r', 'EOF\r', 'echo @C\r'], [1, 2], { bash: false }],
+  ['a here-string is no document', ['cat <<< foo', 'echo @C', 'EOF'], []],
+  ['an operator after a backslash is no operator', ['echo \\<<EOF', 'echo @C', 'EOF'], []],
+  ['an operator in a comment', ['echo hi # <<EOF', 'echo @C', 'EOF'], []],
+  ['an operator in a comment after )', ['(echo @C)#<<EOF', 'echo @C', 'EOF'], []],
+  ['an operator in a single-quoted string over a line break', ["echo 'a", '<<EOF', "b'", 'echo @C', 'EOF'], []],
+  ['an operator in a double-quoted string over a line break', ['echo "a', '<<EOF"', 'echo @C', 'EOF'], []],
+  ['no closing line', ['cat <<EOF', 'echo @C', 'echo @C'], [], { unsure: true }],
+  ['a tag with a variable', ['cat <<$X', 'echo @C', '$X'], [], { unsure: true }],
+  ['a tag with a substitution', ['cat <<$(x)', 'echo @C', '$(x)'], [], { unsure: true }],
+  ['(( ) arithmetic before the operator', ['((a=1)); cat <<EOF', 'echo @C', 'EOF'], [], { unsure: true }],
+  ['a quote left open on the operator line', ['cat <<EOF "a', 'echo @C', 'EOF'], [], { unsure: true }],
+];
+
+const bashPath = () => [process.env.GHORC_TEST_BASH, 'C:\\Program Files\\Git\\bin\\bash.exe', '/bin/bash', '/usr/bin/bash'].find((b) => b && fs.existsSync(b));
+
+test('here-documents: the two entry points drop the lines bash treats as body, and bash agrees (C-1 agreement table)', () => {
+  assert.ok(HEREDOC_TABLE.length >= 30, `${HEREDOC_TABLE.length} shapes`);
+  const bash = bashPath();
+  for (const [name, raw, dropped, opts = {}] of HEREDOC_TABLE) {
+    const lines = raw.map((l, k) => l.replace(/@B/g, `B${k}`).replace(/@C/g, `C${k}`));
+    const text = lines.join('\n');
+    const kept = lines.filter((_l, k) => !dropped.includes(k));
+    // entry 1: cmd.stripHeredocs (the command list) and entry 2: confine's words
+    assert.deepEqual(cmd.stripHeredocs(text).split('\n'), kept, `stripHeredocs: ${name}`);
+    assert.deepEqual(confine.heredocs(text).words.split('\n'), kept, `confine words: ${name}`);
+    const seen = cmd.segments(text).join('\n');
+    for (let k = 0; k < lines.length; k++) {
+      if (raw[k].includes('@C')) assert.ok(seen.includes(`C${k}`), `segments see line ${k}: ${name}`);
+      if (raw[k].includes('@B') && !opts.unsure && !opts.variant) assert.ok(!seen.includes(`B${k}`), `segments drop body line ${k}: ${name}`);
+    }
+    // the hand-written expectation agrees with bash itself: a body line is never run, a command line is
+    if (bash && opts.bash !== false && !opts.unsure) {
+      const r = require('node:child_process').spawnSync(bash, ['--norc', '-c', text], { encoding: 'utf8', timeout: 20000 });
+      const ran = new Set((r.stdout || '').split(/\r?\n/).map((l) => /^C(\d+)$/.exec(l)).filter(Boolean).map((m) => Number(m[1])));
+      const ranB = (r.stdout || '').split(/\r?\n/).some((l) => /^B\d+$/.test(l));
+      assert.equal(ranB, false, `bash ran a body line: ${name}`);
+      raw.forEach((l, k) => {
+        if (l.includes('@B')) assert.ok(dropped.includes(k), `hand table: line ${k} is body in bash: ${name}`);
+        if (l.includes('@C')) assert.ok(!dropped.includes(k) && ran.has(k), `bash ran command line ${k}: ${name} ${JSON.stringify(r.stdout)}`);
+      });
+    }
+  }
 });
 
 test('confine on: the texts of the false denies: the -m hint in T-B5, git --no-pager, cd and git -C (item 7)', () => {
@@ -1287,7 +1633,8 @@ test('confine on (win32): a ":" in a path after the drive is refused for tools; 
   dNo(dBash(p, 'git restore .git:x/config'), GITD);
   dNo(dBash(p, 'grep a:b ../x'), /outside the project/); // the cut form leaves the project
   dNo(dBash(p, 'cat ..:x/..'), /outside the project/);
-  dNo(dBash(p, 'grep "a: b" src'), /outside the project/); // unchanged: a one-letter name before the colon is a drive (drive-relative path)
+  dOk(dBash(p, 'grep "a: b" src')); // b8 step 6: one letter, a colon and white space is text, not a drive (was refused in b7)
+  dNo(dBash(p, 'grep "a:b" src'), /outside the project/); // without white space a one-letter name before the colon is a drive (drive-relative path)
   assert.match(dBash(p, 'cat > .mcp.json:x'), /^isolation\.subagents: \.mcp\.json:x is inside/, 'the text shows the word as written');
   // ordinary colons
   for (const c of [

@@ -164,6 +164,23 @@ test('hook failure: a guard that throws refuses the call of a profiled worker, a
   }
 });
 
+// b8 L-2: the fail-closed block reads the role like the rest of ghorc (trimmed, lower case) and GHORC_PROFILE trimmed.
+test('hook failure: a profiled worker whose role is written Worker, " worker " or WORKER is refused like worker (L-2)', () => {
+  const p = tmpProject({});
+  const payload = { hook_event_name: 'PreToolUse', session_id: sid(), tool_name: 'Read', tool_input: { file_path: `${p}/a.txt` }, cwd: p };
+  for (const role of ['Worker', ' worker ', 'WORKER', 'worker	']) {
+    for (const profile of ['1', ' 1 ']) {
+      const r = runScript('context-guard.cjs', payload, { env: { CLAUDE_PROJECT_DIR: p, GHORC_ROLE: role, GHORC_PROFILE: profile, GHORC_OUTBOX: '', GHORC_TEST_GUARD_THROW: '1' } });
+      assert.match(reasonOf(r), BROKEN, JSON.stringify([role, profile]) + r.out + r.err);
+    }
+  }
+  // not a worker, or not profiled: the throw stays a silent exit 0
+  for (const e of [{ GHORC_ROLE: 'workers', GHORC_PROFILE: '1' }, { GHORC_ROLE: 'Worker', GHORC_PROFILE: '' }, { GHORC_ROLE: 'Worker', GHORC_PROFILE: '2' }]) {
+    const r = runScript('context-guard.cjs', payload, { env: { CLAUDE_PROJECT_DIR: p, GHORC_OUTBOX: '', ...e, GHORC_TEST_GUARD_THROW: '1' } });
+    assert.equal(r.out.trim(), '', JSON.stringify(e) + r.out);
+  }
+});
+
 test('hook failure: a lib file that does not load refuses a profiled worker (message cut at 120 characters), and exits 0 silently elsewhere', () => {
   const p = tmpProject({});
   const copy = path.join(TEST_TMP, `hook-copy-${process.pid}-${Date.now()}`);
