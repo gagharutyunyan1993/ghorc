@@ -54,6 +54,26 @@ The project config is `<project>/.claude/ghorc.json`. `/ghorc:setup` copies a sh
     "allowedDomains": [],
     "denyRead": ["~/.ssh", "~/.aws", "~/.config/gh", "~/.claude", "~/.git-credentials", "~/.netrc", "~/.docker"]
   },
+  "unattended": {
+    "enabled": false,
+    "base": "HEAD",
+    "implementerModel": "sonnet",
+    "reviewerModel": "opus",
+    "maxTasksPerRun": 5,
+    "maxRunMinutes": 240,
+    "sessionMinutes": 45,
+    "reviewMinutes": 15,
+    "checkMinutes": 15,
+    "maxTurns": 80,
+    "reviewMaxTurns": 40,
+    "taskBudgetUsd": 10,
+    "runBudgetUsd": 30,
+    "fixRounds": 1,
+    "reviewMaxDiffLines": 4000,
+    "pauseMinutes": 60,
+    "autoMerge": false,
+    "mergeInto": ""
+  },
   "tabs": { "enabled": true, "maxWorkers": 3, "idleMin": 10, "overtimeMin": 45, "stopBlock": true, "notify": true },
   "criticalPaths": [],
   "capacity": {
@@ -226,6 +246,37 @@ a fatal config error.
   `isolation.allowedDomains[<i>]: not a domain name`.
 - `denyRead` (`~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.claude`, `~/.git-credentials`, `~/.netrc`, `~/.docker`): paths the
   sandbox hides. Fatal: `isolation.denyRead[<i>]: must be a non-empty path`.
+
+### unattended
+Opt-in unattended runner (`node scripts/unattended.cjs run`); off by default, and with the object absent nothing runs and
+no hook reads it. What it does, what it never does and what you trust when you switch it on: [unattended.md](unattended.md).
+There is no setup item: you switch it on in the file. A wrong type is reported as `unattended.<key>: expected <type>,
+got <type>`; every problem below is fatal (the runner refuses with `unattended: .claude/ghorc.json is invalid (...)`).
+`<v>` is the value as given (a string is printed in quotes).
+
+| key | default | allowed | problem for a wrong value |
+|---|---|---|---|
+| `enabled` | `false` | boolean. `true` needs `isolation.workerProfile` and `isolation.clone` true and `implementer` in `isolation.cloneRoles` (the default list has it) | `unattended.enabled: needs isolation.workerProfile and isolation.clone true and implementer in isolation.cloneRoles (an unattended worker runs only with the worker profile and in a clone)` |
+| `base` | `"HEAD"` | a revision name: not empty, no white space, not starting with `-`. The start of a task without `from` | `unattended.base: expected a revision name without spaces, not starting with "-", got <v>` |
+| `implementerModel` | `"sonnet"` | a model name: letters, digits, `.`, `-`, `[`, `]`; not starting with `-` | `unattended.implementerModel: expected a model name (letters, digits, ".", "-", "[", "]"), got <v>` |
+| `reviewerModel` | `"opus"` | the same; must differ from `implementerModel` (compared trimmed and ignoring case, over the merged values) | `unattended.reviewerModel: expected a model name (letters, digits, ".", "-", "[", "]"), got <v>` and `unattended.reviewerModel: must differ from unattended.implementerModel (the reviewer runs on another model)` |
+| `maxTasksPerRun` | `5` | whole number 1 to 50 | `unattended.maxTasksPerRun: expected a whole number from 1 to 50, got <v>` |
+| `maxRunMinutes` | `240` | whole number 10 to 1440 | `unattended.maxRunMinutes: expected a whole number from 10 to 1440, got <v>` |
+| `sessionMinutes` | `45` | whole number 5 to 240 (one implementer session) | `unattended.sessionMinutes: expected a whole number from 5 to 240, got <v>` |
+| `reviewMinutes` | `15` | whole number 2 to 120 | `unattended.reviewMinutes: expected a whole number from 2 to 120, got <v>` |
+| `checkMinutes` | `15` | whole number 1 to 120 (the fast check) | `unattended.checkMinutes: expected a whole number from 1 to 120, got <v>` |
+| `maxTurns` | `80` | whole number 5 to 500 (implementer) | `unattended.maxTurns: expected a whole number from 5 to 500, got <v>` |
+| `reviewMaxTurns` | `40` | whole number 3 to 200 | `unattended.reviewMaxTurns: expected a whole number from 3 to 200, got <v>` |
+| `taskBudgetUsd` | `10` | number 0.1 to 1000 (all sessions of one task) | `unattended.taskBudgetUsd: expected a number from 0.1 to 1000, got <v>` |
+| `runBudgetUsd` | `30` | number 0.1 to 10000 (the whole run, the pre-start rerun included) | `unattended.runBudgetUsd: expected a number from 0.1 to 10000, got <v>` |
+| `fixRounds` | `1` | whole number 0 to 2 (`0` sends every finding to you) | `unattended.fixRounds: expected a whole number from 0 to 2, got <v>` |
+| `reviewMaxDiffLines` | `4000` | whole number 100 to 50000 (a larger diff ends the task `waiting`) | `unattended.reviewMaxDiffLines: expected a whole number from 100 to 50000, got <v>` |
+| `pauseMinutes` | `60` | whole number 5 to 1440 (the pause when no reset time is known, and after a session without a result) | `unattended.pauseMinutes: expected a whole number from 5 to 1440, got <v>` |
+| `autoMerge` | `false` | boolean. `true` needs `mergeInto` | `unattended.autoMerge: needs unattended.mergeInto (the local branch to merge into)` |
+| `mergeInto` | `""` | a local branch name: no white space, not starting with `-`, not `HEAD`, no `..`, and none of the other shapes git refuses in a branch name | `unattended.mergeInto: expected a local branch name (no spaces, not starting with "-", not HEAD, no ".."), got <v>` |
+
+The budgets and bounds are applied as [unattended.md](unattended.md#limits-and-cost) describes. `check-config.cjs` prints an
+unknown key (for example a typo) as `unknown key: unattended.<name>`; that one is not fatal.
 
 ### tabs
 The tabs guard (`scripts/tabs-guard.cjs`, [hooks.md](hooks.md)) for the lead's terminal tabs on hc or herdr.

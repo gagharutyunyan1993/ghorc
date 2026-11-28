@@ -2,7 +2,42 @@
 
 ## Unreleased
 
-### Added
+### Added (unattended work)
+- Unattended work, opt-in (`unattended.enabled`, off by default; needs `isolation.workerProfile`, `isolation.clone`
+  and a passed pre-start check): `node scripts/unattended.cjs run` works through `.claude/unattended/queue.json` one
+  task at a time with no model lead: a clone, a headless profiled implementer (`claude -p`, `dontAsk`), a take into
+  `ghorc/q-<id>` committed by ghorc (unsigned, no hooks), the project's fast check (`checks.fast`, run on Windows only;
+  on Linux the result is `not run`), a read-only reviewer on another model answering through `--json-schema`, and a
+  verdict decided by code (the reviewer must have started read-only, be on another model, give a valid answer and have
+  read the whole diff). A task ends `done` (approved, waiting for the owner), `merged`, `waiting`, `failed` or
+  `paused`; each run writes `.claude/unattended/reports/<run>.md`. An empty or paused queue starts no session.
+- Usage limits are recognised from the session's stream-json; the run stops, `.claude/unattended/pause.json` holds the
+  reset time and the next run resumes the task at its step. A session without a result is never a success; with the
+  default budgets a task cut off that way is `failed` (the budget counts its whole share) instead of retried.
+- `status` and `add`; bounds per run and per task (tasks, minutes, USD, turns); at most `unattended.fixRounds` fix
+  rounds; a hold for a task added or changed during a run; a lock against two runs. 18 keys under `unattended`, all
+  checked by `check-config.cjs`.
+- Merge gate and an automatic local fast-forward into `unattended.mergeInto` (`unattended.autoMerge`, off by default):
+  one `git update-ref` by code of a branch no checkout holds, only after an approved review of exactly that commit and
+  a passing fast check, never over session config, sensitive or `criticalPaths` paths, never when the branch moved. Code
+  never pushes, fetches, tags or touches a remote.
+- `schedule-line [--at HH:MM | --every <hours>]` prints the Task Scheduler and cron lines; ghorc writes nothing into a
+  scheduler.
+- New page `docs/unattended.md` (what it does and never does, the queue, every printed text, what you trust); an
+  `unattended` section in `docs/configuration.md`; pointers in the workflow and isolation pages, the README and the lead
+  skill (clones `q-<id>-implementer` and branches `ghorc/q-*` belong to the runner).
+
+### Changed (unattended work)
+- `profile.cjs` exports `killTree`, `workerEnv` and `initProblems` (the pre-start judge is unchanged); `clone take` and
+  `clone drop` accept `noLiveCheck` (the runner has no tab to look at); `clone.cjs` exports `configDrift` and
+  `globMatch`; the ledger summary ignores lines of kind `unattended`.
+
+### Not run against a real usage limit, Task Scheduler, cron or Linux (unattended work)
+- Usage-limit recognition rests on Claude Code 2.1.332's own schema and strings and on the fake `claude` of the tests, not
+  on a refused session; a miss is paused and retried, never accepted.
+- The `schtasks` and cron lines were printed, not run; Linux was not run (no fast check there by design).
+
+### Added (subagent confinement and worker profile)
 - Subagent confinement, opt-in (`isolation.subagents`, default `"off"`). With `"on"`, a subagent's tool calls stay in the
   project: path arguments (`file_path`, `notebook_path`, `path` and other `...path`/`...file`/`...dir` fields) must
   resolve, links followed, inside the project, the main checkout's `.claude/ghorc-out` from a linked worktree, the
