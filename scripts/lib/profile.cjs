@@ -197,14 +197,20 @@ function makePrivate(root) {
   return unsafeDir(root) === null;
 }
 
-// Upper-case env names (besides PATH, CLAUDE_CONFIG_DIR, NODE_OPTIONS, GHORC_* and CLAUDE_CODE_*) that make a shell, the loader or a
-// language runtime load code: BASH_ENV, ENV, IFS, GCONV_PATH, LD_* and DYLD_*, NODE_PATH, PYTHONPATH, PYTHONSTARTUP, PYTHONHOME,
-// PERL5OPT, PERL5LIB, RUBYOPT, RUBYLIB, GIT_SSH, GIT_SSH_COMMAND, GIT_EXEC_PATH and GIT_CONFIG*. NODE_EXTRA_CA_CERTS is not one.
-const LOADS_CODE_ENV = /^(?:BASH_ENV|ENV|IFS|GCONV_PATH|NODE_PATH|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|PERL5OPT|PERL5LIB|RUBYOPT|RUBYLIB|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH)$|^(?:LD_|DYLD_|GIT_CONFIG)/;
+// The env names of the project's settings file that are known to change nothing a profiled worker's programs load or run (compared
+// in upper case): language and locale, time zone, terminal and color switches, the node environment name, CI, and the six git
+// identity names. Every other name is named by the scan: a variable that redirects where a program finds its configuration or state
+// (HOME, USERPROFILE, XDG_CONFIG_HOME, APPDATA, TMP, TEMP, TMPDIR, NPM_CONFIG_*, COMSPEC, PATHEXT ...) or makes it load code is the
+// same class, and a list of those never ends.
+const HARMLESS_ENV = new Set([
+  'LANG', 'LANGUAGE', 'TZ', 'TERM', 'COLORTERM', 'NO_COLOR', 'FORCE_COLOR', 'NODE_ENV', 'CI',
+  'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_AUTHOR_DATE', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'GIT_COMMITTER_DATE',
+]);
+const harmlessEnv = (u) => HARMLESS_ENV.has(u) || u.startsWith('LC_');
 
-// Keys of the project's .claude/settings.json that a profiled worker would load (setting source project) and that would widen
-// it: allow rules, extra directories, a default mode, a sandbox block, MCP server approvals, and env entries named PATH,
-// CLAUDE_CONFIG_DIR, NODE_OPTIONS, GHORC_*, CLAUDE_CODE_* or one of LOADS_CODE_ENV (listed as env.<NAME>). hooks, enabledPlugins and apiKeyHelper are
+// Keys of the project's .claude/settings.json that a profiled worker would load (setting source project) and that could widen
+// it: allow rules, extra directories, a default mode, a sandbox block, MCP server approvals, and every env entry except the
+// harmless names of HARMLESS_ENV (listed as env.<NAME>). hooks, enabledPlugins and apiKeyHelper are
 // not named: for the settings file of the directory the check ran in (the project root) the check's sessions and the
 // fingerprint cover them; a worker started in another directory (a worktree has its own .claude/settings.json) is compared
 // against the verdict's projectSettingsSha at start by the tabs guard. null when the file is absent or holds none of them; a
@@ -235,13 +241,11 @@ function projectSettingsKeys(root) {
   if (j.sandbox !== undefined) keys.push('sandbox');
   if (j.enableAllProjectMcpServers !== undefined) keys.push('enableAllProjectMcpServers');
   if (filled(j.enabledMcpjsonServers)) keys.push('enabledMcpjsonServers');
-  // env entries that change what the worker's programs or ghorc's hook see: PATH, CLAUDE_CONFIG_DIR, NODE_OPTIONS (a --require
-  // there runs a file inside every hook process), GHORC_*, CLAUDE_CODE_*, and every variable that makes a shell, the loader or
-  // node, python, perl, ruby or git load code (a hook is a node program started through a shell): see LOADS_CODE_ENV
+  // env entries change what the worker's programs and ghorc's hook see (PATH, NODE_OPTIONS, HOME, a shell or loader variable ...):
+  // every one is named except the harmless names
   if (isObj(j.env)) {
     for (const n of Object.keys(j.env)) {
-      const u = n.toUpperCase();
-      if (u === 'PATH' || u === 'CLAUDE_CONFIG_DIR' || u === 'NODE_OPTIONS' || u.startsWith('GHORC_') || u.startsWith('CLAUDE_CODE_') || LOADS_CODE_ENV.test(u)) keys.push(`env.${n}`);
+      if (!harmlessEnv(n.toUpperCase())) keys.push(`env.${n}`);
     }
   }
   return keys.length ? keys : null;
@@ -260,7 +264,7 @@ function settingsSha(dir) {
 // -> the startState text of state `project-settings`, or null.
 function projectSettingsProblem(root) {
   const keys = projectSettingsKeys(root);
-  return keys ? `worker profile: .claude/settings.json of this project holds ${keys.join(', ')} (or cannot be read), which a profiled worker would load too and which would widen it. Move these keys to .claude/settings.local.json (a profiled worker does not load that file), then start the worker again.` : null;
+  return keys ? `worker profile: .claude/settings.json of this project holds ${keys.join(', ')} (or cannot be read), which a profiled worker would load too and which could widen it. Move these keys to .claude/settings.local.json (a profiled worker does not load that file), then start the worker again.` : null;
 }
 
 const statOrNull = (p) => {

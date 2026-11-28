@@ -1529,10 +1529,44 @@ test('confine on (win32): "a: b" is text only in a text position; elsewhere X: i
     'git log --grep x "C: \\Users\\x"',
     // an option this reader does not know may take the next word as its value: then no word is known to be the pattern
     'grep --exclude-from "C: \\pats" x src',
-    'grep -m 5 "a: b" src',
     'rg --file-type "C: \\x" x src',
+    // b11 step 1: a long option with = is known only by an exact name; an abbreviation is mapped only to --regexp or --file
+    'grep --reg=x "C: \\Users\\x"', // --reg is --regexp: the pattern is given, the operand is a file
+    'grep --regex x "C: \\Users\\x"',
+    'grep --colour=always "C: \\Users\\x" src', // colour is not an exact entry of the known list: not sure, no word is text
+    'grep --unknown=1 "a: b" src',
+    'grep --fil=x "a: b" src', // --fil is ambiguous (--file, --files-with-matches, ...)
+    'rg --reg=x "C: \\x"', // for rg --reg also fits --regex-size-limit: not sure
+    'git blame -S "C: \\revs" src/a.js', // blame -S reads a file
+    'git blame --grep "C: \\x" src/a.js',
+    'git blame -G "C: \\x" src/a.js',
+    'git --no-pager blame -S "C: \\revs" src/a.js',
+    'git log --grep x -- "C: \\x"', // the words after -- are paths (b11 addition b)
+    'git log -- --grep "C: \\x"',
+    // b11 addition a: a short bundle is walked like getopt does
+    'grep -eA "C: \\Users\\x"', // e takes A as its value: the pattern is A, the next word is a file
+    'grep -fe "C: \\x" src', // f takes e as its value (a pattern file): the operand is a file
+    'rg -je "C: \\x"', // j takes e (not a number): not sure
+    'grep -A "a: b" "C: \\x"',
   ];
   for (const c of refused) dNo(dBash(p, c), /./, c);
+  const allowed2 = [
+    'grep --regexp="a: b" src',
+    'grep --reg="a: b" src', // mapped: --regexp, the pattern is text
+    'grep --regex "a: b" src',
+    'git log --grep "fix: x"',
+    'git show -S "a: b"',
+    'git diff -G "a: b"',
+    'git --no-pager log --grep "fix: x"',
+    'grep -A 3 "a: b" src', // b11 addition a
+    'grep -ie "a: b" src',
+    'grep -m5 "a: b" src',
+    'grep -m 5 "a: b" src', // b10 listed it as refused (-m unknown); the bundle walk now knows -m takes the next word
+    'grep -nA3 "a: b" src',
+    'rg -ie "a: b" src',
+    'rg -g "*.ts" "a: b" src',
+  ];
+  for (const c of allowed2) dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
 });
 
 test('confine on: the two odd texts of the git path rule name the right reason (L-7)', () => {

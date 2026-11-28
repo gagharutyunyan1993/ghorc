@@ -734,23 +734,34 @@ function markText(prog, ws, out) {
     return;
   }
   if (name === 'git') {
-    for (let i = 0; i < ws.length; i++) {
+    // only the subcommands whose --grep, -S and -G take a pattern or a string to look for; `git blame -S <revs-file>` reads a file
+    const k = ws[0] && ws[0].value === '--no-pager' ? 1 : 0;
+    if (!ws[k] || !['log', 'show', 'diff', 'whatchanged', 'rev-list'].includes(ws[k].value)) return;
+    for (let i = k + 1; i < ws.length; i++) {
       const v = ws[i].value;
+      if (v === '--') break; // the words after it are paths
       if (v === '--grep' || v === '-S' || v === '-G') {
-        if (ws[i + 1]) out.add(ws[i + 1]);
+        if (ws[i + 1] && ws[i + 1].value !== '--') out.add(ws[i + 1]);
         i++;
       } else if (v.startsWith('--grep=') || /^-[SG]./.test(v)) out.add(ws[i]);
     }
     return;
   }
   if (!['grep', 'egrep', 'fgrep', 'rg'].includes(name)) return;
-  // Only option words that take no value, or carry it in the word itself (--x=y), are known: an option this reader does not know
-  // may take the NEXT word as its value (--exclude-from FILE, -m 5), and then it cannot tell which word is the pattern, so no
-  // word is text (all are paths).
-  const flags = name === 'rg' ? 'iSsnNFwxvcloqHIuUazLhV' : 'EFGPiIvwxcLlonqsHhbTUuazZrRyV';
-  const longFlags = name === 'rg'
+  // Only option words whose value is known are accepted: a short bundle is walked like getopt does (a letter that takes a value
+  // takes the rest of the bundle, or the next word), a long option must be an exact name of the lists below (or an abbreviation of
+  // --regexp or --file that no other known name shares). An option this reader does not know may take the NEXT word as its value
+  // (--exclude-from FILE), and then it cannot tell which word is the pattern: no word is text (all are paths).
+  const rg = name === 'rg';
+  const flags = rg ? 'iSsnNFwxvcloqHIuUazLhV' : 'EFGPiIvwxcLlonqsHhbTUuazZrRyV'; // letters that take no value
+  const valued = rg ? 'efgtTrmABCMjE' : 'efABCmdD'; // letters that take a value
+  const numeric = 'ABCmMj'; // the value of these is a number; another one is not read as valid
+  const longFlags = rg
     ? ['hidden', 'no-ignore', 'files-with-matches', 'files-without-match', 'line-number', 'no-line-number', 'ignore-case', 'smart-case', 'fixed-strings', 'word-regexp', 'line-regexp', 'count', 'only-matching', 'quiet', 'no-follow', 'no-messages', 'heading', 'no-heading', 'with-filename', 'no-filename', 'text', 'invert-match', 'unrestricted', 'multiline', 'pcre2']
     : ['recursive', 'dereference-recursive', 'line-number', 'ignore-case', 'no-ignore-case', 'invert-match', 'word-regexp', 'line-regexp', 'count', 'files-with-matches', 'files-without-match', 'only-matching', 'quiet', 'silent', 'no-messages', 'with-filename', 'no-filename', 'null', 'text', 'extended-regexp', 'fixed-strings', 'basic-regexp', 'perl-regexp', 'byte-offset', 'initial-tab', 'unix-byte-offsets', 'null-data', 'binary', 'line-buffered'];
+  // names that exist but that this reader does not accept as known: they only make an abbreviation ambiguous
+  const others = rg ? ['regex-size-limit', 'replace', 'files', 'field-context-separator'] : ['after-context', 'before-context', 'binary-files', 'color', 'colour', 'context', 'devices', 'directories', 'exclude', 'exclude-from', 'exclude-dir', 'group-separator', 'include', 'label', 'max-count', 'no-group-separator'];
+  const names = [...longFlags, 'regexp', 'file', ...others];
   let patternGiven = false;
   let sure = true;
   let dashes = false;
@@ -760,19 +771,44 @@ function markText(prog, ws, out) {
     const v = ws[i].value;
     if (!dashes && v === '--') {
       dashes = true;
-    } else if (!dashes && v.startsWith('-')) {
-      if (v === '--regexp' || /^-[A-Za-z]*e$/.test(v)) {
+    } else if (!dashes && v.startsWith('--')) {
+      const eq = v.includes('=');
+      const nm = v.slice(2).split('=')[0];
+      let full = null; // the long option the word is: an exact known name, or an unambiguous abbreviation of --regexp or --file
+      if (longFlags.includes(nm) || nm === 'regexp' || nm === 'file') full = nm;
+      else {
+        const c = names.filter((n) => n.startsWith(nm));
+        if (c.length === 1 && (c[0] === 'regexp' || c[0] === 'file')) full = c[0];
+      }
+      if (full === 'regexp') {
         patternGiven = true;
-        if (ws[i + 1]) text.push(ws[i + 1]);
-        i++;
-      } else if (v.startsWith('--regexp=')) {
+        if (eq) text.push(ws[i]);
+        else if (ws[i + 1]) {
+          text.push(ws[i + 1]);
+          i++;
+        }
+      } else if (full === 'file') {
         patternGiven = true;
-        text.push(ws[i]);
-      } else if (v === '--file' || /^-[A-Za-z]*f$/.test(v)) {
-        patternGiven = true;
-        i++; // the next word is a file: a path
-      } else if (v.startsWith('--file=') || /^-[A-Za-z]*[ef]./.test(v)) patternGiven = true;
-      else if (v.startsWith('--') ? !(v.includes('=') || longFlags.includes(v.slice(2))) : !new RegExp(`^-[${flags}]+$`).test(v)) sure = false;
+        if (!eq) i++; // the next word is a file: a path
+      } else if (full === null) sure = false;
+    } else if (!dashes && v.startsWith('-') && v !== '-') {
+      for (let j = 1; j < v.length; j++) {
+        const ch = v[j];
+        if (flags.includes(ch)) continue;
+        if (!valued.includes(ch)) {
+          sure = false;
+          break;
+        }
+        const rest = v.slice(j + 1);
+        if (numeric.includes(ch) && !/^\d*$/.test(rest)) sure = false;
+        if (ch === 'e' || ch === 'f') patternGiven = true;
+        if (!rest) {
+          // the next word is the value: the pattern for e (text), a file for f, any other value is no operand
+          if (ch === 'e' && ws[i + 1]) text.push(ws[i + 1]);
+          i++;
+        }
+        break;
+      }
     } else operands.push(ws[i]);
   }
   if (!patternGiven && operands.length) text.push(operands[0]);
