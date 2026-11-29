@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- When the owner lists `cd`, `pushd`, `popd`, the PowerShell forms or `git`, a subagent line with a directory change or
+  a `git -C <dir>` is allowed only when two judgments both allow it: one reads every word from the starting directory,
+  as before this version (so a `..` after a change must also stay inside from there), the other follows the changes
+  and judges each later command from the directory it runs in (`cd docs && rm -rf nested` is refused when
+  `docs/nested` holds a `.claude`). Lines with a change are therefore judged more strictly than before; the only lines
+  newly allowed are `git -C <dir>` lines such as `git -C src status`. When the directory cannot be told (`cd -`, a
+  glob, a loop, `eval`, `CDPATH`, `x=1 cd`, a path-written changer), every later command of that shell context is
+  refused with T-B15, except text printers. The default list is unchanged.
+
+### Known limits
+- The directory option of other programs (`make -C`, `npm --prefix`, `tar -C`, `env -C`) is judged as a word but
+  the later words are not judged from it; the string of `bash -c` is not parsed; `env` in front of a program is not
+  looked through; a directory change does not carry into the next command of the agent; `CDPATH` is read from the
+  hook's environment, not from the agent's shell; a change made outside the line (an earlier call) is not seen; a
+  profile `cd` function or `cdable_vars` is not seen (only a line whose words are inside from both directories can be
+  affected), so do not list `cd` with one; only the spelling `git` gets the
+  git rules (`git.exe`, `GIT` do not); a callback of `mapfile -C`, `readarray -C`, `trap` or `eval` in a line with no
+  directory change is not seen (do not list them).
+- The refusal of `add` and `run` inside a worker clone (C-29) recognises a clone only under the clones directory of the
+  `GHORC_TMP` in force; with another `GHORC_TMP` value the clone is treated as a project. Use one value per project.
+
 ## 0.14.0 - 2026-11-29
 
 ### Added

@@ -51,7 +51,18 @@ action are in that page. The beginning of each text is quoted here exactly as th
   confinement is on.` The command is not on the list (the quoted text is cut after 120 characters). The owner adds it to
   `isolation.commands` (for a profiled worker this also changes the generated settings file, so run the pre-start check
   again). When the text ends with `Run the command from the project directory and name paths from there.` the command
-  began with `cd ...` or `git -C ...`: write the paths from the project directory. The quoted text can also be the
+  began with `cd ...` or `git -C ...` (the default list refuses these by name): write the paths from the project
+  directory. A project that lists them can instead see `... the command changes directory with "<chg>" and the directory
+  it ends in cannot be told from the text, so <w> cannot be judged against it; ...`: the line holds a directory change
+  whose result cannot be told (`cd -`, `~`, a glob, a change in a loop, `CDPATH`) or a command after such a change,
+  also one without a path word. Write the path from the project directory instead of changing directory, or run the
+  program with a path or as a command line of its own. A `cd` into a directory that does not exist yet is judged from
+  both directories (the one before it too), so a later `..` or `.` can be refused with an outside-the-project text:
+  create the directory in one command line and use it in the next, or write the paths from the project directory.
+  With `cd` or `git` listed a line is also read from the starting directory, so `cd src && cat ../README.md` or
+  `git -C src restore a.js` is refused with an outside-the-project or git-path text: write the path from the project
+  directory (`git restore src/a.js`, `cat src/a.js`).
+  The quoted text can also be the
   program after `find -exec`, `-execdir`, `-ok` or `-okdir`, or a fourth level of nested `find` (that text names the
   inner command although the cause is the depth).
 - `isolation.subagents: a subagent command may not use variables, substitutions or backticks while confinement is on
