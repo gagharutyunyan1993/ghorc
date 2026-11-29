@@ -2981,3 +2981,119 @@ test('confine on: directory changes (k2, C4): a walk that does not depend on the
   const rm = reads(`${worlds}rm -rf ${abs}; rm -rf ${abs}; rm -rf ${abs}`).n;
   assert.ok(rm <= one * 4 + 40, `three rm -rf behind 16 directories: ${rm} reads, one find: ${one}`);
 });
+
+// ---- round k3: command -v, a target that is not there, mapfile, cd~, the PowerShell echo -------------------------------------------------
+
+const K3_LIST = [...K2_LIST, 'mapfile', 'readarray', 'cd~', 'command -v', 'command -V', 'command -pv', 'command -vp', 'Out-File'];
+
+test('confine on: directory changes (k3, R2-1): command -v and -V describe and run nothing; only -p and -- are skipped before a changer, any other option leaves the directory unknown', () => {
+  const p = cdProject(K3_LIST);
+  // the shape of the review: the default-like list plus the one entry `command -v` (cd is not listed at all)
+  const q = cdProject([...GIT_LIST, 'command -v']);
+  table(q, dBash, [
+    ['command -v cd src && cat README.md > ../victim.txt', T_OUT],
+    ['command -v cd src/sub && cat a.js > ../../x.txt', T_OUT],
+    ['command -v cd src && cat README.md', null],
+  ]);
+  table(p, dBash, [
+    ['command -v cd src && cat README.md > ../victim.txt', T_OUT],
+    ['command -V cd git && cat README.md > ../victim.txt', T_OUT],
+    ['cd src && command -v cd sub && cat a.js > ../../victim.txt', T_OUT],
+    ['command -v cd src && git log -n 1 > ../victim.txt', T_OUT],
+    ['command -pv cd src && cat README.md > ../victim.txt', T_OUT],
+    ['command -vp cd src && cat README.md > ../victim.txt', T_OUT],
+    ['command -v cd src && cat README.md', null],
+    ['command -v cd; cat a.js', null],
+    ['command -v ls && cat a.js', null],
+    ['command -pv cd src', null],
+    // -p and -- are skipped: the changer runs
+    ['command -p cd src && cat a.js', null],
+    ['command -p cd src && cat ../README.md', null],
+    ['command -- cd src && cat a.js', null],
+    ['command -p -- cd src && cat ../README.md', null],
+    ['cd src && command -p cd .. && cat README.md', null],
+    ['cd src && command -p cd .. && cat README.md > ../victim.txt', T_OUT],
+    ['time -p cd src && cat ../README.md', null],
+    ['time -- cd src && cat ../README.md', null],
+    ['builtin -- cd src && cat ../README.md', null],
+    ['builtin cd src && cat ../README.md', null],
+    // any other option word in front of a changer: the directory is unknown (T-B15), also for a line that writes nothing outside
+    ['command -x cd src && cat README.md > ../victim.txt', T_UNKNOWN],
+    ['command -x cd src && cat a.js', T_UNKNOWN],
+    ['command -pe cd src && cat a.js', T_UNKNOWN],
+    ['time -x cd src && cat README.md > ../victim.txt', T_UNKNOWN],
+    ['time -f cd src && cat a.js', T_UNKNOWN],
+    ['builtin -x cd src && cat a.js', T_UNKNOWN],
+    ['builtin -p cd src && cat README.md > ../victim.txt', T_UNKNOWN],
+    ['cd src && builtin -x cd .. && cat README.md > ../victim.txt', T_UNKNOWN],
+    ['command -x popd && cat a.js', T_UNKNOWN],
+    // after an unknown directory `command -v` prints and is no printer in the exception list: refused with the others
+    ['cd - && command -v cd && cat a.js', T_UNKNOWN],
+  ]);
+});
+
+test('confine on: directory changes (k3, R2-4): a literal target that is not a directory now leaves the directory before the change possible too', () => {
+  const p = cdProject(K3_LIST);
+  table(p, dBash, [
+    ['cd nope && rm -rf .', PATHSPEC],
+    ['cd HOME && rm -rf .', PATHSPEC],
+    ['cd nope && rm -rf ../src', T_OUT],
+    ['cd nope && cat ../README.md > ../x.txt', T_OUT],
+    ['time cd nope && rm -rf ../victim.txt', T_OUT],
+    ['command cd nope && rm -rf ../victim.txt', T_OUT],
+    ['cd nope/deeper && rm -rf ../..', PATHSPEC],
+    ['cd x.txt && cat ../README.md > ../x.txt', T_OUT],
+    ['pushd nope && cat ../README.md > ../x.txt', T_OUT],
+    // both directories pass: allowed
+    ['mkdir -p build && cd build && make', null],
+    ['mkdir -p build && cd build && cat a.js', null],
+    ['mkdir -p build/sub && cd build/sub && make', null],
+    ['cd nope && make', null],
+    ['cd nope && cat a.js', null],
+    // both directories do not pass: refused as for the directory before the change
+    ['mkdir -p build && cd build && cat ../README.md', T_OUT],
+    ['mkdir -p build && cd build && cat ../README.md > ../x.txt', T_OUT],
+    // a target that is there is followed as before
+    ['cd src && cat ../README.md', null],
+    ['cd src/sub && cat ../../README.md', null],
+    ['cd docs && rm -rf nested', PATHSPEC],
+    // an absolute target that is not there does not make an unknown directory known
+    ['cd - && cd /nonexistent/zz && cat a.js', REF],
+  ]);
+  table(p, dPs, [
+    ['Set-Location nope && Set-Content -Path ../victim.txt -Value y', T_OUT],
+    ['Set-Location nope && Get-Content ../README.md', T_OUT],
+    ['Set-Location src && Get-Content ../README.md', null],
+  ]);
+});
+
+test('confine on: directory changes (k3, R2-2, R2-3): mapfile and readarray hide a change like eval; PowerShell cd~ is a changer with an unknown target', () => {
+  const p = cdProject(K3_LIST);
+  table(p, dBash, [
+    ['cd src && mapfile -C "cd ..;:" -c 1 < a.js && cat README.md > ../victim.txt', T_UNKNOWN],
+    ['cd src && readarray -C "cd .." -c 1 < a.js && cat README.md > ../victim.txt', T_UNKNOWN],
+    ['cd src && mapfile -t x < a.js && cat a.js', T_UNKNOWN],
+    // no changer in the line: judged as before
+    ['mapfile -t x < src/a.js && cat README.md', null],
+  ]);
+  table(p, dPs, [
+    ['Set-Location src/sub && cd~ && Get-ChildItem ../.. > ../../x.txt', exactly(cdUnknown('cd~', 'Get-ChildItem'))],
+    ['Set-Location src/sub; cd~; Set-Content -Path x.txt -Value y', exactly(cdUnknown('cd~', 'Set-Content'))],
+    ['cd~ ; Set-Content -Path x.txt -Value y', exactly(cdUnknown('cd~', 'Set-Content'))],
+    ['cd~ ; Write-Output done', null],
+  ]);
+});
+
+test('confine on: directory changes (k3): the PowerShell echo is a text printer like Write-Output where the directory is unknown, with no redirect and no pipeline after it', () => {
+  const p = cdProject(K3_LIST);
+  table(p, dPs, [
+    ['Set-Location -LiteralPath src; echo hi', null],
+    ['Set-Location Temp:; echo hi', null],
+    ['Set-Location -LiteralPath src; Write-Output hi', null],
+    ['Set-Location -LiteralPath src; echo hi > out.txt', T_UNKNOWN],
+    ['Set-Location -LiteralPath src; echo hi | Set-Content out.txt', T_UNKNOWN],
+    ['Set-Location -LiteralPath src; echo hi | Out-File out.txt', T_UNKNOWN],
+    ['Set-Location -LiteralPath src; echo (Remove-Item -Recurse src)', T_UNKNOWN],
+    ['Set-Location -LiteralPath src; Get-ChildItem', T_UNKNOWN],
+  ]);
+});

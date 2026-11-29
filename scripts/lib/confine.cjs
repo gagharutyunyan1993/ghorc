@@ -1292,12 +1292,12 @@ function findReason(ws, cwd, roots) {
 // but a command that only prints text. The same for a changer in a loop body (the body and all that follows), and for a line that holds
 // a changer together with something that can run a change out of sight (eval, trap, source, a function, Invoke-Expression ...).
 const SH_CHANGERS = { cd: 'cd', pushd: 'push', popd: 'pop' };
-// cd.. is the function Set-Location ..; cd\ and cd/ go to the root of the drive (a target the text does not tell)
-const PS_CHANGERS = { 'set-location': 'cd', sl: 'cd', cd: 'cd', chdir: 'cd', 'push-location': 'push', pushd: 'push', 'pop-location': 'pop', popd: 'pop', 'cd..': 'cd', 'cd\\': 'cd', 'cd/': 'cd' };
+// cd.. is the function Set-Location ..; cd\ and cd/ go to the root of the drive and cd~ to the home directory (a target the text does not tell)
+const PS_CHANGERS = { 'set-location': 'cd', sl: 'cd', cd: 'cd', chdir: 'cd', 'push-location': 'push', pushd: 'push', 'pop-location': 'pop', popd: 'pop', 'cd..': 'cd', 'cd\\': 'cd', 'cd/': 'cd', 'cd~': 'cd' };
 // words that run the next word as a command (a reserved word, builtin cd, command cd)
 const LEAD_WORDS = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time', 'builtin', 'command']);
 // what can run a directory change out of sight of this reader: with a changer in the line the directory is unknown for all of it
-const DYNAMIC_SH = new Set(['eval', 'trap', 'shopt', 'source', '.', 'alias', 'function']);
+const DYNAMIC_SH = new Set(['eval', 'trap', 'shopt', 'source', '.', 'alias', 'function', 'mapfile', 'readarray']);
 const DYNAMIC_PS = new Set(['invoke-expression', 'iex', 'invoke-command', 'icm', 'start-job', '.', 'function', 'filter']);
 // PowerShell commands that run a script block: a changer inside a { } behind one of them is out of sight
 const BLOCK_PS = new Set(['foreach-object', 'foreach', '%', 'where-object', 'where', '?']);
@@ -1305,7 +1305,7 @@ const LOOPS_SH = new Set(['for', 'while', 'until', 'select']);
 const LOOPS_PS = new Set(['for', 'foreach', 'while', 'do']);
 // commands that print text (a redirect makes them write a file): allowed where the directory is unknown
 const PRINTERS_SH = new Set(['echo', 'printf', 'true', 'false', ':', 'exit']);
-const PRINTERS_PS = new Set(['write-output', 'write-host', 'exit']);
+const PRINTERS_PS = new Set(['write-output', 'write-host', 'echo', 'exit']);
 const MAX_WORLDS = 16; // more possible directories than this are one unknown directory
 const MAX_NEST = 64;
 const OPS = /&&|\|\||\|&|;;|[|;&\n(){}]/g;
@@ -1314,24 +1314,36 @@ const relativeWord = (w, program) => {
   return p !== null && !path.isAbsolute(p) && (!program || /[\\/]/.test(p));
 };
 
-// The command a group runs, behind the words that run the next word as a command: { name, ws, neg, names }. `neg`: a ! on the way (the
-// status of what follows is turned around); `names`: every word on the way. `command` and `time` take options (command -p cd ..,
-// time -p cd ..): they are skipped.
+// The command a group runs, behind the words that run the next word as a command: { name, ws, neg, names, opaque }. `neg`: a ! on the
+// way (the status of what follows is turned around); `names`: every word on the way. After `command` only -p and -- are skipped, after
+// `time` only -p and --, after `builtin` only --; `command -v` and `command -V` (any bundle with v or V) describe and run nothing: the
+// command is `command` itself. Any other option word there: what runs cannot be told (`opaque`).
 function effectiveOf(g, powershell) {
-  const nameOf = (x) => (powershell && /^cd(?:\.\.|[\\/])$/i.test(x) ? x.toLowerCase() : baseName(x));
+  const nameOf = (x) => (powershell && /^cd(?:\.\.|[\\/~])$/i.test(x) ? x.toLowerCase() : baseName(x));
   let name = nameOf(g.prog);
   let ws = g.ws;
   let neg = false;
+  let opaque = false;
   const names = [name];
   for (let i = 0; i < 4 && LEAD_WORDS.has(name); i++) {
     if (name === '!') neg = true;
-    if (name === 'command' || name === 'time') while (ws.length && ws[0].value.startsWith('-')) ws = ws.slice(1);
+    if (name === 'command' || name === 'time' || name === 'builtin') {
+      let describes = false;
+      while (ws.length && ws[0].value.startsWith('-') && ws[0].value !== '-') {
+        const v = ws[0].value;
+        ws = ws.slice(1);
+        if (v === '--') break;
+        if (name === 'command' && /^-[pvV]+$/.test(v)) describes = describes || /[vV]/.test(v);
+        else if (!(name === 'time' && v === '-p')) opaque = true;
+      }
+      if (describes && !opaque) return { name, ws, neg, names, opaque };
+    }
     if (!ws.length) break;
     name = nameOf(ws[0].value);
     names.push(name);
     ws = ws.slice(1);
   }
-  return { name, ws, neg, names };
+  return { name, ws, neg, names, opaque };
 }
 
 // { kind: 'cd' | 'push' | 'pop', name, ws, neg, text } when the command is a directory change (also behind a reserved word), else null
@@ -1340,7 +1352,7 @@ function changerOf(g, powershell, cdpath) {
   const e = effectiveOf(g, powershell);
   if (!Object.prototype.hasOwnProperty.call(table, e.name)) return null;
   const text = [g.prog, ...g.ws.map((w) => w.value)].join(' ');
-  return { kind: table[e.name], name: e.name, ws: e.ws, neg: e.neg, cdpath: Boolean(cdpath), text: text.length > 60 ? `${text.slice(0, 60)}...` : text };
+  return { kind: table[e.name], name: e.name, ws: e.ws, neg: e.neg, opaque: e.opaque, cdpath: Boolean(cdpath), text: text.length > 60 ? `${text.slice(0, 60)}...` : text };
 }
 
 // The one literal target of cd or pushd, { value, physical, maybe }, or null when the text does not tell: no operand, more than one,
@@ -1348,7 +1360,7 @@ function changerOf(g, powershell, cdpath) {
 // with CDPATH set in the environment or named anywhere in the line (Bash) a name that is not spelled from / ./ ../ or a drive. A file descriptor number of a redirect is no operand;
 // PowerShell -ErrorAction <value>, -Verbose and -Debug change nothing; -WhatIf and -Confirm mean the change may not run (`maybe`).
 function changeTarget(ch, powershell) {
-  if (powershell && (ch.name === 'cd\\' || ch.name === 'cd/')) return null;
+  if (ch.opaque || (powershell && (ch.name === 'cd\\' || ch.name === 'cd/' || ch.name === 'cd~'))) return null;
   const operands = ch.name === 'cd..' ? ['..'] : [];
   let physical = false;
   let dashes = false;
@@ -1395,11 +1407,19 @@ function unite(...lists) {
 // The worlds after a directory change, from the worlds before it: { ok: where it succeeded, fail: where it failed and left the
 // directory as it was }. A cd or pushd can always fail; a popd that takes a directory off a stack that is known cannot, and on a stack
 // that is known to be empty it leaves the directory (Bash: it fails; PowerShell: it succeeds). A change with a literal absolute target
-// tells the directory again where it was unknown (the failed change leaves it unknown); -WhatIf and -Confirm may not run the change.
+// tells the directory again where it was unknown (the failed change leaves it unknown); -WhatIf and -Confirm may not run the change,
+// and a literal target that is no directory now (a profile cd, cdable_vars, a failure) leaves the directory it was as a possibility too.
 function changeWorlds(ch, W, powershell) {
   const out = [];
+  const isDirectory = (d) => {
+    try {
+      return fs.statSync(d).isDirectory();
+    } catch {
+      return false;
+    }
+  };
   const target = ch.kind === 'pop' ? null : changeTarget(ch, powershell);
-  const bare = ch.kind === 'pop' && ch.ws.filter((x) => !x.fd).every((x) => powershell && /^-passthru$/i.test(x.value));
+  const bare = ch.kind === 'pop' && !ch.opaque && ch.ws.filter((x) => !x.fd).every((x) => powershell && /^-passthru$/i.test(x.value));
   const fail = [];
   for (const w of W) {
     const unknown = { dir: null, stack: null, why: ch.text };
@@ -1417,6 +1437,7 @@ function changeWorlds(ch, W, powershell) {
         continue;
       }
       out.push({ dir: path.resolve(p), stack: w.stack });
+      if (!isDirectory(path.resolve(p))) out.push(w);
       if (target.physical || hasDotDot(p)) {
         const real = physicalCanon(p, path.parse(p).root);
         out.push(real === INVALID ? unknown : { dir: real, stack: w.stack });
@@ -1430,6 +1451,7 @@ function changeWorlds(ch, W, powershell) {
       }
       const stack = ch.kind === 'push' ? (w.stack === null ? null : [w.dir, ...w.stack]) : w.stack;
       out.push({ dir: path.resolve(w.dir, p), stack });
+      if (!isDirectory(path.resolve(w.dir, p))) out.push(w); // not there now: a profile cd, cdable_vars or a failure may leave the directory as it was
       // `..` after a link and cd -P: the shell may be in the real directory, which is not the one the text spells
       if (target.physical || hasDotDot(p)) {
         const real = physicalCanon(p, w.dir);
