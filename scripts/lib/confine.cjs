@@ -471,6 +471,7 @@ function buildWords(text, powershell) {
   let braceWord = false;
   let afterReserved = false; // the last word was a reserved word (then do else ! time ...) in command position: a command word follows
   let redirected = false; // a redirect operator since the command began: the next word is not read as a command word
+  let closed = false; // the last operator was a closing ) or }: a { behind it is not in command position
   let fresh = true; // the next word that is not a redirect target is the program of a command
   let prog = '';
   let pos = 0; // the place of a word in its command, 0 is the program
@@ -546,10 +547,11 @@ function buildWords(text, powershell) {
         let j = i - 1;
         while (j >= 0 && (text[j] === ' ' || text[j] === '\t')) j--;
         const ends = j >= 0 && (text[j] === '\n' || (text[j] === ';' && text[j - 1] !== ';') || (text[j] === '&' && text[j - 1] !== '&'));
-        if (!(alone && (c === '{' ? (fresh || afterReserved) && !redirected : ends))) braceWord = true;
+        if (!(alone && (c === '{' ? (fresh || afterReserved) && !redirected && !closed : ends))) braceWord = true;
       }
       end(i);
       afterReserved = false;
+      closed = c === ')' || c === '}'; // what follows a closing ) or } is no command word: echo <(true) { cd src
       if ('|;()&{}'.includes(c)) {
         fresh = true;
         redirected = false;
@@ -1711,15 +1713,33 @@ function walkDirs(groups, powershell, cwd) {
 
 // null, or the deny text. A bash command with a find action (-exec, -execdir, -ok, -okdir) is read with {} as one plain word
 // (FIND_MATCH), which the texts give back as {}; the inner commands of the action come back through here with `depth` + 1.
-function shellReason(command, powershell, roots, commands, cwd, depth = 0) {
+// `mode` is { plain, tracked }: plain judges every word from the directory the hook reports (no directory walk, a git -C directory is
+// one more word); the pass sets tracked when the line holds a directory change or git -C that the walk followed.
+function shellReason(command, powershell, roots, commands, cwd, depth = 0, mode = { plain: false, tracked: false }) {
   const text = String(command);
   const find = !powershell && depth === 0 && /-(?:exec|execdir|ok|okdir)(?![\w-])/.test(text);
-  const r = shellWords(find ? text.split('{}').join(FIND_MATCH) : text, powershell, roots, commands, cwd, depth);
+  const r = shellWords(find ? text.split('{}').join(FIND_MATCH) : text, powershell, roots, commands, cwd, depth, mode);
   return find && r ? r.split(FIND_MATCH).join('{}') : r;
 }
 
+// A line that holds a listed directory change or a git -C is allowed only when two independent passes over it allow it: the pass that
+// follows the changes (tracked directories, T-B15 for an unknown one), and the pass that judges every word from the directory the hook
+// reports, as a line with no change is judged (a git -C <dir> is not refused there; <dir> is one more word and the rest of the git
+// command is judged as git <subcommand> ... would be). Where the tracked directory differs from the real one, the second pass still
+// judges every word from the real one, so nothing is allowed that a line without the change would not be. Shown when both refuse: the
+// text of the tracked pass when it is T-B15, otherwise the text of the plain pass. A line with no change is judged once.
+const TRACKED_UNKNOWN = /^isolation\.subagents: the command changes directory with ".*" and the directory it ends in cannot be told from the text/;
+function lineReason(command, powershell, roots, commands, cwd, untracked) {
+  if (untracked) return shellReason(command, powershell, roots, commands, cwd, 0, { plain: true, tracked: false });
+  const mode = { plain: false, tracked: false };
+  const followed = shellReason(command, powershell, roots, commands, cwd, 0, mode);
+  if (!mode.tracked || (followed && TRACKED_UNKNOWN.test(followed))) return followed;
+  return shellReason(command, powershell, roots, commands, cwd, 0, { plain: true, tracked: false }) || followed;
+}
+
 // null, or the deny text: expansion, the working directory, the command list, then the words.
-function shellWords(command, powershell, roots, commands, cwd, depth) {
+function shellWords(command, powershell, roots, commands, cwd, depth, mode) {
+  const plain = mode.plain;
   const text = String(command).replace(LINE_BREAKS, '\n'); // a lone CR and the Unicode line breaks end a line in PowerShell
   const docs = powershell ? { r1: text, words: text } : heredocs(text);
   // the usual stream types (x.txt::$DATA) hold a $, which the next rule refuses as a variable: name them for what they are
@@ -1758,7 +1778,8 @@ function shellWords(command, powershell, roots, commands, cwd, depth) {
   for (const g of groups) if (g.prog === 'git') g.lead = gitLead(g.ws);
   // the directories each command can run in (directory changes inside the line), every word is judged against each of them. A line
   // with no directory changer and no git -C is judged where it started, as it always was: no walk.
-  const dirsFor = groups.some((g) => changerOf(g, powershell) || (g.lead && g.lead.dirs.length)) ? walkDirs(groups, powershell, cwd) : null;
+  const dirsFor = !plain && groups.some((g) => changerOf(g, powershell) || (g.lead && g.lead.dirs.length)) ? walkDirs(groups, powershell, cwd) : null;
+  if (dirsFor) mode.tracked = true;
   const worldsOf = (gi) => {
     const seen = new Set();
     return (gi >= 0 && dirsFor && dirsFor[gi].length ? dirsFor[gi] : [{ dir: cwd, stack: [] }]).filter((x) => {
@@ -1784,7 +1805,7 @@ function shellWords(command, powershell, roots, commands, cwd, depth) {
     const g = wd.gi >= 0 ? groups[wd.gi] : null;
     // the program name is no path inside the -C directory; a redirect target and an input word belong to the shell, which opens them
     // in the directory it is in, never in the one git is told to work in
-    if (wd.start || wd.target || wd.input || !g || !g.lead || !g.lead.dirs.length) return [dir];
+    if (plain || wd.start || wd.target || wd.input || !g || !g.lead || !g.lead.dirs.length) return [dir];
     const j = g.lead.dirs.indexOf(wd); // a -C directory is relative to the -C directories in front of it, every other word to all of them
     return chainDirs(dir, j < 0 ? g.lead.dirs : g.lead.dirs.slice(0, j));
   };
@@ -1800,7 +1821,7 @@ function shellWords(command, powershell, roots, commands, cwd, depth) {
     const sub = g.lead ? g.ws.find((x) => x.pos === g.lead.subPos) : null;
     const gitText = `git${sub ? ` ${sub.value}` : ''}`;
     // a -C directory that is not one literal word: the directory the command works in is unknown
-    for (const d of g.lead ? g.lead.dirs : []) {
+    for (const d of g.lead && !plain ? g.lead.dirs : []) {
       if (d.value === '' || d.value.startsWith('~') || GLOB_CHARS.test(d.value) || wordPath(d.value) === null) return T_B15(`git -C ${d.value}`, gitText);
     }
     if (lost) {
@@ -1813,12 +1834,12 @@ function shellWords(command, powershell, roots, commands, cwd, depth) {
     }
     const dotdot = powershell && /^cd\.\.$/i.test(g.prog); // cd.. is Set-Location .., a target the text does not spell as a word
     for (const x of list) {
-      for (const dir of x.dir === null ? [cwd] : g.lead ? chainDirs(x.dir, g.lead.dirs) : [x.dir]) {
+      for (const dir of x.dir === null ? [cwd] : g.lead && !plain ? chainDirs(x.dir, g.lead.dirs) : [x.dir]) {
         if (dotdot) {
           const r0 = wordReason('..', dir, roots);
           if (r0) return r0;
         }
-        const r = g.prog === 'git' ? gitReason(g.ws, dir, roots) : linkReason(g.prog, g.ws) || (isFind ? findInner(g.ws, wtext, (t) => shellReason(t, powershell, roots, commands, dir, depth + 1), depth, dir) || findReason(g.ws, dir, roots) : null) || (DIR_CHANGERS.has(baseName(g.prog)) ? dirOperands(g.ws, dir, roots) : null);
+        const r = g.prog === 'git' ? gitReason(g.ws, dir, roots) : linkReason(g.prog, g.ws) || (isFind ? findInner(g.ws, wtext, (t) => shellReason(t, powershell, roots, commands, dir, depth + 1, mode), depth, dir) || findReason(g.ws, dir, roots) : null) || (DIR_CHANGERS.has(baseName(g.prog)) ? dirOperands(g.ws, dir, roots) : null);
         if (r) return r;
       }
     }
@@ -1890,7 +1911,9 @@ function shellWords(command, powershell, roots, commands, cwd, depth) {
 // ---- entry points ---------------------------------------------------------------------------------------------------
 
 // null (allowed) or the deny text. Throws on an internal error: guard() turns that into a deny.
-function check(input, cfg, roots) {
+// opts.untracked (the tests only, the hook never passes it): judge a shell line with no directory tracking, every word from the
+// directory the hook reports.
+function check(input, cfg, roots, opts = {}) {
   if (process.env.GHORC_CONFINE_TEST_THROW === '1') throw new Error('GHORC_CONFINE_TEST_THROW is set');
   const tool = String(input.tool_name || '');
   if (!toolAllowed(input, cfg)) return T_B1(tool || '(unnamed tool)');
@@ -1908,7 +1931,7 @@ function check(input, cfg, roots) {
     if (typeof ti.command !== 'string') throw new Error(`${tool} call without a command string`);
     walked = new Map(); // the walks of this one judgment (a line judged in several directories walks the same tree once)
     try {
-      return shellReason(ti.command, tool === 'PowerShell', roots, commandList(cfg), cwd);
+      return lineReason(ti.command, tool === 'PowerShell', roots, commandList(cfg), cwd, opts.untracked === true);
     } finally {
       walked = null;
     }
