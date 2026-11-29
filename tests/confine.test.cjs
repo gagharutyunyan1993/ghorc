@@ -1631,6 +1631,51 @@ test('confine on: find -exec with {} refuses a start directory that holds a link
   dOk(dBash(q9, "find src -exec cat a.js ';'")); // no {}: no match is named, no walk
 });
 
+// b16: a start directory that is itself a link is entered by find (a trailing / or /. , -H) and is walked at its real path; -H is looked
+// for among all of find's leading options
+test('confine on: find -exec with {} walks a start that is a link at its real path; -H is refused wherever it stands in front (b16)', () => {
+  const mk = () => {
+    const p = withConfig({ commands: ['find', 'cat', 'grep', 'rm'] });
+    fs.mkdirSync(path.join(p, 'src', 'real', 'sub'), { recursive: true });
+    fs.mkdirSync(path.join(p, 'src', 'clean'), { recursive: true });
+    fs.writeFileSync(path.join(p, 'src', 'a.js'), 'x');
+    fs.writeFileSync(path.join(p, 'src', 'clean', 'c.js'), 'x');
+    fs.mkdirSync(path.join(p, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(p, '.git'), { recursive: true });
+    return p;
+  };
+  const jn = WIN ? 'junction' : 'dir';
+  const p = mk();
+  const out = outsideDir();
+  let made = true;
+  try {
+    fs.symlinkSync(out, path.join(p, 'src', 'real', 'sub', 'out'), jn); // a link leaving the real directory
+    fs.symlinkSync(path.join(p, 'src', 'real'), path.join(p, 'src', 'lnk'), jn); // a start that is a link to it
+    fs.symlinkSync(path.join(p, 'src', 'clean'), path.join(p, 'src', 'lnk2'), jn); // a start that is a link to a clean directory
+  } catch {
+    made = false; // the platform cannot make them: skipped
+  }
+  if (made) {
+    for (const c of ["find src/lnk/ -exec cat {} ';'", "find src/lnk/. -exec cat {} ';'", "find src/lnk -exec cat {} ';'", "find -H src/lnk -exec cat {} ';'", "find src/lnk/sub -exec cat {} ';'", "find src/lnk -exec grep -n x {} +", "find src/lnk/ -exec rm {} ';'"]) {
+      assert.ok(dBash(p, c), `${c} must be refused`);
+    }
+    dNo(dBash(p, "find src/lnk/ -exec cat {} ';'"), PATHSPEC);
+    dNo(dBash(p, "find src/lnk/. -exec cat {} ';'"), PATHSPEC);
+    // a link start to a clean directory inside the project: the word rules decide (the start is inside, no link leaves it): allowed
+    for (const c of ["find src/lnk2 -exec cat {} ';'", "find src/lnk2/ -exec cat {} ';'", "find src/lnk2/. -exec cat {} ';'"]) dOk(dBash(p, c), `${c} -> ${dBash(p, c)}`);
+  }
+  // a start that cannot be resolved is a doubt; a file start has nothing below it
+  dNo(dBash(p, "find src/missing -exec cat {} ';'"), PATHSPEC);
+  dOk(dBash(p, "find src/a.js -exec cat {} ';'"));
+  // -H among all of find's own words in front of the start directories, the value of -D and of -O skipped
+  for (const c of ["find -D tree -H src -exec cat {} ';'", "find -P -D tree -H src -exec cat {} ';'", "find -O2 -H src -exec cat {} ';'", "find -H -D tree src -exec cat {} ';'", "find -D tree -L src -exec cat {} ';'"]) {
+    dNo(dBash(p, c), /^isolation\.subagents: -[HL] makes find follow links out of the project; use find -P instead\.$/, `${c} -> ${dBash(p, c)}`);
+  }
+  dOk(dBash(p, "find -D tree src/clean -exec cat {} ';'"), 'the start after -D <flags> is src/clean, not .');
+  dOk(dBash(p, "find -D tree -H src -exec cat a.js ';'")); // no {}: no match is named
+  dOk(dBash(p, 'find src/clean -exec grep -H x {} +')); // grep -H is not find -H
+});
+
 // b14: rm, rmdir, mv, unlink (and the PowerShell names) get the directory rule of git clean: an operand that is the project or holds
 // or reaches .claude, .git or .mcp.json is refused with T-B10, also inside find -exec
 test('confine on: rm, rmdir, mv and unlink refuse a directory operand that holds or reaches a protected name (T-B10) (b14)', () => {

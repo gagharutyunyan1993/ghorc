@@ -1122,12 +1122,24 @@ const FIND_EXEC = new Set(['-exec', '-execdir', '-ok', '-okdir']);
 const FIND_READERS = new Set(['cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'ls', 'file', 'stat', 'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'pdftotext', 'pdftoppm', 'echo', 'printf']);
 const FIND_MATCH = 'GHORC-FIND-MATCH-GHORC'; // the word {} is read as while a command with a find action is judged
 const FIND_DEPTH = 3;
-function findStarts(vals) {
+// find's own options in front of the start directories, in any order: -H, -L, -P, -O<n> and -D <flags> (which takes a value); `k` is
+// the index of the first start directory or expression, `h` says whether -H was among them
+function findLead(vals) {
   let k = 0;
-  while (k < vals.length && /^-[HLP]$|^-O\d?$/.test(vals[k])) k++;
-  if (vals[k] === '-D') k += 2;
+  let h = false;
+  for (;;) {
+    if (/^-[HLP]$/.test(vals[k])) {
+      h = h || vals[k] === '-H';
+      k++;
+    } else if (/^-O\d?$/.test(vals[k])) k++;
+    else if (vals[k] === '-D') k += 2;
+    else break;
+  }
+  return { k, h };
+}
+function findStarts(vals) {
   const starts = [];
-  for (; k < vals.length; k++) {
+  for (let k = findLead(vals).k; k < vals.length; k++) {
     if (/^[-!(\\]/.test(vals[k])) break;
     starts.push(vals[k]);
   }
@@ -1135,20 +1147,23 @@ function findStarts(vals) {
 }
 // A match below a start directory can be a symbolic link or a junction, and the link rules a word gets on its own never see it. So when
 // the inner command holds {}, a bounded walk (lstat, links not followed, WALK_LIMIT directory reads) of every start directory must
-// find no link whose real path is not inside that start directory. A link that cannot be resolved, a directory that cannot be read and
+// find no link whose real path is not inside the real path of that start directory (the start itself is resolved once, links followed:
+// find enters a start that is a link when the word ends in / or /. and with -H). A start or a link that cannot be resolved, a directory that cannot be read and
 // a walk past the limit refuse the same way (a doubt), for a reader too. A link made after the judgment is not seen.
 function linksLeave(word, cwd) {
   const p = wordPath(word);
   if (p === null) return false; // never inside: the word rules refuse it with their own text
   const start = path.resolve(cwd, p);
+  let real;
   let top;
   try {
-    if (!fs.lstatSync(start).isDirectory()) return false;
-    top = canonAny(fs.realpathSync(start), cwd);
+    if (!fs.statSync(start).isDirectory()) return false; // follows a link: find enters a start that is a link (a trailing / or /. , -H)
+    real = fs.realpathSync(start); // the walk is made at the real path, so a link in an earlier component is not walked as written
+    top = canonAny(real, cwd);
   } catch {
-    return false; // a start that does not exist (or is a link itself, which find -P does not enter): the word rules judge it
+    return true; // a start that cannot be resolved: a doubt
   }
-  const stack = [start];
+  const stack = [real];
   let reads = 0;
   while (stack.length) {
     if (++reads > WALK_LIMIT) return true;
@@ -1175,8 +1190,7 @@ function linksLeave(word, cwd) {
 function findInner(ws, wtext, judge, depth, cwd) {
   const vals = ws.map((w) => w.value);
   const starts = findStarts(vals);
-  let lead = 0; // find -H follows the links named as start directories; with {} it is refused like -L
-  while (lead < vals.length && /^-[HLP]$|^-O\d?$/.test(vals[lead])) lead++;
+  const lead = findLead(vals); // find -H follows the links named as start directories; with {} it is refused like -L
   for (let i = 0; i < vals.length; i++) {
     if (!FIND_EXEC.has(vals[i])) continue;
     let end = i + 1;
@@ -1193,7 +1207,7 @@ function findInner(ws, wtext, judge, depth, cwd) {
       const rel = rest.find((v) => !v.startsWith('-') && !v.includes(FIND_MATCH));
       if (rel !== undefined) return T_B10(rel);
     }
-    if (inner.includes(FIND_MATCH) && vals.slice(0, lead).includes('-H')) return T_B11('-H', 'find', 'find -P');
+    if (inner.includes(FIND_MATCH) && lead.h) return T_B11('-H', 'find', 'find -P');
     for (const s of inner.includes(FIND_MATCH) ? (starts.length ? starts : ['.']) : [null]) {
       if (s !== null && !/^[\w./-]+$/.test(s)) return T_B10(s);
       if (s !== null && linksLeave(s, cwd)) return T_B10(s);
