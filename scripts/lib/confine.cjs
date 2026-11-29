@@ -482,7 +482,9 @@ function buildWords(text, powershell) {
         fresh = false;
         pos = 0;
       } else if (!pending) pos += 1;
-      words.push({ value: cur, target: pending, prog, start, pos, input: isInput, lead: lead === null ? '' : lead, shape, at: from, to: at, sep: start ? sepBuf : '' });
+      // fd: an unquoted run of digits straight in front of a redirect operator (2>x, 0<x) is a file descriptor number, no operand
+      const fd = shape === 'u' && /^[0-9]+$/.test(cur) && (text[at] === '>' || text[at] === '<');
+      words.push({ value: cur, target: pending, prog, start, pos, input: isInput, lead: lead === null ? '' : lead, shape, at: from, to: at, sep: start ? sepBuf : '', fd });
       if (start) sepBuf = '';
       pending = false;
       cur = null;
@@ -598,11 +600,14 @@ function globReason(w, cwd, roots) {
   const p = wordPath(where);
   if (p === null) return T_B6(w, roots.project);
   for (const v of readings(p, cwd)) {
-    try {
-      if (v === INVALID || fs.readdirSync(v, { withFileTypes: true }).some((e) => e.isSymbolicLink())) return T_B6(w, roots.project);
-    } catch {
-      return T_B6(w, roots.project);
-    }
+    const link = () => {
+      try {
+        return v === INVALID || fs.readdirSync(v, { withFileTypes: true }).some((e) => e.isSymbolicLink());
+      } catch {
+        return true;
+      }
+    };
+    if (v === INVALID || once(`g|${v}`, link)) return T_B6(w, roots.project);
   }
   return null;
 }
@@ -900,7 +905,19 @@ const CONFIG_READ_OPTS = ['--get', '--get-all', '--get-regexp', '--get-urlmatch'
 const WALK_LIMIT = 3000;
 const PROTECTED_NAMES = new Set(['.git', '.claude', '.mcp.json']);
 
+// What a walk found, kept for the one judgment that is running (see check): a walk whose answer does not depend on the directory a
+// command can run in is made once, not once per possible directory.
+let walked = null;
+const once = (key, walk) => {
+  if (!walked) return walk();
+  if (!walked.has(key)) walked.set(key, walk());
+  return walked.get(key);
+};
+
 function holdsProtected(dir) {
+  return once(`p|${dir}`, () => walkProtected(dir));
+}
+function walkProtected(dir) {
   const stack = [dir];
   let reads = 0;
   while (stack.length) {
@@ -1196,6 +1213,9 @@ function linksLeave(word, cwd) {
   } catch {
     return true; // a start that cannot be resolved: a doubt
   }
+  return once(`l|${real}`, () => linkWalk(real, top, cwd));
+}
+function linkWalk(real, top, cwd) {
   const stack = [real];
   let reads = 0;
   while (stack.length) {
@@ -1267,12 +1287,25 @@ function findReason(ws, cwd, roots) {
 // followed. Every command of the line gets the list of directories it can run in ("worlds": a directory, or null when the text cannot
 // tell, and the pushd stack), and every word of it is judged against each of them with the same rules and texts. A doubt is a
 // possible directory, never an allowance: a cd that can fail leaves the old directory in the list, a cd after || or | or & may not have
-// run, a subshell keeps its change to itself in Bash (in PowerShell a ( ) group and a script block do not), and a change whose target
-// is not one literal word makes the directory unknown, where a command that has a word resolved against it is refused (T-B15).
+// run, a subshell keeps its change to itself in Bash (in PowerShell a ( ) group, a ( ) argument and a script block do not), and a change
+// whose target is not one literal word makes the directory unknown, where every later command of that shell context is refused (T-B15)
+// but a command that only prints text. The same for a changer in a loop body (the body and all that follows), and for a line that holds
+// a changer together with something that can run a change out of sight (eval, trap, source, a function, Invoke-Expression ...).
 const SH_CHANGERS = { cd: 'cd', pushd: 'push', popd: 'pop' };
-const PS_CHANGERS = { 'set-location': 'cd', sl: 'cd', cd: 'cd', chdir: 'cd', 'push-location': 'push', pushd: 'push', 'pop-location': 'pop', popd: 'pop' };
+// cd.. is the function Set-Location ..; cd\ and cd/ go to the root of the drive (a target the text does not tell)
+const PS_CHANGERS = { 'set-location': 'cd', sl: 'cd', cd: 'cd', chdir: 'cd', 'push-location': 'push', pushd: 'push', 'pop-location': 'pop', popd: 'pop', 'cd..': 'cd', 'cd\\': 'cd', 'cd/': 'cd' };
 // words that run the next word as a command (a reserved word, builtin cd, command cd)
 const LEAD_WORDS = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time', 'builtin', 'command']);
+// what can run a directory change out of sight of this reader: with a changer in the line the directory is unknown for all of it
+const DYNAMIC_SH = new Set(['eval', 'trap', 'shopt', 'source', '.', 'alias', 'function']);
+const DYNAMIC_PS = new Set(['invoke-expression', 'iex', 'invoke-command', 'icm', 'start-job', '.', 'function', 'filter']);
+// PowerShell commands that run a script block: a changer inside a { } behind one of them is out of sight
+const BLOCK_PS = new Set(['foreach-object', 'foreach', '%', 'where-object', 'where', '?']);
+const LOOPS_SH = new Set(['for', 'while', 'until', 'select']);
+const LOOPS_PS = new Set(['for', 'foreach', 'while', 'do']);
+// commands that print text (a redirect makes them write a file): allowed where the directory is unknown
+const PRINTERS_SH = new Set(['echo', 'printf', 'true', 'false', ':', 'exit']);
+const PRINTERS_PS = new Set(['write-output', 'write-host', 'exit']);
 const MAX_WORLDS = 16; // more possible directories than this are one unknown directory
 const MAX_NEST = 64;
 const OPS = /&&|\|\||\|&|;;|[|;&\n(){}]/g;
@@ -1281,33 +1314,57 @@ const relativeWord = (w, program) => {
   return p !== null && !path.isAbsolute(p) && (!program || /[\\/]/.test(p));
 };
 
-// { kind: 'cd' | 'push' | 'pop', name, ws, text } when the command is a directory change (also behind a reserved word), else null
-function changerOf(g, powershell) {
-  const table = powershell ? PS_CHANGERS : SH_CHANGERS;
-  let name = baseName(g.prog);
+// The command a group runs, behind the words that run the next word as a command: { name, ws, neg, names }. `neg`: a ! on the way (the
+// status of what follows is turned around); `names`: every word on the way. `command` and `time` take options (command -p cd ..,
+// time -p cd ..): they are skipped.
+function effectiveOf(g, powershell) {
+  const nameOf = (x) => (powershell && /^cd(?:\.\.|[\\/])$/i.test(x) ? x.toLowerCase() : baseName(x));
+  let name = nameOf(g.prog);
   let ws = g.ws;
-  for (let i = 0; i < 3 && LEAD_WORDS.has(name) && ws.length; i++) {
-    name = baseName(ws[0].value);
+  let neg = false;
+  const names = [name];
+  for (let i = 0; i < 4 && LEAD_WORDS.has(name); i++) {
+    if (name === '!') neg = true;
+    if (name === 'command' || name === 'time') while (ws.length && ws[0].value.startsWith('-')) ws = ws.slice(1);
+    if (!ws.length) break;
+    name = nameOf(ws[0].value);
+    names.push(name);
     ws = ws.slice(1);
   }
-  if (!Object.prototype.hasOwnProperty.call(table, name)) return null;
-  const text = [g.prog, ...g.ws.map((w) => w.value)].join(' ');
-  return { kind: table[name], name, ws, text: text.length > 60 ? `${text.slice(0, 60)}...` : text };
+  return { name, ws, neg, names };
 }
 
-// The one literal target of cd or pushd, { value, physical }, or null when the text does not tell: no operand, more than one, `-`,
-// ~, a glob, an option this reader does not know, a PowerShell provider path, a pushd stack position (+1, -1).
+// { kind: 'cd' | 'push' | 'pop', name, ws, neg, text } when the command is a directory change (also behind a reserved word), else null
+function changerOf(g, powershell, cdpath) {
+  const table = powershell ? PS_CHANGERS : SH_CHANGERS;
+  const e = effectiveOf(g, powershell);
+  if (!Object.prototype.hasOwnProperty.call(table, e.name)) return null;
+  const text = [g.prog, ...g.ws.map((w) => w.value)].join(' ');
+  return { kind: table[e.name], name: e.name, ws: e.ws, neg: e.neg, cdpath: Boolean(cdpath), text: text.length > 60 ? `${text.slice(0, 60)}...` : text };
+}
+
+// The one literal target of cd or pushd, { value, physical, maybe }, or null when the text does not tell: no operand, more than one,
+// `-`, ~, a glob, an option this reader does not know, a PowerShell provider path or a bare drive, a pushd stack position (+1, -1), and
+// with CDPATH set in the environment or named anywhere in the line (Bash) a name that is not spelled from / ./ ../ or a drive. A file descriptor number of a redirect is no operand;
+// PowerShell -ErrorAction <value>, -Verbose and -Debug change nothing; -WhatIf and -Confirm mean the change may not run (`maybe`).
 function changeTarget(ch, powershell) {
-  const operands = [];
+  if (powershell && (ch.name === 'cd\\' || ch.name === 'cd/')) return null;
+  const operands = ch.name === 'cd..' ? ['..'] : [];
   let physical = false;
   let dashes = false;
-  const vals = ch.ws.map((w) => w.value);
+  let maybe = false;
+  const vals = ch.ws.filter((w) => !w.fd).map((w) => w.value);
   for (let i = 0; i < vals.length; i++) {
     const v = vals[i];
     if (powershell) {
       if (/^-path$/i.test(v) && i + 1 < vals.length) operands.push(vals[++i]);
       else if (/^-path:./i.test(v)) operands.push(v.slice(v.indexOf(':') + 1));
       else if (/^-passthru$/i.test(v)) continue;
+      else if (/^-(?:verbose|debug|vb|db)$/i.test(v) || /^-(?:erroraction|ea):./i.test(v)) continue;
+      else if (/^-(?:erroraction|ea)$/i.test(v)) {
+        if (i + 1 >= vals.length) return null;
+        i++;
+      } else if (/^-(?:whatif|confirm|wi|cf)$/i.test(v)) maybe = true;
       else if (v.startsWith('-') && v !== '-') return null;
       else operands.push(v);
     } else if (!dashes && v === '--') dashes = true;
@@ -1319,8 +1376,10 @@ function changeTarget(ch, powershell) {
   const t = operands[0];
   if (t === '' || t === '-' || t === '+' || t.startsWith('~') || GLOB_CHARS.test(t)) return null;
   if (ch.kind === 'push' && /^[+-]\d+$/.test(t)) return null;
-  if (powershell && (PS_PROVIDER.test(t) || PS_DRIVE.test(t))) return null;
-  return { value: t, physical };
+  if (powershell && (PS_PROVIDER.test(t) || PS_DRIVE.test(t) || /^[^\\/:\s]+:$/.test(t))) return null;
+  // CDPATH: the shell looks the name up in the CDPATH directories first, so it can land in a directory the text does not spell
+  if (!powershell && (ch.cdpath || process.env.CDPATH) && !/^(?:\.{1,2}$|\.{1,2}\/|\/|\\|[A-Za-z]:)/.test(t)) return null;
+  return { value: t, physical, maybe };
 }
 
 const worldKey = (w) => `${w.dir === null ? '?' : lower(w.dir)}|${w.stack === null ? '?' : w.stack.map(lower).join('|')}`;
@@ -1334,22 +1393,37 @@ function unite(...lists) {
 }
 
 // The worlds after a directory change, from the worlds before it: { ok: where it succeeded, fail: where it failed and left the
-// directory as it was }. A cd or pushd can always fail; a popd that takes a directory off a stack that is known cannot.
+// directory as it was }. A cd or pushd can always fail; a popd that takes a directory off a stack that is known cannot, and on a stack
+// that is known to be empty it leaves the directory (Bash: it fails; PowerShell: it succeeds). A change with a literal absolute target
+// tells the directory again where it was unknown (the failed change leaves it unknown); -WhatIf and -Confirm may not run the change.
 function changeWorlds(ch, W, powershell) {
   const out = [];
   const target = ch.kind === 'pop' ? null : changeTarget(ch, powershell);
-  const bare = ch.kind === 'pop' && ch.ws.every((x) => powershell && /^-passthru$/i.test(x.value));
+  const bare = ch.kind === 'pop' && ch.ws.filter((x) => !x.fd).every((x) => powershell && /^-passthru$/i.test(x.value));
   const fail = [];
   for (const w of W) {
     const unknown = { dir: null, stack: null, why: ch.text };
     const popped = ch.kind === 'pop' && bare && w.dir !== null && w.stack && w.stack.length > 0;
+    const emptied = ch.kind === 'pop' && bare && w.dir !== null && w.stack !== null && w.stack.length === 0;
     if (!popped) fail.push(w);
+    if (emptied) {
+      if (powershell) out.push(w);
+      continue;
+    }
+    const p = target === null ? null : wordPath(target.value);
     if (w.dir === null) {
-      out.push(w);
+      if (p === null || !path.isAbsolute(p)) {
+        out.push(w);
+        continue;
+      }
+      out.push({ dir: path.resolve(p), stack: w.stack });
+      if (target.physical || hasDotDot(p)) {
+        const real = physicalCanon(p, path.parse(p).root);
+        out.push(real === INVALID ? unknown : { dir: real, stack: w.stack });
+      }
     } else if (ch.kind === 'pop') {
       out.push(popped ? { dir: w.stack[0], stack: w.stack.slice(1) } : unknown);
     } else {
-      const p = target === null ? null : wordPath(target.value);
       if (p === null) {
         out.push(unknown);
         continue;
@@ -1362,6 +1436,7 @@ function changeWorlds(ch, W, powershell) {
         out.push(real === INVALID ? unknown : { dir: real, stack });
       }
     }
+    if (target && target.maybe) out.push(w);
   }
   return { ok: unite(out), fail };
 }
@@ -1371,6 +1446,8 @@ function changeWorlds(ch, W, powershell) {
 // && and || (skipped commands pass their status on), | (Bash: every part is a subshell), ( ) (Bash: a subshell), { } (the same shell).
 function walkDirs(groups, powershell, cwd) {
   const dirsFor = groups.map(() => []);
+  // a line that names CDPATH (an assignment, export, declare, read, printf -v) may set it before a cd: as if it were set in the environment
+  const cdpath = !powershell && groups.some((g) => [g.prog, ...g.ws.map((w) => w.value)].some((v) => v.includes('CDPATH')));
   const toks = [];
   groups.forEach((g, i) => {
     for (const m of (g.sep || '').matchAll(OPS)) toks.push(m[0]);
@@ -1380,26 +1457,37 @@ function walkDirs(groups, powershell, cwd) {
   let last = -1; // the last command seen
   let nest = 0;
   const peek = () => toks[pos];
-  function command(i, W) {
-    last = i;
+  function apply(i, W) {
     const here = W.length ? W : [{ dir: cwd, stack: [] }]; // no way to get here (the other branch of a popd that cannot fail): judged where the line started
     dirsFor[i] = unite(dirsFor[i], here);
-    const ch = changerOf(groups[i], powershell);
-    return ch ? changeWorlds(ch, here, powershell) : { ok: here, fail: here };
+    const ch = changerOf(groups[i], powershell, cdpath);
+    if (!ch) return { ok: here, fail: here };
+    const r = changeWorlds(ch, here, powershell);
+    if (!ch.neg) return r;
+    const both = unite(r.ok, r.fail); // a ! turns the status around: what follows && runs where the change failed, what follows || where it worked
+    return { ok: both, fail: both };
+  }
+  function command(i, W) {
+    last = i;
+    return apply(i, W);
   }
   function unit(W) {
     const t = peek();
     if (typeof t === 'number') {
       pos++;
-      const r = command(t, W);
+      let r = command(t, W);
+      let cur = W;
       while (peek() === '(') {
-        // a ( straight after a command: a process substitution or a function body, read as a subshell whose changes stay inside
+        // a ( straight after a command: Bash reads a process substitution or a function body, a subshell whose changes stay inside;
+        // PowerShell runs an argument or a subexpression in the same session, before the command: a change inside reaches the command
         pos++;
         if (++nest > MAX_NEST) throw new Error('the command nests parentheses or braces too deeply to judge');
-        seq(W, true);
+        const inner = seq(cur, true);
+        if (powershell) cur = unite(cur, inner);
         nest--;
         if (peek() === ')') pos++;
       }
+      if (powershell && cur !== W) r = apply(t, cur);
       return r;
     }
     pos++;
@@ -1473,6 +1561,69 @@ function walkDirs(groups, powershell, cwd) {
     return cur;
   }
   seq([{ dir: cwd, stack: [] }], false);
+  // What the walk cannot follow: the directory is unknown from there on (T-B15 for the commands that come after).
+  const changers = groups.map((g) => changerOf(g, powershell));
+  const firstChanger = changers.find(Boolean);
+  if (!firstChanger) return dirsFor;
+  const unknownFrom = (from, why) => {
+    for (let i = Math.max(from, 0); i < groups.length; i++) dirsFor[i] = unite(dirsFor[i], [{ dir: null, stack: null, why }]);
+  };
+  const effs = groups.map((g) => effectiveOf(g, powershell));
+  // a changer together with a command that can run one out of sight (eval, trap, shopt, source, a function, Invoke-Expression, ...)
+  const dynamic = powershell ? DYNAMIC_PS : DYNAMIC_SH;
+  const depthAt = []; // PowerShell: the depth of { } at each command
+  let depth = 0;
+  groups.forEach((g, i) => {
+    for (const c of g.sep || '') depth = c === '{' ? depth + 1 : c === '}' ? Math.max(depth - 1, 0) : depth;
+    depthAt[i] = depth;
+  });
+  const hidden = groups.some((g, i) => effs[i].names.some((n) => dynamic.has(n)) || (g.sep || '').includes('()') || (powershell && effs[i].names.some((n) => BLOCK_PS.has(n)) && changers.some((c, j) => c && j > i && depthAt[j] > depthAt[i])));
+  if (hidden) {
+    unknownFrom(0, firstChanger.text);
+    return dirsFor;
+  }
+  // a changer inside the body of a loop: the body repeats it, so the directory is unknown for the body and for all that follows
+  const loops = powershell ? LOOPS_PS : LOOPS_SH;
+  const open = [];
+  groups.forEach((g, i) => {
+    if (effs[i].names.some((n) => loops.has(n))) open.push(i);
+    if (!powershell) {
+      if (effs[i].name === 'done' && open.length) {
+        const from = open.pop();
+        const ch = changers.slice(from, i + 1).find(Boolean);
+        if (ch) unknownFrom(from + 1, ch.text);
+      }
+      return;
+    }
+  });
+  if (!powershell) {
+    for (const from of open) {
+      const ch = changers.slice(from).find(Boolean); // a loop that is not closed runs to the end of the line
+      if (ch) unknownFrom(from + 1, ch.text);
+    }
+  } else {
+    // the body of a PowerShell loop is the next { } block; a loop with no block runs to the end of the line
+    for (const from of open) {
+      let b = from + 1;
+      while (b < groups.length && !(groups[b].sep || '').includes('{')) b++;
+      let end = groups.length - 1;
+      if (b < groups.length) {
+        let d = depthAt[from];
+        let opened = false;
+        for (let k = b; k < groups.length; k++) {
+          const sep = k === b ? (groups[k].sep || '').slice((groups[k].sep || '').indexOf('{')) : groups[k].sep || '';
+          for (const c of sep) d = c === '{' ? d + 1 : c === '}' ? d - 1 : d;
+          opened = opened || d > depthAt[from];
+          if (opened && d <= depthAt[from]) {
+            end = k - 1;
+            break;
+          }
+        }
+      }
+      const ch = changers.slice(from, end + 1).find(Boolean);
+      if (ch) unknownFrom(from + 1, ch.text);
+    }
+  }
   return dirsFor;
 }
 
@@ -1522,11 +1673,12 @@ function shellWords(command, powershell, roots, commands, cwd, depth) {
     if (!w.target && !w.start && groups.length) groups[groups.length - 1].ws.push(w);
   }
   for (const g of groups) if (g.prog === 'git') g.lead = gitLead(g.ws);
-  // the directories each command can run in (directory changes inside the line), every word is judged against each of them
-  const dirsFor = walkDirs(groups, powershell, cwd);
+  // the directories each command can run in (directory changes inside the line), every word is judged against each of them. A line
+  // with no directory changer and no git -C is judged where it started, as it always was: no walk.
+  const dirsFor = groups.some((g) => changerOf(g, powershell) || (g.lead && g.lead.dirs.length)) ? walkDirs(groups, powershell, cwd) : null;
   const worldsOf = (gi) => {
     const seen = new Set();
-    return (gi >= 0 && dirsFor[gi].length ? dirsFor[gi] : [{ dir: cwd, stack: [] }]).filter((x) => {
+    return (gi >= 0 && dirsFor && dirsFor[gi].length ? dirsFor[gi] : [{ dir: cwd, stack: [] }]).filter((x) => {
       const k = x.dir === null ? '?' : lower(x.dir);
       return seen.has(k) ? false : seen.add(k);
     });
@@ -1547,10 +1699,15 @@ function shellWords(command, powershell, roots, commands, cwd, depth) {
   };
   const baseDirs = (wd, dir) => {
     const g = wd.gi >= 0 ? groups[wd.gi] : null;
-    if (wd.start || !g || !g.lead || !g.lead.dirs.length) return [dir]; // the program name is no path inside the -C directory
+    // the program name is no path inside the -C directory; a redirect target and an input word belong to the shell, which opens them
+    // in the directory it is in, never in the one git is told to work in
+    if (wd.start || wd.target || wd.input || !g || !g.lead || !g.lead.dirs.length) return [dir];
     const j = g.lead.dirs.indexOf(wd); // a -C directory is relative to the -C directories in front of it, every other word to all of them
     return chainDirs(dir, j < 0 ? g.lead.dirs : g.lead.dirs.slice(0, j));
   };
+  const redirected = new Set(); // the commands with a redirect target or an input word
+  for (const w of words) if ((w.target || w.input) && w.gi >= 0) redirected.add(w.gi);
+  const printer = (g, gi) => (powershell ? PRINTERS_PS : PRINTERS_SH).has(effectiveOf(g, powershell).name) && !redirected.has(gi);
   const textWords = new Set(); // the words in a position that holds text and never a path
   for (let gi = 0; gi < groups.length; gi++) {
     const g = groups[gi];
@@ -1564,17 +1721,20 @@ function shellWords(command, powershell, roots, commands, cwd, depth) {
       if (d.value === '' || d.value.startsWith('~') || GLOB_CHARS.test(d.value) || wordPath(d.value) === null) return T_B15(`git -C ${d.value}`, gitText);
     }
     if (lost) {
-      // after a directory change that cannot be read from the text: no directory changer, no git, no find that starts from it
-      if (changerOf(g, powershell)) return T_B15(lost.why, g.prog);
-      if (g.prog === 'git') return T_B15(lost.why, gitText);
-      if (isFind) {
-        const vals = g.ws.map((x) => x.value);
-        const starts = findStarts(vals);
-        if (!starts.length || starts.some((s) => relativeWord(s, false)) || vals.some((v) => FIND_EXEC.has(v))) return T_B15(lost.why, g.prog);
-      }
+      // after a directory change that cannot be read from the text: every command works in the directory it is started in, so none
+      // runs, but one that prints text and has no redirect, and a change to a literal absolute directory (the word rules judge it)
+      const ch = changerOf(g, powershell);
+      const target = ch && ch.kind !== 'pop' ? changeTarget(ch, powershell) : null;
+      const absolute = target !== null && path.isAbsolute(wordPath(target.value) || '');
+      if (!absolute && !printer(g, gi)) return T_B15(lost.why, g.prog === 'git' ? gitText : LEAD_WORDS.has(baseName(g.prog)) ? effectiveOf(g, powershell).name : g.prog);
     }
+    const dotdot = powershell && /^cd\.\.$/i.test(g.prog); // cd.. is Set-Location .., a target the text does not spell as a word
     for (const x of list) {
       for (const dir of x.dir === null ? [cwd] : g.lead ? chainDirs(x.dir, g.lead.dirs) : [x.dir]) {
+        if (dotdot) {
+          const r0 = wordReason('..', dir, roots);
+          if (r0) return r0;
+        }
         const r = g.prog === 'git' ? gitReason(g.ws, dir, roots) : linkReason(g.prog, g.ws) || (isFind ? findInner(g.ws, wtext, (t) => shellReason(t, powershell, roots, commands, dir, depth + 1), depth, dir) || findReason(g.ws, dir, roots) : null) || (DIR_CHANGERS.has(baseName(g.prog)) ? dirOperands(g.ws, dir, roots) : null);
         if (r) return r;
       }
@@ -1582,11 +1742,14 @@ function shellWords(command, powershell, roots, commands, cwd, depth) {
     markText(g.prog, g.ws, textWords);
   }
   // one word judged against every directory its command can run in; where the directory is unknown a word that is resolved against
-  // it (a relative path, not a program name, not a position that holds text) is refused
+  // it (a relative path, not a program name, not a position that holds text) is refused; a command that only prints text is not
+  // resolved against anything (the first loop refused the others already)
   const judgeAt = (wd, w, judge) => {
+    const abs = wordPath(w);
+    if (abs !== null && path.isAbsolute(abs)) return judge(w, cwd); // an absolute word means the same from every directory: judged once
     for (const x of worldsOf(wd.gi)) {
       if (x.dir === null) {
-        if (relativeWord(w, wd.start) && !textWords.has(wd)) return T_B15(x.why, w);
+        if (relativeWord(w, wd.start) && !textWords.has(wd) && !(wd.gi >= 0 && printer(groups[wd.gi], wd.gi))) return T_B15(x.why, w);
         const r = judge(w, cwd);
         if (r) return r;
         continue;
@@ -1660,7 +1823,12 @@ function check(input, cfg, roots) {
   }
   if (tool === 'Bash' || tool === 'PowerShell') {
     if (typeof ti.command !== 'string') throw new Error(`${tool} call without a command string`);
-    return shellReason(ti.command, tool === 'PowerShell', roots, commandList(cfg), cwd);
+    walked = new Map(); // the walks of this one judgment (a line judged in several directories walks the same tree once)
+    try {
+      return shellReason(ti.command, tool === 'PowerShell', roots, commandList(cfg), cwd);
+    } finally {
+      walked = null;
+    }
   }
   return null;
 }
