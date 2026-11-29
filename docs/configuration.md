@@ -52,7 +52,14 @@ The project config is `<project>/.claude/ghorc.json`. `/ghorc:setup` copies a sh
     "dropEnv": ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"],
     "sandbox": "auto",
     "allowedDomains": [],
-    "denyRead": ["~/.ssh", "~/.aws", "~/.config/gh", "~/.claude", "~/.git-credentials", "~/.netrc", "~/.docker"]
+    "denyRead": ["~/.ssh", "~/.aws", "~/.config/gh", "~/.claude", "~/.git-credentials", "~/.netrc", "~/.docker"],
+    "clone": false,
+    "cloneRoles": ["implementer", "reviewer", "reviewer-critical", "scout"],
+    "cloneSeed": [],
+    "cloneSensitive": [],
+    "cloneMaxFileMb": 10,
+    "cloneMaxTotalMb": 200,
+    "cloneMaxFiles": 2000
   },
   "unattended": {
     "enabled": false,
@@ -214,22 +221,42 @@ description, start lines and refusal texts: [isolation.md](isolation.md). `/ghor
 `subagents` and `workerProfile`; they are owner decisions that `--apply all` never picks. A problem in this object is
 a fatal config error.
 - `subagents` (`"off"`): `"on"` confines a subagent's tool calls to the project ([isolation.md](isolation.md#subagent-confinement)).
-  Fail-closed while on: an internal error or an invalid config refuses the call. Fatal: `isolation.subagents: expected
-  "off" or "on", got <v>`.
+  Fail-closed while on: an internal error or an invalid config refuses the call, and every value except absent,
+  `"off"`, `false` and `null` counts as on (so `true` or `"maybe"` confine, and are fatal config errors). A config that
+  exists but cannot be read confines too. A session that has seen the key on keeps confining when the file is later
+  deleted or the key set to `"off"` (a new session reads the file again). A profiled worker session is confined whatever
+  this key says. Fatal: `isolation.subagents: expected "off" or "on", got <v>`.
 - `extraDirs` (`[]`): absolute directories a confined subagent may also read and write. Fatal:
   `isolation.extraDirs[<i>]: not an absolute path`.
-- `allowTools` (`[]`): regexes of tool names a confined subagent may use besides the built-in list. Fatal:
+- `allowTools` (`[]`): regexes of tool names a confined subagent may use besides the built-in list. Each pattern is
+  anchored: it must match the whole tool name, so `mcp__docs__` admits only a tool of exactly that name and
+  `mcp__docs__.*` admits every tool of the server (a behaviour change for a partial pattern written earlier). Fatal:
   `isolation.allowTools[<i>]: <RegExp error message>`.
 - `commands`: the commands a confined subagent and a profiled worker may run. Default: `git status`, `git diff`,
   `git log`, `git show`, `git add`, `git commit`, `git restore`, `git mv`, `git rm`, `git rev-parse`, `git ls-files`,
-  `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `pdftotext`, `pdftoppm`, `hc send`. A project list replaces the default;
-  `checks.fast` is added when it is a non-empty string. Each entry allows every argument of that program. The list keeps
+  `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `pdftotext`, `pdftoppm`, `hc send` (20 entries; `rg`, `sort`, `uniq`,
+  `git grep` and `git -c` are not on it). A project list replaces the default; `checks.fast`, when it is a non-empty
+  string, is added split into its segments at `&&`, `||`, `;`, `|` and line breaks (`npm test && npm run lint` adds
+  both), and the same list is the allow list of a profiled worker's settings file, one `Bash(<entry>:*)` rule per entry
+  (a `checks.fast` that gives no usable segment adds no rule, and `worker-profile.cjs --args` and `--status` print a
+  note; list its commands here). Each entry allows every argument of that program.
+  The list keeps
   a worker or subagent from reaching for other programs; it is not a barrier against one that deliberately uses an
   allowed program to run code (the test command, git hooks, an option such as `--output`). Fatal:
   `isolation.commands[<i>]: must be a non-empty command without ( ) or a line break`.
 - `workerProfile` (`false`): `true` makes every worker tab start carry the profile words that
   `node "<plugin>/scripts/worker-profile.cjs" --args` prints, and refuses starts until the pre-start check
-  (`--canary`) has passed ([isolation.md](isolation.md#pre-start-check)). Fatal while `worker.permissionArgs` is not
+  (`--canary`: two Haiku sessions, one per layer; two live runs cost 0.004839 and 0.004418 USD) has passed
+  ([isolation.md](isolation.md#pre-start-check)); the verdict also depends on the content of the project's
+  `.claude/settings.json`, and a verdict stored by an older ghorc reads as stale once. A worker start must run `claude`
+  (or the checked path), carry the profile's environment words only, be the first command of its call and start in a
+  directory inside the project (the `--cwd` of `hc run` is judged like that of `herdr tab create`; a start directory other
+  than the project root must hold a `.claude/settings.json` with the same content as the root's). It also
+  refuses starts while the project's `.claude/settings.json` holds keys that widen the profile (`permissions.allow`, an
+  any `env` entry except a short list of harmless names (`LANG`, `LC_*`, `TZ`, `TERM`, `NODE_ENV`, `CI` and the like; the
+  list is in [isolation.md](isolation.md#worker-profile)); move those keys to `.claude/settings.local.json` before a
+  profiled worker starts, and know that the worker does not get them). Costs on the hooks
+  (measured, Windows): [hooks.md](hooks.md). Fatal while `worker.permissionArgs` is not
   `[]`: `isolation.workerProfile: worker.permissionArgs must be [] while the worker profile is on (the profile sets the
   permission mode)`.
 - `workerTools` (`["Read","Glob","Grep","Edit","Write","Bash"]`): the tools of a profiled worker (`--tools`). Fatal:
@@ -246,6 +273,41 @@ a fatal config error.
   `isolation.allowedDomains[<i>]: not a domain name`.
 - `denyRead` (`~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.claude`, `~/.git-credentials`, `~/.netrc`, `~/.docker`): paths the
   sandbox hides. Fatal: `isolation.denyRead[<i>]: must be a non-empty path`.
+
+Worker clones ([isolation.md](isolation.md#worker-clones)): seven more keys. `/ghorc:setup` item `clone`
+(`--apply clone --clone <on|off>`) writes `clone`; it is an owner decision that `--apply all` never picks, and
+it needs the profile on first (`clone needs the worker profile: switch on item workerProfile first`).
+- `clone` (`false`): `true` makes a worker whose role is in `cloneRoles` work in a clone of the project that
+  `node "<plugin>/scripts/clone.cjs" prepare` makes, and switches on the clone side of the tabs guard. Only the value
+  `true` counts as on. Fatal: `isolation.clone: needs isolation.workerProfile true (without the profile a worker in a
+  clone can still read and write the real checkout)`.
+- `cloneRoles` (`["implementer", "reviewer", "reviewer-critical", "scout"]`): the worker kinds that work in a clone;
+  the allowed names are `implementer`, `reviewer`, `reviewer-critical`, `scout`, `consult`, `media`, `log-reader`
+  (`integrator` and `release` are not on the list of allowed names). Fatal:
+  `isolation.cloneRoles[<i>]: <v> cannot work in a clone (allowed: implementer, reviewer, reviewer-critical, scout, consult, media, log-reader)`.
+- `cloneSeed` (`[]`): relative paths inside the project that `prepare` copies into a new clone when git ignores them
+  (dependencies, build caches); links inside a seed are skipped. A seed that git does not ignore in the checkout is
+  refused (`clone: seed <p> is not ignored by git in this checkout; ...`), and so is a seed that is a link or passes
+  through one (`clone: seed <s> is refused: <why>.`, text C-30 in [isolation.md](isolation.md#the-texts-of-clonecjs)).
+  Fatal:
+  `isolation.cloneSeed[<i>]: must be a relative path inside the project without ".." or ".git"`, and, for a form that
+  `prepare` would always refuse (`.`, an empty component as in `a//b`, a leading `./` or a trailing `/` with nothing else,
+  a name that cannot be checked out everywhere such as `GIT~1`, `con`, `x.` or `a:b`, a name that is `.git` with
+  trailing dots), `isolation.cloneSeed[<i>]: prepare would refuse this seed: <why>`, where `<why>` is the reason of C-30
+  (for example `it has the component .`).
+- `cloneSensitive` (`[]`): globs (relative, `/` or `\` separated) of paths that `take` never copies, besides the
+  built-in lists of [isolation.md](isolation.md#what-take-does-not-copy); a match is listed as
+  `sensitive (isolation.cloneSensitive)`. An entry is normalised first: a leading `/` or `./` and a trailing `/` are
+  dropped, so `secrets`, `secrets/`, `/secrets/**` and `./secrets` all cover the directory `secrets` and everything under
+  it. An entry without `*` or `?` also matches every path under what it names; an entry without `/` matches a file or
+  directory name anywhere. Fatal:
+  `isolation.cloneSensitive[<i>]: must be a non-empty relative glob without ".."`, and, for an entry that is nothing but
+  slashes (`/`, `./`), `isolation.cloneSensitive[<i>]: matches nothing: it is empty once a leading "/" or "./" and a
+  trailing "/" are dropped`.
+- `cloneMaxFileMb` (`10`, 1 to 1024), `cloneMaxTotalMb` (`200`, 1 to 10240), `cloneMaxFiles` (`2000`, a whole number
+  from 1 to 100000): per file, in total and in count, for what one `take` copies. A file over the first is listed as
+  not taken (`too large (...)`); the other two refuse the whole take. Fatal: `isolation.<key>: expected a [whole ]number
+  from 1 to <hi>, got <v>`. A value that is not a number is not flagged by the check, and the default applies.
 
 ### unattended
 Opt-in unattended runner (`node scripts/unattended.cjs run`); off by default, and with the object absent nothing runs and
@@ -364,8 +426,14 @@ restart. The ledger is not protected from edits.
   `handoff.stickyOnCompact`. The value is trimmed and lowercased (`Worker` is `worker`).
 - `GHORC_TMP`: overrides the state directory `<tmp>/ghorc-<user>`. With the worker profile its path (and the plugin's)
   must have no space or quote.
+- `GHORC_CLONE_GIT_TIMEOUT_MS` (default 600000): the time limit of every git call of `clone.cjs`, in milliseconds
+  ([isolation.md](isolation.md#worker-clones)). Worker clones live in `<tmp>/ghorc-<user>/clones-<hash>/`, so
+  `GHORC_TMP` moves them too; on Linux set it to a persistent directory when `/tmp` is emptied at boot.
 - `GHORC_CLAUDE_BIN`, `GHORC_CANARY_TIMEOUT_MS` (default 300000): seams of the pre-start check
-  ([isolation.md](isolation.md#pre-start-check)).
+  ([isolation.md](isolation.md#pre-start-check)); with `GHORC_CLAUDE_BIN` set the verdict is about that program.
+- `GHORC_PROFILE=1` and `GHORC_OUTBOX=<outbox>`: set by the profile's start words (`hc env:` / `herdr env:` of
+  `worker-profile.cjs --args`), not by hand. With `GHORC_ROLE=worker` they make the context hook confine every call of
+  that session and add the outbox as a writable place ([isolation.md](isolation.md#worker-profile)).
 - `GHORC_NO_AUTOSTART=1`: SessionStart never starts the watchdog.
 - `GHORC_CAPACITY_CPU_PCT`, `GHORC_CAPACITY_FREE_GB`, `GHORC_CAPACITY_HERDR_JSON`, `GHORC_CAPACITY_HC_JSON`, `GHORC_HC_BIN`, `GHORC_HERDR_BIN`, `GHORC_CAPACITY_LEDGER`,
   `GHORC_CAPACITY_SAMPLE_MS`: test seams of the capacity guard ([hooks.md](hooks.md#capacity-guardcjs)).

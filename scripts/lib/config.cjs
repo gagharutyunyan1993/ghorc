@@ -40,11 +40,22 @@ function findConfig(cwd, opts = {}) {
     }
     return null;
   };
-  // git is spawned only when the cheap lookups (CLAUDE_PROJECT_DIR, cwd ancestors) found nothing
+  // git is spawned only when the cheap lookups (CLAUDE_PROJECT_DIR, cwd ancestors) found nothing and the cwd is inside a linked
+  // worktree or a submodule (the first ancestor holding .git has it as a FILE): for a .git directory the main root is that
+  // ancestor, which was probed already, so a project without a config costs no process.
   const hit = probe(dirs);
   if (hit) return hit;
+  if (opts.cli) return null;
+  const all = ancestors(cwd);
+  let linked = false;
+  try {
+    linked = fs.statSync(path.join(all[all.length - 1], '.git')).isFile();
+  } catch {
+    /* no .git in the ancestors: not a git checkout */
+  }
+  if (!linked) return null;
   const common = gitCommonRoot(cwd);
-  return !opts.cli && common && !dirs.includes(common) ? probe([common]) : null;
+  return common && !dirs.includes(common) ? probe([common]) : null;
 }
 
 // For messages: the found path, or the expected one in the project root.

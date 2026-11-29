@@ -128,12 +128,20 @@ function checkIsolation(c, problems, data) {
   each('cloneSeed', (v, at) => {
     if (typeof v !== 'string' || !v.trim() || !relative(v) || v.includes('\0') || parts(v).some((p) => p === '..' || p.toLowerCase() === '.git')) {
       problems.push(`${at}: must be a relative path inside the project without ".." or ".git"`);
+      return;
     }
+    // the forms prepare always refuses (lib/clone.cjs seedProblem): a name that cannot be checked out everywhere, ".", a trailing dot
+    const why = require('./clone.cjs').seedProblem(v);
+    if (why) problems.push(`${at}: prepare would refuse this seed: ${why}`);
   });
   each('cloneSensitive', (v, at) => {
-    if (typeof v !== 'string' || !v.trim() || !relative(v) || v.includes('\0') || parts(v).includes('..')) {
+    // a leading "/" or "./" and a trailing "/" are dropped before matching (secrets, secrets/, /secrets/** and ./secrets all name secrets)
+    if (typeof v !== 'string' || !v.trim() || /^[A-Za-z]:/.test(v.trim()) || v.includes('\0') || parts(v).includes('..')) {
       problems.push(`${at}: must be a non-empty relative glob without ".."`);
+      return;
     }
+    const why = require('./clone.cjs').sensitiveProblem(v);
+    if (why) problems.push(`${at}: matches nothing: it ${why}`);
   });
   const limit = (k, hi, whole) => {
     const v = c[k];

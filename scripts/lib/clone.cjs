@@ -67,6 +67,31 @@ function clonesDir(root) {
     return d;
   }
 }
+// The longest existing prefix of p in its real form, then the rest as written (a link in it is followed, as the file system would).
+function realish(p) {
+  let cur = path.resolve(String(p));
+  const rest = [];
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync.native(cur), ...rest.reverse());
+    } catch {
+      const up = path.dirname(cur);
+      if (up === cur) return path.resolve(String(p));
+      rest.push(path.basename(cur));
+      cur = up;
+    }
+  }
+}
+// True when p lies inside a clones-<hash> directory of the ghorc temp directory (the directory itself included), that is inside or on
+// a worker clone: text and file system only, no git. A clone is never a project.
+function insideClones(p) {
+  if (typeof p !== 'string' || !p) return false;
+  const ci = (s) => (process.platform === 'win32' ? fwd(s).toLowerCase() : fwd(s));
+  const base = ci(realish(tmpDir())).replace(/\/+$/, '');
+  const x = ci(realish(p));
+  if (!x.startsWith(`${base}/`)) return false;
+  return /^clones-/.test(x.slice(base.length + 1).split('/')[0]);
+}
 const metaDir = (root) => path.join(clonesDir(root), '.meta');
 const cloneDir = (root, name) => path.join(clonesDir(root), String(name));
 const entryPath = (root, name) => path.join(metaDir(root), `${name}.json`);
@@ -84,7 +109,19 @@ const sameDir = (a, b) => (process.platform === 'win32' ? fwd(a).toLowerCase() =
 const pluginRoot = () => fwd(path.resolve(__dirname, '..', '..'));
 const sha1 = (buf) => crypto.createHash('sha1').update(buf).digest('hex');
 // Names from the clone go to a terminal the lead reads: control characters are shown escaped, never raw.
-const show = (s) => String(s).replace(/[\u0000-\u001f\u007f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`);
+// C0, DEL and C1 controls (\p{Cc}) as \xNN. Every other character that a terminal does not show as a glyph as \uNNNN (\u{N} above
+// U+FFFF): the format characters \p{Cf} (soft hyphen, U+180E, zero-width and bidirectional controls U+200B-U+200F, U+202A-U+202E,
+// U+2060-U+206F, U+FEFF, U+FFF9-U+FFFB, the tag characters), the line and paragraph separators \p{Zl} \p{Zp}, the private-use,
+// unassigned and lone-surrogate code points \p{Co} \p{Cn} \p{Cs}, and U+202F, U+E0000-U+E007F, which \p{Cf} leaves out.
+// A name cannot reorder or break the lines the lead reads, nor look like another name. Letters, marks, symbols and emoji stay.
+const SHOWN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cn}\p{Cs} \u{e0000}-\u{e007f}]/gu;
+const show = (s) =>
+  String(s).replace(SHOWN, (c) => {
+    const n = c.codePointAt(0);
+    const hex = n.toString(16);
+    if (n <= 0x9f) return `\\x${hex.padStart(2, '0')}`;
+    return n <= 0xffff ? `\\u${hex.padStart(4, '0')}` : `\\u{${hex}}`;
+  });
 const mbText = (bytes) => (bytes / MB).toFixed(1);
 const oneLine = (s) => String(s || '').replace(/\s+/g, ' ').trim();
 
@@ -163,15 +200,32 @@ function globRe(glob) {
   }
   return new RegExp(`^${re}$`, 'i');
 }
+// An isolation.cloneSensitive entry as it is matched: a leading "/" or "./" (any number) and a trailing "/" dropped, so `secrets`,
+// `secrets/`, `/secrets/**` and `./secrets` all name the directory secrets. null when nothing can match (empty, holds "..", a drive path).
+function normSensitive(s) {
+  const n = fwd(String(s).trim()).replace(/^(?:\.?\/+)+/, '').replace(/\/+$/, '');
+  if (!n || n.split('/').includes('..') || /^[A-Za-z]:/.test(n) || n.includes('\0')) return null;
+  return n;
+}
+// The reason an entry matches nothing, or null; used by the config validator.
+function sensitiveProblem(s) {
+  if (typeof s !== 'string' || !s.trim()) return 'is empty';
+  const n = fwd(s.trim()).replace(/^(?:\.?\/+)+/, '').replace(/\/+$/, '');
+  if (!n) return 'is empty once a leading "/" or "./" and a trailing "/" are dropped';
+  if (n.split('/').includes('..')) return 'holds ".."';
+  if (/^[A-Za-z]:/.test(n)) return 'starts with a drive letter';
+  if (n.includes('\0')) return 'holds a NUL character';
+  return null;
+}
 const globCache = new WeakMap();
 function sensitiveGlobs(cfg) {
   const list = strList(iso(cfg).cloneSensitive, []);
   let c = globCache.get(list);
   if (!c) {
     c = list
-      .map((s) => fwd(s.trim()).replace(/^\.\//, ''))
-      .filter((s) => s && !s.split('/').includes('..'))
-      .map((s) => ({ slash: s.includes('/'), re: globRe(s) }));
+      .map(normSensitive)
+      .filter(Boolean)
+      .map((s) => ({ slash: s.includes('/'), plain: !/[*?]/.test(s), re: globRe(s) }));
     globCache.set(list, c);
   }
   return c;
@@ -190,23 +244,59 @@ function globMatch(relPath, glob) {
 }
 
 // hooksRel: the real repository's core.hooksPath when it is a relative path inside the project, else null.
+// linkTo: lower-case paths that tracked links with a session config NAME point to (see linkTargets); each, and everything under it,
+// is session config too.
 // -> 'session config' | 'sensitive (isolation.cloneSensitive)' | null
-function configPathReason(p, cfg, hooksRel) {
+function configPathReason(p, cfg, hooksRel, linkTo) {
   const rel = fwd(p);
-  const comps = rel.toLowerCase().split('/');
+  const lower = rel.toLowerCase();
+  const comps = lower.split('/');
   const base = comps[comps.length - 1];
   if (comps.some((c) => CONFIG_COMPONENTS.includes(c)) || baseMatch(base, CONFIG_BASENAMES)) return SESSION_CONFIG;
   if (typeof hooksRel === 'string' && hooksRel) {
     const h = hooksRel.toLowerCase();
-    const l = rel.toLowerCase();
-    if (l === h || l.startsWith(`${h}/`)) return SESSION_CONFIG;
+    if (lower === h || lower.startsWith(`${h}/`)) return SESSION_CONFIG;
   }
+  if (linkTo && linkTo.some((t) => lower === t || lower.startsWith(`${t}/`))) return SESSION_CONFIG;
   for (const g of sensitiveGlobs(cfg)) {
-    // a glob without "/" matches the basename anywhere (and, here, any directory name on the way: it refuses more)
-    if (g.slash ? g.re.test(rel) : comps.some((c) => g.re.test(c))) return SENSITIVE;
+    // a glob without "/" matches the basename anywhere (and, here, any directory name on the way: it refuses more); a glob with "/"
+    // is anchored at the project root, and an entry without a glob character (a path) also covers everything under it
+    if (g.slash) {
+      if (g.plain) {
+        for (let i = 1; i <= comps.length; i++) if (g.re.test(comps.slice(0, i).join('/'))) return SENSITIVE;
+      } else if (g.re.test(rel)) return SENSITIVE;
+    } else if (comps.some((c) => g.re.test(c))) return SENSITIVE;
   }
   return null;
 }
+
+// Files that run or steer tools on the owner's side when the owner tests, builds, opens the editor or pushes. They are not session
+// config (the worker's change to them is often the point), so a take carries them and says so in one note (C-26). Matched on the
+// lower-cased path: a pattern without "/" on the base name, a pattern with "/" on the whole path (a leading **/ is any depth).
+const TOOL_CONFIG = [
+  ['test or build', [
+    'package.json', 'jest.config.*', 'vite.config.*', 'vitest.config.*', 'babel.config.*', '.babelrc*', 'webpack.config.*', 'rollup.config.*',
+    'tsconfig*.json', 'conftest.py', 'pyproject.toml', 'setup.cfg', 'setup.py', 'tox.ini', 'pytest.ini', 'noxfile.py', 'makefile', 'gnumakefile',
+    'justfile', 'taskfile.yml', 'rakefile', 'gemfile', 'build.rs', '**/.cargo/config', '**/.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml',
+    'go.mod', 'go.work', 'gradlew', 'gradlew.bat', '**/gradle/wrapper/gradle-wrapper.properties', 'build.gradle', 'build.gradle.kts', 'settings.gradle',
+    'settings.gradle.kts', 'directory.build.props', 'directory.build.targets', 'global.json', 'deno.json', 'deno.jsonc', 'nx.json', 'turbo.json',
+    'cmakelists.txt', 'cmakepresets.json', '.bazelrc',
+  ]],
+  ['editor', [
+    'eslint.config.*', '.eslintrc*', 'prettier.config.*', '.prettierrc*', 'stylelint.config.*', '.stylelintrc*', '.devcontainer.json',
+    '**/.cursor/rules/*', '.cursorrules', 'agents.md', '**/.github/copilot-instructions.md', 'mise.toml', '.mise.toml', '.tool-versions', '**/.direnv/*',
+  ]],
+  ['CI', [
+    '**/.github/workflows/*', '**/.github/actions/**', '.gitlab-ci.yml', 'jenkinsfile', 'azure-pipelines.yml', '**/.circleci/*', '.travis.yml',
+    'bitbucket-pipelines.yml', '.drone.yml',
+  ]],
+].map(([label, pats]) => [label, pats.map((p) => ({ whole: p.includes('/'), re: globRe(p) }))]);
+const toolGroup = (p) => {
+  const lower = fwd(p).toLowerCase();
+  const base = lower.slice(lower.lastIndexOf('/') + 1);
+  for (const [label, pats] of TOOL_CONFIG) if (pats.some((x) => x.re.test(x.whole ? lower : base))) return label;
+  return null;
+};
 
 const DEVICE = /^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])$/i;
 // True when the path cannot be checked out everywhere (applied on every platform). A component that looks like a Windows 8.3
@@ -260,9 +350,10 @@ function runGit(args, o = {}) {
   return { code: r.status, out: r.stdout || Buffer.alloc(0), err };
 }
 const text = (r) => r.out.toString('utf8');
-// git run for the project: `git -c core.hooksPath=<empty dir> [-C <root>] args`, working directory the project root
+// git run for the project: `git -c core.longpaths=true [-c core.hooksPath=<empty dir>] -C <root> args`, working directory the project
+// root. core.longpaths is set for every call, as in gTrusted: a path a take can compute must also be one the intake can hold.
 function g(root, args, o = {}) {
-  const pre = o.hooks === false ? [] : ['-c', `core.hooksPath=${fwd(nohooksDir(root))}`];
+  const pre = ['-c', 'core.longpaths=true', ...(o.hooks === false ? [] : ['-c', `core.hooksPath=${fwd(nohooksDir(root))}`])];
   return runGit([...pre, '-C', root, ...args], { cwd: root, env: o.env, input: o.input });
 }
 // git against the real .git with the work tree elsewhere: never reads the work tree's own config. A path that is a gitlink in the
@@ -313,10 +404,14 @@ const C = {
   23: (n, k, m, D) => `clone: ${n} has ${k} changed files that were never taken and ${m} paths listed as not taken; take them, or drop --discard once the owner has seen the list (${D}/.meta/${n}.not-taken.txt).`,
   24: (D, n, code) => `clone: could not remove ${D}/${n} (${code}); close programs that use it and run drop again.`,
   25: (n, other) => `clone: the registry entry of ${n} belongs to ${other}; nothing was done.`,
-  26: (p) => `clone: note: ${p} changed in this take; its scripts and hook settings run on this machine at the next npm or commit command, so read that diff before running anything.`,
+  26: (groups) => `clone: note: tool configuration changed in this take (${groups}); it runs or steers programs on this machine when you test or build, open the editor or push, so read that diff before running anything.`,
   27: (n, pid, time, D) => `clone: ${n} is in use by another clone command (pid ${pid}, since ${time}); wait for it to end, or remove ${D}/.meta/${n}.lock if that process is gone.`,
   28: (D) => `clone: ${D}/.meta/nohooks is not an empty real directory; git is pointed at it for hooks, so it must hold nothing. Empty it and run the command again.`,
+  29: (dir) => `clone: ${dir} is inside a worker clone, which is not a project; run the command for the project (--cwd <project directory>).`,
+  30: (s, why) => `clone: seed ${s} is refused: ${why}.`,
 };
+// Hidden from the base's own ignore rules by a rule the worker wrote (a .gitignore in the clone): not taken, and drop refuses.
+const HIDDEN = 'ignored only by a rule written in the clone';
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Safe file access in the clone (every path there is the worker's)
@@ -346,12 +441,35 @@ function copyFileInto(src, dst) {
 
 // ---------------------------------------------------------------------------------------------------------------------
 // prepare
+// Why a seed can never be used (the text only, no file system), or null. prepare and the config validator use the same rule.
+function seedProblem(s) {
+  if (typeof s !== 'string') return 'it is not a string';
+  const r = fwd(s.trim()).replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!r) return 'it is empty';
+  if (path.isAbsolute(r) || /^[A-Za-z]:/.test(r) || r.startsWith('/')) return 'it is not a path relative to the project';
+  for (const c of r.split('/')) {
+    if (!c) return 'it has an empty path component';
+    if (c === '.' || c === '..') return `it has the component ${c}`;
+    if (/^\.git[. ]*$/i.test(c)) return 'it names .git';
+    if (portableProblem(c)) return `the name ${show(c)} cannot be checked out on every platform (a reserved or short name, a trailing dot or space, or a character Windows refuses)`;
+  }
+  return null;
+}
 function seedRel(s) {
-  const r = fwd(String(s).trim()).replace(/^\.\//, '').replace(/\/+$/, '');
-  if (!r || path.isAbsolute(r) || /^[A-Za-z]:/.test(r) || r.startsWith('/')) return null;
-  const comps = r.split('/');
-  if (comps.some((c) => !c || c === '.' || c === '..' || /^\.git$/i.test(c)) || portableProblem(r)) return null;
-  return r;
+  return seedProblem(s) ? null : fwd(String(s).trim()).replace(/^\.\//, '').replace(/\/+$/, '');
+}
+// The first component of the seed path that is a link in the checkout (the last one included), as the path from the project root; or null.
+function seedLink(srcRoot, rel) {
+  let cur = srcRoot;
+  const done = [];
+  for (const c of rel.split('/')) {
+    cur = path.join(cur, c);
+    done.push(c);
+    const st = lstatOrNull(cur);
+    if (!st) return null;
+    if (st.isSymbolicLink()) return done.join('/');
+  }
+  return null;
 }
 
 function copySeed(srcRoot, dstRoot, rel, stats) {
@@ -482,6 +600,7 @@ function enter(root, name, create) {
 function prepare(root, cfg, opts = {}) {
   const name = opts.name;
   const refuse = (line) => ({ code: 1, lines: [line] });
+  if (insideClones(root)) return refuse(C[29](fwd(root)));
   if (cfg && cfg.invalid) return refuse(C[2](cfg.invalid));
   if (!cloneOn(cfg)) return refuse(C[1]());
   const profile = require('./profile.cjs');
@@ -524,13 +643,19 @@ function prepareRun(root, cfg, opts) {
   const hooksRel = hooksPathRel(hp.code === 0 ? text(hp).trim() : '');
   const dR = g(root, ['diff', '--name-only', '-z', '--no-renames', A, B]);
   if (dR.code !== 0) return refuse(C[6](rev, dR.err || 'git diff failed'));
+  // a tracked link with a session config name (CLAUDE.md -> docs/agent.md) makes its target session config, in either revision
+  const linkTo = [];
+  for (const rv of A === B ? [B] : [A, B]) {
+    const lt = g(root, ['ls-tree', '-r', '-z', '--full-tree', rv]);
+    if (lt.code === 0) linkTo.push(...linkTargets(root, parseLsTree(lt.out), cfg, hooksRel));
+  }
   const hits = [];
   for (const b of splitNul(dR.out)) {
     const p = decodePath(b);
     if (p === null) continue;
     const l = p.toLowerCase();
     if (l === '.claude/ghorc.json' || l.startsWith('.claude/ghorc-out/')) continue;
-    if (configPathReason(p, cfg, hooksRel)) hits.push(p);
+    if (configPathReason(p, cfg, hooksRel, linkTo)) hits.push(p);
   }
   if (hits.length) return refuse(C[7](rev, hits.slice(0, 10).map(show).join(', '), Math.max(0, hits.length - 10)));
 
@@ -538,8 +663,11 @@ function prepareRun(root, cfg, opts) {
   const seeds = strList(iso(cfg).cloneSeed, []);
   const seedRels = [];
   for (const s of seeds) {
+    const why = seedProblem(s);
+    if (why) return refuse(C[30](s, why));
     const r = seedRel(s);
-    if (!r) return refuse(C[8](s));
+    const lk = seedLink(root, r);
+    if (lk) return refuse(C[30](s, `${lk} is a link in this checkout, and a seed path holds no links`));
     const ci = g(root, ['check-ignore', '-q', '--', r]);
     if (ci.code !== 0) return refuse(C[8](s));
     seedRels.push(r);
@@ -664,9 +792,81 @@ function parseLsTree(buf) {
     if (tab < 0) continue;
     const meta = b.subarray(0, tab).toString('utf8').split(' ');
     const p = decodePath(b.subarray(tab + 1));
-    if (p !== null && meta.length === 3) out.push({ mode: meta[0], path: p });
+    if (p !== null && meta.length === 3) out.push({ mode: meta[0], path: p, sha: meta[2] });
   }
   return out;
+}
+// The content of blobs by object id, one git call: Map(id -> Buffer). An id that is missing is left out.
+function catBlobs(root, ids) {
+  const out = new Map();
+  if (!ids.length) return out;
+  const r = g(root, ['cat-file', '--batch'], { input: Buffer.from(ids.map((i) => `${i}\n`).join(''), 'utf8') });
+  if (r.code !== 0) return out;
+  const buf = r.out;
+  let pos = 0;
+  for (const id of ids) {
+    const nl = buf.indexOf(10, pos);
+    if (nl < 0) break;
+    const head = buf.subarray(pos, nl).toString('utf8').split(' ');
+    pos = nl + 1;
+    if (head.length === 3 && head[1] === 'blob') {
+      const size = Number(head[2]);
+      out.set(id, buf.subarray(pos, pos + size));
+      pos += size + 1;
+    }
+  }
+  return out;
+}
+// Tracked links whose own name is on the session config lists make the path they point to session config too (a CLAUDE.md that is a
+// link to docs/agent.md loads docs/agent.md): the target of each such link of `entries` (parseLsTree of one revision), normalised,
+// lower-case, relative to the project. The target counts as written and as really read: every prefix of it (the last component
+// included) that is itself a tracked link of the same tree is swapped for what it points to, until none is (LINK_HOPS swaps at most).
+// A target that does not settle within the limit, or that leaves the project, is no target.
+const LINK_HOPS = 40;
+function linkTargets(root, entries, cfg, hooksRel) {
+  const links = new Map(entries.filter((e) => e.mode === '120000').map((e) => [e.path, e.sha]));
+  if (!links.size) return [];
+  const linkAt = new Map([...links.keys()].map((p) => [p.toLowerCase(), p]));
+  const named = [...links.keys()].filter((p) => configPathReason(p, cfg, hooksRel) === SESSION_CONFIG);
+  if (!named.length) return [];
+  const blobs = catBlobs(root, [...new Set([...links.values()])]);
+  const targetOf = (p) => {
+    const b = blobs.get(links.get(p));
+    if (!b) return null;
+    const t = fwd(b.toString('utf8')).trim();
+    if (!t || t.startsWith('/') || /^[A-Za-z]:/.test(t)) return null;
+    const n = path.posix.normalize(path.posix.join(path.posix.dirname(p), t)).replace(/\/+$/, '');
+    return n === '.' || n === '..' || n.startsWith('../') ? null : n;
+  };
+  const out = new Set();
+  for (const p of named) {
+    const seen = new Set();
+    let cur = targetOf(p);
+    let settled = false;
+    for (let hop = 0; cur && hop <= LINK_HOPS; hop++) {
+      seen.add(cur.toLowerCase());
+      const comps = cur.split('/');
+      let next = null;
+      for (let i = 1; i <= comps.length && next === null; i++) {
+        const real = linkAt.get(comps.slice(0, i).join('/').toLowerCase());
+        if (real === undefined) continue;
+        const t = targetOf(real);
+        if (t === null) {
+          cur = null; // a link on the way points nowhere usable (outside the project, empty, unreadable): no target
+          break;
+        }
+        next = [t, ...comps.slice(i)].join('/');
+      }
+      if (cur === null) break;
+      if (next === null) {
+        settled = true;
+        break;
+      }
+      cur = next;
+    }
+    if (settled) for (const s of seen) out.add(s);
+  }
+  return [...out];
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -774,6 +974,31 @@ function copyOne(cl, snap, p, st0) {
   }
 }
 
+// Which of `paths` (a trailing / marks a directory) the BASE's own ignore rules ignore: the .gitignore files of the base commit written
+// to an empty directory next to the work files (the clone's own .gitignore files are never read), the repository's info/exclude and the
+// owner's core.excludesFile. -> { ok: true, set: Set(paths) } | { ok: false, err: { err } }
+function baseIgnored(root, common, B, baseEntries, workDir, paths) {
+  const rules = path.join(workDir, 'rules');
+  const gi = baseEntries.filter((e) => (e.mode === '100644' || e.mode === '100755') && /(^|\/)\.gitignore$/.test(e.path) && !/[\r\n]/.test(e.path) && !portableProblem(e.path));
+  const blobs = catBlobs(root, [...new Set(gi.map((e) => e.sha))]);
+  fs.mkdirSync(rules, { recursive: true });
+  for (const e of gi) {
+    const b = blobs.get(e.sha);
+    if (!b) continue;
+    const f = path.join(rules, ...e.path.split('/'));
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, b);
+  }
+  const r = gTrusted(root, common, rules, ['check-ignore', '--no-index', '-z', '--stdin'], { env: { GIT_INDEX_FILE: path.join(workDir, 'i3') }, input: Buffer.from(`${paths.join('\0')}\0`, 'utf8') });
+  if (r.code !== 0 && r.code !== 1) return { ok: false, err: { err: r.err || 'git failed' } };
+  const set = new Set();
+  for (const b of splitNul(r.out)) {
+    const s = decodePath(b);
+    if (s !== null) set.add(s);
+  }
+  return { ok: true, set };
+}
+
 // -> { ok: true, tree, written: [paths], deleted: [paths], notTaken: [{ path, reason }], base } | { ok: false, line }
 function compute(root, cfg, entry, workDir) {
   const name = entry.name;
@@ -788,7 +1013,8 @@ function compute(root, cfg, entry, workDir) {
   if (lt.code !== 0) return fail('git ls-tree', lt);
   const baseModes = new Map();
   const gitlinks = [];
-  for (const e of parseLsTree(lt.out)) {
+  const baseEntries = parseLsTree(lt.out);
+  for (const e of baseEntries) {
     baseModes.set(e.path, e.mode);
     if (e.mode === '160000') gitlinks.push(e.path);
   }
@@ -797,17 +1023,27 @@ function compute(root, cfg, entry, workDir) {
   const common = text(cr).trim();
   const hp = g(root, ['config', '--get', 'core.hooksPath'], { hooks: false });
   const hooksRel = hooksPathRel(hp.code === 0 ? text(hp).trim() : '');
+  const linkTo = linkTargets(root, baseEntries, cfg, hooksRel);
 
   const i1 = path.join(workDir, 'i1');
   const rt = gTrusted(root, common, cl, ['read-tree', B], { env: { GIT_INDEX_FILE: i1 } });
   if (rt.code !== 0) return fail('git read-tree', rt);
-  const stR = gTrusted(root, common, cl, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames', '--ignore-submodules=all'], { env: { GIT_INDEX_FILE: i1 }, attrSource: B });
+  // --ignored=matching lists what a rule hides without descending into a hidden directory (a seeded dependency directory stays one
+  // line). Which files count as changed is decided by the BASE's rules only: what the clone's own .gitignore files hide is looked at below.
+  // core.ignorecase=false: with it true (the Windows default) git folds directories that differ only in case on a case-sensitive
+  // directory and loses files; the case collisions below are judged by this code, not by git.
+  // core.symlinks=false: the lead side decides how a tracked link is read, not the real repository's setting (true where the owner's
+  // git makes links) and not the clone's. With false, git holds a tracked link in the index against a plain file that has the target
+  // text (how a clone made on Windows checks it out) and against a real link alike: it compares the stored target, so an unchanged link
+  // is no change and a retargeted one is M. A tracked link that became another kind of file is still T or M here and is listed below.
+  const stR = gTrusted(root, common, cl, ['-c', 'core.ignorecase=false', '-c', 'core.symlinks=false', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching', '--no-renames', '--ignore-submodules=all'], { env: { GIT_INDEX_FILE: i1 }, attrSource: B });
   if (stR.code !== 0) return fail('git status', stR);
 
   // classify, first match wins
   const notTaken = [];
   const deleted = [];
   const cands = [];
+  const hidden = []; // paths some rule ignores (a trailing / marks a directory)
   const ghorcSame = () => {
     const f = checkFile(cl, '.claude/ghorc.json', 1 << 20);
     if (!f.st) return false;
@@ -825,9 +1061,16 @@ function compute(root, cfg, entry, workDir) {
     const dec = decodePath(raw);
     const shown = dec === null ? raw.toString('latin1') : dec;
     const untracked = X === '?' && Y === '?';
-    if (!untracked && Y === ' ') continue; // the X column is noise (V6)
+    const ignored = X === '!' && Y === '!';
+    if (!untracked && !ignored && Y === ' ') continue; // the X column is noise (V6)
     if (dec === null) {
       notTaken.push({ path: shown, reason: 'not a portable path' });
+      continue;
+    }
+    if (ignored) {
+      // hidden by some rule: by the base's own rules (build output, seeded dependencies: not a change) or only by a rule the worker wrote
+      const lowerI = dec.toLowerCase();
+      if (!lowerI.startsWith('.claude/ghorc-out/')) hidden.push(dec);
       continue;
     }
     let p = dec;
@@ -849,7 +1092,7 @@ function compute(root, cfg, entry, workDir) {
       notTaken.push({ path: p, reason: 'submodule' });
       continue;
     }
-    const why = configPathReason(p, cfg, hooksRel);
+    const why = configPathReason(p, cfg, hooksRel, linkTo);
     if (why) {
       notTaken.push({ path: p, reason: why });
       continue;
@@ -864,6 +1107,20 @@ function compute(root, cfg, entry, workDir) {
     }
     if (untracked || Y === 'M' || Y === 'T') cands.push(p);
     else notTaken.push({ path: p, reason: 'changed while reading' });
+  }
+
+  // What is hidden is judged by the base's rules (the .gitignore files of the base commit, the repository's info/exclude and the owner's
+  // excludes file), never by a rule in the clone: an entry the base ignores too is not a change; any other is listed as not taken,
+  // so drop refuses while it exists. A hidden directory is one entry (its files are not listed).
+  if (hidden.length) {
+    const bi = baseIgnored(root, common, B, baseEntries, workDir, hidden);
+    if (!bi.ok) return fail('git check-ignore', bi.err);
+    for (const h of hidden) {
+      if (bi.set.has(h)) continue;
+      const hp2 = h.endsWith('/') ? h.slice(0, -1) : h;
+      if (portableProblem(hp2)) notTaken.push({ path: h, reason: 'not a portable path' });
+      else notTaken.push({ path: h, reason: HIDDEN });
+    }
   }
 
   // A gitlink of the base is never entered by git here (--ignore-submodules=all), so a nested repository a worker put there would
@@ -1008,6 +1265,55 @@ function notTakenFile(root, entry, header, notTaken) {
   atomicWrite(notTakenPath(root, entry.name), `${[header, ...body].join('\n')}\n`);
 }
 
+// C-26: one note naming every taken file (written or deleted) that is on the tool-config lists, grouped by what triggers it; 20 names
+// in all, then a count. The 20 are dealt out one name at a time to the groups that have files, in the order of TOOL_CONFIG, so every
+// such group shows its first names (a group with fewer files than its turn leaves its share to the next ones). null when there is none.
+function toolNote(written, deleted) {
+  const groups = new Map();
+  for (const p of [...written, ...deleted]) {
+    const label = toolGroup(p);
+    if (label) groups.set(label, [...(groups.get(label) || []), p]);
+  }
+  if (!groups.size) return null;
+  const rows = [];
+  for (const [label] of TOOL_CONFIG) {
+    const files = (groups.get(label) || []).sort();
+    if (files.length) rows.push({ label, files, n: 0 });
+  }
+  for (let left = 20, dealt = true; left > 0 && dealt; ) {
+    dealt = false;
+    for (const row of rows) {
+      if (left > 0 && row.n < row.files.length) {
+        row.n += 1;
+        left -= 1;
+        dealt = true;
+      }
+    }
+  }
+  const more = rows.reduce((a, row) => a + row.files.length - row.n, 0);
+  const parts = rows.map((row) => `${row.label}: ${row.files.slice(0, row.n).map(show).join(', ')}`);
+  return C[26](`${parts.join('; ')}${more ? ` and ${more} more` : ''}`);
+}
+
+// The take work directories (.meta/<name>.take-*) of one clone: one made by a take that was killed is never removed by that take.
+// Called under the lock of <name>, so none of them belongs to a running command. Names hold no ".", so the prefix is exact.
+function cleanTakeDirs(root, name) {
+  let names = [];
+  try {
+    names = fs.readdirSync(metaDir(root));
+  } catch {
+    return;
+  }
+  for (const f of names) {
+    if (!f.startsWith(`${name}.take-`)) continue;
+    try {
+      fs.rmSync(path.join(metaDir(root), f), { recursive: true, force: true });
+    } catch {
+      /* a leftover work directory is harmless */
+    }
+  }
+}
+
 function notTakenLines(root, name, notTaken) {
   if (!notTaken.length) return [];
   return [
@@ -1027,12 +1333,15 @@ function locked(root, name, run) {
     gate.release();
   }
 }
-const take = (root, cfg, opts = {}) => locked(root, opts.name, () => takeRun(root, cfg, opts));
-const drop = (root, cfg, opts = {}) => locked(root, opts.name, () => dropRun(root, cfg, opts));
+// A clone is never a project: a root that lies in a clones directory ends every command before any git call (C-29).
+const inClone = (root) => (insideClones(root) ? { code: 1, lines: [C[29](fwd(root))] } : null);
+const take = (root, cfg, opts = {}) => inClone(root) || (opts.into && insideClones(opts.into) ? { code: 1, lines: [C[29](fwd(opts.into))] } : null) || locked(root, opts.name, () => takeRun(root, cfg, opts));
+const drop = (root, cfg, opts = {}) => inClone(root) || locked(root, opts.name, () => dropRun(root, cfg, opts));
 
 function takeRun(root, cfg, opts = {}) {
   const name = opts.name;
   const refuse = (line, extra = []) => ({ code: 1, lines: [...extra, line] });
+  if (opts.into && insideClones(opts.into)) return refuse(C[29](fwd(opts.into)));
   const o = openEntry(root, name);
   if (o.line) return refuse(o.line);
   const entry = o.entry;
@@ -1052,6 +1361,7 @@ function takeRun(root, cfg, opts = {}) {
 
   let W = null;
   try {
+    cleanTakeDirs(root, name);
     W = fs.mkdtempSync(path.join(metaDir(root), `${name}.take-`));
     const c = compute(root, cfg, entry, W);
     if (!c.ok) return refuse(c.line, pre);
@@ -1127,10 +1437,15 @@ function takeRun(root, cfg, opts = {}) {
       if (wa.code !== 0) return refuse(C[21]('git worktree add', wa), pre);
     }
 
-    // 7 apply, staged and uncommitted; a failure puts the intake back
+    // 7 apply, staged and uncommitted; a failure puts the intake back exactly as it was: it was clean (checked above, or new), so a hard
+    // reset to its HEAD restores the tracked files and the index, and a clean removes what the pick wrote that git does not track yet
+    // (a failure part way, for example on a path the file system refuses, leaves such files; --merge kept them)
     const ident = ['-c', 'user.name=ghorc', '-c', 'user.email=ghorc@localhost'];
     const cpk = g(root, [...ident, '-C', intakeDir, 'cherry-pick', '--no-commit', K]);
-    const undo = () => g(root, ['-C', intakeDir, 'reset', '-q', '--merge']);
+    const undo = () => {
+      g(root, ['-C', intakeDir, 'reset', '-q', '--hard', 'HEAD']);
+      g(root, ['-C', intakeDir, 'clean', '-fdq']);
+    };
     if (cpk.code !== 0) {
       const un = g(root, ['-C', intakeDir, 'diff', '--name-only', '-z', '--diff-filter=U']);
       const files = splitNul(un.out).map((b) => show(b.toString('utf8')));
@@ -1150,13 +1465,14 @@ function takeRun(root, cfg, opts = {}) {
       undo();
       return refuse(C[21]('recording the take', { err: oneLine(e && e.message) }), pre);
     }
+    const tool = toolNote(c.written, c.deleted);
     return {
       code: 0,
       lines: [
         ...pre,
         `take ${name} #${k}: ${c.written.length} files written, ${c.deleted.length} deleted, staged in ${intakeDir} (branch ${intakeBranch}); nothing is committed.`,
         `review: git -C ${intakeDir} diff --cached`,
-        ...[...c.written, ...c.deleted].filter((p) => p.split('/').pop().toLowerCase() === 'package.json').sort().map((p) => C[26](show(p))),
+        ...(tool ? [tool] : []),
         ...notTakenLines(root, name, c.notTaken),
       ],
     };
@@ -1186,32 +1502,32 @@ function dropRun(root, cfg, opts = {}) {
   if (live.row) return refuse(C[22](name));
   if (live.unreadable) pre.push(`note: the tab list could not be read; drop only after ${name}'s tab is closed.`);
 
-  if (entry.state !== 'preparing' && !opts.discard) {
-    if (cfg && cfg.invalid) return refuse(C[2](cfg.invalid), pre);
-    if (!checkCloneDir(root, name)) return refuse(C[20](Df, name), pre);
+  cleanTakeDirs(root, name); // what a killed take left (no take of this name runs: this command holds the lock)
+
+  // What was never taken: the files that differ from the last take (or from the base) and the paths listed as not taken. -> { c, files }
+  // | { line } when it cannot be told.
+  const neverTaken = () => {
     let W = null;
     try {
       W = fs.mkdtempSync(path.join(metaDir(root), `${name}.take-`));
       const c = compute(root, cfg, entry, W);
-      if (!c.ok) return refuse(c.line, pre);
+      if (!c.ok) return { line: c.line };
       const last = entry.takes[entry.takes.length - 1] || null;
       let prevTree;
       if (last) prevTree = last.tree;
       else {
         const t = g(root, ['rev-parse', '--verify', '--end-of-options', `${entry.base}^{tree}`]);
-        if (t.code !== 0) return refuse(C[21]('git rev-parse', t), pre);
+        if (t.code !== 0) return { line: C[21]('git rev-parse', t) };
         prevTree = text(t).trim();
       }
-      if (c.tree !== prevTree || c.notTaken.length) {
-        let k = 0;
-        if (c.tree !== prevTree) {
-          const df = g(root, ['diff', '--name-only', '-z', '--no-renames', prevTree, c.tree]);
-          k = df.code === 0 ? splitNul(df.out).length : c.written.length + c.deleted.length;
-        }
-        return refuse(C[23](name, k, c.notTaken.length, Df), pre);
+      let files = [];
+      if (c.tree !== prevTree) {
+        const df = g(root, ['diff', '--name-only', '-z', '--no-renames', prevTree, c.tree]);
+        files = df.code === 0 ? splitNul(df.out).map((b) => b.toString('utf8')) : [...c.written, ...c.deleted];
       }
+      return { c, files, differs: c.tree !== prevTree };
     } catch (e) {
-      return refuse(C[21]('drop', { err: oneLine(e && e.message) }), pre);
+      return { line: C[21]('drop', { err: oneLine(e && e.message) }) };
     } finally {
       if (W) {
         try {
@@ -1220,6 +1536,47 @@ function dropRun(root, cfg, opts = {}) {
           /* harmless */
         }
       }
+    }
+  };
+  // The first 20 of a list, then a count.
+  const first20 = (items, fmt) => [...items.slice(0, 20).map((x) => `- ${fmt(x)}`), ...(items.length > 20 ? [`- and ${items.length - 20} more`] : [])];
+
+  if (entry.state !== 'preparing' && !opts.discard) {
+    if (cfg && cfg.invalid) return refuse(C[2](cfg.invalid), pre);
+    if (!checkCloneDir(root, name)) return refuse(C[20](Df, name), pre);
+    const nt = neverTaken();
+    if (nt.line) return refuse(nt.line, pre);
+    const { c, files } = nt;
+    if (nt.differs || c.notTaken.length) {
+      // the full list goes to the file C-23 points at (the not-taken file of the last take is replaced: this one is newer)
+      try {
+        notTakenFile(root, entry, `# ${name} drop refused ${new Date().toISOString()}; ${files.length} files never taken; the files stay in ${Df}/${name}`, [
+          ...files.map((f) => ({ path: f, reason: 'never taken' })),
+          ...c.notTaken,
+        ]);
+      } catch {
+        /* the lines below carry the first 20 */
+      }
+      return {
+        code: 1,
+        lines: [
+          ...pre,
+          C[23](name, files.length, c.notTaken.length, Df),
+          ...(files.length ? [`never taken (${files.length}):`, ...first20(files, show)] : []),
+          ...(c.notTaken.length ? [`listed as not taken (${c.notTaken.length}):`, ...first20(c.notTaken, (x) => `${show(x.path)}: ${x.reason}`)] : []),
+        ],
+      };
+    }
+  }
+  if (opts.discard && entry.state !== 'preparing') {
+    // say what is lost before it is deleted (opts.say prints at once; without it the lines come back with the result)
+    const say = typeof opts.say === 'function' ? opts.say : (l) => pre.push(l);
+    const nt = checkCloneDir(root, name) ? neverTaken() : { line: C[20](Df, name) };
+    if (nt.line) say(`drop --discard: what was never taken could not be listed (${nt.line}); removing the clone anyway.`);
+    else {
+      say(`drop --discard: ${nt.files.length} files never taken and ${nt.c.notTaken.length} paths listed as not taken are lost with ${Df}/${name}.`);
+      for (const l of first20(nt.files, show)) say(l);
+      for (const l of first20(nt.c.notTaken, (x) => `${show(x.path)}: ${x.reason}`)) say(l);
     }
   }
   try {
@@ -1282,6 +1639,8 @@ function configDrift(root, cfg, name) {
 }
 
 function list(root) {
+  const bad = inClone(root);
+  if (bad) return bad;
   const { entries, orphans } = listEntries(root);
   const D = fwd(clonesDir(root));
   const lines = [];
@@ -1308,6 +1667,11 @@ module.exports = {
   portableProblem,
   globMatch,
   configDrift,
+  insideClones,
+  insideLine: (p) => (insideClones(p) ? C[29](fwd(p)) : null),
+  seedProblem,
+  sensitiveProblem,
+  show,
   gitVersionOk,
   gitEnv,
   prepare,

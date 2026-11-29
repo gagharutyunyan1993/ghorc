@@ -143,12 +143,31 @@ test('validate: isolation.cloneSeed', () => {
   const bad = ['', '  ', '/abs', 'C:/x', 'C:\\x', '\\x', '../x', 'a/../b', 'a\\..\\b', '.git', 'a/.GIT/b', 7];
   assert.deepEqual(iso({ cloneSeed: ['node_modules', ...bad] }), bad.map((_, i) => `isolation.cloneSeed[${i + 1}]: ${text}`));
   assert.deepEqual(iso({ cloneSeed: ['.gitignore', 'a..b', '.github/x'] }), []);
+  // the forms prepare always refuses (the review's cfgprobe list) are config problems with the real reason
+  const never = {
+    '.git./config': 'it names .git',
+    '.git /config': 'it names .git',
+    'GIT~1/config': 'the name GIT~1 cannot be checked out on every platform (a reserved or short name, a trailing dot or space, or a character Windows refuses)',
+    '.': 'it has the component .',
+    '...': 'the name ... cannot be checked out on every platform (a reserved or short name, a trailing dot or space, or a character Windows refuses)',
+    'node_modules:x': 'the name node_modules:x cannot be checked out on every platform (a reserved or short name, a trailing dot or space, or a character Windows refuses)',
+  };
+  const seeds = Object.keys(never);
+  assert.deepEqual(iso({ cloneSeed: seeds }), seeds.map((s, i) => `isolation.cloneSeed[${i}]: prepare would refuse this seed: ${never[s]}`));
 });
 
 test('validate: isolation.cloneSensitive', () => {
   const text = 'must be a non-empty relative glob without ".."';
-  const bad = ['', '  ', '/abs', 'C:/x', '../x', 'a/../b', 'a\\..\\b', 7];
+  const bad = ['', '  ', 'C:/x', '../x', 'a/../b', 'a\\..\\b', 7];
   assert.deepEqual(iso({ cloneSensitive: ['secrets/**', '*.pem', '.env*', ...bad] }), bad.map((_, i) => `isolation.cloneSensitive[${i + 3}]: ${text}`));
+  // a leading "/" or "./" and a trailing "/" are dropped before matching, so these name a directory and are accepted
+  assert.deepEqual(iso({ cloneSensitive: ['secrets', 'secrets/', '/secrets/**', './secrets', '/abs'] }), []);
+  // an entry that cannot match anything is a config problem, not a silent no-match
+  assert.deepEqual(iso({ cloneSensitive: ['/', './', '/./'] }), [
+    'isolation.cloneSensitive[0]: matches nothing: it is empty once a leading "/" or "./" and a trailing "/" are dropped',
+    'isolation.cloneSensitive[1]: matches nothing: it is empty once a leading "/" or "./" and a trailing "/" are dropped',
+    'isolation.cloneSensitive[2]: matches nothing: it is empty once a leading "/" or "./" and a trailing "/" are dropped',
+  ]);
 });
 
 test('validate: isolation.cloneMaxFileMb, cloneMaxTotalMb, cloneMaxFiles', () => {

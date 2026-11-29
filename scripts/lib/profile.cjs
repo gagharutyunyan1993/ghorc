@@ -12,6 +12,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const { tmpDir, rootHash, atomicWrite, privateDir } = require('./tmp.cjs');
 const { binSpec } = require('./backend.cjs');
 const { projectRoot } = require('./root.cjs');
+const { segments } = require('./cmd.cjs');
 
 // Fallbacks for a config that lacks the keys (lib/defaults.json holds the same values, package A). The command list is the
 // one of AM-4 (no rg, sort, uniq, git grep: an option of each runs another program or writes a file).
@@ -69,12 +70,40 @@ function ghorcVersion(file = path.join(pluginRoot(), '.claude-plugin', 'plugin.j
   }
 }
 
-// The command list shared with subagent confinement: isolation.commands, then checks.fast when it is a non-empty string.
+// The segments of checks.fast (split as confine.commandList splits it, both the sh and the PowerShell way) that can be a rule,
+// and the ones that cannot (a parenthesis or a newline). { fast: the trimmed text or '', kept, dropped }.
+function fastSegments(cfg) {
+  const fast = cfg && isObj(cfg.checks) && typeof cfg.checks.fast === 'string' ? cfg.checks.fast.trim() : '';
+  const kept = [];
+  const dropped = [];
+  if (!fast) return { fast, kept, dropped };
+  for (const ps of [false, true]) {
+    for (const s of segments(fast, { powershell: ps })) {
+      const e = String(s).replace(/\s+/g, ' ').trim();
+      if (!e) continue;
+      if (/[()\r\n]/.test(s)) {
+        if (!dropped.includes(e)) dropped.push(e);
+      } else if (!kept.includes(e)) kept.push(e);
+    }
+  }
+  return { fast, kept, dropped };
+}
+
+// The command list shared with subagent confinement: isolation.commands, then the segments of checks.fast (`npm test && npm run
+// lint` gives both parts, so both layers allow the same commands).
 function commandList(cfg) {
   const out = iso(cfg).commands.slice();
-  const fast = cfg && isObj(cfg.checks) && typeof cfg.checks.fast === 'string' ? cfg.checks.fast.trim() : '';
-  if (fast && !/[()\r\n]/.test(fast)) out.push(fast);
+  for (const e of fastSegments(cfg).kept) if (!out.includes(e)) out.push(e);
   return out;
+}
+
+// The owner's note when checks.fast (or one of its segments) cannot be written as a permission rule, or null. Only when the
+// worker may run Bash at all.
+function checksFastNote(cfg) {
+  if (!iso(cfg).workerTools.includes('Bash')) return null;
+  const f = fastSegments(cfg);
+  if (!f.fast || (f.kept.length && !f.dropped.length)) return null;
+  return `worker profile: note: checks.fast (${f.fast.replace(/\s+/g, ' ').slice(0, 80)}) cannot be written as a permission rule, so a profiled worker cannot run it; list its commands in isolation.commands.`;
 }
 
 // Deny rules, the first layer next to ghorc's own hook: an output option of git writes anywhere (--output=<path>), --no-index
@@ -168,9 +197,24 @@ function makePrivate(root) {
   return unsafeDir(root) === null;
 }
 
-// Keys of the project's .claude/settings.json that a profiled worker would load (setting source project) and that would widen
-// it: allow rules, extra directories, a default mode, a sandbox block, MCP server approvals. null when the file is absent or
-// holds none of them; a file that cannot be parsed counts as widening (the text says so).
+// The env names of the project's settings file that are known to change nothing a profiled worker's programs load or run (compared
+// in upper case): language and locale, time zone, terminal and color switches, the node environment name, CI, and the six git
+// identity names. Every other name is named by the scan: a variable that redirects where a program finds its configuration or state
+// (HOME, USERPROFILE, XDG_CONFIG_HOME, APPDATA, TMP, TEMP, TMPDIR, NPM_CONFIG_*, COMSPEC, PATHEXT ...) or makes it load code is the
+// same class, and a list of those never ends.
+const HARMLESS_ENV = new Set([
+  'LANG', 'LANGUAGE', 'TZ', 'TERM', 'COLORTERM', 'NO_COLOR', 'FORCE_COLOR', 'NODE_ENV', 'CI',
+  'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_AUTHOR_DATE', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'GIT_COMMITTER_DATE',
+]);
+const harmlessEnv = (u) => HARMLESS_ENV.has(u) || u.startsWith('LC_');
+
+// Keys of the project's .claude/settings.json that a profiled worker would load (setting source project) and that could widen
+// it: allow rules, extra directories, a default mode, a sandbox block, MCP server approvals, and every env entry except the
+// harmless names of HARMLESS_ENV (listed as env.<NAME>). hooks, enabledPlugins and apiKeyHelper are
+// not named: for the settings file of the directory the check ran in (the project root) the check's sessions and the
+// fingerprint cover them; a worker started in another directory (a worktree has its own .claude/settings.json) is compared
+// against the verdict's projectSettingsSha at start by the tabs guard. null when the file is absent or holds none of them; a
+// file that cannot be parsed counts as widening (the text says so).
 function projectSettingsKeys(root) {
   let text;
   try {
@@ -197,12 +241,30 @@ function projectSettingsKeys(root) {
   if (j.sandbox !== undefined) keys.push('sandbox');
   if (j.enableAllProjectMcpServers !== undefined) keys.push('enableAllProjectMcpServers');
   if (filled(j.enabledMcpjsonServers)) keys.push('enabledMcpjsonServers');
+  // env entries change what the worker's programs and ghorc's hook see (PATH, NODE_OPTIONS, HOME, a shell or loader variable ...):
+  // every one is named except the harmless names
+  if (isObj(j.env)) {
+    for (const n of Object.keys(j.env)) {
+      if (!harmlessEnv(n.toUpperCase())) keys.push(`env.${n}`);
+    }
+  }
   return keys.length ? keys : null;
+}
+
+// The hash of the content of <dir>/.claude/settings.json, the one settings file a profiled session loads in that directory
+// (--setting-sources project): the sha1 text, 'absent' when there is none, 'unreadable' when it exists and cannot be read. The
+// verdict stores it for the project root as projectSettingsSha; the tabs guard compares it with the one of a worker's directory.
+function settingsSha(dir) {
+  try {
+    return sha1(fs.readFileSync(path.join(dir, '.claude', 'settings.json')).toString('latin1'));
+  } catch (e) {
+    return e && (e.code === 'ENOENT' || e.code === 'ENOTDIR') ? 'absent' : 'unreadable';
+  }
 }
 // -> the startState text of state `project-settings`, or null.
 function projectSettingsProblem(root) {
   const keys = projectSettingsKeys(root);
-  return keys ? `worker profile: .claude/settings.json of this project holds ${keys.join(', ')} (or cannot be read), which a profiled worker would load too and which would widen it. Move these keys to .claude/settings.local.json (a profiled worker does not load that file), then start the worker again.` : null;
+  return keys ? `worker profile: .claude/settings.json of this project holds ${keys.join(', ')} (or cannot be read), which a profiled worker would load too and which could widen it. Move these keys to .claude/settings.local.json (a profiled worker does not load that file), then start the worker again.` : null;
 }
 
 const statOrNull = (p) => {
@@ -255,8 +317,9 @@ function findClaude(env = process.env) {
 }
 
 // What a verdict is bound to. key = sha1 of JSON [claude.id, size, mtimeMs, every element of the claude argv, the resolved path
-// of the program, ghorc version, platform, profileSha, words, env]; the claude version string is display only. opts (tests):
-// platform, ghorc, env. null when claude is not found.
+// of the program, ghorc version, platform, profileSha, words, env, projectSettingsSha]; the claude version string is display
+// only. projectSettingsSha is the hash of the content of the project root's .claude/settings.json (see settingsSha). opts
+// (tests): platform, ghorc, env. null when claude is not found.
 function fingerprint(root, cfg, opts = {}) {
   const c = findClaude(opts.env || process.env);
   if (!c) return null;
@@ -266,8 +329,9 @@ function fingerprint(root, cfg, opts = {}) {
   const words = claudeWords(root, cfg);
   const env = envWords(cfg, root);
   const claude = { id: c.id, size: c.size, mtimeMs: c.mtimeMs };
-  const key = sha1(JSON.stringify([claude.id, claude.size, claude.mtimeMs, c.argv, c.resolved, ghorc, platform, profileSha, words, env]));
-  return { key, claude, ghorc, platform, profileSha, words, env };
+  const projectSettingsSha = settingsSha(root);
+  const key = sha1(JSON.stringify([claude.id, claude.size, claude.mtimeMs, c.argv, c.resolved, ghorc, platform, profileSha, words, env, projectSettingsSha]));
+  return { key, claude, ghorc, platform, profileSha, words, env, projectSettingsSha };
 }
 
 const VERDICTS = ['ok', 'failed', 'silent', 'error'];
@@ -660,6 +724,7 @@ async function runCanary(root, cfg, opts = {}) {
       ghorc: fp.ghorc,
       platform: fp.platform,
       profileSha: fp.profileSha,
+      projectSettingsSha: fp.projectSettingsSha,
       words: fp.words,
       env: fp.env,
       reasons: r.reasons,
@@ -770,6 +835,8 @@ module.exports = {
   verdictPath,
   logPath,
   commandList,
+  checksFastNote,
+  settingsSha,
   settingsFor,
   settingsText,
   claudeWords,

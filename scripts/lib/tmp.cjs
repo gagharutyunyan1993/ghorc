@@ -283,7 +283,7 @@ function cleanup(root, maxAgeDays = 7, now = Date.now()) {
     const dir = tmpDir();
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       const p = path.join(dir, e.name);
-      if (e.isDirectory() && old(p)) rm(p);
+      if (e.isDirectory() && !/^clones-/.test(e.name) && old(p)) rm(p); // worker clones (isolation.clone) go only with `clone.cjs drop`
       else if (e.isFile() && (/\.offset$/.test(e.name) || /\.tmp$/.test(e.name) || /^handoff-.*\.json$/.test(e.name)) && old(p)) rm(p);
     }
   } catch {
