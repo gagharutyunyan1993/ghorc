@@ -75,6 +75,9 @@ All of these, in `.claude/ghorc.json`, then the pre-start check:
    10 USD per task, 30 USD per run, one fix round.
 
 Check the file with `node scripts/check-config.cjs`. `status` and `add` work with the key off; `run` refuses with U-1.
+Started with a clone of a worker as the project (the working directory, `CLAUDE_PROJECT_DIR` or `--cwd`), `run`, `add`
+and `schedule-line` refuse with C-29 (`clone: <dir> is inside a worker clone, which is not a project; run the command
+for the project (--cwd <project directory>).`) and write nothing; `status` stays readable.
 
 ## The queue
 
@@ -337,7 +340,11 @@ worker's file tools cannot edit the queue. Commands the worker runs are another 
    `DONE q-<id>-implementer` or, when the task cannot be done safely as written, `BLOCKED q-<id>-implementer: <reason>`.
    A session that does not end as a
    clean success is never treated as one, whatever its text says. Before a second session in the same clone, code
-   checks that the worker did not change session config (settings, hooks, plugins) there.
+   checks that the worker did not change session config (settings, hooks, plugins) there. Before each session (the
+   implementer in the clone, the reviewer in the intake worktree) the runner also compares `.claude/settings.json` of
+   the start directory with the one of the project; a difference, also a file that exists only in the working copy or
+   only in the commit, starts no session (F-12). A settings file the pre-start check ran with has to be committed for
+   unattended work.
 3. **take.** Code copies the clone's changed files into the intake worktree (never `.claude/`, `CLAUDE.md`, `.mcp.json`,
    git hook directories, editor settings, `.env*`, symlinks, hard links or files over `isolation.cloneMaxFileMb`; the
    rest of the rules are in [isolation.md](isolation.md)) and commits them on `ghorc/q-<id>` with `-c core.hooksPath`
@@ -582,6 +589,17 @@ Off by default. Two keys, both needed together: `unattended.autoMerge: true` and
 branch>"`. Use a dedicated branch (for example `unattended`) that no checkout holds, and treat it as a place to read,
 not as a release branch.
 
+Switch it on only when:
+
+- the tasks and the content of the repository are input you trust (a reviewer is a model, and text in the repository can
+  steer it);
+- `checks.fast` is set and the run is on Windows (on Linux there is no check, so no merge);
+- `mergeInto` is a dedicated branch that no checkout holds;
+- every `criticalPaths` entry is a plain path, `dir/` or a glob made only of `*`, `**` and `?`;
+- tool-configuration files such as `package.json`, CI workflows and build configuration are covered by `criticalPaths`
+  (the note about them stays in the run's `take-<k>.txt`, not in the report);
+- you read every `merged` line and its diff before you use the branch.
+
 With `autoMerge` on, tasks without `from` start from the head of `mergeInto`, so tasks of one run chain as
 fast-forwards. After an approved review the gate checks these rules in this order. The first failure, and any git error
 or doubt, skips the merge: the task stays `done`, the reason gets `; <the text>` appended and the report prints `merge:
@@ -614,9 +632,9 @@ How the gate reads names and paths:
   above it matches), and `docs/*.md` does not stop `docs/sub/x.md`. An entry that can match nothing is a config problem
   and the gate skips every merge with G-11 while it is there; that is an entry that is empty after the cleaning, is
   `.`, holds a `..`, `.` or empty component (`src//auth`), has a drive letter (`C:/x`), starts with `//` (a UNC path,
-  `\\server`), holds `[`, `]`, `{` or `}`, or starts with `!` or `~` (forms of other tools' patterns, which this glob
-  does not read that way). A file whose real name holds brackets,
-  such as `src/pages/[id].js`, is written with `?` in place of each bracket: `src/pages/?id?.js`. The config check
+  `\\server`), holds one of the characters `[ ] { } ( ) | , # " '`, or starts with `!` or `~` (forms of other tools'
+  patterns, which this glob does not read that way). A file whose real name holds one of these characters, such as
+  `src/pages/[id].js`, is written with `?` in place of each: `src/pages/?id?.js`. The config check
   reports a dead entry. A glob with a `/` is matched against the whole path, as `isolation.cloneSensitive` is (see
   [isolation.md](isolation.md)).
 
@@ -800,6 +818,7 @@ with the reason `the reviewer approved but reported a blocker or major finding` 
 | F-8 | `the brief changed during the session` | The brief file in the shared outbox was edited by something else. |
 | F-9 | `the worker changed session config in its clone (<paths>); a new session there would load it` | The worker edited settings, hooks or plugins in the clone. Look at what it wrote. |
 | F-10 | `committing the take in the intake failed: <git message>` | A git failure in the intake. |
+| F-12 | `the settings file of the start directory (<start>) is not the one of the project (<proj>) that the pre-start check judged (<why>); no session was started; commit the settings file the check ran with (or bring the working copy back to the committed one), run node "<plugin>/scripts/worker-profile.cjs" --canary in the project, then queue the task again` | Before a session the runner compared `.claude/settings.json` of the start directory (the clone for the implementer, the intake worktree for the reviewer) with the one of the project, as bytes with line endings made equal. `<why>` is `the project has none`, `the start directory has none`, `the content differs` or `a file cannot be read`. The pre-start check judged the project's working copy, while the clone carries the committed file, so a worker would have run with settings the check never saw. No session was started and nothing was booked. Commit the settings file the check ran with (or bring the working copy back to the committed one), run the canary, then queue the task again. A difference that does not change the meaning (key order, spaces, a BOM) is refused too. |
 | F-11 | `the check tree differs from the commit it was made from (<files>[ and <n> more]); the check did not run` | Immediately before the fast check the check tree held something other than the recorded commit and the seeds: a changed tracked file, or an untracked or git-ignored file outside `isolation.cloneSeed` (`<files>` are the first three, comma-separated; ` and <n> more` follows when there are more). Something wrote into the tree between its making and the check, most likely a process the worker left behind. Nothing is merged. Read the files named, and the worker's session log. A git failure during this comparison ends the task with F-6 (`the check tree comparison failed: <line>`). |
 
 Extra reasons the code gives that are not in the groups above:
@@ -860,7 +879,7 @@ Hold:
 | G-9 | `merge skipped: <into> moved since the task's base (<base7> -> <now7>); merge by hand` |
 | G-10 | `merge skipped: git update-ref refused (<message>)` |
 | G-11 | `merge skipped: <step> failed (<message>)` (a git failure, or a doubt such as a missing sha or an unusable `criticalPaths`) |
-| G-11, dead entry | `merge skipped: the gate failed (criticalPaths holds an entry that can match no path: "<entry>")` (the entry quoted as JSON, at most 100 characters). It appears while `criticalPaths` holds an entry that is empty after cleaning, is `.`, has a `..`, `.` or empty component, has a drive letter, starts with `//`, holds `[`, `]`, `{` or `}`, or starts with `!` or `~`. Fix the entry (the config check names it, see below); until then no task is merged. |
+| G-11, dead entry | `merge skipped: the gate failed (criticalPaths holds an entry that can match no path: "<entry>")` (the entry quoted as JSON, at most 100 characters). It appears while `criticalPaths` holds an entry that is empty after cleaning, is `.`, has a `..`, `.` or empty component, has a drive letter, starts with `//`, holds one of the characters `[ ] { } ( ) | , # " '`, or starts with `!` or `~`. Fix the entry (the config check names it, see below); until then no task is merged. |
 
 Example, from a run with `mergeInto: "main"` while `main` is checked out:
 
@@ -895,7 +914,7 @@ Both are fatal:
 | text | when |
 |---|---|
 | `unattended.reviewerModel: must differ from unattended.implementerModel (the reviewer runs on another model)` | The two models are the same model by the rule in step 5 of [What happens to one task](#what-happens-to-one-task): equal after normalising the id, or a family word (`sonnet`) next to an id that holds it (`claude-sonnet-<version>`). Every review would end `not usable`, so the file is refused now. |
-| `criticalPaths[<i>]: <entry as JSON> can match no path (it is empty after cleaning, holds "..", "." or an empty path component, is an absolute path or has a drive letter, holds "[", "]", "{" or "}", or starts with "!" or "~"); write a path or a glob below the project` | A `criticalPaths` entry that protects nothing. A file whose real name holds brackets is written with `?` in place of each bracket (`src/pages/?id?.js`). See [The merge gate](#the-merge-gate-and-the-automatic-merge). |
+| `criticalPaths[<i>]: <entry as JSON> can match no path (it is empty after cleaning, holds "..", "." or an empty path component, is an absolute path or has a drive letter, holds one of the characters [ ] { } ( ) | , # " ', or starts with "!" or "~"); write a path or a glob below the project` | A `criticalPaths` entry that protects nothing. A file whose real name holds one of these characters is written with `?` in place of each (`src/pages/?id?.js`). See [The merge gate](#the-merge-gate-and-the-automatic-merge). |
 
 ## What you trust
 
@@ -947,7 +966,9 @@ Switching this on, you trust the following. Each point is a limit of the code as
   is a file under `.claude/unattended` that worker code can rewrite to a cheaper result, and the runner keeps no copy
   of what the stream said that such code cannot reach; a marker and the queue rewritten together with a small budget
   agree with each other, so nothing looks wrong; and a queue edited by hand between runs (the cost lowered, the marker deleted) is
-  taken as written, because between runs the queue is yours. The worst effect is a wrong settlement of one session.
+  taken as written, because between runs the queue is yours; and a second log file `<base>-2.jsonl` made beside the real
+  `<base>.jsonl` (the runner accepts the `-2` name once the first exists) settles a crashed session at the figure in
+  the forged file. The worst effect is a wrong settlement of one session.
 - **Linux:** the runner runs no fast check (the worker's commands run in a sandbox the runner does not have), so there is
   no automatic merge there; clones need `GHORC_TMP` on a persistent directory; cron starts with a minimal environment.
   Linux was not run (see below); no posix behaviour of this runner was run.
@@ -972,14 +993,21 @@ Switching this on, you trust the following. Each point is a limit of the code as
   through a gate, so two commands that judge the same stale lock at the same time do not both get it; what stays open is a
   live holder judged stale by age or boot time that releases within microseconds of the second reading, whose fresh lock
   can then be removed by mistake. A gate file left by a killed taker (a directory included) blocks takeovers for 10
-  seconds, and a run that meets it stops with U-12. A clock set back makes a young lock look old, or the reverse.
+  seconds, and a run that meets it stops with U-12; a local process that keeps the gate file fresh (it rewrites it
+  every few seconds) stops every run while it lives, and the text names the gate file. A clock set back makes a young
+  lock look old, or the reverse.
 - **A check tree left by a crash stays until a run that has a queue file.** A missing queue file ends a run with U-4
   before the sweep, so a tree the crash left stays until then. The runner removes a clone of a reserved check tree name
   (`qc` and 12 hex digits) only when it can show it made it: a record under `.claude/unattended/checktrees/`, a marker
   in the clone's `.git` that holds the record's token, and the clone's registry entry with the same commit as base. A
   tree whose preparation a crash cut short has no marker and stays until you drop it. Someone who can write both a
-  record and a marker inside a clone that the owner named in that reserved form can get it removed; an owner has no
+  record and a marker inside a clone that the owner named in that reserved form can get it removed (tried: the clone
+  and its files were gone); an owner has no
   reason to name a clone that way, and such a writer could delete the clone directly.
+- **The settings comparison is strict.** F-12 compares the two `.claude/settings.json` files as bytes with line endings
+  made equal. A difference that does not change their meaning (key order, spaces, a byte order mark) is refused too,
+  The comparison covers that one file; other session config of a clone stays under the drift check and the rules of
+  `prepare`. A settings file that is a symbolic link was not tried.
 - **Held tasks are not exact in two small ways.** A task put back after a removal (on hold, or as it was for a finished
   task) returns to its old position, limited to the length of the file, so its place among other new tasks may differ. A harmless hold you set yourself during a run
   is rewritten to the H-1 reason. A forgery of a part of the run's own task that the run then replaces with its own

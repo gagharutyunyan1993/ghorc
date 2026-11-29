@@ -1322,7 +1322,10 @@ The same lists decide `prepare`: it refuses (C-7) a revision that differs from y
 `.claude/ghorc.json` and `.claude/ghorc-out/` are exempt there too). A path whose name differs from a session-config
 name only by characters that some file systems fold (a compatibility form such as a ligature, a format character such
 as a zero-width joiner, a letter whose upper case is an ASCII letter such as the long s) is session config for `prepare`
-and `take`; NTFS does not fold such names (measured), and macOS file systems were not run.
+and `take`; NTFS does not fold such names (measured), and macOS file systems were not run. The
+`isolation.cloneSensitive` globs are judged against the folded form of a path too: a name that only looks like a
+session-config name after folding, such as `CLAUDE.md` written in fullwidth letters, is not taken although the file
+system keeps it apart.
 
 **Tracked links.** A tracked link (mode 120000) whose own name is on the lists (`CLAUDE.md` pointing to `docs/agent.md`)
 makes the path it reads session config too, for `prepare`'s comparison and for `take`. The target is read from the
