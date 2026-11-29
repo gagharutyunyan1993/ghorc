@@ -113,10 +113,13 @@ is added. The main session is never checked (a profiled worker is, see [below](#
   ';'` and `find src -exec grep -n x {} +` pass, `find . -exec rm {} ';'` and `find src -exec git rm -rq {}/.. ';'` are
   refused with the git path text on `.` and on `src/..`. A `{}` form is allowed only when a bounded walk of every
   start directory (3000 directory reads, links never followed) finds no symbolic link or junction whose real path leaves
-  that start directory; a link that cannot be resolved, a directory that cannot be read and a tree of more than 3000
-  directories refuse it too, with the git path text on the start directory, whatever the inner program is (a reader
-  too). `find -H` together with `{}` is refused like `-L` (`... makes find follow links out of the project; use find -P
-  instead.`); `find -H src -exec cat a.js ';'` and `find src -exec grep -Hn x {} +` pass. The daily cost is a start
+  that start directory. The walk starts at the real path of the start directory, also when the start word is itself a
+  link (`src/lnk`, `src/lnk/`, `src/lnk/.`) or has a link in an earlier component. A link that cannot be resolved, a
+  directory that cannot be read, a start directory that does not exist and a tree of more than 3000 directories refuse
+  it too, with the git path text on the start directory, whatever the inner program is (a reader too). `find -H`
+  together with `{}` is refused like `-L`, wherever it stands among find's leading options in front of the start
+  directories (`find -D tree -H src ...`, `find -O2 -H src ...`) (`... makes find follow links out of the project; use
+  find -P instead.`); `find -H src -exec cat a.js ';'` and `find src -exec grep -Hn x {} +` pass. The daily cost is a start
   directory that holds a link leaving it (a `node_modules/.bin` link, a workspace link to a sibling package) and a very
   large tree (a big `node_modules`): the whole `{}` form is refused, so name the files or use `find` without `-exec`.
   The walk costs about 0.6 to 0.8 s on a tree of 3000 directories, none on a small one. In PowerShell `{}` has no such
