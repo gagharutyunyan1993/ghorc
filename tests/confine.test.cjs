@@ -3097,3 +3097,137 @@ test('confine on: directory changes (k3): the PowerShell echo is a text printer 
     ['Set-Location -LiteralPath src; Get-ChildItem', T_UNKNOWN],
   ]);
 });
+
+// ---- round k4: the shell runs the changer itself (time behind command or quoted, wrappers, enable, time -p -p) -------------------------
+
+const K4_LIST = [...K3_LIST, 'enable', 'nice', 'nohup', 'sudo', 'xargs', 'timeout', 'stdbuf', 'setsid', 'exec', '/usr/bin/time', './cd'];
+
+test('confine on: directory changes (k4, R3-1): a change is followed only when the shell itself runs the changer; a time behind command or builtin, or quoted, is a program', () => {
+  for (const list of [K4_LIST, [...GIT_LIST, 'cd', 'pushd', 'command', 'cat'], [...GIT_LIST, 'cd', 'git', 'time', 'rm']]) {
+    const p = cdProject(list);
+    const has = (w) => list.includes(w);
+    table(p, dBash, [
+      ...(has('command') ? [
+        ['command time -p cd src && cat a.js > ../victim.txt', T_OUT],
+        ['command time cd src && cat a.js > ../victim.txt', T_OUT],
+        ['command command time cd src && cat a.js > ../victim.txt', T_OUT],
+        ['command time -p pushd src && cat a.js > ../victim.txt', T_OUT],
+        ['command time cd src/sub && cat a.js > ../../victim.txt', T_OUT],
+      ] : []),
+      ...(has('time') ? [
+        ['time -p "time" cd src && cat a.js > ../victim.txt', T_OUT],
+        ["time -p 'time' cd src && cat a.js > ../victim.txt", T_OUT],
+        ['time "time" cd src && cat a.js > ../victim.txt', T_OUT],
+      ] : []),
+    ]);
+  }
+  const p = cdProject(K4_LIST);
+  table(p, dBash, [
+    // a quoted time is no listed word: the list gate refuses it before any directory is followed
+    ['"time" -p cd src && cat a.js > ../victim.txt', T_NOLIST],
+    ["'time' cd src && cat a.js > ../victim.txt", T_NOLIST],
+    ['t""ime cd src && cat a.js > ../victim.txt', T_NOLIST],
+    ['builtin time cd src && cat a.js > ../victim.txt', T_OUT],
+    // a path is a program file, never a builtin or a reserved word
+    ['time ./cd src && cat a.js > ../victim.txt', T_OUT],
+    ['./cd src && cat a.js > ../victim.txt', T_OUT],
+    ['/usr/bin/time cd src && cat a.js > ../victim.txt', T_OUT],
+    ['/usr/bin/time -p cd src && cat a.js > ../victim.txt', T_OUT],
+    // the later words of such a line are judged from the directory before, as on main (no change is followed)
+    ['command time -p cd src && cat ../README.md', T_OUT],
+    ['command time -p cd src && cat README.md', null],
+    // the reserved time twice and behind the reserved words: the shell runs the changer
+    ['time -p time cd src && cat a.js > ../victim.txt', null],
+    ['time -p time cd src && cat ../../x.txt', T_OUT],
+  ]);
+  // the words that stay followed, each with a tail that is inside only from src and a write that goes outside from src
+  for (const head of ['command -p -- cd src', 'command builtin cd src', 'time -p -- cd src', 'time time -p cd src', 'time command -p cd src', 'builtin builtin cd src', 'builtin -- cd src']) {
+    table(p, dBash, [
+      [`${head} && cat ../README.md`, null],
+      [`${head} && cat README.md > ../../victim.txt`, T_OUT],
+    ]);
+  }
+  table(p, dBash, [
+    ['! time cd src && cat README.md', null],
+    ['! time cd src && cat ../README.md', T_OUT],
+    ['time ! cd src && cat README.md > ../../victim.txt', T_OUT],
+  ]);
+});
+
+test('confine on: directory changes (k4, R3-1): a changer behind env, nice, nohup, sudo, xargs, timeout, stdbuf, setsid or exec is a program of that wrapper, never a change of the shell', () => {
+  const p = cdProject(K4_LIST);
+  const wrappers = ['env', 'env -i', 'env FOO=1', 'nice', 'nice -n 5', 'nohup', 'sudo', 'sudo -n', 'xargs', 'timeout 5', 'stdbuf -o0', 'setsid', 'exec', 'time env', 'command env', 'command nice'];
+  for (const w of wrappers) {
+    table(p, dBash, [
+      [`${w} cd src && cat a.js > ../victim.txt`, T_OUT],
+      [`${w} pushd src && cat a.js > ../victim.txt`, T_OUT],
+      [`${w} cd src; cat a.js > ../victim.txt`, T_OUT],
+      [`${w} git -C src status && cat a.js > ../victim.txt`, T_OUT],
+    ]);
+  }
+});
+
+test('confine on: directory changes (k4, R3-2, R3-4): enable hides a change like eval; after the reserved time at most one -p is skipped', () => {
+  const p = cdProject(K4_LIST);
+  table(p, dBash, [
+    ['enable -n cd; cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['enable -n cd; ls', null],
+    ['time -p -p cd src && cat README.md > ../victim.txt', T_UNKNOWN],
+    ['time -p -p cd src && cat README.md', T_UNKNOWN],
+    ['time -p -- cd src && cat ../README.md', null],
+  ]);
+});
+
+test('confine on: directory changes (k4, R3-1): a { or } written inside a word (xargs -I{}, {}, a{b) is no brace group, so a changer after it is not a change the shell makes', () => {
+  const p = cdProject(K4_LIST);
+  table(p, dBash, [
+    ['xargs -I{} cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['xargs -I {} cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['echo {} cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['echo hi{ cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['echo hi} cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['xargs echo }cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    // no changer in the line: judged as before; a real brace group keeps its change in the same shell
+    ['xargs -I{} echo {} && cat README.md', null],
+    ['echo {} && cat README.md', null],
+    ['{ cd src; cat a.js; }', null],
+    ['cd src && { cat ../README.md; }', null],
+  ]);
+});
+
+// ---- round k4b: an assignment word in front of a changer ------------------------------------------------------------------------------
+
+test('confine on: directory changes (k4b): an assignment word in front of a changer (x=1 cd src) moves the shell, so the directory is unknown for what follows', () => {
+  const p = cdProject([...K4_LIST, 'x=1', 'A=1', 'CDPATH=docs']);
+  table(p, dBash, [
+    ['x=1 cd src && cat a.js', T_UNKNOWN],
+    ['x=1 cd src && cat ../README.md', T_UNKNOWN],
+    ['x=1 cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['x=1 cd src; cat README.md', T_UNKNOWN],
+    ['x=1 cd docs && rm -rf nested', T_UNKNOWN],
+    ['CDPATH=docs cd nested && cat a.js', T_UNKNOWN],
+    ['A=1 B=2 pushd src && cat a.js', T_UNKNOWN],
+    ['x=1 popd && cat README.md', T_UNKNOWN],
+    ['x=1 command cd src && cat a.js', T_UNKNOWN],
+    ['x=1 builtin cd src && cat a.js', T_UNKNOWN],
+    ['x=1 "cd" src && cat a.js', T_UNKNOWN],
+    ['! x=1 cd src && cat a.js', T_UNKNOWN],
+    ['time x=1 cd src && cat a.js', T_UNKNOWN],
+    ['x=1 cd - && cat README.md', T_UNKNOWN],
+    // not a change of the shell: a reserved word behind an assignment is a program, command -v only prints, a path is a file, env is a program
+    ['x=1 time cd src && cat a.js > ../victim.txt', T_OUT],
+    ['x=1 command -v cd src && cat README.md > ../victim.txt', T_OUT],
+    ['x=1 command -v cd src && cat README.md', null],
+    ['x=1 ./cd src && cat a.js > ../victim.txt', T_OUT],
+    ['x=1 env cd src && cat a.js > ../victim.txt', T_OUT],
+    // no changer: judged as before
+    ['x=1 ls && cat README.md', null],
+    ['x=1 && cat README.md', null],
+    ['cd src; x=1 ls', null],
+  ]);
+  // the default list refuses these by name, before and after
+  table(cdProject(undefined), dBash, [
+    ['x=1 cd src && cat a.js', T_NOLIST],
+    ['x=1 ls && cat README.md', T_NOLIST],
+  ]);
+});

@@ -463,6 +463,7 @@ function buildWords(text, powershell) {
   let pending = false;
   let bs = false;
   let bareRedirect = false;
+  let braceWord = false; // Bash: a { or } that is no group word of its own (-I{}, {}, a{b,c}) is part of a word, the reader sees an operator
   let fresh = true; // the next word that is not a redirect target is the program of a command
   let prog = '';
   let pos = 0; // the place of a word in its command, 0 is the program
@@ -531,6 +532,7 @@ function buildWords(text, powershell) {
         sepBuf += c;
       }
     } else if ('<>|;(),&{}'.includes(c)) {
+      if (!powershell && (c === '{' || c === '}') && (cur !== null || !(i + 1 >= text.length || /[\s;|&()<>]/.test(text[i + 1])))) braceWord = true;
       end(i);
       if ('|;()&{}'.includes(c)) {
         fresh = true;
@@ -550,7 +552,7 @@ function buildWords(text, powershell) {
   }
   end(text.length);
   if (pending) bareRedirect = true;
-  return { words, bs, bareRedirect };
+  return { words, bs, bareRedirect, braceWord };
 }
 
 // The path words one word value holds (R3): a word that starts with - is judged by what follows an =, by what follows the
@@ -1297,7 +1299,7 @@ const PS_CHANGERS = { 'set-location': 'cd', sl: 'cd', cd: 'cd', chdir: 'cd', 'pu
 // words that run the next word as a command (a reserved word, builtin cd, command cd)
 const LEAD_WORDS = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time', 'builtin', 'command']);
 // what can run a directory change out of sight of this reader: with a changer in the line the directory is unknown for all of it
-const DYNAMIC_SH = new Set(['eval', 'trap', 'shopt', 'source', '.', 'alias', 'function', 'mapfile', 'readarray']);
+const DYNAMIC_SH = new Set(['eval', 'trap', 'shopt', 'source', '.', 'alias', 'function', 'mapfile', 'readarray', 'enable']);
 const DYNAMIC_PS = new Set(['invoke-expression', 'iex', 'invoke-command', 'icm', 'start-job', '.', 'function', 'filter']);
 // PowerShell commands that run a script block: a changer inside a { } behind one of them is out of sight
 const BLOCK_PS = new Set(['foreach-object', 'foreach', '%', 'where-object', 'where', '?']);
@@ -1314,43 +1316,76 @@ const relativeWord = (w, program) => {
   return p !== null && !path.isAbsolute(p) && (!program || /[\\/]/.test(p));
 };
 
-// The command a group runs, behind the words that run the next word as a command: { name, ws, neg, names, opaque }. `neg`: a ! on the
-// way (the status of what follows is turned around); `names`: every word on the way. After `command` only -p and -- are skipped, after
-// `time` only -p and --, after `builtin` only --; `command -v` and `command -V` (any bundle with v or V) describe and run nothing: the
-// command is `command` itself. Any other option word there: what runs cannot be told (`opaque`).
+// The command a group runs, behind the words that run the next word as a command: { name, ws, neg, names, opaque, builtin }. `neg`: a !
+// on the way (the status of what follows is turned around); `names`: every word on the way. After `command` only -p and -- are skipped,
+// after `time` one -p and --, after `builtin` only --; `command -v` and `command -V` (any bundle with v or V) describe and run nothing:
+// the command is `command` itself. Any other option word there: what runs cannot be told (`opaque`). The shell itself runs the word
+// only when it is a reserved word (! time and the words of the control structures: unquoted, at the start of a command or behind ! and
+// time, not behind command or builtin) or a builtin (command, builtin, cd ...: not written as a path): `builtin` is false for a path
+// and for the program a quoted or `command`-ed `time` is, whose arguments are then no command of the shell.
+// A Bash assignment word (x=1, A+=b, a[0]=c) in front of the command word: the command runs with it set, and a directory change behind
+// it (x=1 cd src) moves the shell, so it is a changer whose result this reader does not place (`opaque`). Reserved words are not read
+// behind it (x=1 time cd src runs a program named time).
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/;
+const RESERVED_WORDS = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time']);
 function effectiveOf(g, powershell) {
   const nameOf = (x) => (powershell && /^cd(?:\.\.|[\\/~])$/i.test(x) ? x.toLowerCase() : baseName(x));
-  let name = nameOf(g.prog);
-  let ws = g.ws;
+  const isPath = (x) => /[\\/]/.test(x) && !(powershell && /^cd[\\/]$/i.test(x));
+  let ws = [{ value: g.prog, shape: g.progShape, lead: g.progLead }, ...g.ws];
+  let name = '';
+  let shape;
+  let byPath = false;
+  let atStart = true; // where the shell reads reserved words: not behind command or builtin or an assignment
   let neg = false;
   let opaque = false;
-  const names = [name];
-  for (let i = 0; i < 4 && LEAD_WORDS.has(name); i++) {
+  const names = [];
+  // the next word is the command word, behind the assignment words the shell skips there
+  const take = () => {
+    const reads = atStart && !powershell;
+    while (reads && ws.length && ASSIGNMENT.test(ws[0].lead || '')) {
+      ws = ws.slice(1);
+      opaque = true;
+      atStart = false;
+    }
+    if (!ws.length) return false;
+    name = nameOf(ws[0].value);
+    shape = ws[0].shape;
+    byPath = isPath(ws[0].value);
+    names.push(name);
+    ws = ws.slice(1);
+    return true;
+  };
+  if (!take()) return { name, ws, neg, names, opaque, builtin: false };
+  for (let i = 0; i < 4 && !byPath && LEAD_WORDS.has(name); i++) {
+    if (RESERVED_WORDS.has(name) && !(atStart && shape === 'u')) break;
     if (name === '!') neg = true;
     if (name === 'command' || name === 'time' || name === 'builtin') {
       let describes = false;
+      let timed = false;
+      let strange = false;
       while (ws.length && ws[0].value.startsWith('-') && ws[0].value !== '-') {
         const v = ws[0].value;
         ws = ws.slice(1);
         if (v === '--') break;
         if (name === 'command' && /^-[pvV]+$/.test(v)) describes = describes || /[vV]/.test(v);
-        else if (!(name === 'time' && v === '-p')) opaque = true;
+        else if (name === 'time' && v === '-p' && !timed) timed = true;
+        else strange = true;
       }
-      if (describes && !opaque) return { name, ws, neg, names, opaque };
+      opaque = opaque || strange;
+      if (describes && !strange) return { name, ws, neg, names, opaque, builtin: true };
     }
     if (!ws.length) break;
-    name = nameOf(ws[0].value);
-    names.push(name);
-    ws = ws.slice(1);
+    if (name === 'command' || name === 'builtin') atStart = false;
+    if (!take()) break;
   }
-  return { name, ws, neg, names, opaque };
+  return { name, ws, neg, names, opaque, builtin: !byPath && !(RESERVED_WORDS.has(name) && !(atStart && shape === 'u')) };
 }
 
 // { kind: 'cd' | 'push' | 'pop', name, ws, neg, text } when the command is a directory change (also behind a reserved word), else null
 function changerOf(g, powershell, cdpath) {
   const table = powershell ? PS_CHANGERS : SH_CHANGERS;
   const e = effectiveOf(g, powershell);
-  if (!Object.prototype.hasOwnProperty.call(table, e.name)) return null;
+  if (!e.builtin || !Object.prototype.hasOwnProperty.call(table, e.name)) return null;
   const text = [g.prog, ...g.ws.map((w) => w.value)].join(' ');
   return { kind: table[e.name], name: e.name, ws: e.ws, neg: e.neg, opaque: e.opaque, cdpath: Boolean(cdpath), text: text.length > 60 ? `${text.slice(0, 60)}...` : text };
 }
@@ -1599,7 +1634,7 @@ function walkDirs(groups, powershell, cwd) {
     for (const c of g.sep || '') depth = c === '{' ? depth + 1 : c === '}' ? Math.max(depth - 1, 0) : depth;
     depthAt[i] = depth;
   });
-  const hidden = groups.some((g, i) => effs[i].names.some((n) => dynamic.has(n)) || (g.sep || '').includes('()') || (powershell && effs[i].names.some((n) => BLOCK_PS.has(n)) && changers.some((c, j) => c && j > i && depthAt[j] > depthAt[i])));
+  const hidden = groups.braceWord || groups.some((g, i) => effs[i].names.some((n) => dynamic.has(n)) || (g.sep || '').includes('()') || (powershell && effs[i].names.some((n) => BLOCK_PS.has(n)) && changers.some((c, j) => c && j > i && depthAt[j] > depthAt[i])));
   if (hidden) {
     unknownFrom(0, firstChanger.text);
     return dirsFor;
@@ -1684,13 +1719,14 @@ function shellWords(command, powershell, roots, commands, cwd, depth) {
     }
   }
   const wtext = docs.words.replace(FD_REDIRECT, ' ');
-  const { words, bs, bareRedirect } = buildWords(wtext, powershell);
+  const { words, bs, bareRedirect, braceWord } = buildWords(wtext, powershell);
   if (bs) return T_B5;
   if (bareRedirect) return T_B6('a redirect without a target', roots.project);
   // the words of each command: the switches that follow links, the pathspecs of git commands
   const groups = [];
+  groups.braceWord = braceWord;
   for (const w of words) {
-    if (w.start) groups.push({ prog: w.prog, ws: [], sep: w.sep, lead: null });
+    if (w.start) groups.push({ prog: w.prog, progShape: w.shape, progLead: w.lead, ws: [], sep: w.sep, lead: null });
     w.gi = groups.length - 1; // the command the word belongs to (-1: a redirect in front of the first command)
     if (!w.target && !w.start && groups.length) groups[groups.length - 1].ws.push(w);
   }
