@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.0 - 2026-11-29
 
 ### Added
 - Worker clones, opt-in (`isolation.clone`, default `false`; needs `isolation.workerProfile`). Tab workers whose role is
