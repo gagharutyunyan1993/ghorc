@@ -359,9 +359,9 @@ line of `--args` and `--status`. Order of testing: path, claude, settings file, 
 
 The worker profile and the worker clone are what the opt-in unattended runner builds on: it starts its implementer only
 with the profile and in a clone, and refuses to switch on (`unattended.enabled`) otherwise. It adds no new capability to
-the profile; on native Windows the same limits apply, and its own fast check runs the project's code with your rights. The
-page [unattended.md](unattended.md) lists what the runner does, never does, and what you trust when you let it run while
-you are away.
+the profile; on native Windows the same limits apply, and its own fast check runs the project's code with your rights, in
+a separate tree made from the committed result. The page [unattended.md](unattended.md) lists what the runner does,
+never does, and what you trust when you let it run while you are away.
 
 ## Limits
 

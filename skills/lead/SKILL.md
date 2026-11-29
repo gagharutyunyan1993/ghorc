@@ -129,7 +129,7 @@ The thresholds (5 files, 300 lines) are provisional until the ledger (`docs/evid
 - writes package code; runs checks synchronously; polls agents (it waits in the background);
 - measures its own context by itself (only `ctx.cjs --session <id>`); applies `/clear`;
 - asks an agent to return its reasoning (output tokens settle in the window).
-- Clones named q-<id>-implementer and branches ghorc/q-* belong to the unattended runner; leave them alone unless the owner asks.
+- Clones named q-<id>-implementer and qc<12 hex digits>-implementer and branches ghorc/q-* belong to the unattended runner; leave them alone unless the owner asks.
 
 ## Thresholds and state
 - STATE.md (template `templates/STATE.md`) at most 8192 bytes: package and stage, branch and SHA, `head` and `seq`, `in_flight`, decisions, blockers, checks, authority, `unanswered_owner_messages`. The source of truth is STATE, not the conversation.

@@ -259,7 +259,7 @@ got <type>`; every problem below is fatal (the runner refuses with `unattended: 
 | `enabled` | `false` | boolean. `true` needs `isolation.workerProfile` and `isolation.clone` true and `implementer` in `isolation.cloneRoles` (the default list has it) | `unattended.enabled: needs isolation.workerProfile and isolation.clone true and implementer in isolation.cloneRoles (an unattended worker runs only with the worker profile and in a clone)` |
 | `base` | `"HEAD"` | a revision name: not empty, no white space, not starting with `-`. The start of a task without `from` | `unattended.base: expected a revision name without spaces, not starting with "-", got <v>` |
 | `implementerModel` | `"sonnet"` | a model name: letters, digits, `.`, `-`, `[`, `]`; not starting with `-` | `unattended.implementerModel: expected a model name (letters, digits, ".", "-", "[", "]"), got <v>` |
-| `reviewerModel` | `"opus"` | the same; must differ from `implementerModel` (compared trimmed and ignoring case, over the merged values) | `unattended.reviewerModel: expected a model name (letters, digits, ".", "-", "[", "]"), got <v>` and `unattended.reviewerModel: must differ from unattended.implementerModel (the reviewer runs on another model)` |
+| `reviewerModel` | `"opus"` | the same; must not be the same model as `implementerModel`, over the merged values. Same model means equal after the case, a bracket suffix (`[1m]`), a provider prefix (`anthropic.`, `us.anthropic.`), `-v1:0`, a date (`-20261001`, `@20261001`) and `-latest` are removed and `5.5` is read as `5-5`; a resource path or ARN is first cut to its last segment; an alias (`sonnet`, `opus`, `opusplan`) is the same as an id that holds its word (`claude-sonnet-<version>`); when in doubt the two count as the same | `unattended.reviewerModel: expected a model name (letters, digits, ".", "-", "[", "]"), got <v>` and `unattended.reviewerModel: must differ from unattended.implementerModel (the reviewer runs on another model)` |
 | `maxTasksPerRun` | `5` | whole number 1 to 50 | `unattended.maxTasksPerRun: expected a whole number from 1 to 50, got <v>` |
 | `maxRunMinutes` | `240` | whole number 10 to 1440 | `unattended.maxRunMinutes: expected a whole number from 10 to 1440, got <v>` |
 | `sessionMinutes` | `45` | whole number 5 to 240 (one implementer session) | `unattended.sessionMinutes: expected a whole number from 5 to 240, got <v>` |
@@ -273,7 +273,7 @@ got <type>`; every problem below is fatal (the runner refuses with `unattended: 
 | `reviewMaxDiffLines` | `4000` | whole number 100 to 50000 (a larger diff ends the task `waiting`) | `unattended.reviewMaxDiffLines: expected a whole number from 100 to 50000, got <v>` |
 | `pauseMinutes` | `60` | whole number 5 to 1440 (the pause when no reset time is known, and after a session without a result) | `unattended.pauseMinutes: expected a whole number from 5 to 1440, got <v>` |
 | `autoMerge` | `false` | boolean. `true` needs `mergeInto` | `unattended.autoMerge: needs unattended.mergeInto (the local branch to merge into)` |
-| `mergeInto` | `""` | a local branch name: no white space, not starting with `-`, not `HEAD`, no `..`, and none of the other shapes git refuses in a branch name | `unattended.mergeInto: expected a local branch name (no spaces, not starting with "-", not HEAD, no ".."), got <v>` |
+| `mergeInto` | `""` | a local branch name: no white space, not starting with `-`, not `HEAD`, no `..`, and none of the other shapes git refuses in a branch name. At merge time it must also be spelled exactly like an existing branch and not be a symbolic ref (otherwise G-1 skips the merge, see [unattended.md](unattended.md#the-merge-gate-and-the-automatic-merge)) | `unattended.mergeInto: expected a local branch name (no spaces, not starting with "-", not HEAD, no ".."), got <v>` |
 
 The budgets and bounds are applied as [unattended.md](unattended.md#limits-and-cost) describes. `check-config.cjs` prints an
 unknown key (for example a typo) as `unknown key: unattended.<name>`; that one is not fatal.
@@ -301,7 +301,14 @@ re-review. P0/P1 still open after the last round: the package is blocked and the
 
 ### criticalPaths
 Critical areas of the project (money, contracts, policy, hooks). Edits there go to `ghorc:reviewer-critical`.
-Example: `["src/billing/**", "POLICY.md"]`.
+Example: `["src/billing/**", "POLICY.md"]`. The unattended merge gate ([unattended.md](unattended.md#the-merge-gate-and-the-automatic-merge))
+reads the entries as follows: backslashes become `/`, a leading `./` or `/` is dropped, and an entry with a trailing `/` or
+without `*` and `?` covers everything under it (`src/auth`, `src/auth/` and `/src/auth/**` are the same). A changed path
+is critical when an entry matches the path itself or any directory above it, so `src/auth/*`, `src/auth*` and `**/auth`
+all stop a change of `src/auth/sub/login.js`, while `src/*/login.js` does not. An entry that is empty after that, is `.`,
+holds a `..`, `.` or empty component, has a drive letter or starts with `//` is reported by `check-config.cjs` as
+`criticalPaths[<i>]: <entry as JSON> can match no path (it is empty after cleaning, holds "..", "." or an empty path component, or is an absolute path or has a drive letter); write a path or a glob below the project`
+and is fatal.
 
 Project roles: if the project has `.claude/agents/*.md`, `setup --check` lists them on the `claudemd` item and
 `--apply claudemd` appends a table of them (name, model / effort from the frontmatter, first sentence of the
