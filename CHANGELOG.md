@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-### Added (worker clones)
+### Added
 - Worker clones, opt-in (`isolation.clone`, default `false`; needs `isolation.workerProfile`). Tab workers whose role is
   in `isolation.cloneRoles` (implementer, reviewer, reviewer-critical, scout) work in a clone outside the project, under
   the ghorc tmp directory: made with `git init --template=` and a fetch of one commit, so it has no remote, no hooks and
@@ -37,7 +37,7 @@
   runs: on native Windows an allowed command still runs with your full rights, and the files a take copies are code that
   your tests will run.
 
-### Fixed (worker clones)
+### Fixed
 - `clone.cjs` refuses a directory inside a worker clone as the project (text C-29, before any git call): the working
   directory, `CLAUDE_PROJECT_DIR`, `--cwd` and the `--into` of `take` are judged. Git run for a clone directory would
   have run the programs that the worker's git config names.
@@ -93,6 +93,8 @@
   with recorded lists. Whether Claude Code asks the folder-trust question in each new clone is not known.
 - The take pipeline did not run on Linux: WSL2 on the test machine has git 2.34, which lacks `--attr-source`; case
   collisions were tested on a case-sensitive Windows directory only.
+
+## 0.12.0 - 2026-11-29
 
 ### Added
 - Opt-in isolation (three features, all off by default; with every key absent ghorc behaves as in 0.11.5 and no hook
@@ -151,7 +153,13 @@
   command of `find -exec`, `-execdir`, `-ok` or `-okdir` is judged by every rule it meets on its own, with the same
   texts (a quoted `';'` ended form passed unjudged before; nested `find` to depth 3). In Bash `{}` is judged as each
   start directory of the `find` (`find src -name "*.js" -exec cat {} ';'` and `find src -exec grep -n x {} +` pass,
-  `find . -exec rm {} ';'` is refused; in PowerShell the `{}` forms stay refused), and `-execdir` and `-okdir` refuse a
+  `find . -exec rm {} ';'` is refused; a `{}` form is allowed only when a bounded walk of every start directory finds no
+  symbolic link or junction that leaves it (the walk starts at the real path of the start directory, also when the start
+  word is a link), and a link that cannot be resolved, a start directory that does not exist or a tree of more than 3000
+  directories refuses it too; `find -H` with `{}` is refused like `-L`, wherever it stands in front of the start
+  directories; the cost is a start directory with a `node_modules/.bin` or
+  workspace link or a very large tree: name the files or use `find` without `-exec`; in PowerShell the `{}` forms stay
+  refused), and `-execdir` and `-okdir` refuse a
   relative word of a program that is not a reader. `rm`, `rmdir`, `mv`, `unlink` and their PowerShell names refuse a
   directory operand that is the project or holds or reaches a protected name (`... is a git path pattern or a directory
   that can reach .claude, .mcp.json or .git ...`); the cost is a directory that holds a nested `.git` or `.claude` or is
@@ -301,8 +309,12 @@ every `isolation` key absent):
   refusals; with a revision the operand is judged by the disk, not by the revision.
 - The directory rule of `rm`, `rmdir`, `mv` and `unlink` does not cover programs that write into a tree by merging
   (`cp -r`, `rsync`, `tar -x`, `unzip`, `robocopy`, `xcopy`, `dd`, `ln -sf`), a glob operand is not expanded (`rm -rf *`
-  passes), and a directory that gets a protected name from an earlier command of the same line is not seen. In `find
-  -exec` the `{}` is judged as the start directory, not as a deeper match; a nested `find` goes to depth 3.
+  passes), and a directory that gets a protected name from an earlier command of the same line is not seen. `rm -rf` of a
+  directory that holds only a junction to `.claude` is allowed and removes the junction, not its target. In `find
+  -exec` the `{}` is judged as the start directory plus a single walk for links at the moment of judging (a link made
+  later, reparse points that are not links and hard links are not seen), not as a deeper match; a nested `find` goes to
+  depth 3. Under heavy machine load the tabs guard can refuse a documented start because reading the start state timed
+  out: run it again.
 - Text typed into a pane is judged for a `claude` start only as far as the guard reads it: the text of `herdr agent
   prompt`, a program word held in a variable or substitution, an encoded or generated command, a script file, an alias or
   a copy of `claude` under another name, a start typed in pieces over several calls, keys that edit the typed text and a

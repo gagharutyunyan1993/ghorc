@@ -289,7 +289,7 @@ directory, a `.claude` directory (except `ghorc-out` and `worktrees`) or `.mcp.j
 reach outside or through a link, and shell commands that are not on `isolation.commands` (then the segments of
 `checks.fast`) or that use variables, substitutions, backticks, outside path words or glob words next to a link, a git
 path word that is a glob, starts with `:` or names a directory holding `.git`, `.claude` or `.mcp.json`, `grep -R`,
-`ls -LR`, `find -L`, `rg -L`, `find -delete`, a `find -exec` command that is refused on its own, `rm`, `rmdir`, `mv` or `unlink` of a directory that is the project or holds a protected name, an option that reads file names from a file (`--files0-from`, `--files-from`, `tar -T`),
+`ls -LR`, `find -L`, `rg -L`, `find -delete`, a `find -exec` command that is refused on its own or whose `{}` start directory holds a link leaving it, `rm`, `rmdir`, `mv` or `unlink` of a directory that is the project or holds a protected name, an option that reads file names from a file (`--files0-from`, `--files-from`, `tar -T`),
 a git subcommand that changes files the command does not name (`apply`, `am`, `config` that writes), and (Windows) an NTFS stream type or a colon name that cuts down to a protected
 file. The judging of a shell command runs in a worker thread and is cut off at 3 s after the hook process started: the
 call is then denied (`the command could not be judged in time`). Once a session has seen the key on, it keeps what it

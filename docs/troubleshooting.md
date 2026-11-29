@@ -73,9 +73,12 @@ action are in that page. The beginning of each text is quoted here exactly as th
   `Move-Item`) of a directory that is the project or holds or reaches a protected name (`rm -rf lib` where `lib` holds
   `.claude`), a directory too large for the walk (`node_modules`), `find -execdir rm a.js ';'` (a relative word of a
   program that is not a reader), and the inner command of a `find -exec` that is refused by this rule on its own
-  (`find src -exec git rm -rq . ';'`); the word shown is the operand or the start directory of `find`. Name the files.
+  (`find src -exec git rm -rq . ';'`); the word shown is the operand or the start directory of `find`. A `find ... -exec ... {}` whose start directory holds a
+  symbolic link or junction that leaves it (a `node_modules/.bin` link, a workspace link), a link that cannot be
+  resolved, or more than 3000 directories gets this text on the start directory. Name the files or use `find` without
+  `-exec`. Name the files.
 - `isolation.subagents: <switch> makes <program> follow links out of the project; use <form> instead.` `grep -R`,
-  `ls -LR`, `find -L` and `-follow`, `rg -L` and `--follow` (the text then reads `rg without <switch>`): use `grep -r`,
+  `ls -LR`, `find -L` and `-follow` (`find -H` with `{}` too), `rg -L` and `--follow` (the text then reads `rg without <switch>`): use `grep -r`,
   `ls -R`, `find -P`, or `rg` without the switch.
 - `isolation.subagents: <word> reads the names of the files to read from a file, which can list files outside the
   project, so a subagent may not use it; name the files one by one.` `--files0-from` or `--files-from` (or an
@@ -162,7 +165,8 @@ action are in that page. The beginning of each text is quoted here exactly as th
   until it is fixed (node scripts/check-config.cjs).` Fix the file.
 - `worker profile: the profile words are not available (internal error), so the start is refused.` or `worker profile:
   the start state could not be read (<message>), so the start is refused.` Run `--status` and report the message to the
-  owner.
+  owner. Under heavy machine load the read can time out (the message then names the timeout) and a documented start is
+  refused: run the start again.
 
 **A worker start is refused with a start-state text** (this is the pre-start check's state; `--status` prints it as
 `check:`):
