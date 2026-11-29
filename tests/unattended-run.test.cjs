@@ -1493,6 +1493,45 @@ T('r4 forged record: a record for a clone of the reserved name that the runner d
   assert.ok(!fs.existsSync(path.join(recDir(p), `${name}.json`)), 'the record that proved nothing is removed');
 });
 
+T('r5 V5: a record plus a registry entry edited to look like an unfinished prepare, with no marker, removes nothing: not at the start of a run, not in an idle run', async () => {
+  const p = setup(); // task a is queued: the first run sweeps at its start
+  const mk = (name) => {
+    ownerClone(p, name, 'owner-work.txt');
+    const entry = clone.readEntry(p.root, name);
+    // the entry as a prepare that is not finished would leave it, and a record that agrees with it in every field
+    fs.writeFileSync(clone.entryPath(p.root, name), JSON.stringify({ ...entry, state: 'preparing', base: entry.from }));
+    fs.mkdirSync(recDir(p), { recursive: true });
+    fs.writeFileSync(path.join(recDir(p), `${name}.json`), JSON.stringify({ v: 1, name, task: 'zz', run: '20200101T000000Z', from: entry.from, created: '2000-01-01T00:00:00.000Z', token: 'b'.repeat(32) }));
+  };
+  const alive = (name) => fs.existsSync(clone.entryPath(p.root, name)) && fs.existsSync(path.join(clone.cloneDir(p.root, name), 'owner-work.txt'));
+  mk('qcaaaaaaaaaaaa-implementer');
+  fake(p, { seq: 'work,approve' });
+  let res = await run(p);
+  assert.ok(has(res, FOREIGN_NOTE('qcaaaaaaaaaaaa-implementer')), res.lines.join('\n'));
+  assert.ok(alive('qcaaaaaaaaaaaa-implementer'), 'the start sweep leaves the clone and its file');
+  mk('qcbbbbbbbbbbbb-implementer');
+  editQ(p, (d) => { d.tasks = []; });
+  res = await run(p);
+  assert.ok(has(res, FOREIGN_NOTE('qcbbbbbbbbbbbb-implementer')), res.lines.join('\n'));
+  assert.ok(alive('qcbbbbbbbbbbbb-implementer'), 'the idle sweep leaves the clone and its file');
+  assert.ok(alive('qcaaaaaaaaaaaa-implementer'));
+  assert.deepEqual(treeRecords(p), [], 'the records that proved nothing are removed');
+});
+
+T('r5 cut-short prepare: a record with no marker (a prepare a crash cut short) is left alone with the same note until the owner drops the clone', async () => {
+  const p = setup({ fast: 'node check.js' });
+  fake(p, { seq: 'work,approve' });
+  const first = await run(p, { crashAfter: { step: 'checkTree' } });
+  assert.equal(first.crashed, true, first.lines.join('\n'));
+  const [tree] = treeEntries(p);
+  fs.rmSync(path.join(clone.cloneDir(p.root, tree.name), '.git', 'ghorc-check-tree'), { force: true }); // as if the crash came before the marker
+  killLock(p);
+  editQ(p, (d) => { d.tasks = []; });
+  const res = await run(p);
+  assert.ok(has(res, FOREIGN_NOTE(tree.name)), res.lines.join('\n'));
+  assert.equal(treeEntries(p).length, 1, 'the tree stays');
+});
+
 T('r4 sweep: an idle run removes a check tree a crash left, whose task is gone from the queue', { skip: !WIN && 'the check runs on Windows only' }, async () => {
   const p = setup({ fast: 'node check.js' });
   fake(p, { seq: 'work,approve' });
@@ -1542,6 +1581,11 @@ for (const [label, why, forge] of [
   ['negative sessionsBefore', 'a field is missing or out of range', (m) => ({ ...m, sessionsBefore: -1000 })],
   ['log outside the unattended directory', 'a field is missing or out of range', (m) => ({ ...m, log: path.join(os.tmpdir(), 'elsewhere') })],
   ['figures differ from the queue', 'its figures differ from the queue', (m) => ({ ...m, budget: 5, costBefore: 0 })],
+  // r5: consistent figures, a log that is not the one the runner gave this session
+  ['another file under the unattended directory', 'a field is missing or out of range', (m) => ({ ...m, log: path.join(path.dirname(m.log), 'forged') })],
+  ['the log base of another role', 'a field is missing or out of range', (m) => ({ ...m, log: path.join(path.dirname(m.log), 'review-1') })],
+  ['the log base of another round', 'a field is missing or out of range', (m) => ({ ...m, log: path.join(path.dirname(m.log), 'implementer-2') })],
+  ['the log of another run', 'a field is missing or out of range', (m) => ({ ...m, log: path.join(path.dirname(path.dirname(m.log)), '20200101T000000Z', 'a', path.basename(m.log)) })],
 ]) {
   T(`r4 booking marker (${label}): removed with a note, the cost in the queue is not lowered`, async () => {
     const p = setup();

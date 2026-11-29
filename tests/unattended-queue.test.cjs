@@ -900,6 +900,52 @@ test('r4 lock takeover: a live lock is refused and left as it was, and nothing i
   assert.deepEqual(files(root).filter((f) => f.includes('.stale-')), []);
 });
 
+// r5: the takeover gate <lock>.takeover
+const GATE_TEXT = (root) => `unattended: the lock of a run that is gone cannot be taken over while the gate file ${path.join(U(root), 'run.lock.takeover')} stands; if no run is active, delete it; this run starts nothing.`;
+for (const kind of ['file', 'directory']) {
+  test(`r5 gate (${kind}): a gate that is not old blocks a stale lock with a text that claims no live run and names the gate`, () => {
+    const root = project();
+    fs.mkdirSync(U(root), { recursive: true });
+    const gate = path.join(U(root), 'run.lock.takeover');
+    fs.writeFileSync(path.join(U(root), 'run.lock'), lockText({ pid: deadPid() }));
+    if (kind === 'file') fs.writeFileSync(gate, 'x\n');
+    else fs.mkdirSync(gate);
+    const r = q.acquireLock(root);
+    assert.equal(r.ok, false);
+    assert.equal(r.text, GATE_TEXT(root));
+    assert.ok(!r.text.includes('another run is active'));
+    assert.ok(fs.existsSync(gate), 'a gate that is not old stays');
+    assert.ok(fs.existsSync(path.join(U(root), 'run.lock')), 'the stale lock stays');
+  });
+
+  test(`r5 gate (${kind}): a gate older than its limit is removed, also a directory, and the stale lock is taken over`, () => {
+    const root = project();
+    fs.mkdirSync(U(root), { recursive: true });
+    const gate = path.join(U(root), 'run.lock.takeover');
+    fs.writeFileSync(path.join(U(root), 'run.lock'), lockText({ pid: deadPid() }));
+    if (kind === 'file') fs.writeFileSync(gate, 'x\n');
+    else {
+      fs.mkdirSync(gate);
+      fs.writeFileSync(path.join(gate, 'inner.txt'), 'x');
+    }
+    age(gate, 11 / 60);
+    const r = q.acquireLock(root, { run: 'x' });
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(fs.existsSync(gate), false, 'the old gate is gone');
+    assert.deepEqual(files(root).filter((f) => f.startsWith('run.lock')), ['run.lock']);
+  });
+}
+
+test('r5 gate: a queue lock that a gate blocks ends in the busy text at the deadline, it does not wait for ever', () => {
+  const root = project();
+  put(root, doc(task('a')));
+  const known = q.readQueue(root).doc;
+  fs.writeFileSync(queueLock(root), `${JSON.stringify({ pid: deadPid(), started: new Date().toISOString(), host: os.hostname(), token: 'x' })}\n`);
+  fs.mkdirSync(`${queueLock(root)}.takeover`);
+  const w = q.writeQueue(root, known, {}, { queueLockWaitMs: 300 });
+  assert.match(w.problem, /could not be taken within/);
+});
+
 test('queue lock: an `add` racing the runner\'s writes loses nothing and loses no write of the run (M1)', async () => {
   const root = project();
   put(root, doc(task('run')));

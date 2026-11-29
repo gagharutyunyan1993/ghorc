@@ -842,10 +842,29 @@ class Run {
     }
   }
 
+  // Is `log` exactly the log base the runner gave this task's session of `role` in its latest run (the run that is gone), computed the
+  // way `session` does: <U>/runs/<run>/<task>/<implementer-k | review-k> with k the task's round, and -2, -3, ... when an earlier
+  // session of the round already has its .jsonl (logBase), so every base before the marker's must have its .jsonl.
+  isOwnLog(t, role, log) {
+    const runs = [...t.r.runs].filter((x) => typeof x === 'string' && /^[0-9]{8}T[0-9]{6}Z$/.test(x)).sort();
+    if (!runs.length || typeof log !== 'string' || !Number.isInteger(t.r.round)) return false;
+    const L = path.join(this.U, 'runs', runs[runs.length - 1], t.id);
+    const name = role === 'implementer' ? `implementer-${t.r.round}` : role === 'reviewer' ? `review-${t.r.round}` : null;
+    if (!name) return false;
+    const want = path.resolve(log);
+    let b = path.join(L, name);
+    for (let n = 1; n < 100; n++) {
+      if (path.resolve(b) === want) return true;
+      if (!fs.existsSync(`${b}.jsonl`)) return false; // the runner would have used this base: a later one is not its own
+      b = path.join(L, `${name}-${n + 1}`);
+    }
+    return false;
+  }
+
   // A session of a run that is gone (its booking marker is still there): settled by the same rule from its stream log. The marker is
   // believed only when it parses, its fields have the right types and ranges (budget a finite number above 0 and not above
-  // unattended.taskBudgetUsd, costBefore a finite number of at least 0, sessionsBefore a whole number of at least 0, the log under the
-  // unattended directory), and the queue agrees (its cost is the marker's cost before plus the budget, its session count the marker's
+  // unattended.taskBudgetUsd, costBefore a finite number of at least 0, sessionsBefore a whole number of at least 0, the log exactly
+  // the path the runner gives that task, role and round in its latest run), and the queue agrees (its cost is the marker's cost before plus the budget, its session count the marker's
   // sessionsBefore). A marker that fails any of this is removed with a note of the report, and the booking stays as the queue has it:
   // it never stops the run and never lowers a cost.
   settleDead(t) {
@@ -863,7 +882,7 @@ class Run {
       m = null;
     }
     const num = (v) => typeof v === 'number' && Number.isFinite(v);
-    const inU = isObj(m) && typeof m.log === 'string' && path.resolve(m.log).startsWith(path.resolve(this.U) + path.sep);
+    const inU = isObj(m) && typeof m.log === 'string' && this.isOwnLog(t, m.role, m.log);
     let bad = null;
     if (!isObj(m)) bad = 'it cannot be read';
     else if (m.task !== t.id || (m.role !== 'implementer' && m.role !== 'reviewer') || !num(m.budget) || !num(m.costBefore) || !(m.budget > 0) || m.budget > this.un.taskBudgetUsd + 1e-9
@@ -1186,11 +1205,13 @@ class Run {
   //
   // A check tree is a clone the runner made itself under a random name (TREE_RE). The runner removes a clone only when it can show
   // that it made it, and the proof is three things that all must hold: (1) a record <U>/checktrees/<name>.json that the runner
-  // wrote before it prepared the tree ({v, name, task, run, from: the commit, created, token}); (2) the clone's registry entry holds
-  // exactly that name, `from` and `base` equal to the record's commit, and was created after the record; (3) the token of the
-  // record stands in <clone>/.git/ghorc-check-tree, which the runner wrote right after the prepare. The name form comes first: a
-  // record that names any other clone is never followed, so a forged record cannot reach a clone the owner prepared. A clone that
-  // has the name of a check tree but fails the proof is left alone.
+  // wrote before it prepared the tree ({v, name, task, run, from: the commit, created, token}); (2) the token of the record stands
+  // in <clone>/.git/ghorc-check-tree, which the runner wrote right after the prepare (the marker is required: the registry entry is
+  // as writable as the record, so it never stands in for it); (3) the clone's registry entry, when there is one, holds exactly that
+  // name, `from` and `base` equal to the record's commit, and was created after the record. The name form comes first: a record
+  // that names any other clone is never followed, so a forged record cannot reach a clone the owner prepared. A clone that has the
+  // name of a check tree but fails the proof is left alone. A tree whose prepare a crash cut short (record, no marker yet) is such a
+  // clone: nothing the runner could check for it is out of reach of worker code, so it stays until the owner drops it.
 
   treeRecordDir() {
     return path.join(this.U, 'checktrees');
@@ -1241,11 +1262,9 @@ class Run {
     } catch {
       /* no marker */
     }
-    const markerOk = marker === rec.token;
-    if (!entry) return markerOk;
-    const sameClone = entry.name === rec.name && entry.from === rec.from && entry.base === rec.from && typeof entry.created === 'string' && entry.created >= rec.created;
-    // a prepare that a crash cut short has no marker yet: its entry is still `preparing`
-    return sameClone && (markerOk || entry.state === 'preparing');
+    if (marker === null || marker !== rec.token) return false; // the marker is required whatever the registry entry says
+    if (!entry) return true;
+    return entry.name === rec.name && entry.from === rec.from && entry.base === rec.from && typeof entry.created === 'string' && entry.created >= rec.created;
   }
 
   // Removes the check trees of the runner (those of the task `only`, or all of them when it is null). Nothing else is ever removed.

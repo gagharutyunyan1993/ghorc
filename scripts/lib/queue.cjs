@@ -227,6 +227,8 @@ function readQueue(root) {
 const U_8 = (pid, started) => `unattended: another run is active (pid ${pid}, started ${started}); this run starts nothing.`;
 // Added to U-8 when the lock is older than a run can last and its process is alive (a reused process id is the case this is for).
 const U_8_OLD = (file) => `The lock file ${file} is older than a run can last; if no run is active (a reused process id can keep it alive), delete it.`;
+// The lock of a run that is gone cannot be taken over because a takeover gate stands (not old yet): no live run is claimed.
+const U_8_GATE = (gate) => `unattended: the lock of a run that is gone cannot be taken over while the gate file ${gate} stands; if no run is active, delete it; this run starts nothing.`;
 const U_11 = (pid, started) => `unattended: a run is active (pid ${pid}, started ${started}); add the task after it ends.`;
 const H_1 = (iso) => `added or changed while a run was active (${iso}); check it and set state to queued`;
 const H_2 = (iso) => `removed while a run was active (${iso}); put back on hold from what the run knew; check it and set state to queued`;
@@ -283,7 +285,8 @@ function sleepSync(ms) {
 // an old reading. The lock itself is never renamed: a file that is moved away and put back leaves a moment in which a third taker
 // can create the lock, and then two processes hold it. After the removal the caller creates the new lock with the exclusive flag, as
 // everyone does. A taker that does not get the gate, or finds another lock, starts again from reading the lock.
-// -> true when the stale lock is gone and this taker removed it (or it was gone already), false when nothing was removed.
+// -> true when the stale lock is gone and this taker removed it (or it was gone already), false when nothing was removed, 'gate' when
+// the gate blocked (a taker is inside, or a gate stands that is not old yet).
 // A gate older than TAKEOVER_GATE_STALE_MS belongs to a taker that was killed inside it: it is removed. What stays open: a live
 // holder that the caller judged stale by age or by boot time (not by a dead pid) and that releases the lock in the microseconds
 // between the second reading and the removal here.
@@ -300,12 +303,13 @@ function takeOverStale(file, raw) {
   } catch (e) {
     if (e.code === 'EEXIST') {
       try {
-        if (Date.now() - fs.statSync(gate).mtimeMs > TAKEOVER_GATE_STALE_MS) fs.rmSync(gate, { force: true });
+        // recursive: a gate that is a directory (whatever made it) is removed too; Node does not follow a link inside it
+        if (Date.now() - fs.statSync(gate).mtimeMs > TAKEOVER_GATE_STALE_MS) fs.rmSync(gate, { force: true, recursive: true });
       } catch {
         /* gone, or busy: the next round looks again */
       }
     }
-    return false; // another taker is inside, or the gate cannot be made: not removed
+    return 'gate'; // another taker is inside, or a gate stands that is not old: nothing was removed
   }
   try {
     let now;
@@ -369,7 +373,11 @@ function takeQueueLock(root, opts = {}) {
       }
       const gone = isObj(holder) && holder.host === os.hostname() && Number.isInteger(holder.pid) && holder.pid > 0 && !isAlive(holder.pid);
       if (gone || ageMs > stale) {
-        if (!takeOverStale(file, raw)) sleepSync(2 + Math.floor(Math.random() * 8)); // another taker is inside the gate
+        const took = takeOverStale(file, raw);
+        if (took !== true) {
+          if (took === 'gate' && Date.now() >= deadline) return { problem: QL_BUSY(file, wait) }; // a gate that stands is not waited for forever
+          sleepSync(2 + Math.floor(Math.random() * 8)); // another taker is inside the gate
+        }
         continue; // either way the next round reads the lock again
       }
     }
@@ -664,6 +672,7 @@ function acquireLock(root, opts = {}) {
   };
   // A stale lock is taken over by takeOverStale (under its gate, removed only when it is still the lock that was judged stale, then
   // the exclusive create); a taker that did not remove it reads the lock again, so two takers never both end up holding it.
+  let gated = false;
   for (let i = 0; i < 50; i++) {
     try {
       if (tryCreate(file, lock)) return { ok: true, lock };
@@ -675,7 +684,14 @@ function acquireLock(root, opts = {}) {
     const st = lockState(root, opts);
     if (st.free) continue;
     if (!st.stale) return refused(st);
-    if (!takeOverStale(file, st.raw)) sleepSync(2 + Math.floor(Math.random() * 8)); // another taker is inside the gate
+    const took = takeOverStale(file, st.raw);
+    gated = took === 'gate';
+    if (took !== true) sleepSync(2 + Math.floor(Math.random() * 8)); // another taker is inside the gate
+  }
+  // the lock is stale but a gate has stood for all the rounds: not a live run, and the text does not say so
+  if (gated) {
+    const st = lockState(root, opts);
+    return { ok: false, text: U_8_GATE(`${file}.takeover`), pid: st.free ? '?' : st.pid, started: st.free ? '?' : st.started };
   }
   return refused(lockState(root, opts));
 }

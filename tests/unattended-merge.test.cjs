@@ -331,13 +331,13 @@ T('r4 crit: an entry matches the changed path and every directory above it (clon
 T('r4 crit: critForm reads an entry once for the gate and for the config check; absolute and dotted forms can match no path', () => {
   assert.deepEqual(mergeGate.critForm(' ./src\\auth/ '), { g: 'src/auth' });
   assert.deepEqual(mergeGate.critForm('/src/auth/**'), { g: 'src/auth/**' });
-  for (const dead of ['', ' ', '.', './', '/', '../x', 'a/../b', 'src/./auth', 'src//auth', 'C:/proj/src', 'C:\\proj\\src', 'c:x', '//server/share', '\\\\server\\share', '\\\\?\\C:\\proj']) {
+  for (const dead of ['', ' ', '.', './', '/', '../x', 'a/../b', 'src/./auth', 'src//auth', 'C:/proj/src', 'C:\\proj\\src', 'c:x', '//server/share', '\\\\server\\share', '\\\\?\\C:\\proj', 'src/[a]uth', 'src/auth]', 'src/{a,b}', 'src/a}', '!src/auth', '~/src/auth', '~', './!x']) {
     assert.equal(mergeGate.critForm(dead), null, JSON.stringify(dead));
   }
 });
 
 T('p07 crit: an entry that can never match is a gate failure with its text', () => {
-  for (const entry of ['../x', 'a/../b', '', './', '/', 'src//auth', 'src/./auth', 'C:/proj', '//server/share']) {
+  for (const entry of ['../x', 'a/../b', '', './', '/', 'src//auth', 'src/./auth', 'C:/proj', '//server/share', 'src/[a]uth', 'src/{auth,billing}', '!src/auth', '~/src/auth']) {
     const r = mkRepo({ files: { 'x.txt': 'x\n' } });
     const g = mergeGate.gate(r.root, { ...r.cfg, criticalPaths: [entry] }, r.task);
     assert.equal(g.ok, false, JSON.stringify(entry));

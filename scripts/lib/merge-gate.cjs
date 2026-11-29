@@ -79,7 +79,8 @@ function worktrees(text) {
 
 // A criticalPaths entry as the owner may write it: backslashes as "/", a leading "./" or "/" dropped, a trailing "/" dropped.
 // -> { g } | null when nothing can match: empty after the cleaning, ".", a ".." or "." component, an empty component ("src//auth"),
-// or an absolute form (a drive letter such as "C:\proj", a "//server" or "\\?\" path).
+// an absolute form (a drive letter such as "C:\proj", a "//server" or "\\?\" path), or a pattern of another tool that globRe reads
+// literally: "[", "]", "{" or "}" anywhere, "!" or "~" at the start (`src/[a]uth`, `src/{a,b}`, `!src/auth`, `~/src/auth`).
 function critForm(entry) {
   let g = fwd(String(entry).trim());
   if (/^[A-Za-z]:/.test(g) || g.startsWith('//')) return null;
@@ -90,6 +91,7 @@ function critForm(entry) {
   }
   g = g.replace(/\/+$/, '');
   if (!g || g === '.') return null;
+  if (/[[\]{}]/.test(g) || /^[!~]/.test(g)) return null;
   const parts = g.split('/');
   if (parts.some((p) => p === '' || p === '.' || p === '..')) return null;
   return { g };
