@@ -105,8 +105,9 @@ const setCfg = (p, fn) => {
 };
 
 // GHORC_DECISION_MS: the decision deadline of a hook run (6 s) is long enough alone, but not for a start whose state is read in a child
-// process while the whole suite runs; the deadline tests below unset it
-const penv = (p, env = {}) => ({ CLAUDE_PROJECT_DIR: p.cwd, GHORC_CLAUDE_BIN: p.bin, GHORC_CAPACITY_HERDR_JSON: NONE, GHORC_CAPACITY_HC_JSON: NO_TABS, HERDR_WORKSPACE_ID: 'w1', GHORC_DECISION_MS: '60000', ...env });
+// process while the whole suite runs; the deadline tests below unset it. A value above 6000 counts only with GHORC_TEST set
+// (d9, N-8), the seam that marks a test run, so it is set here too
+const penv = (p, env = {}) => ({ CLAUDE_PROJECT_DIR: p.cwd, GHORC_CLAUDE_BIN: p.bin, GHORC_CAPACITY_HERDR_JSON: NONE, GHORC_CAPACITY_HC_JSON: NO_TABS, HERDR_WORKSPACE_ID: 'w1', GHORC_DECISION_MS: '60000', GHORC_TEST: '1', ...env });
 const pre = (p, command, { tool = 'Bash', env = {} } = {}) =>
   runScript('tabs-guard.cjs', { hook_event_name: 'PreToolUse', tool_name: tool, session_id: p.sid, cwd: p.cwd, tool_input: { command } }, { cwd: p.cwd, env: penv(p, env) });
 const reasonOf = (r) => JSON.parse(r.out).hookSpecificOutput.permissionDecisionReason;
@@ -1291,4 +1292,153 @@ test('tmp cleanup keeps clones-* and removes other old directories', () => {
     process.env.GHORC_TMP = saved;
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---- g7: a clone start is judged as the directory it really is, relative to the clone (the merge of d9's dirProblem and the clone exemption) ----
+
+const D15 = (val, which) => `worker profile: --cwd ${val} is inside ${which} of the project, which holds the settings and hooks that steer sessions; start the worker in the project directory or in a worktree under .claude/worktrees.`;
+const outsideOf = (val, root) => `--cwd ${val} is outside the project (${root}): the guard would neither count nor watch the tab; start it in the project or a worktree under .claude/worktrees`;
+// the clone a-implementer of the shared project with the pieces the g7 tests name, and junctions inside it (they point into the test's own temp area)
+let g7fx = null;
+function g7() {
+  if (g7fx) return g7fx;
+  const p = fx();
+  const dir = path.join(clone.clonesDir(p.cwd), 'a-implementer');
+  for (const rel of ['src', '.git/hooks', '.claude/ghorc-out']) fs.mkdirSync(path.join(dir, ...rel.split('/')), { recursive: true });
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-g7-out-'));
+  process.on('exit', () => fs.rmSync(out, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(out, 'sub'));
+  fs.symlinkSync(out, path.join(dir, 'jx'), 'junction'); // leads outside
+  fs.symlinkSync(p.cwd, path.join(dir, 'jp'), 'junction'); // leads to the project
+  g7fx = { p, dir, out };
+  return g7fx;
+}
+
+T('g7: a start in the clone and in an ordinary directory of it is not refused by the start-directory rule; the clone\'s .git and .claude are D-15', () => {
+  const { p } = g7();
+  const C = p.C('a-implementer');
+  const kinds = [
+    ['hc run', (cwd, name = 'a-implementer') => pre(p, hc(p, name, cwd))],
+    ['ps hc run', (cwd, name = 'a-implementer') => pre(p, hc(p, name, cwd), { tool: 'PowerShell' })],
+    ['tab create', (cwd, name = 'a-implementer') => pre(p, tabCreate(p, name, cwd))],
+  ];
+  for (const [what, run] of kinds) allowed(run(C), `${what} --cwd <clone>`);
+  // an ordinary directory of the clone: the clone rules (K-2: only the clone itself) answer, the start-directory rule says nothing
+  for (const [what, run] of kinds) {
+    for (const sub of ['src', 'newdir', 'src/new/deeper']) {
+      const r = run(`${C}/${sub}`);
+      assert.ok(denied(r), `${what} ${sub}`);
+      const why = reasonOf(r);
+      assert.ok(lines(why).includes(K2('a-implementer', C)), `${what} ${sub}: ${why}`);
+      assert.ok(!why.includes('is outside the project') && !why.includes('is inside .git') && !why.includes('is inside .claude'), `${what} ${sub}: ${why}`);
+    }
+  }
+  // the clone's own .git and .claude, and what lies inside them: D-15 (with K-2 beside it, they are not the clone itself)
+  for (const [what, run] of kinds) {
+    for (const [sub, which] of [['.git', '.git'], ['.git/hooks', '.git'], ['.git/newdir', '.git'], ['.claude', '.claude'], ['.claude/ghorc-out', '.claude'], ['.claude/worktrees', '.claude'], ['.claude/worktrees/w1', '.claude'], ['./.git/', '.git'], ['src/../.claude', '.claude']]) {
+      const val = `${C}/${sub}`;
+      const r = run(val);
+      assert.ok(denied(r), `${what} ${val}`);
+      assert.ok(lines(reasonOf(r)).includes(D15(val, which)), `${what} ${val}: ${reasonOf(r)}`);
+    }
+  }
+  if (WIN || process.platform === 'darwin') {
+    for (const [what, run] of kinds) assert.ok(lines(reasonOf(run(`${C}/.CLAUDE`))).includes(D15(`${C}/.CLAUDE`, '.claude')), `${what} .CLAUDE`);
+  }
+  if (WIN) {
+    for (const [what, run] of kinds) {
+      for (const [sub, which] of [['.claude.', '.claude'], ['.git.', '.git']]) assert.ok(lines(reasonOf(run(`${C}/${sub}`))).includes(D15(`${C}/${sub}`, which)), `${what} ${sub}`);
+    }
+  }
+  // the project's own .claude is still D-15 for a start in the project (the d9 rule is unchanged)
+  const proj = pre(p, tabCreate(p, 'a-implementer', '.claude'));
+  assert.ok(lines(reasonOf(proj)).includes(D15('.claude', '.claude')), reasonOf(proj));
+});
+
+T('g7: a junction inside the clone that leads to the project or outside it is refused with the outside text; so is a clone path that is itself a link', () => {
+  const { p } = g7();
+  const C = p.C('a-implementer');
+  const root = p.cwd; // the text shows the root as the guard holds it
+  for (const sub of ['jx', 'jx/sub', 'jp', 'jp/src', 'jp/.claude']) {
+    const val = `${C}/${sub}`;
+    for (const line of [hc(p, 'a-implementer', val), tabCreate(p, 'a-implementer', val)]) {
+      const r = pre(p, line);
+      assert.ok(denied(r), val);
+      assert.ok(lines(reasonOf(r)).includes(outsideOf(val, root)), `${val}: ${reasonOf(r)}`);
+    }
+  }
+  // a registered clone whose directory is a link: refused, whatever it points at
+  const D = clone.clonesDir(p.cwd);
+  entryAs(p, 'a-implementer', 'e-scout');
+  fs.symlinkSync(path.join(D, 'b-scout'), path.join(D, 'e-scout'), 'junction');
+  try {
+    const val = `${p.D}/e-scout`;
+    for (const line of [hc(p, 'e-scout', val), tabCreate(p, 'e-scout', val), hc(p, 'e-scout', `${val}/src`)]) {
+      const r = pre(p, line);
+      assert.ok(denied(r), line);
+      assert.ok(reasonOf(r).includes('is outside the project'), `${line}: ${reasonOf(r)}`);
+    }
+  } finally {
+    fs.rmSync(path.join(D, 'e-scout'), { recursive: true, force: true });
+    fs.rmSync(entryFile(p, 'e-scout'), { force: true });
+  }
+});
+
+T('g7: a profiled hc run without --cwd judges the hook cwd by the same function: a clone directory is allowed by it, the clone\'s .claude and .git and a junction in it are not', () => {
+  const { p, dir } = g7();
+  const ctx = { root: p.cwd, cwd: dir, clones: tabs.clonesKey(p.cwd, { clone: true }), s: { profile: true } };
+  const val = (d) => tabs.dirProblem(path.resolve(d), d, ctx); // the call hcCwdProblems makes for the hook cwd (no --cwd)
+  assert.ok(ctx.clones.length > 0);
+  assert.equal(val(dir), '');
+  assert.equal(val(path.join(dir, 'src')), '');
+  assert.equal(val(path.join(dir, 'newdir')), '');
+  assert.equal(val(path.join(dir, '.claude')), D15(path.join(dir, '.claude'), '.claude'));
+  assert.equal(val(path.join(dir, '.claude', 'ghorc-out')), D15(path.join(dir, '.claude', 'ghorc-out'), '.claude'));
+  assert.equal(val(path.join(dir, '.git', 'hooks')), D15(path.join(dir, '.git', 'hooks'), '.git'));
+  assert.equal(val(path.join(dir, 'jx')), outsideOf(path.join(dir, 'jx'), p.cwd));
+  assert.equal(val(path.join(dir, 'jx', 'sub')), outsideOf(path.join(dir, 'jx', 'sub'), p.cwd));
+  assert.equal(val(path.join(dir, 'jp')), outsideOf(path.join(dir, 'jp'), p.cwd));
+  // the clones directory itself names no clone (the clone rules judge it); a place outside the project and the clones is outside
+  assert.equal(val(clone.clonesDir(p.cwd)), '');
+  assert.equal(val(os.tmpdir()), outsideOf(os.tmpdir(), p.cwd));
+  // the project's rules are as d9 left them: its root and a subdirectory pass, its .claude is D-15
+  assert.equal(tabs.dirProblem(p.cwd, p.cwd, ctx), '');
+  assert.equal(tabs.dirProblem(path.join(p.cwd, '.claude'), '.claude', ctx), D15('.claude', '.claude'));
+  // profile off: the textual rule only
+  assert.equal(tabs.dirProblem(path.join(dir, '.claude'), 'x', { ...ctx, s: { profile: false } }), '');
+  // through the hook: a lead whose own cwd is in a clone is K-4 (the lead runs nothing in or on a clone), before any directory text; a-integrator
+  // is no clone role, so the clone rules ask nothing else of a start without --cwd
+  const noCwd = hc(p, 'a-integrator', null);
+  for (const where of [dir, path.join(dir, '.claude')]) {
+    const r = runScript('tabs-guard.cjs', { hook_event_name: 'PreToolUse', tool_name: 'Bash', session_id: p.sid, cwd: where, tool_input: { command: noCwd } }, { cwd: where, env: penv(p) });
+    assert.ok(denied(r), where);
+    assert.ok(reasonOf(r).includes('the lead runs nothing in or on a clone'), `${where}: ${reasonOf(r)}`);
+  }
+});
+
+T('g7 N-3: the tab of a clone worker is recorded like any profiled tab, so an agent start into another worker\'s pane is D-9; claude typed into a pane is D-9 too', () => {
+  const p = ready();
+  prepare(p, 'a-implementer');
+  prepare(p, 'b-scout');
+  const view = { GHORC_HERDR_TABS_JSON: JSON.stringify({ result: { tabs: [tabRow('a-implementer'), tabRow('b-scout', 'w1:t2')] } }), GHORC_HERDR_PANES_JSON: JSON.stringify({ result: { panes: [paneRow(), paneRow('w1:p2', 'w1:t2')] } }) };
+  const run = (line) => pre(p, line, { env: view });
+  allowed(run(tabCreate(p, 'a-implementer', p.C('a-implementer'))));
+  allowed(run(tabCreate(p, 'b-scout', p.C('b-scout'))));
+  const start = (name, pane) => agentStart(p, name).replace('--pane w1:p1', `--pane ${pane}`);
+  allowed(run(start('a-implementer', 'w1:p1')));
+  allowed(run(start('b-scout', 'w1:p2')));
+  for (const [name, pane] of [['b-scout', 'w1:p1'], ['a-implementer', 'w1:p2']]) {
+    const r = run(start(name, pane));
+    assert.ok(denied(r), `${name} into ${pane}`);
+    assert.ok(lines(reasonOf(r)).includes(D9(name)), `${name} into ${pane}: ${reasonOf(r)}`);
+  }
+  // an unreadable --pane while the records exist
+  assert.ok(lines(reasonOf(run(start('a-implementer', '$PANE')))).includes(D9('a-implementer')));
+  // claude typed into a pane, whatever the pane
+  for (const line of ['herdr pane run w1:p1 "claude --model sonnet"', 'herdr pane run w1:p2 \'bash -c "claude -n x"\'', 'herdr pane send-keys w1:p1 c l a u d e Enter', 'hc keys a-implementer claude enter']) {
+    const r = run(line);
+    assert.ok(denied(r), line);
+    assert.ok(reasonOf(r).includes('has no tab that this lead created with the profile\'s environment words'), `${line}: ${reasonOf(r)}`);
+  }
+  allowed(run('herdr pane run w1:p1 "npm test"'));
 });

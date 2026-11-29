@@ -83,6 +83,23 @@ test('here-document tags the old reader misread do not hide claude -p, herdr age
   }
 });
 
+// b10 step 4: in bash 5.3 a line that is the tag directly followed by `)` or a backtick ends a document opened inside $( ) or
+// backticks, so the lines after it are command lines. The reader is not sure then and drops nothing.
+test('a command after an EOF) or EOF-backtick line of a here-document inside a substitution is seen by the built-in rule', () => {
+  const cwd = tmpProject(CFG);
+  for (const t of [
+    'x=$(cat <<EOF\nbody\nEOF)\nclaude -p "hi"\ncat <<EOF\nEOF',
+    'x=$(cat <<-EOF\nbody\n\tEOF)\nclaude -p "hi"\ncat <<EOF\nEOF',
+    'x=`cat <<EOF\nbody\nEOF`\nclaude -p "hi"\ncat <<EOF\nEOF',
+    'x=`cat <<-EOF\nbody\n\tEOF`\nclaude -p "hi"\ncat <<EOF\nEOF',
+    'x=$(cat <<EOF\nbody\nEOF)\nmake full\ncat <<EOF\nEOF',
+  ]) {
+    assert.equal(isDeny(runScript('heavy-check-guard.cjs', bash(cwd, t, 'ag1'))), true, t);
+  }
+  // a document that ends on its own exact line keeps its body as text
+  assert.equal(isDeny(runScript('heavy-check-guard.cjs', bash(cwd, 'x=$(cat <<EOF\nclaude -p "hi"\nEOF\n)', 'ag1'))), false);
+});
+
 // An unquoted-tag document is expanded by bash: the commands in $( ) and backticks of its body run, so the built-in rule sees them
 // (a quoted tag is read as an unquoted one by the quote-dropping extra text, so that body is judged too: the safe side).
 test('a command substitution in an unquoted here-document body is seen by the built-in rule, plain words are not', () => {

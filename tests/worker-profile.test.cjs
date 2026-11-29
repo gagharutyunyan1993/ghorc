@@ -57,7 +57,7 @@ function cli(p, mode, env = {}, extraArgs = []) {
 }
 const lastLine = (r) => r.lines[r.lines.length - 1];
 const NOTE = 'note: GHORC_CLAUDE_BIN is set; the verdict is about that program, not the claude on PATH.';
-const projectSettingsText = (keys) => `worker profile: .claude/settings.json of this project holds ${keys} (or cannot be read), which a profiled worker would load too and which would widen it. Move these keys to .claude/settings.local.json (a profiled worker does not load that file), then start the worker again.`;
+const projectSettingsText = (keys) => `worker profile: .claude/settings.json of this project holds ${keys} (or cannot be read), which a profiled worker would load too and which could widen it. Move these keys to .claude/settings.local.json (a profiled worker does not load that file), then start the worker again.`;
 const unsafeText = (d) => `worker profile: ${d} is not a private directory of this user (it is a link, or others can write to it), so the settings file, the pre-start verdict and worker reports in it cannot be trusted. Remove it or point GHORC_TMP to a private directory.`;
 const putProjectSettings = (p, body) => {
   fs.mkdirSync(path.join(p.root, '.claude'), { recursive: true });
@@ -1204,11 +1204,12 @@ test('project-settings: an unparseable file (or one that is not an object) refus
   }
 });
 
-test('project-settings: an absent file, or only hooks, env, permissions.deny and permissions.ask, passes', () => {
+test('project-settings: an absent file, or only hooks, harmless env names, permissions.deny and permissions.ask, passes', () => {
   freshTmp();
   const p = proj();
   assert.notEqual(profile.startState(p.root, p.cfg).state, 'project-settings', 'absent file');
-  putProjectSettings(p, { hooks: { PreToolUse: [] }, env: { A: '1' }, permissions: { deny: ['Bash(rm:*)'], ask: ['Bash(git push:*)'] } });
+  // (b11: an env entry such as { A: '1' } is named now; NODE_ENV is harmless)
+  putProjectSettings(p, { hooks: { PreToolUse: [] }, env: { NODE_ENV: 'test' }, permissions: { deny: ['Bash(rm:*)'], ask: ['Bash(git push:*)'] } });
   assert.notEqual(profile.startState(p.root, p.cfg).state, 'project-settings');
   assert.equal(profile.startState(p.root, p.cfg).state, 'missing-file', 'the next state is reached');
   putProjectSettings(p, { hooks: {}, permissions: { deny: ['Edit(x)'] } });
@@ -1219,7 +1220,7 @@ test('project-settings: an absent file, or only hooks, env, permissions.deny and
   assert.equal(profile.startState(p.root, p.cfg).state, 'project-settings');
 });
 
-test('project-settings: an env entry named PATH, CLAUDE_CONFIG_DIR, NODE_OPTIONS, GHORC_* or CLAUDE_CODE_* is named; other names are not', () => {
+test('project-settings: an env entry named PATH, CLAUDE_CONFIG_DIR, NODE_OPTIONS, GHORC_* or CLAUDE_CODE_* is named, as is every other name except the harmless ones', () => {
   freshTmp();
   for (const name of ['PATH', 'CLAUDE_CONFIG_DIR', 'NODE_OPTIONS', 'GHORC_PROFILE', 'GHORC_OUTBOX', 'CLAUDE_CODE_SUBPROCESS_ENV_SCRUB', 'CLAUDE_CODE_USE_BEDROCK']) {
     const p = proj();
@@ -1230,12 +1231,13 @@ test('project-settings: an env entry named PATH, CLAUDE_CONFIG_DIR, NODE_OPTIONS
   const lower = proj();
   putProjectSettings(lower, { env: { path: '/x', ghorc_profile: '0' } });
   assert.equal(profile.startState(lower.root, lower.cfg).text, projectSettingsText('env.path, env.ghorc_profile'));
-  // several entries are listed after the other keys, in the order of the file; other names are left out
+  // several entries are listed after the other keys, in the order of the file; only the harmless names are left out (b11: HOME,
+  // MY_GHORC_X, CLAUDE_CODEX and CLAUDE_CODE were left out before)
   const p = proj();
   putProjectSettings(p, { env: { NODE_ENV: 'test', GHORC_ROLE: 'lead', HOME: '/x', PATH: '/y', MY_GHORC_X: '1', CLAUDE_CODEX: '1', CLAUDE_CODE: '1' }, sandbox: {} });
-  assert.equal(profile.startState(p.root, p.cfg).text, projectSettingsText('sandbox, env.GHORC_ROLE, env.PATH'));
-  // an env with other names, an empty env and an env that is not an object are not named
-  for (const body of [{ env: { NODE_ENV: 'test', HOME: '/x', ANTHROPIC_MODEL: 'haiku' } }, { env: {} }, { env: ['PATH'] }, { env: null }]) {
+  assert.equal(profile.startState(p.root, p.cfg).text, projectSettingsText('sandbox, env.GHORC_ROLE, env.HOME, env.PATH, env.MY_GHORC_X, env.CLAUDE_CODEX, env.CLAUDE_CODE'));
+  // an env with harmless names only, an empty env and an env that is not an object are not named
+  for (const body of [{ env: { NODE_ENV: 'test', LANG: 'C', TZ: 'UTC' } }, { env: {} }, { env: ['PATH'] }, { env: null }]) {
     putProjectSettings(p, body);
     assert.notEqual(profile.startState(p.root, p.cfg).state, 'project-settings', JSON.stringify(body));
   }
@@ -1299,16 +1301,52 @@ test('project-settings: the fingerprint holds the hash of the content, and the v
   assert.equal(sha(), 'unreadable');
 });
 
-test('project-settings: env.NODE_OPTIONS is named with the same note, also next to other keys and in lower case; NODE_ENV is not', () => {
+// b11 (d): the scan is a list of harmless names: every other env key is named, so a list of dangerous names no longer has to be kept
+test('project-settings: every env key is named except LANG, LANGUAGE, LC_*, TZ, TERM, COLORTERM, NO_COLOR, FORCE_COLOR, NODE_ENV, CI and the git identity names', () => {
+  freshTmp();
+  const named = [
+    'HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'APPDATA', 'TMP', 'TEMP', 'TMPDIR', 'npm_config_prefix', 'NPM_CONFIG_USERCONFIG', 'COMSPEC', 'PATHEXT',
+    'DATABASE_URL', 'FOO', 'PATH', 'path', 'NODE_OPTIONS', 'NODE_PATH', 'NODE_EXTRA_CA_CERTS', 'BASH_ENV', 'ENV', 'IFS', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES',
+    'PYTHONPATH', 'RUBYOPT', 'BASH_FUNC_node%%', 'foo%%', 'PAGER', 'EDITOR', 'JAVA_TOOL_OPTIONS', 'GIT_DIR', 'GIT_CONFIG_COUNT', 'GIT_SSH_COMMAND',
+    'GIT_X', 'CLAUDE_CODE_X', 'CLAUDE_CONFIG_DIR', 'GHORC_X', 'ghorc_x', 'LESS', 'PS1', 'GITHUB_TOKEN', 'LANGX', 'TZX', 'LC', 'CIX', 'NO_COLOR_X', 'TERMX',
+  ];
+  for (const name of named) {
+    const p = proj();
+    putProjectSettings(p, { env: { [name]: 'x' } });
+    assert.deepEqual(profile.startState(p.root, p.cfg), { ok: false, state: 'project-settings', text: projectSettingsText(`env.${name}`) }, name);
+  }
+  const harmless = [
+    'LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE', 'LC_MESSAGES', 'TZ', 'TERM', 'COLORTERM', 'NO_COLOR', 'FORCE_COLOR', 'NODE_ENV', 'CI',
+    'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_AUTHOR_DATE', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'GIT_COMMITTER_DATE',
+    'lc_all', 'lang', 'git_author_name', 'Node_Env', 'ci',
+  ];
+  for (const name of harmless) {
+    const p = proj();
+    putProjectSettings(p, { env: { [name]: 'x' } });
+    assert.notEqual(profile.startState(p.root, p.cfg).state, 'project-settings', name);
+  }
+  // an env that holds only harmless names gives the same start state as a settings file without env
+  const a = proj();
+  const b = proj();
+  putProjectSettings(a, { hooks: {} });
+  putProjectSettings(b, { hooks: {}, env: Object.fromEntries(harmless.map((n) => [n, 'x'])) });
+  const norm = (s) => JSON.stringify(s).split(a.root).join('<root>').split(b.root).join('<root>').replace(/worker-settings-[0-9a-f]+/g, 'worker-settings-<id>');
+  assert.equal(norm(profile.startState(b.root, b.cfg)), norm(profile.startState(a.root, a.cfg)));
+  // one key that is not harmless among them is named alone
+  putProjectSettings(b, { env: { LANG: 'C', HOME: '/x', TZ: 'UTC' } });
+  assert.equal(profile.startState(b.root, b.cfg).text, projectSettingsText('env.HOME'));
+});
+
+test('project-settings: env.NODE_OPTIONS is named with the same note, also next to other keys and in lower case; NODE_ENV is not (b11 step 2)', () => {
   freshTmp();
   const p = proj();
   putProjectSettings(p, { env: { NODE_OPTIONS: '--require ./x.js' } });
   const s = profile.startState(p.root, p.cfg);
   assert.deepEqual(s, { ok: false, state: 'project-settings', text: projectSettingsText('env.NODE_OPTIONS') });
-  assert.equal(s.text, 'worker profile: .claude/settings.json of this project holds env.NODE_OPTIONS (or cannot be read), which a profiled worker would load too and which would widen it. Move these keys to .claude/settings.local.json (a profiled worker does not load that file), then start the worker again.');
+  assert.equal(s.text, 'worker profile: .claude/settings.json of this project holds env.NODE_OPTIONS (or cannot be read), which a profiled worker would load too and which could widen it. Move these keys to .claude/settings.local.json (a profiled worker does not load that file), then start the worker again.');
   putProjectSettings(p, { env: { node_options: '--require ./x.js', PATH: '/y' }, permissions: { defaultMode: 'plan' } });
   assert.equal(profile.startState(p.root, p.cfg).text, projectSettingsText('permissions.defaultMode, env.node_options, env.PATH'));
-  putProjectSettings(p, { env: { NODE_ENV: 'test', NODE_OPTIONS_X: '1' } });
+  putProjectSettings(p, { env: { NODE_ENV: 'test' } }); // b11: NODE_OPTIONS_X is named now, as every name that is not harmless
   assert.notEqual(profile.startState(p.root, p.cfg).state, 'project-settings');
   assert.equal(cli(p, '--status').lines[0].startsWith('check: worker profile: the settings file'), true, '--status reaches the next state');
   putProjectSettings(p, { env: { NODE_OPTIONS: '' } });

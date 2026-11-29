@@ -627,6 +627,99 @@ function sendCommands(command, powershell) {
   return out;
 }
 
+// d9 (N-3): the lead's `hc keys <name> <text...>` -> [{ verb: 'keys', target: name, text }] (the words after the name, as written).
+function hcKeysCommands(command, powershell) {
+  const out = [];
+  for (const words of rawSegments(command, powershell)) {
+    const c = cliTokens(words) || cliTokens(peelWrappers(words));
+    if (!c || c.prog !== 'hc') continue;
+    const t = c.tokens;
+    const { pos } = scan(t, 1, t.length, HC_VALUE_OPTS);
+    if (pos.length > 1 && pos[0].t.toLowerCase() === 'keys') out.push({ verb: 'keys', target: pos[1].t, text: t.slice(pos[1].i + 1).join(' '), words: t.slice(pos[1].i + 1) });
+  }
+  return out;
+}
+// d9 (N-3): does a text typed into a pane start a claude program? Its first command word, or the first command word after ; && || |, is
+// claude, claude.exe, claude.cmd (also .bat, .ps1) or a path ending in one of these, with or without env words, options and assignments
+// or the usual wrappers (peelWrappers) in front. A text that cannot be read counts as one (a doubt is a refusal).
+// d10: also through something that runs text or another program: the wrappers and runners the start rules peel (RUNNER_VALUE, with their
+// value options), a shell or interpreter with a command string (the string is judged by this same test), a package runner or `npm exec`
+// style subcommand whose package is claude or @anthropic-ai/claude-code, eval and PowerShell's iex / Invoke-Expression, Start-Process.
+// Not read (a limit): a variable or substitution as the program word, an encoded command, a script file.
+const CLAUDE_TEXT_PROG = /^claude(?:\.exe|\.cmd|\.bat|\.ps1)?$/i;
+const CLAUDE_PKG = /^@anthropic-ai\/claude-code(?:@[\w.-]+)?$/i;
+const claudeProgWord = (x) => CLAUDE_TEXT_PROG.test(String(x).replace(/^.*[\\/]/, ''));
+const claudeWord = (x) => claudeProgWord(x) || CLAUDE_PKG.test(String(x));
+const PKG_SUBCOMMAND = { npm: /^(?:exec|x)$/i, pnpm: /^(?:dlx|exec|x)$/i, yarn: /^(?:dlx|exec)$/i, bun: /^x$/i };
+const INTERP_STRING = /^(?:-[ecrpE]|--eval|--print|-command)$/i;
+const RUNS_PROGRAM = new Set(['start-process', 'saps', 'invoke-command', 'icm', 'wsl']);
+function claudeWords(words, powershell, depth) {
+  if (depth > 4) return true; // a text nested deeper than that cannot be read: a doubt is a refusal
+  let w = words[0] === '&' || /^call$/i.test(words[0] || '') ? words.slice(1) : words.slice();
+  const skip = () => {
+    while (w.length && (SHELL_KEYWORDS.has(w[0]) || /^[({]+$/.test(w[0]))) w = w.slice(1);
+    if (w.length) w[0] = String(w[0]).replace(/^[({]+/, '');
+  };
+  skip();
+  w = peelWrappers(w, RUNNER_VALUE);
+  skip();
+  if (!w.length) return false;
+  if (claudeWord(w[0])) return true;
+  const name = runName(w[0]);
+  const rest = w.slice(1);
+  const text = (s, ps) => textClaude(s, ps, depth + 1);
+  if (name === 'eval' || name === 'iex' || name === 'invoke-expression') return text(rest.join(' '), powershell);
+  if (SHELL_PROGS.has(name)) {
+    const k = rest.findIndex((x) => SHELL_CMD.test(x));
+    return k >= 0 && text(rest.slice(k + 1).join(' '), name === 'powershell' || name === 'pwsh');
+  }
+  if (name === 'busybox') return claudeWords(rest, powershell, depth + 1);
+  if (RUNS_PROGRAM.has(name)) return rest.some(claudeProgWord);
+  if (INTERPRETERS.test(name)) {
+    const k = rest.findIndex((x) => INTERP_STRING.test(x));
+    if (k < 0) return false;
+    const str = rest.slice(k + 1).join(' ');
+    return text(str, false) || /['"`]claude(?:\.exe|\.cmd)?['"`]/i.test(str);
+  }
+  if (Object.hasOwn(PKG_SUBCOMMAND, name) && PKG_SUBCOMMAND[name].test(rest[0] || '')) {
+    return rest.slice(1).some((x) => claudeWord(x) || (x.startsWith('-') && x.includes('=') && claudeWord(x.slice(x.indexOf('=') + 1))));
+  }
+  return false;
+}
+function textClaude(text, powershell, depth) {
+  const raw = rawSegments(String(text), powershell);
+  return (powershell ? splitAmp(raw) : raw).some((words) => claudeWords(words, powershell, depth));
+}
+function startsClaudeText(text, powershell) {
+  try {
+    return textClaude(text, powershell, 0);
+  } catch {
+    return true;
+  }
+}
+// d10 (V-3): the key words of one send-keys / hc keys call typed one after the other: `c l a u d e Enter` types claude and a line end.
+// Two readings, each joined without separators: the words as written (a key name that is none of the three below stays as its letters),
+// and with every word of more than one character that types no white space dropped (a key name the guard does not know between letters
+// of a program name: Escape, Up, F5, C-c). Enter / Return / KPEnter type a line end, Space a space, Tab a tab (herdr documents esc as
+// the canonical Escape name, so Escape and esc are dropped like any other key name). A doubt is a refusal: either reading counts.
+function keyReadings(words) {
+  const lit = [];
+  const bare = [];
+  for (const w of words) {
+    const s = String(w);
+    const typed = /^(?:enter|return|kpenter)$/i.test(s) ? '\n' : /^space$/i.test(s) ? ' ' : /^tab$/i.test(s) ? '\t' : null;
+    if (typed !== null) {
+      lit.push(typed);
+      bare.push(typed);
+    } else {
+      lit.push(s);
+      if ([...s].length === 1) bare.push(s);
+    }
+  }
+  return [lit.join(''), bare.join('')];
+}
+const startsClaudeKeys = (words, powershell) => keyReadings(words).some((t) => startsClaudeText(t, powershell));
+
 // A herdr tab create is allowed only in one shape: a one-line command of its own, `herdr tab create <plain flags>`, with an
 // optional MSYS_NO_PATHCONV=1 in front (bash), an optional capture ($t = ... in PowerShell; VAR=$(...) or VAR="$(...)" in bash,
 // with an optional `| jq ...` / `| ConvertFrom-Json` inside) and an optional trailing # comment. Fail-closed: a command whose
@@ -939,15 +1032,108 @@ function cwdResolve(val, ctx, msys = false) {
   }
   return { abs };
 }
-// THE rule for a --cwd (step H-1 of d8): inside the project, a worktree under .claude/worktrees included, and with isolation.clone
-// also a place under the clones directory (belongs: the one exemption for a clone directory; whether a given clone is the right one
-// for the name is the clone rules, checkClone). Called from tabCreateLines (herdr tab create) and from hcCwdProblems (a profiled
-// hc run), one place per start kind.
+const outsideText = (val, root) => `--cwd ${val} is outside the project (${root}): the guard would neither count nor watch the tab; start it in the project or a worktree under .claude/worktrees`;
+// D-15 (d9, N-1): the start directory is the project's .git or .claude (or inside one), which holds the settings and hooks that steer sessions.
+const D15 = (val, which) => `worker profile: --cwd ${val} is inside ${which} of the project, which holds the settings and hooks that steer sessions; start the worker in the project directory or in a worktree under .claude/worktrees.`;
+// The real directory of a start directory, read in a child under the deadline of the run (a link or junction to a share that does not
+// answer would hold this process past the hook's timeout). argv: root, dir (dir is textually inside root). -> { realRoot, realDir, link }:
+// the real path of the longest existing prefix with the rest appended (a directory that does not exist yet is judged by its existing
+// parent), and whether any existing component from the root down to the directory is a link or junction (lstat).
+const REAL_DIR_CODE = [
+  "const fs = require('fs'), path = require('path');",
+  'const real = (p) => { let cur = path.resolve(p); const rest = [];',
+  '  for (;;) { try { return path.join(fs.realpathSync.native(cur), ...rest.reverse()); } catch { const up = path.dirname(cur); if (up === cur) return path.resolve(p); rest.push(path.basename(cur)); cur = up; } } };',
+  'const root = path.resolve(process.argv[1]); const dir = path.resolve(process.argv[2]);',
+  'let link = false; let cur = root;',
+  "if (process.argv[3] === '1') { try { if (fs.lstatSync(root).isSymbolicLink()) link = true; } catch (e) { if (!e || e.code !== 'ENOENT') link = true; } }", // a clone root must itself be a real directory (one that is not there is the clone rules' to refuse: K-1, K-3)
+  "for (const part of path.relative(root, dir).split(path.sep).filter(Boolean)) { cur = path.join(cur, part); let st; try { st = fs.lstatSync(cur); } catch { break; } if (st.isSymbolicLink()) { link = true; break; } }",
+  'process.stdout.write(JSON.stringify({ realRoot: real(root), realDir: real(dir), link }));',
+].join('\n');
+// The directory rule behind cwdProblem (d9): -> a deny line, or ''. abs: the directory as the guard resolved it; shown: how the text names it.
+// 1. textually inside the project (all profiles, as before). 2. With the worker profile on, the directory as it really is: its real path
+// is inside the real path of the project and no component on the way is a link or junction (else the "outside the project" text), and it
+// is not the project's .git or .claude or inside one (D-15), compared without regard to case on win32 and darwin, except a worktree
+// .claude/worktrees/<name> and what lies inside it (inside it its own .git and .claude are refused again). The project root itself needs
+// no read. A read that fails or has no time left refuses with the "outside the project" text.
+// d10 (V-1, V-5): on win32 a component with trailing dots or spaces is the same directory as the name without them for process creation
+// (`.claude.` is `.claude`), while fs.existsSync and realpath do not find it. So every component below the project root is judged after
+// they are removed, and a component that Windows resolves in a way the guard cannot model is refused with the outside text: nothing left
+// of it, or . / .. only, an 8.3 short name (~ and digits), an alternate data stream colon, a reserved device name (also with an
+// extension), and the \\?\ and \\.\ prefixes. -> the directory with the normalised names, or null (refused).
+const WIN_DEVICE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|conout\$)(?:\..*)?$/i;
+function winDir(abs, shown, root) {
+  if (/^[\\/]{2}[?.][\\/]/.test(String(shown)) || /^[\\/]{2}[?.][\\/]/.test(String(abs))) return null;
+  const base = path.resolve(root);
+  const norm = [];
+  for (const c of path.relative(base, path.resolve(abs)).split(/[\\/]/).filter(Boolean)) {
+    const n = c.replace(/[. ]+$/, '');
+    if (n === '' || n === '.' || n === '..' || /~\d/.test(n) || n.includes(':') || WIN_DEVICE.test(n)) return null;
+    norm.push(n);
+  }
+  return path.join(base, ...norm);
+}
+// g7: a registered clone directory is judged by the same steps relative to the CLONE (base = the clone root, clone = true): the clone root
+// must itself be a real directory (no link or junction), the real path of the start directory must be inside the real path of the clone
+// root, no link or junction on the way down from it, and the clone's own .git and .claude (and what lies inside them) are D-15; a clone
+// has no worktree exemption. The project's own rules (root, worktrees) are not applied to it. The refusals use the same texts.
+function realDirProblem(abs, shown, ctx, base, clone) {
+  let dir = path.resolve(abs);
+  if (process.platform === 'win32') {
+    dir = winDir(abs, shown, base);
+    if (dir === null) return outsideText(shown, ctx.root);
+  }
+  abs = dir;
+  if (!clone && normPath(path.resolve(abs)) === normPath(path.resolve(base))) return '';
+  let r = null;
+  try {
+    r = JSON.parse(inChild(REAL_DIR_CODE, [path.resolve(base), path.resolve(abs), clone ? '1' : '0']));
+  } catch {
+    /* refused below */
+  }
+  if (!r || r.link || typeof r.realRoot !== 'string' || typeof r.realDir !== 'string' || !inside(r.realDir, r.realRoot)) return outsideText(shown, ctx.root);
+  const fold = process.platform === 'win32' || process.platform === 'darwin' ? (x) => x.toLowerCase() : (x) => x;
+  const parts = (from, to) => path.relative(from, to).split(/[\\/]/).filter(Boolean).map(fold);
+  for (const p of [parts(path.resolve(base), path.resolve(abs)), parts(r.realRoot, r.realDir)]) {
+    if (p[0] === '.git') return D15(shown, '.git');
+    if (p[0] !== '.claude') continue;
+    if (!clone && p[1] === 'worktrees' && p.length >= 3) {
+      if (p[3] === '.git' || p[3] === '.claude') return D15(shown, p[3]);
+      continue;
+    }
+    return D15(shown, '.claude');
+  }
+  return '';
+}
+// The registered clone directory a start directory lies in: with isolation.clone, a place under <D>/<name> (D: ctx.clones, the keys of
+// the clones directory) -> the clone root <D>/<name> as the path was written, else null. The clones directory itself names no clone
+// (the clone rules judge it). The textual belongs() of g6 is the same test on keys; here the case of the path is kept for the reads.
+function cloneRootOf(abs, ctx) {
+  if (!Array.isArray(ctx.clones) || !ctx.clones.length) return null;
+  const a = slashes(path.resolve(abs)).replace(/^\/\/[?.]\/(?:UNC\/)?/i, '').replace(/\/+$/, '');
+  const low = a.toLowerCase();
+  for (const d of ctx.clones) {
+    if (low === d) return { dir: true };
+    if (!low.startsWith(`${d}/`)) continue;
+    const name = a.slice(d.length + 1).split('/')[0];
+    return name ? { root: path.resolve(`${a.slice(0, d.length)}/${name}`) } : { dir: true };
+  }
+  return null;
+}
+function dirProblem(abs, shown, ctx) {
+  const cl = cloneRootOf(abs, ctx);
+  if (cl) return cl.dir || !(ctx.s && ctx.s.profile) ? '' : realDirProblem(abs, shown, ctx, cl.root, true);
+  if (!inside(abs, ctx.root)) return outsideText(shown, ctx.root);
+  if (!(ctx.s && ctx.s.profile)) return '';
+  return realDirProblem(abs, shown, ctx, path.resolve(ctx.root), false);
+}
+// THE rule for a --cwd (step H-1 of d8, d9 N-1): inside the project, a worktree under .claude/worktrees included, and with isolation.clone
+// also a place under the clones directory (the one exemption for a clone directory, see cloneRootOf; whether a given clone is the right
+// one for the name is the clone rules, checkClone), judged as the directory it really is (dirProblem). Called from tabCreateLines
+// (herdr tab create) and from hcCwdProblems (a profiled hc run), one place per start kind.
 function cwdProblem(val, ctx, msys = false) {
   const r = cwdResolve(val, ctx, msys);
   if (r.text) return r.text;
-  if (!belongs(r.abs, ctx.root, ctx.clones)) return `--cwd ${val} is outside the project (${ctx.root}): the guard would neither count nor watch the tab; start it in the project or a worktree under .claude/worktrees`;
-  return '';
+  return dirProblem(r.abs, val, ctx);
 }
 
 // The names an hc close aims at: `hc kill <name>` and `hc rm <name>` (lowercase).
@@ -1542,13 +1728,20 @@ function startCwdValues(p, ctx) {
 }
 // d8 step 1 (H-1): the --cwd of a profiled hc run is judged by the rule of herdr tab create (cwdProblem: inside the project, a worktree
 // under .claude/worktrees included), with its text. Called from checkProfile, once, for hc run (tabCreateLines calls cwdProblem for tab
-// create). A run without --cwd has no value to judge here (the directory it starts in is compared by startSettingsProblems).
+// create). A run without --cwd starts in the directory the command runs in, the hook's cwd (the root only when there is none): d9 (N-7)
+// judges that directory by the same rule (dirProblem, the body of cwdProblem), named in the text as the --cwd it stands for; the settings
+// file of it is compared by startSettingsProblems.
 function hcCwdProblems(p, ctx) {
   const out = [];
   if (!ctx.root) return out;
   const { vals, msys } = startCwdValues(p, ctx);
   for (const val of vals) {
     const t = cwdProblem(val, ctx, msys);
+    if (t && !out.includes(t)) out.push(t);
+  }
+  if (!vals.length) {
+    const dir = ctx.cwd || ctx.root;
+    const t = dirProblem(path.resolve(dir), dir, ctx);
     if (t && !out.includes(t)) out.push(t);
   }
   return out;
@@ -1602,6 +1795,52 @@ const D11 = (name, plugin) => `worker profile: ${name} is an environment word th
 // The NAME=value words that the shell puts into the environment of the hc / herdr client itself, which the guard cannot tell from the
 // worker's own environment words: bash `FOO=1 hc run ...` (also behind `env`) and `export FOO=1`, PowerShell `$env:FOO = '1'` anywhere in
 // the command. Values are read decoded (quotes removed). A word whose value cannot be read stays as `NAME=`.
+const wrapName = (w) => String(w).toLowerCase().replace(/^.*[\\/]/, '').replace(/\.exe$/, '');
+const CLIENT_PROG = /^(?:hc|herdr)(?:\.exe)?$/;
+// a later word of the segment is hc or herdr with a start behind it: hc run, herdr tab create, herdr agent start (not a mention: echo herdr)
+const startAhead = (words, from) => words.some((x, j) => j >= from && CLIENT_PROG.test(progBase(x)) && (/^run$/i.test(words[j + 1] || '') || (/^tab$/i.test(words[j + 1] || '') && /^create$/i.test(words[j + 2] || '')) || (/^agent$/i.test(words[j + 1] || '') && /^start$/i.test(words[j + 2] || ''))));
+// words[i] is a wrapper of RUNNER_VALUE: the index after it and its options (with the words they take) and a timeout duration
+function skipWrapper(words, i) {
+  const name = wrapName(words[i]);
+  const table = RUNNER_VALUE[name];
+  i++;
+  while (i < words.length && words[i].startsWith('-') && words[i] !== '--') i += table.includes(words[i]) ? 2 : 1;
+  if (words[i] === '--') i++;
+  if (/^(?:timeout|gtimeout|chrt)$/.test(name) && i < words.length && /^\d/.test(words[i])) i++;
+  return i;
+}
+// d10 (V-4): a start of hc or herdr (hc run, herdr tab create, herdr agent start) with a word in front of it that the guard does not know as
+// a wrapper (the peeling and LEADING know them): such a word may change what the client starts with, and the guard does not read the start
+// behind it at all. -> the words, for D-11. Text programs (echo, grep, git log ...) that only mention the client are not wrappers.
+function unknownWrapperWords(command, powershell) {
+  const out = [];
+  let segs = [];
+  try {
+    const raw = rawSegments(command, powershell);
+    segs = powershell ? splitAmp(raw) : raw;
+  } catch {
+    return out;
+  }
+  const ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
+  for (const first of segs) {
+    if (!startAhead(first, 1)) continue;
+    const words = first.slice(); // envOptLen splices the words of an env -S string into it
+    let i = 0;
+    while (i < words.length) {
+      const w = words[i];
+      const name = wrapName(w);
+      if (name === 'env') {
+        i++;
+        while (i < words.length && words[i].startsWith('-') && words[i] !== '--') i += envOptLen(words, i);
+      } else if (ASSIGN.test(w) || LEADING.test(w) || w.startsWith('-') || /^\$[\w:]+$/.test(w) || w === '=') i++;
+      else if (Object.hasOwn(RUNNER_VALUE, name) && !PKG_RUNNERS.has(name)) i = skipWrapper(words, i);
+      else break;
+    }
+    if (i >= words.length || CLIENT_PROG.test(progBase(words[i])) || !startAhead(words, i + 1) || isTextSegment(words.slice(i))) continue;
+    if (!out.includes(words[i])) out.push(words[i]);
+  }
+  return out;
+}
 function clientAssignments(command, powershell) {
   const out = [];
   let segs = [];
@@ -1636,6 +1875,7 @@ function clientAssignments(command, powershell) {
     const got = [];
     let i = 0;
     let afterEnv = false;
+    let bad = null; // d9 (N-5): a word of env's own that starts with - and is none of the forms above
     while (i < words.length) {
       const w = words[i];
       if (ASSIGN.test(w)) {
@@ -1649,9 +1889,19 @@ function clientAssignments(command, powershell) {
         const unset = w === '-u' || w === '--unset' ? words[i + 1] : w.startsWith('--unset=') ? w.slice(8) : undefined;
         if (unset !== undefined) got.push({ w: String(unset), front: true, unset: true });
         i += n;
-      } else break;
+      } else if (Object.hasOwn(RUNNER_VALUE, wrapName(w)) && !PKG_RUNNERS.has(wrapName(w))) {
+        // d10 (V-4): a wrapper the peeling knows (nice, command, nohup, time, timeout <n>, exec, builtin, ...) with its options: what stands
+        // behind it is read as before, so an `env` after it has its options judged by the rule below
+        i = skipWrapper(words, i);
+      } else {
+        // an abbreviation (--ignore-env), a bundle (-iv, -vu), -C, --chdir, -S, --split-string, --argv0, --debug, --block-signal, --: the
+        // guard cannot say what the client starts with, so a segment that holds the client behind it is refused (D-11 names the word)
+        if (afterEnv && w.startsWith('-') && HC_HERDR_WORD.test(words.slice(i).join(' '))) bad = w;
+        break;
+      }
     }
-    if (got.length && /^(?:hc|herdr)(?:\.exe)?$/.test(progBase(words[i] || ''))) out.push(...got);
+    if (bad !== null) out.push(...got, { w: bad, front: true, bad: true });
+    else if (got.length && /^(?:hc|herdr)(?:\.exe)?$/.test(progBase(words[i] || ''))) out.push(...got);
   }
   return out;
 }
@@ -1661,7 +1911,11 @@ const CLIENT_FRONT_ALLOW = ['MSYS_NO_PATHCONV=1'];
 // D-11 for the assignments in front of the client: refused for each name unless the name and value are one of the profile's own set words
 function clientEnvNames(command, powershell, e) {
   const out = [];
-  for (const { w, front, unset } of clientAssignments(command, powershell)) {
+  for (const { w, front, unset, bad } of clientAssignments(command, powershell)) {
+    if (bad) {
+      if (!out.includes(w)) out.push(w); // d9 (N-5): the option word itself is the name D-11 shows
+      continue;
+    }
     if (unset) {
       // env -u NAME in front of the client: the profile's own dropped names are fine, any other name is an environment change
       if (!e.unset.some((u) => sameVar(u, w)) && !out.some((o) => sameVar(o, w))) out.push(w);
@@ -1721,6 +1975,32 @@ function paneInTabOf(label, pane, ownWs, env) {
   const tabs = tabRows.filter((r) => String(r.label == null ? '' : r.label) === label && inWs(r));
   if (panes.length !== 1 || tabs.length !== 1) return false;
   return typeof tabs[0].tab_id === 'string' && tabs[0].tab_id !== '' && tabs[0].tab_id === panes[0].tab_id;
+}
+
+// d9 (N-3): a pane that belongs to a tab recorded for ANOTHER worker name takes only that worker. -> the D-9 text when the --pane of an
+// agent start is the pane of the tab of a worker (a profiled tab create recorded for this session) other than `name`, else ''. Runs
+// only while such a record exists (no record: no read), and a pane or tab that the two lists cannot place is refused then (a doubt is a
+// refusal). `name` is the name as written, or null when the guard cannot read it.
+function foreignWorkerPane(name, p, ctx) {
+  const rec = readTabState(ctx.session || 'unknown').profTabs;
+  const now = Date.now();
+  const live = rec && typeof rec === 'object' ? Object.keys(rec).filter((k) => typeof rec[k] === 'number' && now - rec[k] < PROFTAB_KEEP_MS) : [];
+  if (!live.length) return '';
+  const pane = optVals((decodedPartner(p, ctx) || p).opts, '--pane')[0];
+  const text = D9(name || (p.name && p.name.t) || '<name>', profileLib().pluginRoot());
+  // d10: a --pane value the guard cannot read (a variable, a substitution) or no --pane at all (herdr takes only --kind, --pane and
+  // --timeout, and its usage names --pane as required): it can land in a worker's pane, so it is refused while a record exists
+  if (!pane || unknownValue(pane.value)) return text;
+  const tabsText = readHerdrView(process.env, 'tab');
+  const panesText = tabsText === null ? null : readHerdrView(process.env, 'pane');
+  const tabRows = tabsText === null ? null : viewRows(tabsText, 'tabs');
+  const paneRows = panesText === null ? null : viewRows(panesText, 'panes');
+  if (!tabRows || !paneRows) return text;
+  const panes = paneRows.filter((r) => r.pane_id === pane.value);
+  const tabs = panes.length === 1 ? tabRows.filter((r) => r.tab_id === panes[0].tab_id) : [];
+  if (tabs.length !== 1) return text;
+  const label = String(tabs[0].label == null ? '' : tabs[0].label).toLowerCase();
+  return live.includes(label) && label !== String(name || '').toLowerCase() ? text : '';
 }
 
 // -> { args: the corrected claude arguments or null, env: words for the corrected form (hc: after env), tail, drop: token indices of
@@ -2481,6 +2761,12 @@ function checkParsed(p, ctx) {
       }
       if (v.length > before || v.length) fixed = [...(p.dd >= 0 ? tk.slice(0, p.dd + shift + 1) : [...tk, '--']), ...fixedArgs];
     } else if (v.length) fixed = tk;
+    // d9 (N-3): with the profile on, any other agent start (a lead name, a runner) into the pane of a worker's tab is D-9 (a worker start
+    // gets the same from the tab check of checkProfile, which needs the pane to be in the tab labelled with the name)
+    if (s.profile && !workerStart) {
+      const text = foreignWorkerPane(known ? name : null, p, ctx);
+      if (text && !v.includes(text)) v.push(text);
+    }
   } else if (p.type === 'herdr-other') {
     if (p.noun === 'workspace') {
       v.push(`herdr workspace ${p.verb} is the owner's: the lead works in its own workspace${ownWs ? ` (${ownWs})` : ''} and never creates or closes one`);
@@ -2636,7 +2922,9 @@ function checkCommand(command, { powershell = false, s, list, root, cwd, self, s
     if (!HC_HERDR_WORD.test(command)) return null;
     const cmds = parseCommand(command, powershell);
     const sends = sendCommands(command, powershell);
-    if (!cmds.length && !sends.length && !/\btab\b/i.test(command) && !hiddenSplit(command, powershell)) return null;
+    const keys = s.profile ? hcKeysCommands(command, powershell) : [];
+    const strange = s.profile ? unknownWrapperWords(command, powershell) : []; // d10 (V-4)
+    if (!cmds.length && !sends.length && !keys.length && !strange.length && !/\btab\b/i.test(command) && !hiddenSplit(command, powershell)) return null;
     const cache = {};
     const needWs = sends.length > 0 || cmds.some((p) => p.type !== 'hc-run');
     let ws = workspace;
@@ -2687,6 +2975,18 @@ function checkCommand(command, { powershell = false, s, list, root, cwd, self, s
       lines.push(`herdr pane ${x.verb}:`);
       for (const t of v) lines.push(`- ${t}`);
     }
+    // d9 (N-3): with the profile on, a text that starts claude in a pane (herdr pane run|send-text|send-keys, hc keys) is a start that
+    // no profile word and no recorded tab stands behind, whatever pane or name it addresses: D-9, the text that says how a worker starts
+    if (s.profile) {
+      const plugin = profileLib().pluginRoot();
+      // d10 (V-4): a word in front of a start that is no wrapper the guard knows: D-11 names it (the start behind it is not read)
+      if (strange.length) lines.push('hc run / herdr start:', ...strange.map((n) => `- ${D11(n, plugin)}`));
+      const typed = [...sends.map((x) => ({ head: `herdr pane ${x.verb}`, target: x.target, text: x.payload.join(' '), words: x.verb === 'send-keys' ? x.payload : null })), ...keys.map((x) => ({ head: 'hc keys', target: x.target, text: x.text, words: x.words }))];
+      for (const x of typed) {
+        if (!startsClaudeText(x.text, powershell) && !(x.words && startsClaudeKeys(x.words, powershell))) continue;
+        lines.push(`${x.head}:`, `- ${D9(x.target && !unknownValue(x.target) ? x.target : '<name>', plugin)}`);
+      }
+    }
     if (!lines.length) return null;
     return `tabs-guard: tab command refused (config tabs, docs/hooks.md#tabs-guardcjs; tabs.enabled=false turns the guard off).\n${lines.join('\n')}`;
   } catch {
@@ -2725,10 +3025,13 @@ const listMs = (env = process.env) => {
 // script sets it (setDeadline); without it (library use, tests of single functions) nothing is clamped. A read that has no time left is
 // not started and counts as failed, which the callers already treat as "unreadable" (a profiled agent start is then refused by D-9).
 // GHORC_DECISION_MS (a positive number) replaces the 6000 for the tests of a loaded machine, as GHORC_TOOL_TIMEOUT_MS does for the lists.
+// d9 (N-8): a value above 6000 counts only when GHORC_TEST is set (a test run); in a real environment it is read as 6000, so no value can
+// carry the decision past the hook's own timeout. A smaller value always counts.
 const DEFAULT_DECISION_MS = 6000;
 const decisionMs = (env = process.env) => {
   const n = Number(env.GHORC_DECISION_MS);
-  return Number.isFinite(n) && n > 0 ? n : DEFAULT_DECISION_MS;
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_DECISION_MS;
+  return n > DEFAULT_DECISION_MS && !String(env.GHORC_TEST || '').trim() ? DEFAULT_DECISION_MS : n;
 };
 let DEADLINE_AT = null;
 function setDeadline(at = Date.now() - process.uptime() * 1000 + decisionMs()) {
@@ -3239,6 +3542,7 @@ module.exports = {
   viewRows,
   paneInTabOf,
   setDeadline,
+  decisionMs,
   inChild,
   boundedStartState,
   markProfileSeen,
@@ -3253,6 +3557,7 @@ module.exports = {
   cloneTouch,
   clonesLine,
   cwdResolve,
+  dirProblem,
   inventory,
   checkCommand,
   devMatch,

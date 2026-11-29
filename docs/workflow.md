@@ -281,7 +281,7 @@ not the conversation. While a background `full` runs, the lead waits for the not
 | `bypassPrompt` (warning, owner decision) | `~/.claude/settings.json` | `skipDangerousModePermissionPrompt` = `true`, so the first worker started in bypassPermissions does not stop on the one-time warning |
 | `confine` (warning, owner decision) | `<project>/.claude/ghorc.json` | `isolation.subagents` from `--confine <on\|off>`: keeps a subagent's file tools and commands inside the project, fail-closed while on; `off` is the 0.11.5 behaviour; ok once the key is in the project file; `--apply all` never picks ([isolation.md](isolation.md#subagent-confinement)) |
 | `workerProfile` (warning, owner decision) | `<project>/.claude/ghorc.json` | `isolation.workerProfile` from `--profile <on\|off>`; `on` also writes `worker.permissionArgs` = `[]` and prints the next step, `node "<plugin>/scripts/worker-profile.cjs" --canary`; ok once the key is in the project file; `--apply all` never picks ([isolation.md](isolation.md#worker-profile)) |
-| `clone` (warning, owner decision) | `<project>/.claude/ghorc.json` | `isolation.clone` from `--clone <on\|off>`: tab workers of `isolation.cloneRoles` work in a clone outside the project and code copies their changed files into a worktree for review; `on` needs the worker profile (`clone needs the worker profile: switch on item workerProfile first`); ok once the key is in the project file; `--apply all` never picks ([isolation.md](isolation.md#worker-clones)) |
+| `clone` (warning, owner decision) | `<project>/.claude/ghorc.json` | `isolation.clone` from `--clone <on\|off>`: tab workers of `isolation.cloneRoles` work in a clone outside the project and code copies their changed files into a worktree for review; `on` needs the worker profile (`ERROR: clone needs the worker profile: switch on item workerProfile first`); ok once the key is in the project file; `--apply all` never picks ([isolation.md](isolation.md#worker-clones)) |
 | `explore` (warning) | `<project>/.claude/agents/Explore.md` | a project `Explore` agent on `haiku` (from `templates/Explore.md`); the built-in one runs on the lead's model. An existing file is left as it is |
 
 `heavy` proposes regexes from the script names in `package.json` of the project root and `app/` (test, e2e, build and
@@ -292,7 +292,7 @@ lint names). It never proposes a pattern that matches `checks.fast`, and drops `
 `settings.json.ghorc-<timestamp>.bak`, changes only the listed keys and prints a diff. Changes take effect in a new
 session. `GHORC_HOME` overrides the home directory (used by tests). `clone` is a warning item too: it never makes
 `--check` unclean, `--apply all` skips it, and `--apply clone` without `--clone <on|off>` prints
-`clone needs --clone <on|off> (the owner's choice)`.
+`ERROR: clone needs --clone <on|off> (the owner's choice)`.
 
 What the plugin cannot do, so you do:
 

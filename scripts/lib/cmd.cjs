@@ -433,7 +433,8 @@ function stripQuotes(command, ps = false) {
 //  - the body starts after the line end that follows the operator, one body after the other when a line opens several, and ends
 //    at the first line that is exactly the tag (<<-: after leading tabs; a CR at the end of the line is ignored);
 //  - NOT SURE -> nothing is dropped, every line stays a command line: no closing line, a quote or a $( ) left open, a newline inside a
-//    quote while a document is pending, $(( and ((, an unmatched ), a backslash-CR, an empty tag.
+//    quote while a document is pending, $(( and ((, an unmatched ), a backslash-CR, an empty tag, a document opened inside $( ), ( ) or
+//    backticks with a line that is the tag followed by ) or a backtick before the exact tag line (bash 5.3 ends the document there).
 // Returns { all, quoted, docs }: the sets of dropped line numbers (all: every body and terminator line, quoted: those of
 // documents with a quoted tag) and docs [{ from, to, quoted }] (body lines from..to-1, terminator to).
 const NO_DOCS = () => ({ all: new Set(), quoted: new Set(), docs: [] });
@@ -564,6 +565,7 @@ function readHeredocs(text) {
     const top = stack.length ? stack[stack.length - 1] : '';
     if (top && top !== 'paren' && top !== 'bt') return NO_DOCS(); // the line end is inside a quote or ${ }
     let next = l + 1;
+    const inSub = stack.some((x) => x === 'paren' || x === 'bt'); // a document opened inside $( ), ( ) or backticks
     for (const d of pending) {
       let at = -1;
       for (let k = next; k < lines.length; k++) {
@@ -573,6 +575,9 @@ function readHeredocs(text) {
           at = k;
           break;
         }
+        // bash 5.3 ends such a document at a line that is the tag directly followed by ) or a backtick (EOF) closes the $( ) too), and
+        // what follows is a command line: not sure where it ends, so nothing is dropped
+        if (inSub && (t.startsWith(`${d.tag})`) || t.startsWith(`${d.tag}\``))) return NO_DOCS();
       }
       if (at < 0) return NO_DOCS();
       for (let k = next; k <= at; k++) {
