@@ -1,5 +1,99 @@
 # Changelog
 
+## 0.13.0 - 2026-11-29
+
+### Added
+- Worker clones, opt-in (`isolation.clone`, default `false`; needs `isolation.workerProfile`). Tab workers whose role is
+  in `isolation.cloneRoles` (implementer, reviewer, reviewer-critical, scout) work in a clone outside the project, under
+  the ghorc tmp directory: made with `git init --template=` and a fetch of one commit, so it has no remote, no hooks and
+  no hard links into your object store. `node scripts/clone.cjs prepare --name <n> --from <rev>` makes it and refuses
+  when that revision's session config (`.claude/`, `CLAUDE.md`, `.mcp.json`, git hook and editor settings, `.env*`, hook
+  runners and package-manager files such as `.husky/`, `lefthook.yml`, `.npmrc`, `.pnpmfile.cjs`, and the like; the lists
+  are in `docs/isolation.md`) differs from your checkout's HEAD, because the worker would load it. One command of a name
+  runs at a time (a lock), and git is pointed at an empty hooks directory that must stay empty; both refuse with a text.
+- `node scripts/clone.cjs take --name <n>` copies the clone's changed files into a worktree of the project, staged and
+  uncommitted, for the lead to review and commit; the worker's own commits are never taken. Git runs against your
+  repository, never with the clone's config, and attributes come from the base commit; links, hard links, files over
+  `isolation.cloneMaxFileMb`, nested repositories, submodules, names Windows cannot check out (device names, `.git`,
+  8.3 short names) and case collisions are not copied; session-config paths and `isolation.cloneSensitive` are never
+  copied and every such path is listed with its reason for the owner. Build, editor and CI configuration files
+  (`package.json`, `jest.config.*`, `.github/workflows/*`, and the like) are copied with one note that names them by what
+  runs them. A take that conflicts with the branch changes
+  nothing. `drop` deletes a clone only when nothing in it is left untaken (or with `--discard`); clones are never deleted
+  automatically, and the tmp cleanup leaves them alone. `take`, `drop` and `list` work with the key off; `prepare` needs
+  it on. Needs git 2.41 or newer.
+- tabs guard: a worker in a clone counts as this project's worker on herdr and hc (limits, flags, NORESULT, GONE); a clone
+  role starts only with `--cwd` set to its prepared clone (on `hc run` and `herdr tab create` alike),
+  and a clone start must also pass the profiled start rules; the lead's commands that name a clone are denied (K-4),
+  as a check of the command text and not a boundary: a variable, an earlier `cd`, a link inside the project or a script
+  reaches a clone unseen, and a few ordinary commands over the temp directory are false hits (listed in
+  `docs/isolation.md`); SessionStart lists the clones.
+- `/ghorc:setup` item `clone` (owner decision, asked once; `--apply all` never picks it).
+- Texts and keys: `docs/isolation.md` (section "Worker clones": what a clone keeps out and what not, every text with its
+  cause and next step, the lists, the start lines, known limits), `docs/configuration.md` (seven keys and
+  `GHORC_CLONE_GIT_TIMEOUT_MS`), `docs/hooks.md`, `docs/troubleshooting.md`, `docs/workflow.md`, the lead, brief and handoff
+  skills and `templates/STATE.md`.
+- A clone keeps a worker's file tools and its git away from your checkout; it does not contain the programs the worker
+  runs: on native Windows an allowed command still runs with your full rights, and the files a take copies are code that
+  your tests will run.
+
+### Fixed
+- `clone.cjs` refuses a directory inside a worker clone as the project (text C-29, before any git call): the working
+  directory, `CLAUDE_PROJECT_DIR`, `--cwd` and the `--into` of `take` are judged. Git run for a clone directory would
+  have run the programs that the worker's git config names.
+- New files of a clone are judged by the ignore rules of the base (its `.gitignore` files, your `info/exclude` and
+  excludes file), never by a `.gitignore`, `info/exclude` or exclude setting the worker wrote. A file that only such a
+  rule hides is listed as not taken (`ignored only by a rule written in the clone`) and `drop` refuses while it exists;
+  build output and seeded dependency directories that the base ignores stay out. A take with a seeded `node_modules` of
+  20000 files took 857 ms against 783 ms before (one run each).
+- A take whose cherry-pick fails leaves the intake as it was (no changed file, no index entry, no new untracked file), and
+  the git calls of the intake use `core.longpaths=true`; the next take is no longer refused as dirty after a failure such
+  as a path that is too long.
+- A tracked link (mode 120000) whose name is session config (`CLAUDE.md` pointing to `docs/agent.md`) makes the file it
+  really reads session config, for `prepare` and for `take`. Every directory of the target that is itself a tracked link
+  is resolved (at most 40 swaps; a loop or a target outside the project is no target).
+- The note for a changed `package.json` (C-26) is one note that names every taken build, editor and CI configuration file,
+  grouped by trigger.
+- `drop` removes the take work directories that a killed take left (`.meta/<n>.take-*`), and a take removes the stale
+  ones of its own clone first. The C-23 refusal names the never-taken files and the paths listed as not taken (first 20,
+  then a count); `drop --discard` prints how many files were never taken and names the first 20 before it deletes.
+- A seed whose path holds a link anywhere is refused, and a refused seed gives its real reason (text C-30); the config
+  check refuses the seed forms that `prepare` always refuses.
+- `isolation.cloneSensitive`: `secrets`, `secrets/`, `/secrets/**` and `./secrets` all cover everything under `secrets`;
+  an entry that can match nothing is a config problem.
+- Names printed to the lead escape C0, DEL and C1 controls as `\xNN`, and invisible format characters (soft hyphen,
+  zero-width and bidirectional controls, tag characters), line and paragraph separators and unassigned or private-use
+  characters as `\uNNNN`; letters, accents, CJK characters and emoji print as they are.
+- The C-26 note shows 20 names in all, dealt out one at a time over the groups that have files, so the editor and CI
+  groups no longer disappear behind a long test-or-build list; ` and <N> more` counts the rest.
+- Tracked links that the clone holds as plain files (Windows) are not changes: `take` reads the clone with
+  `core.symlinks=false` fixed on its command line, so a project with `core.symlinks=true` no longer lists every link as
+  not taken, and `drop` is no longer refused because of them. A link whose target text the worker changed is still listed.
+- A named limit: a file that the project's settings run as a hook, a `statusLine` command or an MCP `command` is ordinary
+  project content for a clone; `prepare` does not compare it and `take` copies it without a note. Read its diff before
+  running a session on the intake (`docs/isolation.md`, clone limits).
+- A case-only rename (`bin.dat` to `BIN.dat`) is taken on Windows, and files that differ only in case in a
+  case-sensitive directory are listed as not taken and counted by `drop`.
+- tabs guard: a directory under the clones directory is accepted as the start directory of `hc run --cwd` and of
+  `herdr tab create --cwd` by the one `--cwd` rule of the profile (with `isolation.clone` off it is still refused as
+  outside the project), and a clone start is judged by D-13 and D-14 like any profiled start. A clone start directory is
+  judged as the directory it really is, relative to its clone: a link or junction on the way, a clone directory that is a
+  link, or a real path outside the clone gets the `is outside the project` text, and the clone's own `.git` and
+  `.claude` (and what lies inside them) get the `is inside <.git or .claude> of the project` text, with no worktree
+  exemption; this holds for `hc run --cwd`, `herdr tab create --cwd` and an `hc run` without `--cwd`. A lead whose own
+  session directory is inside a clone is answered by the K-4 text first.
+- tabs guard, K-4: in the segment of the plugin's own clone CLI only the program, the node flags, the script and a `--cwd`
+  equal to the project directory are exempt; a clone path in any other word (`--cwd <clone>`, `--into <clone>/x`, a
+  redirect) is refused, and so is a program word that is not `node`, `node.exe` or a node binary outside the clones
+  and the project. A brace integer range with an end or step of more than 15 digits, or past a safe integer, is treated as
+  not certain and refused before it is expanded.
+
+### Not run against a live herdr, hc or Linux
+- No clone worker was started in a real herdr or hc tab; starts, attribution and the `clones:` line ran against the guard
+  with recorded lists. Whether Claude Code asks the folder-trust question in each new clone is not known.
+- The take pipeline did not run on Linux: WSL2 on the test machine has git 2.34, which lacks `--attr-source`; case
+  collisions were tested on a case-sensitive Windows directory only.
+
 ## 0.12.0 - 2026-11-29
 
 ### Added

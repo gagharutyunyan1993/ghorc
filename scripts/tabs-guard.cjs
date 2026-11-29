@@ -21,6 +21,7 @@ if (process.argv.includes('--help')) {
       '--outlive-parent for full/runner/train. The reason shows the corrected form. Internal errors and unreadable lists allow the command. ' +
       'tabs.devCommands (regexes; every session, backend hc or herdr): dev servers and watchers are denied outside a <pkg>-runner tab. '+
       'With isolation.workerProfile true a worker start (hc run, herdr agent start, herdr tab create of a worker tab) must also carry the profile words and environment words of scripts/worker-profile.cjs --args and a passed pre-start check, and reports are read from the outbox too; the program of an hc worker start is the word claude or the path the check ran, the environment words are the profile\'s own only, and a config that goes missing after the profile was seen on refuses worker starts. '+
+      'With isolation.clone true (it needs the profile) a worker whose role is in isolation.cloneRoles starts only in its prepared clone (--cwd <clones dir>/<name>, made by scripts/clone.cjs prepare), a worker in a clone counts as the project\'s worker, the lead\'s commands that name a clone are denied unless they run scripts/clone.cjs or start a tab, and SessionStart lists the clones. '+
       'The other events list the project\'s worker tabs (`tabs: N live (name status minutes, ...)`) with a flag line for BLOCKED, FINISHED ' +
       '(report file has a result line, tab still open), NORESULT (a tasked worker is idle or done with no fresh result line; blocks Stop once), STALLED (idle >= tabs.idleMin, no fresh result), OVERTIME (>= tabs.overtimeMin), OVER_LIMIT and RESULT? (a result line at the first sighting, never blocks Stop), ' +
       'GONE (a worker seen before left the whole list without a fresh result line; not for long-lived tabs; kept until a report reaches the lead) and CLOSE? (a name still in hc ls after the lead ran hc kill / hc rm). ' +
@@ -80,6 +81,8 @@ run((input) => {
     // the refusal "the start state could not be read")
     s.state = () => tabs.boundedStartState(root, cfg);
   }
+  // worker clones (isolation.clone): the keys of the clones directory; a worker session never judges a clone (it works in one)
+  const clones = s.clone && !isWorker() ? tabs.clonesKey(root, s) : [];
 
   if (event === 'PreToolUse') {
     if (input.tool_name !== 'Bash' && input.tool_name !== 'PowerShell') return;
@@ -95,6 +98,15 @@ run((input) => {
           deny(tabs.devReason(seg, command, { kind, lead: !sub, background: Boolean(input.tool_input && input.tool_input.run_in_background === true), powershell: ps }));
           return;
         }
+      }
+    }
+    // K-4: the lead's command (also a subagent's) that names a clone; one substring test per command, the segments are split on a hit
+    if (clones.length) {
+      // starts: the start checks run for this session (the lead), so a start is exempt for its --cwd, --label and --name values
+      const touched = tabs.cloneTouch(command, { clones, powershell: ps, starts: !sub, cwd, root });
+      if (touched) {
+        deny(touched);
+        return;
       }
     }
     if (sub || !TAB_WORD.test(command)) return;
@@ -118,6 +130,7 @@ run((input) => {
       self: String(process.env.HC_TERMINAL_ID || '').trim(),
       session,
       list,
+      clones,
     });
     if (reason) {
       deny(reason);
@@ -136,17 +149,23 @@ run((input) => {
         self: String(process.env.HC_TERMINAL_ID || '').trim(),
         leadPrefix: s.leadPrefix,
         workspace: () => tabs.ownWorkspace(process.env, list('herdr'), session),
+        clones,
       }),
     );
     return;
   }
 
   const session = String(input.session_id || 'unknown');
+  // SessionStart with isolation.clone: the project's clones (one readdir of the registry and one read per entry)
+  const clonesText = event === 'SessionStart' && clones.length ? tabs.clonesLine(root) : '';
   const live = tabs.readLive(process.env, cwd, undefined, session);
-  if (!live) return;
+  if (!live) {
+    if (clonesText) out({ hookSpecificOutput: { hookEventName: event, additionalContext: clonesText } });
+    return;
+  }
   const now = Date.now();
   const prev = tabs.readTabState(session);
-  const r = tabs.evaluate(live, prev, now, { root, s, workspace: tabs.ownWorkspace(process.env, live.entries, session), session });
+  const r = tabs.evaluate(live, prev, now, { root, s, workspace: tabs.ownWorkspace(process.env, live.entries, session), session, clones });
   // workers are working but the lead ends its turn with no background wait: nothing will wake it when they finish
   let noWait = null;
   if (event === 'Stop' && r.working.length) {
@@ -166,12 +185,12 @@ run((input) => {
   if (quiet && event === 'Stop') return;
   if (quiet) for (const name of r.toNotify) r.state.workers[name.toLowerCase()].notified = false; // not told: the next run that may tell, does
   else if (s.notify && live.kind === 'herdr') for (const name of r.toNotify) tabs.notify(name);
-  if (!r.lines.length && !noWait) {
+  if (!r.lines.length && !noWait && !clonesText) {
     tabs.writeTabState(session, r.state);
     return;
   }
 
-  const text = [...r.lines, ...(noWait ? [noWait] : [])].join('\n');
+  const text = [...r.lines, ...(noWait ? [noWait] : []), ...(clonesText ? [clonesText] : [])].join('\n');
   if (event === 'Stop') {
     if (input.stop_hook_active || !s.stopBlock || (!r.stopNew.length && !noWait)) {
       if (noWait) delete r.state.nowaitAt; // not shown now: the next real Stop may block

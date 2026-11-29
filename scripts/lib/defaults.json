@@ -150,6 +150,13 @@
     "dropEnv": ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"],
     "sandbox": "auto",
     "allowedDomains": [],
-    "denyRead": ["~/.ssh", "~/.aws", "~/.config/gh", "~/.claude", "~/.git-credentials", "~/.netrc", "~/.docker"]
+    "denyRead": ["~/.ssh", "~/.aws", "~/.config/gh", "~/.claude", "~/.git-credentials", "~/.netrc", "~/.docker"],
+    "clone": false,
+    "cloneRoles": ["implementer", "reviewer", "reviewer-critical", "scout"],
+    "cloneSeed": [],
+    "cloneSensitive": [],
+    "cloneMaxFileMb": 10,
+    "cloneMaxTotalMb": 200,
+    "cloneMaxFiles": 2000
   }
 }

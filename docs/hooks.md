@@ -462,6 +462,36 @@ that binds every session (lead, subagent, worker) is the dev-command rule below.
   lead command 199 ms with the key absent and 219 ms with the profile on, an allowed profiled `hc run` 266 ms, a profiled
   `tab create` 275 ms, an allowed profiled `agent start` 250 ms; the two real `herdr` list calls were not timed.
   With the key absent nothing is added.
+- **Worker clones (only with `isolation.clone` and `isolation.workerProfile` on).** A worker whose name has a kind in
+  `isolation.cloneRoles` starts only in its own clone, the directory `clone.cjs prepare` printed (`<tmp>/ghorc-<user>/clones-<hash>/<name>`;
+  it lies outside the project, and for these names the start's `--cwd` is judged against the clone instead of the project root).
+  Checks of a clone start, before the profile checks above and shown together with them: `clone: <n> has no prepared clone; ...`
+  (K-1: no valid registry entry of this project), `clone: <n>'s clone is not ready (state preparing); ...` (K-3),
+  `clone: <n> starts only in its own clone: --cwd <C>.` (K-2: `--cwd` missing, a variable, the project, a subdirectory of the
+  clone, another clone, a link into one; on `hc run` and on `herdr tab create` alike; K-2 also refuses any other name
+  started in a clone), and K-4 when `hc run` starts a program that is not `claude` in the clone. `herdr agent start` has no
+  `--cwd`, so only K-1 and K-3 apply to it. Where K-2 can build a corrected form it is shown and is accepted when fed back.
+  The profile's own `--cwd` rule (inside the project, as a real path) has one exemption for a directory under the clones
+  directory, in the one place that both start kinds call and a profiled `hc run` without `--cwd` too: such a directory is
+  judged against its clone (its real path inside the clone's, no link or junction on the way, the clone's own `.git` and
+  `.claude` denied with the `is inside <.git or .claude> of the project` text, no worktree exemption); a clone start also passes D-13 (first command of its call) and D-14 (the
+  `.claude/settings.json` of the start directory is the file the pre-start check ran with).
+  A registry that cannot be read refuses the start (`CLONE_UNREADABLE`, a registry read failure text, `CLONE_LATE` when the
+  one 6 s deadline of the hook run is used up). **K-4** also acts on the lead's other commands: a Bash or PowerShell command
+  whose words name a clone or the clones directory (a path, `clones-<hash>`, a glob or brace word that can expand to one, the
+  system temp directory above it; a brace range with an end of more than 15 digits counts as not certain) is denied with
+  `clone: the lead runs nothing in or on a clone (<p>): ...`. Exempt are only the words of a start that its own checks
+  judge (`--cwd`, `--label` or `--name`) and, in the plugin's own `node "<plugin>/scripts/clone.cjs" ...` segment, the
+  program, the node flags, the script and a `--cwd` that is the project directory; any other word of that segment that
+  names a clone is refused. It is a check
+  of the command text, a seat belt and not a boundary: a variable, an earlier `cd`, a link inside the project or a script
+  reaches a clone unseen. A worker in a clone counts as this project's worker (limits, flags, NORESULT, GONE). SessionStart
+  adds one line when clone entries exist: `clones: <n> (<state>, <k> takes, <age>d)[, ...]: take with node
+  "<plugin>/scripts/clone.cjs" take --name <n>; drop after the merge.` Cost: with the key off nothing is read; with it on an
+  ordinary command pays one text test, a clone-role start seven file-system calls and no spawn (the hook as a process:
+  within the noise of a process start for an ordinary command, about 4 ms more for a clone start in the last of three
+  measurements on one machine). All texts, what K-4 counts and exempts, its false hits and the start lines:
+  [isolation.md](isolation.md#worker-clones).
 - **Workspace (herdr).** The lead's own workspace is the `workspace_id` of this session's row in `herdr agent list` (matched by
   session id: a pane the owner moved gets a new id while the process keeps the old ones in its env); without that row it is the prefix of `HERDR_PANE_ID` (`w4:p1` is in `w4`); `HERDR_WORKSPACE_ID` alone is taken as
   it is, and when both are set and disagree, or neither is, the workspace is unknown and only presence checks apply. When the row
@@ -696,6 +726,8 @@ its age), session state and alert offsets older than 7 days, and trims the
 denial log to 7 days. When `watchdog.autostart` is true (default false) and the session is a main session with
 `GHORC_ROLE` empty or `lead`, it starts or restarts the project's watchdog. It does not start one for a drive root,
 `/`, the home directory or a missing transcript directory (it prints `watchdog: not started (<reason>)`).
+The tmp cleanup that runs here leaves the directories `clones-*` of `<tmp>/ghorc-<user>` alone: a worker clone goes only
+with `clone.cjs drop` ([isolation.md](isolation.md#worker-clones)).
 
 **How to disable.** `lead.remind: false` drops the reminder for a plain main session; `GHORC_NO_AUTOSTART=1` never
 starts the watchdog.

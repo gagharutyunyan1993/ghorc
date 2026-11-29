@@ -32,6 +32,24 @@ Start the lead with an explicit model and effort (`lead.model`, `lead.effort`), 
    it touches `criticalPaths`.
 5. On `ACCEPT` the lead runs `checks.full` once, in the background, on the final tree, then merges.
 
+With `isolation.clone` on (opt-in, needs the worker profile; [isolation.md](isolation.md#worker-clones)) the workspace
+of steps 3 and 4 is a clone instead of a worktree, for the roles in `isolation.cloneRoles`. Every other role, and the merge
+and `full` of step 5, work in real worktrees as before:
+
+| step | today | with `isolation.clone` on |
+|---|---|---|
+| workspace | `git worktree add -b <b> .claude/worktrees/<b> origin/main` | `node "<plugin>/scripts/clone.cjs" prepare --name <pkg>-implementer --from origin/main` |
+| brief | `<O>/<n>-brief.md` | the same, with the clone paragraph of `/ghorc:brief` |
+| start | `--cwd <worktree>` | `--cwd <C>`, the clone that `prepare` printed (the tabs guard refuses any other `--cwd`) |
+| work | the worker edits and commits, reports a SHA | the worker edits in the clone and reports the files; its commits are not taken |
+| result | the branch holds the commit | `take --name <n> --branch <b>`: staged, uncommitted changes in `.claude/worktrees/<b>`; the lead gives the owner every `not taken` line verbatim, reads `git -C <intake> diff --cached`, runs `checks.fast` there and commits |
+| review | a reviewer in a worktree on the branch | `prepare --name <pkg>-reviewer --from <b>`, start, read the VERDICT, `drop --name <pkg>-reviewer` |
+| fix round | the same worker, a new commit | the same worker, then `take --name <n>` again: the same intake gets the change since the last take |
+| close | close the tab; remove the worktree | close the tab right after accepting; `drop --name <n>` (`--discard` only after the owner has seen the not-taken list) |
+
+The lead never runs a command in or on a clone (the tabs guard refuses it: text K-4); it reads a clone's files with the
+Read tool and takes the result with `take`.
+
 ## Roles (`agents/`, called as `ghorc:<role>`)
 
 Tool sets: **edit** = Read, Edit, Write, Grep, Glob, Bash; **review** = Read, Grep, Glob, Bash, Write.
@@ -214,6 +232,11 @@ without variables, `cd` or `git -C`, and a commit message goes into plain `-m ".
 `.claude/settings.json` must not hold rules that widen the profile (`permissions.allow`, `env` entries such as `PATH`
 and others move to `.claude/settings.local.json`).
 
+With `isolation.clone` on, the brief of a clone worker also carries the clone paragraph of `/ghorc:brief` (the clone path,
+the revision, what is not taken, no remote); the worker reports the files it changed, not a commit SHA, and a reviewer's
+brief names its diff base because the clone holds every commit reachable from the branch it was made from
+([isolation.md](isolation.md#worker-clones)).
+
 The effort goes on the Agent call (`effort: "medium"`), not in the brief. A smaller, runnable example is
 [examples/demo/briefs/fix-slugify.md](../examples/demo/briefs/fix-slugify.md) with its
 [expected report](../examples/demo/expected-report.md).
@@ -258,6 +281,7 @@ not the conversation. While a background `full` runs, the lead waits for the not
 | `bypassPrompt` (warning, owner decision) | `~/.claude/settings.json` | `skipDangerousModePermissionPrompt` = `true`, so the first worker started in bypassPermissions does not stop on the one-time warning |
 | `confine` (warning, owner decision) | `<project>/.claude/ghorc.json` | `isolation.subagents` from `--confine <on\|off>`: keeps a subagent's file tools and commands inside the project, fail-closed while on; `off` is the 0.11.5 behaviour; ok once the key is in the project file; `--apply all` never picks ([isolation.md](isolation.md#subagent-confinement)) |
 | `workerProfile` (warning, owner decision) | `<project>/.claude/ghorc.json` | `isolation.workerProfile` from `--profile <on\|off>`; `on` also writes `worker.permissionArgs` = `[]` and prints the next step, `node "<plugin>/scripts/worker-profile.cjs" --canary`; ok once the key is in the project file; `--apply all` never picks ([isolation.md](isolation.md#worker-profile)) |
+| `clone` (warning, owner decision) | `<project>/.claude/ghorc.json` | `isolation.clone` from `--clone <on\|off>`: tab workers of `isolation.cloneRoles` work in a clone outside the project and code copies their changed files into a worktree for review; `on` needs the worker profile (`ERROR: clone needs the worker profile: switch on item workerProfile first`); ok once the key is in the project file; `--apply all` never picks ([isolation.md](isolation.md#worker-clones)) |
 | `explore` (warning) | `<project>/.claude/agents/Explore.md` | a project `Explore` agent on `haiku` (from `templates/Explore.md`); the built-in one runs on the lead's model. An existing file is left as it is |
 
 `heavy` proposes regexes from the script names in `package.json` of the project root and `app/` (test, e2e, build and
@@ -266,7 +290,9 @@ lint names). It never proposes a pattern that matches `checks.fast`, and drops `
 `permissions`, `leadTabClose`, `confine`, `workerProfile` and `bypassPrompt` are warning items: they never make `--check` unclean and `--apply all` skips them, so name them. `--apply all` does include `model` and
 `effort`. `pct` is GLOBAL (every project) unless `--project` is given. `--apply` first copies `settings.json` to
 `settings.json.ghorc-<timestamp>.bak`, changes only the listed keys and prints a diff. Changes take effect in a new
-session. `GHORC_HOME` overrides the home directory (used by tests).
+session. `GHORC_HOME` overrides the home directory (used by tests). `clone` is a warning item too: it never makes
+`--check` unclean, `--apply all` skips it, and `--apply clone` without `--clone <on|off>` prints
+`ERROR: clone needs --clone <on|off> (the owner's choice)`.
 
 What the plugin cannot do, so you do:
 

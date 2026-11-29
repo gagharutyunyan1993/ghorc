@@ -627,6 +627,20 @@ function check(cwd, opts = {}) {
     ok: profileChosen,
     writeAnyway: true, // a named apply with a --profile always writes it: the owner may change the choice
   });
+  const cloneChosen = typeof iso.clone === 'boolean';
+  add({
+    id: 'clone',
+    scope: 'project',
+    warn: true,
+    applicable: true,
+    owner: true,
+    what: `${cfgFile}: isolation.clone`,
+    current: cloneChosen ? iso.clone : 'not chosen (false)',
+    recommended: cloneChosen ? iso.clone : isoAsk('clone --clone <on|off>'),
+    why: 'tab workers of isolation.cloneRoles work in a clone outside the project and code copies their changed files into a worktree for review; needs the worker profile',
+    ok: cloneChosen,
+    writeAnyway: true, // a named apply with a --clone always writes it: the owner may change the choice
+  });
   const permArgs = sub('handoff').candidatePermissionArgs;
   const permSet = Array.isArray(permArgs) && permArgs.length > 0;
   const real = items.filter((i) => !i.warn);
@@ -658,12 +672,18 @@ function apply(cwd, ids, opts = {}) {
   if (ids.includes('workerProfile') && !SWITCH.includes(String(opts.profile))) {
     throw new Error(`workerProfile needs --profile <${SWITCH.join('|')}> (the owner's choice)`);
   }
+  if (ids.includes('clone') && !SWITCH.includes(String(opts.clone))) {
+    throw new Error(`clone needs --clone <${SWITCH.join('|')}> (the owner's choice)`);
+  }
   const c = check(cwd, { ...opts, permMode });
   // With the worker profile on (already in the file, or switched on by this same apply) the profile sets the permission
   // mode: the permissions item then leaves worker.permissionArgs alone.
   const profileOn = ids.includes('workerProfile')
     ? opts.profile === 'on'
     : ((readJson(path.join(c.root, '.claude', 'ghorc.json')) || {}).isolation || {}).workerProfile === true;
+  if (ids.includes('clone') && opts.clone === 'on' && !profileOn) {
+    throw new Error('clone needs the worker profile: switch on item workerProfile first');
+  }
   const want = new Set(ids.includes('all') ? c.items.filter((i) => !i.warn).map((i) => i.id) : ids);
   const unknown = [...want].filter((id) => !c.items.some((i) => i.id === id));
   if (unknown.length) throw new Error(`unknown item(s): ${unknown.join(', ')}`);
@@ -802,6 +822,13 @@ function apply(cwd, ids, opts = {}) {
         diff.push(`+ ${dst}: worker.permissionArgs = [] (the profile sets the permission mode)`);
         diff.push(`next: node "${path.join(PLUGIN_ROOT, 'scripts', 'worker-profile.cjs').replace(/\\/g, '/')}" --canary`);
       }
+    } else if (it.id === 'clone') {
+      const on = opts.clone === 'on';
+      const dst = editProjectConfig(c.root, (o) => {
+        o.isolation = o.isolation && typeof o.isolation === 'object' && !Array.isArray(o.isolation) ? o.isolation : {};
+        o.isolation.clone = on;
+      });
+      diff.push(`+ ${dst}: isolation.clone = ${on}`);
     } else if (it.id === 'leadTabClose') {
       const dst = editProjectConfig(c.root, (o) => {
         o.handoff = o.handoff && typeof o.handoff === 'object' && !Array.isArray(o.handoff) ? o.handoff : {};
@@ -894,12 +921,12 @@ if (require.main === module) {
   if (args.includes('--help') || (!args.includes('--check') && !args.includes('--apply') && !args.includes('--restore'))) {
     console.log(
       'setup.cjs --check [--project] [--cwd <dir>]: report each setup item (scope, current -> recommended, why) as human lines plus a final JSON line. ' +
-        'Items marked WARN (heavy, watchdog, explore, permissions, leadTabClose, confine, workerProfile, bypassPrompt, effortGlobal, and the opt-in guards capacity, heavySlots, pushGuard, stickyOnCompact, gitGuard, ciRetry) never make the setup unclean and are applied only when named (not by "all"); ' +
+        'Items marked WARN (heavy, watchdog, explore, permissions, leadTabClose, confine, workerProfile, clone, bypassPrompt, effortGlobal, and the opt-in guards capacity, heavySlots, pushGuard, stickyOnCompact, gitGuard, ciRetry) never make the setup unclean and are applied only when named (not by "all"); ' +
         'heavy prints a proposed regex list from the package.json scripts (root and app/). --status adds the role, guards, watchdog and recent denials.\n' +
-        'setup.cjs --apply <all|statusLine,statusLineStale,pct,idle,model,effort,effortGlobal,permissions,leadTabClose,confine,workerProfile,bypassPrompt,config,claudemd,exclude,heavy,watchdog,explore,capacity,heavySlots,pushGuard,stickyOnCompact,gitGuard,ciRetry> [--mode <bypass|acceptEdits|prompts>] [--closer <lead|owner>] [--confine <on|off>] [--profile <on|off>] [--project] [--cwd <dir>]: apply the chosen items; ' +
+        'setup.cjs --apply <all|statusLine,statusLineStale,pct,idle,model,effort,effortGlobal,permissions,leadTabClose,confine,workerProfile,clone,bypassPrompt,config,claudemd,exclude,heavy,watchdog,explore,capacity,heavySlots,pushGuard,stickyOnCompact,gitGuard,ciRetry> [--mode <bypass|acceptEdits|prompts>] [--closer <lead|owner>] [--confine <on|off>] [--profile <on|off>] [--clone <on|off>] [--project] [--cwd <dir>]: apply the chosen items; ' +
         'backs up ~/.claude/settings.json first, touches only the listed keys and prints a diff. ' +
         'pct is written GLOBALLY (every project) unless --project, which writes <root>/.claude/settings.local.json instead. ' +
-        'model, effort, effortGlobal, permissions, leadTabClose and bypassPrompt are owner-level decisions: name them only after the owner says yes; permissions needs --mode (bypass: no permission prompts in tab workers and candidate leads; acceptEdits; prompts: []); leadTabClose needs --closer (lead: the new lead closes the old lead tab after a handoff; owner: the owner does, the default; the row is ok once either is chosen); confine needs --confine (on: a subagent stays inside the project, fail-closed; off: the 0.11.5 behaviour) and workerProfile needs --profile (on: tab workers start in dontAsk with a command list, no MCP and a scrubbed environment, also sets worker.permissionArgs to [] and prints the --canary line to run next; off), both ok once the key is in the project file. GHORC_HOME overrides the home directory. ' +
+        'model, effort, effortGlobal, permissions, leadTabClose and bypassPrompt are owner-level decisions: name them only after the owner says yes; permissions needs --mode (bypass: no permission prompts in tab workers and candidate leads; acceptEdits; prompts: []); leadTabClose needs --closer (lead: the new lead closes the old lead tab after a handoff; owner: the owner does, the default; the row is ok once either is chosen); confine needs --confine (on: a subagent stays inside the project, fail-closed; off: the 0.11.5 behaviour) and workerProfile needs --profile (on: tab workers start in dontAsk with a command list, no MCP and a scrubbed environment, also sets worker.permissionArgs to [] and prints the --canary line to run next; off), and clone needs --clone (on: tab workers of isolation.cloneRoles work in a clone outside the project and code copies their changed files into a worktree; needs the worker profile on; off), all three ok once the key is in the project file. GHORC_HOME overrides the home directory. ' +
         'Applying statusLine saves the replaced status line (once) in ~/.claude/ghorc-statusline-backup.json; ' +
         'setup.cjs --restore statusline puts it back (or removes the key when there was none) and deletes the backup. ' +
         '--check prints "statusline: ghorc (previous saved)", "ghorc", "other" or "none". ' +
@@ -919,7 +946,7 @@ if (require.main === module) {
         .map((s) => s.trim())
         .filter(Boolean);
       if (!list.length) throw new Error('--apply needs "all" or a comma-separated item list');
-      const r = apply(cwd, list, { project, mode: opt('--mode'), closer: opt('--closer'), confine: opt('--confine'), profile: opt('--profile') });
+      const r = apply(cwd, list, { project, mode: opt('--mode'), closer: opt('--closer'), confine: opt('--confine'), profile: opt('--profile'), clone: opt('--clone') });
       console.log(r.diff.length ? r.diff.join('\n') : 'nothing to change');
     }
     const c = check(cwd, { project });

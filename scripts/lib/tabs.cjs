@@ -4,11 +4,12 @@
 // Used by scripts/tabs-guard.cjs. Pure functions where possible; the only I/O is the list call (hc ls / herdr agent list),
 // the report file reads, the state file and the optional notification.
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { spawn, execFileSync } = require('node:child_process');
 const { segments, matches, compile, stripHeredocs, stdinScripts, encodedScripts } = require('./cmd.cjs');
 const backend = require('./backend.cjs');
-const { tmpDir, atomicWrite } = require('./tmp.cjs');
+const { tmpDir, atomicWrite, rootHash } = require('./tmp.cjs');
 const { safeId } = require('./hook-io.cjs');
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -18,7 +19,8 @@ const LONG_KINDS = ['full', 'runner', 'train'];
 const MAX_NAME = 32; // herdr's agent-name rule: [a-z][a-z0-9_-]{0,31}; the policy is the stricter [a-z][a-z0-9-]{0,31}
 const MODELS = ['opus', 'sonnet', 'haiku', 'fable'];
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const KINDS_BY_LENGTH = [...AGENT_KINDS, ...LONG_KINDS].sort((a, b) => b.length - a.length);
+const DEFAULT_CLONE_ROLES = ['implementer', 'reviewer', 'reviewer-critical', 'scout']; // the default of isolation.cloneRoles (defaults.json)
+const KINDS_BY_LENGTH =[...AGENT_KINDS, ...LONG_KINDS].sort((a, b) => b.length - a.length);
 const PKG = /^[a-z0-9][a-z0-9-]*$/;
 
 const POLICY_TEXT =
@@ -51,6 +53,10 @@ function settings(cfg) {
   const bool = (v, d) => (typeof v === 'boolean' ? v : d);
   const strs = (v, d) => (Array.isArray(v) && v.every((x) => typeof x === 'string') ? v : d);
   const lead = (cfg && cfg.capacity && typeof cfg.capacity.leadNamePrefix === 'string' && cfg.capacity.leadNamePrefix) || 'lead-';
+  const iso = (cfg && cfg.isolation && typeof cfg.isolation === 'object' && !Array.isArray(cfg.isolation) && cfg.isolation) || {};
+  // worker clones need the profile (same predicate as clone.cloneOn && profile.profileOn; lib/clone.cjs is loaded only for a start,
+  // the SessionStart line and a lead command that names a clone)
+  const clone = iso.workerProfile === true && iso.clone === true;
   return {
     enabled: bool(t.enabled, true),
     maxWorkers: num(t.maxWorkers, 3, 1, 20),
@@ -64,6 +70,9 @@ function settings(cfg) {
     leadPerm: strs(cfg && cfg.handoff && cfg.handoff.candidatePermissionArgs, []),
     // isolation.workerProfile (same predicate as profile.profileOn; lib/profile.cjs is loaded only when this is true)
     profile: Boolean(cfg && cfg.isolation && typeof cfg.isolation === 'object' && !Array.isArray(cfg.isolation) && cfg.isolation.workerProfile === true),
+    // isolation.clone (needs the profile) and isolation.cloneRoles (the worker kinds that work in a clone)
+    clone,
+    cloneRoles: clone ? strs(iso.cloneRoles, DEFAULT_CLONE_ROLES).filter((r) => AGENT_KINDS.includes(r)) : [],
   };
 }
 
@@ -997,11 +1006,11 @@ function tabCreateLines(command, ctx, missingShown) {
 // reads $PWD in any case. PowerShell's $env:PWD is not it: that is the environment the client was started with.
 const PWD_REF = /^(?:\$PWD|\$\{PWD\}|\$\(pwd\))(?=$|[\\/])/;
 const PWD_REF_PS = /^(?:\$PWD|\$\{PWD\}|\$\(pwd\))(?=$|[\\/])/i;
-// -> a deny line for a --cwd value, or '' when it is inside the project. msys: bash with MSYS_NO_PATHCONV=1 (no /d/x rewrite).
-// -> { abs } the directory a --cwd value names, or { text } the deny line when the guard cannot tell where it points
+// -> { abs } the directory a --cwd value names (normalized), or { text } the deny line when the guard cannot tell where it points.
+// msys: bash with MSYS_NO_PATHCONV=1 (no /d/x rewrite).
 function cwdResolve(val, ctx, msys = false) {
   const ask = CWD_ASK;
-  if (val === null || val === '') return { text: `--cwd ${val === null ? '(unreadable)' : '""'} cannot be read by the guard: ${ask}` };
+  if (val === null || val === undefined || val === '') return { text: `--cwd ${val == null ? '(unreadable)' : '""'} cannot be read by the guard: ${ask}` };
   let rel = val;
   let base = /^(?:[A-Za-z]:)?[\\/]/.test(val) ? '' : ctx.cwd || ctx.root;
   const m = (ctx.powershell ? PWD_REF_PS : PWD_REF).exec(val);
@@ -1036,6 +1045,7 @@ const REAL_DIR_CODE = [
   '  for (;;) { try { return path.join(fs.realpathSync.native(cur), ...rest.reverse()); } catch { const up = path.dirname(cur); if (up === cur) return path.resolve(p); rest.push(path.basename(cur)); cur = up; } } };',
   'const root = path.resolve(process.argv[1]); const dir = path.resolve(process.argv[2]);',
   'let link = false; let cur = root;',
+  "if (process.argv[3] === '1') { try { if (fs.lstatSync(root).isSymbolicLink()) link = true; } catch (e) { if (!e || e.code !== 'ENOENT') link = true; } }", // a clone root must itself be a real directory (one that is not there is the clone rules' to refuse: K-1, K-3)
   "for (const part of path.relative(root, dir).split(path.sep).filter(Boolean)) { cur = path.join(cur, part); let st; try { st = fs.lstatSync(cur); } catch { break; } if (st.isSymbolicLink()) { link = true; break; } }",
   'process.stdout.write(JSON.stringify({ realRoot: real(root), realDir: real(dir), link }));',
 ].join('\n');
@@ -1062,29 +1072,31 @@ function winDir(abs, shown, root) {
   }
   return path.join(base, ...norm);
 }
-function dirProblem(abs, shown, ctx) {
-  if (!inside(abs, ctx.root)) return outsideText(shown, ctx.root);
-  if (!(ctx.s && ctx.s.profile)) return '';
+// g7: a registered clone directory is judged by the same steps relative to the CLONE (base = the clone root, clone = true): the clone root
+// must itself be a real directory (no link or junction), the real path of the start directory must be inside the real path of the clone
+// root, no link or junction on the way down from it, and the clone's own .git and .claude (and what lies inside them) are D-15; a clone
+// has no worktree exemption. The project's own rules (root, worktrees) are not applied to it. The refusals use the same texts.
+function realDirProblem(abs, shown, ctx, base, clone) {
   let dir = path.resolve(abs);
   if (process.platform === 'win32') {
-    dir = winDir(abs, shown, ctx.root);
+    dir = winDir(abs, shown, base);
     if (dir === null) return outsideText(shown, ctx.root);
   }
   abs = dir;
-  if (normPath(path.resolve(abs)) === normPath(path.resolve(ctx.root))) return '';
+  if (!clone && normPath(path.resolve(abs)) === normPath(path.resolve(base))) return '';
   let r = null;
   try {
-    r = JSON.parse(inChild(REAL_DIR_CODE, [path.resolve(ctx.root), path.resolve(abs)]));
+    r = JSON.parse(inChild(REAL_DIR_CODE, [path.resolve(base), path.resolve(abs), clone ? '1' : '0']));
   } catch {
     /* refused below */
   }
   if (!r || r.link || typeof r.realRoot !== 'string' || typeof r.realDir !== 'string' || !inside(r.realDir, r.realRoot)) return outsideText(shown, ctx.root);
   const fold = process.platform === 'win32' || process.platform === 'darwin' ? (x) => x.toLowerCase() : (x) => x;
   const parts = (from, to) => path.relative(from, to).split(/[\\/]/).filter(Boolean).map(fold);
-  for (const p of [parts(path.resolve(ctx.root), path.resolve(abs)), parts(r.realRoot, r.realDir)]) {
+  for (const p of [parts(path.resolve(base), path.resolve(abs)), parts(r.realRoot, r.realDir)]) {
     if (p[0] === '.git') return D15(shown, '.git');
     if (p[0] !== '.claude') continue;
-    if (p[1] === 'worktrees' && p.length >= 3) {
+    if (!clone && p[1] === 'worktrees' && p.length >= 3) {
       if (p[3] === '.git' || p[3] === '.claude') return D15(shown, p[3]);
       continue;
     }
@@ -1092,8 +1104,32 @@ function dirProblem(abs, shown, ctx) {
   }
   return '';
 }
-// THE rule for a --cwd (step H-1 of d8, d9 N-1): inside the project, a worktree under .claude/worktrees included, judged as the directory
-// it really is (dirProblem). Called from tabCreateLines (herdr tab create) and from hcCwdProblems (a profiled hc run), one place per start kind.
+// The registered clone directory a start directory lies in: with isolation.clone, a place under <D>/<name> (D: ctx.clones, the keys of
+// the clones directory) -> the clone root <D>/<name> as the path was written, else null. The clones directory itself names no clone
+// (the clone rules judge it). The textual belongs() of g6 is the same test on keys; here the case of the path is kept for the reads.
+function cloneRootOf(abs, ctx) {
+  if (!Array.isArray(ctx.clones) || !ctx.clones.length) return null;
+  const a = slashes(path.resolve(abs)).replace(/^\/\/[?.]\/(?:UNC\/)?/i, '').replace(/\/+$/, '');
+  const low = a.toLowerCase();
+  for (const d of ctx.clones) {
+    if (low === d) return { dir: true };
+    if (!low.startsWith(`${d}/`)) continue;
+    const name = a.slice(d.length + 1).split('/')[0];
+    return name ? { root: path.resolve(`${a.slice(0, d.length)}/${name}`) } : { dir: true };
+  }
+  return null;
+}
+function dirProblem(abs, shown, ctx) {
+  const cl = cloneRootOf(abs, ctx);
+  if (cl) return cl.dir || !(ctx.s && ctx.s.profile) ? '' : realDirProblem(abs, shown, ctx, cl.root, true);
+  if (!inside(abs, ctx.root)) return outsideText(shown, ctx.root);
+  if (!(ctx.s && ctx.s.profile)) return '';
+  return realDirProblem(abs, shown, ctx, path.resolve(ctx.root), false);
+}
+// THE rule for a --cwd (step H-1 of d8, d9 N-1): inside the project, a worktree under .claude/worktrees included, and with isolation.clone
+// also a place under the clones directory (the one exemption for a clone directory, see cloneRootOf; whether a given clone is the right
+// one for the name is the clone rules, checkClone), judged as the directory it really is (dirProblem). Called from tabCreateLines
+// (herdr tab create) and from hcCwdProblems (a profiled hc run), one place per start kind.
 function cwdProblem(val, ctx, msys = false) {
   const r = cwdResolve(val, ctx, msys);
   if (r.text) return r.text;
@@ -1179,6 +1215,14 @@ function inside(cwd, root) {
   const r = projectKey(root);
   return Boolean(c) && Boolean(r) && (c === r || c.startsWith(`${r}/`));
 }
+// A directory counts as this project's when it is inside the root or, with isolation.clone, under the clones directory of the project
+// (clones: the keys of clonesKey, [] when the key is off, so the result is `inside` alone then).
+function belongs(cwd, root, clones) {
+  if (inside(cwd, root)) return true;
+  if (!Array.isArray(clones) || !clones.length) return false;
+  const c = projectKey(cwd);
+  return Boolean(c) && clones.some((d) => c === d || c.startsWith(`${d}/`));
+}
 
 // An entry of herdr's list belongs to its workspace_id, else to the workspace in front of the ":" of its pane id; unknown counts as inside.
 const inWorkspace = (e, workspace) => {
@@ -1188,18 +1232,18 @@ const inWorkspace = (e, workspace) => {
 };
 
 // The project's worker tabs: entries with a policy-valid worker name; herdr by workspace (when known) and cwd, hc by parent or cwd.
-function inventory(entries, kind, { root, self, leadPrefix, workspace }) {
+function inventory(entries, kind, { root, self, leadPrefix, workspace, clones }) {
   return entries
     .filter((e) => kind !== 'herdr' || inWorkspace(e, workspace))
     .map((e) => ({ ...e, parsed: parseName(String(e.name).toLowerCase(), leadPrefix) })) // names compare case-insensitively here; the policy is for new starts
     .filter((e) => e.parsed.ok && e.parsed.role === 'worker')
-    .filter((e) => (kind === 'hc' ? Boolean(self && e.parent === self) || inside(e.cwd, root) : inside(e.cwd, root)));
+    .filter((e) => (kind === 'hc' ? Boolean(self && e.parent === self) || belongs(e.cwd, root, clones) : belongs(e.cwd, root, clones)));
 }
 
 // Live agents in this workspace and project whose names are not valid for the policy (this session's own tab is never one).
-function badNames(entries, kind, { root, self, session, leadPrefix, workspace }) {
+function badNames(entries, kind, { root, self, session, leadPrefix, workspace, clones }) {
   return entries
-    .filter((e) => (kind === 'hc' ? Boolean(e.agent) && e.address !== self && ((Boolean(self) && e.parent === self) || inside(e.cwd, root)) : inWorkspace(e, workspace) && inside(e.cwd, root) && !(session && e.session === session)))
+    .filter((e) => (kind === 'hc' ? Boolean(e.agent) && e.address !== self && ((Boolean(self) && e.parent === self) || belongs(e.cwd, root, clones)) : inWorkspace(e, workspace) && belongs(e.cwd, root, clones) && !(session && e.session === session)))
     .filter((e) => !parseName(String(e.name).toLowerCase(), leadPrefix).ok);
 }
 
@@ -1705,7 +1749,7 @@ function hcCwdProblems(p, ctx) {
 const D9 = (shown, plugin) => `worker profile: ${shown} has no tab that this lead created with the profile's environment words; create it first (herdr tab create ... --label ${shown} with the words of node "${plugin}/scripts/worker-profile.cjs" --args), then start the worker in that tab's pane.`;
 // D-14: the settings file the worker loads in its directory is not the file the pre-start check ran with.
 const D14 = (cwd, root) => `worker profile: ${cwd}/.claude/settings.json is not the file the pre-start check ran with (${root}/.claude/settings.json); make the two the same, or start the worker in the project directory.`;
-const slashes = (x) => String(x).replace(/\\/g, '/').replace(/\/+$/, '');
+const slashes = (p) => String(p).replace(/\\/g, '/'); // `\` as `/` (also used by the clone rules below)
 // d8 step 2 (M-3): when the --cwd of a profiled start is a directory other than the project root, the hash of its .claude/settings.json
 // (profile.settingsSha) must be the one the verdict recorded for the root (projectSettingsSha). -> the D-14 texts. The read runs in a child
 // under the deadline of the run; out of time, unreadable, or a verdict that records no hash is a refusal. A value that the cwd rule
@@ -1716,7 +1760,8 @@ function startSettingsProblems(p, ctx, lib) {
   const { vals, msys } = startCwdValues(p, ctx);
   // the directories the worker starts in: each --cwd; a hc run without --cwd starts where the command runs, the hook's cwd (the session may
   // sit in a worktree), the root only when there is none
-  const targets = vals.map((val) => cwdResolve(val, ctx, msys)).filter((r) => r.abs && inside(r.abs, ctx.root));
+  // (a clone directory the cwd rule accepts, belongs, is judged like a worktree: its settings file must be the checked one too)
+  const targets = vals.map((val) => cwdResolve(val, ctx, msys)).filter((r) => r.abs && belongs(r.abs, ctx.root, ctx.clones));
   if (!vals.length && p.type === 'hc-run') targets.push({ abs: ctx.cwd || ctx.root });
   let stored;
   for (const r of targets) {
@@ -1737,7 +1782,7 @@ function startSettingsProblems(p, ctx, lib) {
     } catch {
       actual = 'unreadable';
     }
-    const text = D14(slashes(path.resolve(r.abs)), slashes(ctx.root));
+    const text = D14(slashes(path.resolve(r.abs)).replace(/\/+$/, ''), slashes(ctx.root).replace(/\/+$/, ''));
     if ((actual !== stored || actual === 'unreadable') && !out.includes(text)) out.push(text);
   }
   return out;
@@ -2118,8 +2163,441 @@ function checkProfile(p, ctx, v, fixedArgs, name) {
   return out;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Worker clones (isolation.clone with isolation.workerProfile: s.clone). A clone role (isolation.cloneRoles) starts only in its own
+// prepared clone, <D>/<name> (D = <tmp>/clones-<root hash>, scripts/clone.cjs prepare makes it); a worker in a clone counts as the
+// project's worker (belongs); the lead runs nothing in or on a clone (K-4). lib/clone.cjs is loaded only where it is needed.
+const cloneLib = () => require('./clone.cjs');
+const K1 = (n, kind, plugin) => `clone: ${n} has no prepared clone; while isolation.clone is on a ${kind} works in one: node "${plugin}/scripts/clone.cjs" prepare --name ${n} --from <rev>, then start it with --cwd <the printed clone>.`;
+const K2 = (n, c) => `clone: ${n} starts only in its own clone: --cwd ${c}.`;
+const K3 = (n) => `clone: ${n}'s clone is not ready (state preparing); drop it and prepare again.`;
+const K4 = (p, n, plugin) => `clone: the lead runs nothing in or on a clone (${p}): its files and .git are the worker's, and git config there runs programs (core.fsmonitor, core.pager, aliases). Read its files with the Read tool; take the result with node "${plugin}/scripts/clone.cjs" take --name ${n}.`;
+const CLONE_UNREADABLE = 'clone: the clones directory could not be resolved (internal error), so the start is refused.';
+const CLONE_LATE = 'clone: the time for this decision was used up before the clone registry could be read, so the start is refused.';
+// true when the hook run has set its deadline (setDeadline) and it has passed; false without a deadline (library use, tests)
+const decisionLate = () => DEADLINE_AT !== null && Date.now() >= DEADLINE_AT;
+
+// The clones directory of a project as comparable keys (see projectKey): its realpath form once it exists, and the spelling without
+// realpath when that differs (a link or a short name in the tmp path). [] while the key is off. One realpath, no spawn.
+function clonesKey(root, s) {
+  if (!s || !s.clone || !root) return [];
+  const raw = path.join(tmpDir(), `clones-${rootHash(root)}`);
+  let real = raw;
+  try {
+    real = fs.realpathSync.native(raw);
+  } catch {
+    /* not made yet */
+  }
+  const keys = [];
+  for (const d of [real, raw]) {
+    const k = projectKey(d);
+    if (k && !keys.includes(k)) keys.push(k);
+  }
+  // the system temp directory in the same forms (K-4 treats it and the directories down to the clones directory as naming it); one
+  // more realpath, kept on the array so the hook run does it once
+  const tmpKeys = [];
+  const sys = os.tmpdir();
+  let sysReal = sys;
+  try {
+    sysReal = fs.realpathSync.native(sys);
+  } catch {
+    /* the raw form stays */
+  }
+  for (const d of [sysReal, sys]) {
+    const k = fsKey(d).toLowerCase();
+    if (k && !tmpKeys.includes(k)) tmpKeys.push(k);
+  }
+  keys.tmp = tmpKeys;
+  return keys;
+}
+
+// A command text in the form the keys are in: `\` as `/`, a Git Bash /c/x, Cygwin /cygdrive/c/x or WSL /mnt/c/x as c:/x, lower case.
+const DRIVE_FORMS = /(^|[\s"'=(:,;&|<>])\/(?:(?:cygdrive|mnt)\/)?([a-z])(?=\/|$)/gi;
+const lowSlash = (t) => slashes(t).replace(DRIVE_FORMS, '$1$2:').toLowerCase();
+
+// A start of a tab (the start checks judge it) is exempt from K-4 only for the values the start checks really judge: --cwd and --label
+// of `herdr tab create`, --cwd and --name of `hc run`, nothing of `herdr agent start`; every other word of it (the program, its
+// arguments, the words after `--` of an agent start, the environment words, the task prompt) is tested like any command. Where the
+// start checks do not run for the session (ctx.starts false: a subagent) nothing is exempt.
+// The clone CLI is exempt as a whole: `node [flags] <the plugin's own scripts/clone.cjs>` with nothing in front of node.
+const START_OPTS = { 'tab-create': new Set(['--cwd', '--label']), 'hc-run': new Set(['--cwd', '--name']), 'agent-start': new Set() };
+const NODE_FLAGS = new Set(['--no-warnings', '--no-deprecation', '--enable-source-maps']);
+// A file path as the file system compares it: `/` separators, a Git Bash, Cygwin or WSL drive as c:/, . and .. folded, no trailing /;
+// lower case on Windows only (elsewhere a different case is a different file, which keeps the comparison strict).
+const fsKey = (p) => {
+  const t = path.posix.normalize(slashes(p).replace(DRIVE_FORMS, '$1$2:')).replace(/(.)\/+$/, '$1');
+  return process.platform === 'win32' ? t.toLowerCase() : t;
+};
+// The program word of the clone CLI (g6): exactly `node` / `node.exe` (the one PATH finds), or a path to a node binary that lies neither
+// in a clones directory (or the temp directories above it) nor in the project; a program that is only NAMED node somewhere else
+// (./node, <clone>/node.cmd, node.bat, a path through a clone) is no exemption. A path the guard cannot place is none either.
+function nodeProgram(word, ctx) {
+  const t = String(word);
+  const win = process.platform === 'win32';
+  if (win ? /^node(?:\.exe)?$/i.test(t) : /^node(?:\.exe)?$/.test(t)) return true;
+  if (!(win ? /^node\.exe$/i : /^node(?:\.exe)?$/).test(t.replace(/^.*[\\/]/, '')) || !/[\\/]/.test(t)) return false;
+  const r = resolveWord(t, ctx.cwd);
+  if (r.why) return false;
+  const keys = Array.isArray(ctx.clones) ? ctx.clones : [];
+  return !plainNames(r.key, keys) && !(ctx.root && inside(r.key, ctx.root));
+}
+// The clone CLI: `node [flags] <script>` with the program word of nodeProgram and the script word exactly <plugin>/scripts/clone.cjs
+// (relative words resolve against the command's cwd). -> the set of word indexes the exemption covers, or null. Covered: the program
+// word, the node flags, the script word, and the value of --cwd when it is exactly the project directory (the clone CLI's project
+// argument). Every other word of the segment (a clone name, --into, a redirect target, a --cwd that is not the project) is tested like
+// in any command, so a path inside a clones directory in it is K-4.
+function cloneCli(words, ctx) {
+  const at = words[0] === '&' ? 1 : 0;
+  const w = words.slice(at);
+  if (!w.length || !nodeProgram(w[0], ctx)) return null; // an assignment or a wrapper in front of node (NODE_OPTIONS=...) is no exemption
+  let i = 1;
+  while (i < w.length && NODE_FLAGS.has(w[i])) i++;
+  const script = w[i];
+  if (typeof script !== 'string' || /[$%~`*?[{]/.test(script)) return null;
+  const absolute = /^(?:[A-Za-z]:|[\\/])/.test(script);
+  if (!absolute && !ctx.cwd) return null;
+  const abs = absolute ? script : `${slashes(ctx.cwd)}/${script}`;
+  const want = path.join(profileLib().pluginRoot(), 'scripts', 'clone.cjs');
+  const wants = [fsKey(want)];
+  try {
+    wants.push(fsKey(fs.realpathSync.native(want)));
+  } catch {
+    /* the plugin's own file is there; the raw form stays */
+  }
+  if (!wants.includes(fsKey(abs))) return null;
+  const exempt = new Set();
+  for (let k = 0; k <= i; k++) exempt.add(at + k);
+  const rootKey = ctx.root ? projectKey(ctx.root) : '';
+  for (let k = i + 1; k < w.length; k++) {
+    const inline = w[k].startsWith('--cwd=');
+    if (w[k] !== '--cwd' && !inline) continue;
+    const val = inline ? w[k].slice(6) : w[k + 1];
+    const r = typeof val === 'string' ? resolveWord(val, ctx.cwd) : { why: 'none' };
+    if (!r.why && rootKey && r.key === rootKey) exempt.add(at + (inline ? k : k + 1));
+  }
+  return exempt;
+}
+// The words of a segment that K-4 still tests
+function touchWords(words, ctx) {
+  if (words.some((w) => String(w).includes('`'))) return words; // a backtick substitution runs another command inside this one
+  const cli = cloneCli(words, ctx);
+  if (cli) return words.filter((_, i) => !cli.has(i));
+  if (!ctx.starts) return words;
+  const p = parseSegment(words) || parseSegment(peelWrappers(words));
+  const exempt = p && START_OPTS[p.type];
+  if (!exempt) return words;
+  const off = words.length - p.tokens.length; // the parsed tokens are a tail of the words
+  if (off < 0 || p.tokens.some((t, i) => words[off + i] !== t)) return words;
+  const skip = new Set();
+  for (const o of p.opts) {
+    if (!exempt.has(o.name)) continue;
+    skip.add(off + o.i);
+    if (!o.inline && o.value !== undefined) skip.add(off + o.i + 1);
+  }
+  return words.filter((_, i) => !skip.has(i));
+}
+
+const GLOB_CHAR = /[*?[{]/;
+// The shape of a glob over the clones directory's name: `clones` and a glob character, `clone` + glob + `s-`, or a glob where the hash is
+const CLONES_SHAPE = /clones[*?[{]|clone[*?[{]s?-|clones-[0-9a-f-]*[*?[{]/;
+const BRACE_CAP = 64;
+const UNSURE = Symbol('brace expansion not certain');
+
+// The alternatives of a `{a..c}` / `{1..5}` / `{01..10..2}` range body, or null when the body is no range (then the braces are ordinary text)
+function rangeAlts(body) {
+  const out = [];
+  let m = /^(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?$/.exec(body);
+  if (m) {
+    // g6: an end or a step written with more than 15 digits, or not a safe integer (n += step would stop advancing past 2^53), is not
+    // certain; so is a range that would make more than BRACE_CAP words. Nothing below loops or allocates before these tests.
+    if (m.slice(1, 4).some((x) => x !== undefined && x.replace(/^-/, '').length > 15)) throw UNSURE;
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    const step = Math.abs(Number(m[3] === undefined ? 1 : m[3])) || 1;
+    if (![a, b, step].every(Number.isSafeInteger) || Math.floor(Math.abs(b - a) / step) + 1 > BRACE_CAP) throw UNSURE;
+    const width = /^-?0\d/.test(m[1]) || /^-?0\d/.test(m[2]) ? Math.max(m[1].length, m[2].length) : 0;
+    for (let n = a; a <= b ? n <= b : n >= b; n += a <= b ? step : -step) out.push(width ? String(n).padStart(width, '0') : String(n));
+    return out;
+  }
+  m = /^([A-Za-z])\.\.([A-Za-z])(?:\.\.(-?\d+))?$/.exec(body);
+  if (m) {
+    const a = m[1].charCodeAt(0);
+    const b = m[2].charCodeAt(0);
+    const step = Math.abs(Number(m[3] === undefined ? 1 : m[3])) || 1;
+    for (let n = a; a <= b ? n <= b : n >= b; n += a <= b ? step : -step) out.push(String.fromCharCode(n));
+    return out;
+  }
+  return null;
+}
+// A word the way bash expands its braces (nested too): `{a,b}` and ranges. -> the list of words, or null when the expansion is not
+// certain (more than BRACE_CAP alternatives, an absurd length). A `{` without a top-level `,` and without a range stays ordinary text, and
+// so does a word with white space (it was quoted, and bash expands no braces in a quoted word).
+function braceAlts(word) {
+  if (!word.includes('{') || /\s/.test(word)) return [word];
+  if (word.length > 4096) return null;
+  const walk = (s) => {
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] !== '{') continue;
+      let depth = 0;
+      let j = i;
+      const commas = [];
+      for (; j < s.length; j++) {
+        if (s[j] === '{') depth++;
+        else if (s[j] === '}') {
+          depth--;
+          if (depth === 0) break;
+        } else if (s[j] === ',' && depth === 1) commas.push(j);
+      }
+      if (j >= s.length) continue; // never closed: ordinary text
+      let alts = null;
+      if (commas.length) {
+        alts = [];
+        let from = i + 1;
+        for (const c of commas) {
+          alts.push(s.slice(from, c));
+          from = c + 1;
+        }
+        alts.push(s.slice(from, j));
+      } else alts = rangeAlts(s.slice(i + 1, j));
+      if (!alts) continue; // ordinary braces: the ones inside are looked at on the next turns
+      if (alts.length > BRACE_CAP) throw UNSURE;
+      const out = [];
+      for (const a of alts) {
+        for (const r of walk(s.slice(0, i) + a + s.slice(j + 1))) {
+          out.push(r);
+          if (out.length > BRACE_CAP) throw UNSURE;
+        }
+      }
+      return out;
+    }
+    return [s];
+  };
+  try {
+    return walk(word);
+  } catch (e) {
+    if (e === UNSURE) return null;
+    throw e;
+  }
+}
+
+// A path word as a comparable key (the form of fsKey, lower case): a relative one against the command's cwd, with . and .. folded and the
+// drive forms (c:/, /c/, /mnt/c/, /cygdrive/c/) normalised. On win32 /tmp is the system temp directory (the MSYS alias). -> { key } or
+// { why }: 'variable' ($, %, ` or a ~ home), 'cwd' (relative and no cwd known), 'rooted' (win32: a rooted path that is no drive form and no
+// /tmp: Git Bash's own tree, which this guard cannot place).
+const VARIABLE = /[$%`]|(?:^|\/)~/;
+const ROOTED_DRIVE = /^\/(?:(?:cygdrive|mnt)\/)?[A-Za-z](?:\/|$)/;
+function resolveWord(w, cwd) {
+  const win = process.platform === 'win32';
+  if (VARIABLE.test(w)) return { why: 'variable' };
+  let t = slashes(w);
+  if (win && /^\/tmp(?:\/|$)/i.test(t)) t = slashes(os.tmpdir()) + t.slice(4);
+  if (/^[A-Za-z]:/.test(t) || ROOTED_DRIVE.test(t)) return { key: fsKey(t).toLowerCase() };
+  if (t.startsWith('/')) return win ? { why: 'rooted' } : { key: fsKey(t).toLowerCase() };
+  if (!cwd) return { why: 'cwd' };
+  return { key: fsKey(`${slashes(cwd)}/${t}`).toLowerCase() };
+}
+const underKey = (f, d) => f === d || f.startsWith(`${d}/`);
+const aboveKey = (f, d) => d.startsWith(f.endsWith('/') ? f : `${f}/`); // f is a proper ancestor of d
+
+// A plain word (no glob) names the clones directory when it resolves to it or to a place under it, or to the system temp directory or a
+// directory between that and the clones directory (the ghorc temp directory included). A place below those that is not under the clones
+// directory (a state file, another tool's directory) does not.
+function plainNames(f, keys) {
+  if (keys.some((d) => underKey(f, d))) return true;
+  const tmp = keys.tmp || [];
+  return keys.some((d) => aboveKey(f, d) && (f === d.slice(0, d.lastIndexOf('/')) || tmp.some((t) => underKey(f, t))));
+}
+
+// A word with a glob character names the clones directory by a path rule: its fixed part (the text before the first glob character, cut
+// back to the last separator) is resolved like other path words, and the word names a clone when the clones directory is that
+// directory, lies under it, or it lies under the clones directory. A fixed part that cannot be placed names a clone when it is a rooted
+// win32 path, or (a variable, no cwd) when the text of the command also holds `clone`. And the shape rule next to it: a word of the g2
+// shape (CLONES_SHAPE) names a clone wherever it points, unless its fixed part resolves inside the project and no other path word of the
+// segment points outside the project (`ls clones-*` in the project is the project's own, `find <elsewhere> -name 'clones-*'` is not).
+function globNames(w, at, ctx, seg, hasClone) {
+  const keys = ctx.clones;
+  const fixed = slashes(w.slice(0, at));
+  const r = resolveWord(fixed.slice(0, fixed.lastIndexOf('/') + 1), ctx.cwd);
+  const shape = CLONES_SHAPE.test(lowSlash(w));
+  if (r.why) return r.why === 'rooted' || shape || hasClone;
+  const f = r.key;
+  if (keys.some((d) => d === f || aboveKey(f, d) || underKey(f, d))) return true;
+  if (!shape) return false;
+  if (!(ctx.root && inside(f, ctx.root))) return true;
+  return seg.some((x) => {
+    if (x === w) return false;
+    const v = String(x).replace(/^--?[\w-]+=/, '');
+    if (!/[\\/]|^[~$%]|^[A-Za-z]:/.test(v)) return false;
+    const o = resolveWord(v, ctx.cwd);
+    return Boolean(o.why) || !inside(o.key, ctx.root);
+  });
+}
+
+// K-4: -> the deny reason, or null. The lead's command (not GHORC_ROLE=worker) whose text names the clones directory: one lower-case
+// substring test (and one test for a glob character); the segments are split only on a hit. A word names it by the key of the directory
+// (either spelling), by its bare name clones-<hash> (also behind a variable: %TEMP%/ghorc-x/clones-..), or by a glob that can match it
+// (globNames), by a plain word that resolves to the clones directory or to the temp directories above it (plainNames), or by braces that
+// expand to such words (braceAlts; more than BRACE_CAP alternatives or braces not expandable with certainty name a clone). A path reached
+// through a variable, an earlier cd or a link inside the project is a stated limit; so is a relative word when the text has no name to
+// judge (the pre-test is a text test).
+// ctx: { clones: clonesKey, powershell, starts, cwd, root }.
+function cloneTouch(command, ctx) {
+  const keys = Array.isArray(ctx && ctx.clones) ? ctx.clones : [];
+  if (!keys.length || typeof command !== 'string') return null;
+  const needles = [...keys, keys[0].slice(keys[0].lastIndexOf('/') + 1)];
+  const low = lowSlash(command);
+  const win = process.platform === 'win32';
+  // the cheap pre-test: the clones directory (key or bare name), the system temp directory, a glob or brace character, the MSYS /tmp
+  if (!needles.some((k) => low.includes(k)) && !(keys.tmp || []).some((k) => low.includes(k)) && !GLOB_CHAR.test(command) && !(win && low.includes('/tmp'))) return null;
+  const hasClone = /clone/i.test(command);
+  const judgeOne = (a, seg) => {
+    const l = lowSlash(a);
+    if (needles.some((k) => l.includes(k))) return true;
+    const at = a.search(GLOB_CHAR);
+    if (at >= 0) return globNames(a, at, { clones: keys, cwd: ctx.cwd, root: ctx.root }, seg, hasClone);
+    const r = resolveWord(a, ctx.cwd);
+    return !r.why && plainNames(r.key, keys);
+  };
+  // a word is judged as every alternative of its braces; braces that cannot be expanded with certainty name a clone
+  const named = (w, seg) => {
+    const alts = braceAlts(w);
+    return alts === null || alts.some((a) => judgeOne(a, seg));
+  };
+  const ps = Boolean(ctx.powershell);
+  // two readings: the decoded words, and the words of the text with `\` as `/` (bash drops the backslashes of an unquoted path)
+  for (const text of [command, command.replace(/\\/g, '/')]) {
+    for (const words of rawSegments(text, ps)) {
+      if (!words.some((w) => named(w, words))) continue;
+      const hit = touchWords(words, ctx).find((w) => named(w, words));
+      if (hit !== undefined) return touchReason(hit, needles);
+    }
+  }
+  return null;
+}
+function touchReason(word, needles) {
+  const low = lowSlash(word);
+  const k = needles.find((x) => low.includes(x));
+  const rest = k ? low.slice(low.indexOf(k) + k.length) : '';
+  const m = /^\/([a-z0-9-]{1,32})(?=\/|$)/.exec(rest);
+  return `tabs-guard: ${K4(slashes(word).slice(0, 200), m ? m[1] : '<n>', profileLib().pluginRoot())}`;
+}
+
+// A --cwd value against the clones directory: 'own' (it, and its realpath when it exists, is exactly <D>/<name>), 'under' (a place
+// under D that is not that), 'elsewhere', 'unknown' (the guard cannot tell where it points).
+function cloneCwdState(val, ctx, msys, name) {
+  const r = cwdResolve(val, ctx, msys);
+  if (r.text) return 'unknown';
+  const places = [projectKey(r.abs)];
+  try {
+    places.push(projectKey(fs.realpathSync.native(r.abs)));
+  } catch {
+    /* the directory is not there (yet) */
+  }
+  const keys = ctx.clones;
+  if (!places.some((k) => keys.some((d) => k === d || k.startsWith(`${d}/`)))) return 'elsewhere';
+  return name && places.every((k) => keys.some((d) => k === `${d}/${name}`)) ? 'own' : 'under';
+}
+
+// The checks of a start against the clones (K-1, K-2, K-3, and K-4 for a clone role started with a program that is not claude); the
+// violations go to v. name: the valid tab name or null; cwds: the --cwd values as the guard reads them (tab create, hc run; null for
+// herdr agent start, whose pane cwd it cannot see). The order: this comes before the profile checks, so that the first line the lead
+// reads is the one it acts on (no clone yet: K-1, never a --cwd text). -> { C: <D>/<name>, fix: K-2 on a clone role (the corrected
+// form carries C) }. A registry that cannot be read is no entry: the start is refused.
+function checkClone(p, ctx, v, name, cwds, msys = false) {
+  const s = ctx.s;
+  const out = { C: '', fix: false };
+  try {
+    if (!Array.isArray(ctx.clones) || !ctx.clones.length) {
+      v.push(CLONE_UNREADABLE);
+      return out;
+    }
+    // the reads below (the registry entry, the realpaths of the --cwd values) are file system reads that cannot be cut off: they start
+    // only while the decision still has time (the one deadline of the hook run, setDeadline), and a start that finds none is refused
+    if (decisionLate()) {
+      v.push(CLONE_LATE);
+      return out;
+    }
+    const lib = cloneLib();
+    const plugin = profileLib().pluginRoot();
+    const D = slashes(lib.clonesDir(ctx.root));
+    const pn = name ? parseName(name, s.leadPrefix) : null;
+    const role = pn && pn.ok && pn.role === 'worker' && !pn.long && s.cloneRoles.includes(pn.kind);
+    const C = `${D}/${name || '<n>'}`;
+    out.C = C;
+    if (role) {
+      let e = lib.readEntry(ctx.root, name);
+      if (e && e.root !== require('./root.cjs').canonPath(ctx.root)) e = null;
+      if (!e) {
+        v.push(K1(name, pn.kind, plugin));
+        return out;
+      }
+      if (e.state === 'preparing') {
+        v.push(K3(name));
+        return out;
+      }
+      if (!cwds) return out;
+      if (decisionLate()) {
+        v.push(CLONE_LATE);
+        return out;
+      }
+      const states = cwds.map((x) => cloneCwdState(x, ctx, msys, name));
+      if (!states.length || states.some((x) => x !== 'own')) {
+        v.push(K2(name, C));
+        out.fix = true;
+      } else if (p.type === 'hc-run' && !p.claude) {
+        v.push(K4(C, name, plugin)); // a shell or any other program in the clone is the lead running something there
+      }
+      return out;
+    }
+    // any other start: not into a clone (a clone belongs to the worker of that name). An hc --cwd the guard cannot read could be one.
+    if (cwds) {
+      if (decisionLate()) {
+        v.push(CLONE_LATE);
+        return out;
+      }
+      const states = cwds.map((x) => cloneCwdState(x, ctx, msys, name));
+      if (states.some((x) => x === 'own' || x === 'under' || (x === 'unknown' && p.type === 'hc-run'))) v.push(K2(name || '<n>', C));
+    }
+  } catch (err) {
+    v.push(`clone: the clone registry could not be read (${err && err.message}), so the start is refused.`);
+  }
+  return out;
+}
+
+// The --cwd values of a start: tab create from the decoded one-line form (else the blanked words), hc run from the decoded
+// reading of the same start. -> { vals, msys }
+function startCwds(p, ctx) {
+  if (p.type === 'tab-create') {
+    const c = canonicalTabCreate(ctx.command || '', ctx.powershell);
+    if (c) {
+      const dd = c.words.indexOf('--');
+      return { vals: optVals(scan(c.words, 3, dd < 0 ? c.words.length : dd, HERDR_VALUE_OPTS).opts, '--cwd').map((o) => o.value), msys: c.msys };
+    }
+  }
+  const q = p.type === 'hc-run' ? decodedPartner(p, ctx) : null;
+  return { vals: optVals((q || p).opts, '--cwd').map((o) => o.value), msys: false };
+}
+
+// The SessionStart line: every clone of this project with its state, takes and age. '' without entries.
+function clonesLine(root, now = Date.now()) {
+  try {
+    const lib = cloneLib();
+    const rows = [];
+    for (const f of fs.readdirSync(lib.metaDir(root)).sort()) {
+      const m = /^([a-z0-9-]{1,32})\.json$/.exec(f);
+      const e = m ? lib.readEntry(root, m[1]) : null;
+      if (!e) continue;
+      const age = Math.max(0, Math.floor((now - Date.parse(e.created)) / (24 * 3600 * 1000))) || 0;
+      rows.push(`${e.name} (${e.state}, ${e.takes.length} takes, ${age}d)`);
+    }
+    return rows.length ? `clones: ${rows.join(', ')}: take with node "${profileLib().pluginRoot()}/scripts/clone.cjs" take --name <n>; drop after the merge.` : '';
+  } catch {
+    return '';
+  }
+}
+
 // ctx: { s: settings, list: (kind) => entries|null (memoised), root, self, session, workspace (own herdr workspace id or ''), powershell,
-//        devRe (compiled tabs.devCommands), pending: [{ name, agent }] }.
+//        clones (clonesKey, [] when isolation.clone is off), devRe (compiled tabs.devCommands), pending: [{ name, agent }] }.
 // -> { violations: string[], fixed: string|null }
 function checkParsed(p, ctx) {
   const { s } = ctx;
@@ -2144,14 +2622,14 @@ function checkParsed(p, ctx) {
     // this session's own tab is neither a duplicate nor a worker (the second handoff of a lead named lead-next starts lead-next again)
     const own = (e) => (kind === 'hc' ? Boolean(ctx.self) && e.address === ctx.self : Boolean(ctx.session) && e.session === ctx.session);
     const all = ctx.list(kind);
-    const scoped = (e) => (kind === 'hc' ? (Boolean(ctx.self) && e.parent === ctx.self) || inside(e.cwd, ctx.root) : inWorkspace(e, ownWs));
+    const scoped = (e) => (kind === 'hc' ? (Boolean(ctx.self) && e.parent === ctx.self) || belongs(e.cwd, ctx.root, ctx.clones) : inWorkspace(e, ownWs));
     const entries = all && all.filter((e) => !own(e) && scoped(e));
     const low = name.toLowerCase();
     const dup = entries && entries.find((e) => e.name.toLowerCase() === low);
     if (ctx.pending.some((x) => x.name === name) || dup) {
       v.push(`name ${name} is already used by a live tab: pick another name, or close the old tab first (${kind === 'hc' ? `hc kill ${name}; hc rm ${name}` : `herdr tab close ${(dup && dup.tab) || '<tab_id>'}`})`);
     } else if (parsed.role === 'worker' && !parsed.long && entries) {
-      const inv = inventory(entries, kind, { root: ctx.root, self: ctx.self, leadPrefix: s.leadPrefix, workspace: ownWs }).filter((e) => !e.parsed.long);
+      const inv = inventory(entries, kind, { root: ctx.root, self: ctx.self, leadPrefix: s.leadPrefix, workspace: ownWs, clones: ctx.clones }).filter((e) => !e.parsed.long);
       const n = inv.length + ctx.pending.filter((x) => x.agent).length;
       if (n >= s.maxWorkers) {
         v.push(`${n} agent workers are already live (tabs.maxWorkers is ${s.maxWorkers}${inv.length ? `: ${inv.map((e) => e.name).join(', ')}` : ''}): accept and close a finished one first (${closeHint}), or raise tabs.maxWorkers`);
@@ -2167,6 +2645,7 @@ function checkParsed(p, ctx) {
     const label = labels.length ? labels[0] : null;
     const envs = optVals(p.opts, '--env');
     let valid = false;
+    let cloneRes = null;
     if (!label) {
       v.push('--label is missing: every tab is named, --label <pkg>-<kind> for a worker or --label <lead prefix><name> for a lead');
       tk.splice(p.at, 0, '--label', '<pkg>-<kind>');
@@ -2186,6 +2665,12 @@ function checkParsed(p, ctx) {
       const hasRole = !needsRole || envs.some((o) => /^GHORC_ROLE=/i.test(o.value || '') && o.value.slice(11).toLowerCase() === role);
       if (!bad && !hasRole && !envs.some((o) => unknownValue(o.value))) {
         v.push(`a ${role} tab needs --env GHORC_ROLE=${role} on herdr tab create (a variable set in front of herdr agent start never reaches the session)`);
+      }
+      // the worker clone (isolation.clone): K-1..K-3 come before the profile words, they are the ones the lead acts on first
+      if (s.clone && !bad) {
+        const cw = startCwds(p, ctx);
+        cloneRes = checkClone(p, ctx, v, label.value, cw.vals, cw.msys);
+        if (cloneRes.fix) for (const o of optVals(p.opts, '--cwd')) tk[o.inline ? o.i : o.i + 1] = o.inline ? `--cwd=${cloneRes.C}` : cloneRes.C;
       }
       // the worker profile: the environment words of a worker tab (a lead or a long-lived tab gets no profile check)
       const prof = s.profile && role === 'worker' && !(pn.ok && pn.long) ? checkProfile(p, ctx, v) : null;
@@ -2224,7 +2709,7 @@ function checkParsed(p, ctx) {
     const cwdOpt = optVals(p.opts, '--cwd')[0];
     if (!cwdOpt) {
       v.push("--cwd is missing: without it the tab starts in the herdr server's directory, outside the project, and the guard neither counts nor watches it; pass --cwd <dir> inside the project (a worktree under .claude/worktrees counts)");
-      tail.push('--cwd', '<dir>');
+      tail.push('--cwd', cloneRes && cloneRes.fix ? cloneRes.C : '<dir>');
     }
     // the shape and the value are judged in tabCreateLines (checkCommand)
     if (v.length) fixed = [...tk, ...tail];
@@ -2250,6 +2735,8 @@ function checkParsed(p, ctx) {
       const w = wsOfPane(paneOpt.value);
       if (w && w !== ownWs) v.push(otherWs(`--pane ${paneOpt.value}`, w));
     }
+    // the worker clone (isolation.clone): an entry for the name that is not preparing; the pane's cwd is not visible here
+    if (s.clone && known) checkClone(p, ctx, v, name, null);
     // with the profile on, a worker name is a worker start whatever else the line says: without --kind claude (or with another kind)
     // herdr may still start claude from the words after `--`, and the guard cannot tell, so the line is judged as a claude start and
     // refused with D-9 (no recorded tab for the start as written: the nearest text); a missing --pane has D-9 anyway
@@ -2335,6 +2822,13 @@ function checkParsed(p, ctx) {
         v.push(`"${payload}" is a long-running process (tabs.devCommands): it runs only in a runner tab, hc run --bg --outlive-parent --name <pkg>-runner --cwd <dir> <cmd>`);
       }
     }
+    // the worker clone (isolation.clone): K-1..K-3 come before the claude and profile words; a wrong --cwd is replaced in the corrected form
+    let cloneRes = null;
+    if (s.clone) {
+      const cw = startCwds(p, ctx);
+      cloneRes = checkClone(p, ctx, v, known ? name : null, cw.vals, cw.msys);
+      if (cloneRes.fix) for (const o of optVals(p.opts, '--cwd')) tk[o.inline ? o.i : o.i + 1] = o.inline ? `--cwd=${cloneRes.C}` : cloneRes.C;
+    }
     let envRole = null;
     let fixedArgs = null;
     let prof = null;
@@ -2374,6 +2868,8 @@ function checkParsed(p, ctx) {
         else head = [...head, ENV_EXAMPLE, ...envAdd];
       }
       head.splice(p.run + 1, 0, ...inserts);
+      // a clone role started with no --cwd: `--cwd <D>/<n>` right after `--name <n>`
+      if (cloneRes && cloneRes.fix && nm && !optVals(p.opts, '--cwd').length) head.splice(nm.i + (nm.inline ? 1 : 2) + inserts.length, 0, '--cwd', cloneRes.C);
       fixed = fixedArgs ? [...head, tk[p.progIdx], ...fixedArgs] : [...head, ...tk.slice(p.progIdx)];
     }
     if (known) dupAndLimit(name);
@@ -2418,8 +2914,11 @@ function checkSend(x, ctx) {
 // parse (an error, nesting deeper than MAX_NEST) is denied; any other command never gets here.
 const UNREADABLE = 'the guard could not parse this command (nesting too deep or an internal error): write it as plain one-line commands';
 // workspace: the own herdr workspace id, or a function that returns it (asked once, only when a herdr command is judged).
-function checkCommand(command, { powershell = false, s, list, root, cwd, self, session, workspace = '', envWorkspace = '' }) {
+function checkCommand(command, { powershell = false, s, list, root, cwd, self, session, workspace = '', envWorkspace = '', clones = [] }) {
   try {
+    // K-4: the lead's command that names a clone (the hook calls cloneTouch itself for every command; here for direct callers)
+    const touched = clones.length ? cloneTouch(command, { clones, powershell, starts: true, cwd, root }) : null;
+    if (touched) return touched;
     if (!HC_HERDR_WORD.test(command)) return null;
     const cmds = parseCommand(command, powershell);
     const sends = sendCommands(command, powershell);
@@ -2436,7 +2935,7 @@ function checkCommand(command, { powershell = false, s, list, root, cwd, self, s
         ws = '';
       }
     }
-    const ctx = { s, command, root, cwd, self, session, workspace: ws, envWorkspace: String(envWorkspace || '').toLowerCase(), powershell, devRe: compile(s.devCommands), pending: [], list: (kind) => (kind in cache ? cache[kind] : (cache[kind] = list(kind))) };
+    const ctx = { s, command, root, cwd, self, session, workspace: ws, envWorkspace: String(envWorkspace || '').toLowerCase(), powershell, clones, devRe: compile(s.devCommands), pending: [], list: (kind) => (kind in cache ? cache[kind] : (cache[kind] = list(kind))) };
     const lines = [];
     for (const p of cmds) {
       let r;
@@ -2731,7 +3230,7 @@ function taskNames(command, powershell, list, ctx = {}) {
     const all = list('herdr');
     const same = (a) => (a.pane && a.pane.toLowerCase() === low) || (a.name && a.name.toLowerCase() === low);
     const ws = String(typeof ctx.workspace === 'function' ? ctx.workspace() : ctx.workspace || '').toLowerCase();
-    const mine = all ? inventory(all, 'herdr', { root: ctx.root, self: ctx.self, leadPrefix: ctx.leadPrefix, workspace: ws }).find(same) : null;
+    const mine = all ? inventory(all, 'herdr', { root: ctx.root, self: ctx.self, leadPrefix: ctx.leadPrefix, workspace: ws, clones: ctx.clones }).find(same) : null;
     if (mine) add(mine.name);
     else if (!target.includes(':') && !(all && all.some(same))) add(target);
   };
@@ -2827,9 +3326,9 @@ function recordClose(session, names, now = Date.now()) {
   writeTabState(session, st, now);
 }
 
-function evaluate(live, prevState, now, { root, s, workspace = '', session = '' }) {
+function evaluate(live, prevState, now, { root, s, workspace = '', session = '', clones = [] }) {
   const ws = String(workspace || '').toLowerCase();
-  const inv = inventory(live.entries, live.kind, { root, self: live.self, leadPrefix: s.leadPrefix, workspace: ws });
+  const inv = inventory(live.entries, live.kind, { root, self: live.self, leadPrefix: s.leadPrefix, workspace: ws, clones });
   const state = { workers: {} };
   const rows = [];
   const toNotify = [];
@@ -2929,7 +3428,7 @@ function evaluate(live, prevState, now, { root, s, workspace = '', session = '' 
     }
   }
   // live agents of this workspace and project whose names break the policy are not workers to the guard; say so
-  for (const e of badNames(live.entries, live.kind, { root, self: live.self, session, leadPrefix: s.leadPrefix, workspace: ws })) {
+  for (const e of badNames(live.entries, live.kind, { root, self: live.self, session, leadPrefix: s.leadPrefix, workspace: ws, clones })) {
     const why = parseName(String(e.name).toLowerCase(), s.leadPrefix).why;
     lines.push(`tabs BADNAME: ${e.name ? JSON.stringify(e.name) : '(no name)'} (${e.status || '?'}) breaks the tab naming policy (${why}), so it is neither counted nor watched: rename it or close it`);
   }
@@ -3053,6 +3552,12 @@ module.exports = {
   parseHerdrList,
   parseHcList,
   inside,
+  belongs,
+  clonesKey,
+  cloneTouch,
+  clonesLine,
+  cwdResolve,
+  dirProblem,
   inventory,
   checkCommand,
   devMatch,

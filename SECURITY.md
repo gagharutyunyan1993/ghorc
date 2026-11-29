@@ -44,6 +44,17 @@ and write anything you can. A hook that crashes or runs out of time lets a call 
 hook that cannot run and a confined command whose judging takes more than 3 seconds. The Linux sandbox block of the
 profile was never run live.
 
+Worker clones (`isolation.clone`, needs the worker profile, off by default) give a tab worker its own copy of the project
+outside it, and `node scripts/clone.cjs take` copies the changed files back into a worktree for review. A clone keeps a
+worker's file tools and its git away from your checkout; it does not contain the programs the worker runs: on native
+Windows an allowed command still runs with your full rights, and the files a take copies are code that your tests will run.
+`clone.cjs` is a command the lead runs, not a hook; it runs `git` against your repository (never with the clone's config)
+and copies only regular files that pass its checks; it refuses a directory inside a clone as the project (C-29), judges
+new files by the ignore rules of the base and never by a rule the worker wrote, and lists a file that only a rule of the
+clone hides as not taken. The guard's refusal of a lead command that names a clone is a check of
+the command text, a seat belt and not a boundary. What a take does not copy, what the guard does not see and what was not
+run live: [docs/isolation.md](docs/isolation.md#worker-clones-known-limits).
+
 ## What the hooks cannot do
 
 - They make no network calls: the scripts use no HTTP, socket or fetch API.
@@ -67,7 +78,8 @@ pre-start check has passed, and also when the config that had the profile on has
 
 Per-session read counters, watchdog pid, state and log files, and the config validation cache live in
 `<os tmp dir>/ghorc-<user>` (`GHORC_TMP` replaces that path). The status line writes
-`<os tmp>/ghorc-<user>/ctx/<root hash>/ctx-<session_id>.json` there too, never into the project.
+`<os tmp>/ghorc-<user>/ctx/<root hash>/ctx-<session_id>.json` there too, never into the project. With `isolation.clone` on,
+worker clones and their registry live in `<os tmp>/ghorc-<user>/clones-<root hash>/`; the cleanup never deletes them.
 `GHORC_HOOK_DUMP=<file>`, if you set it, appends raw hook input to that file; it is off by default, so remove the dump
 when you share it, because it contains tool arguments.
 

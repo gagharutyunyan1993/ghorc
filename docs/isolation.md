@@ -1,20 +1,22 @@
 # Isolation (opt-in)
 
-Three features keep subagents and tab workers inside tighter bounds than ghorc's other hooks do. All three are off by
-default: with every key below absent, ghorc behaves exactly as in 0.11.5 and no hook entry is added. They are owner
-decisions, so `/ghorc:setup` asks about them (items `confine` and `workerProfile`) and `--apply all` never picks them.
+Subagent confinement, the worker profile (with its pre-start check) and worker clones keep subagents and tab workers
+inside tighter bounds than ghorc's other hooks do. All are off by default: with every key below absent, ghorc behaves
+exactly as in 0.11.5 and no hook entry is added. They are owner decisions, so `/ghorc:setup` asks about them (items
+`confine`, `workerProfile` and `clone`) and `--apply all` never picks them.
 
 | Feature | Key | Who it binds | Page section |
 |---|---|---|---|
 | Subagent confinement | `isolation.subagents` (`"off"` / `"on"`) | subagents (Agent tool calls) | [below](#subagent-confinement) |
 | Worker profile | `isolation.workerProfile` (`false` / `true`) | tab workers started on hc or herdr | [below](#worker-profile) |
 | Pre-start check | none (part of the profile) | decides whether a profiled worker may start | [below](#pre-start-check) |
+| Worker clones | `isolation.clone` (`false` / `true`; needs `workerProfile`) | tab workers whose role is in `isolation.cloneRoles`, and the lead's commands | [below](#worker-clones) |
 
 **What this gives you.** A confined session (a subagent with the key on, or a profiled worker) works inside your
 project: it reads and writes files there, runs a short list of commands, and is stopped, with a reason it can read, when
 it reaches for anything else. Your home directory, your other projects, your credentials files, other programs and
 the network are out of its reach as far as ghorc can judge them. What the judging cannot see is listed under
-[Limits](#limits); read it before you rely on either feature.
+[Limits](#limits); read it before you rely on any of these features.
 
 **What it costs you.** Some ordinary commands stop working in a confined session (variables, here-documents, `npm run`
 scripts that are not on your list). [What a confined session can no longer do](#what-a-confined-session-can-no-longer-do-and-what-to-write-instead)
@@ -629,7 +631,10 @@ passes; a root file that is git-ignored or edited leaves the worktree with none 
 equal, or start the worker in the project directory. This rule compares that one file only (see [Limits](#limits)).
 
 **The shape of a profiled start.** Four more rules apply to a worker start (an `hc run` under a worker name, a worker
-`herdr tab create` and a worker `herdr agent start`) while the profile is on:
+`herdr tab create` and a worker `herdr agent start`) while the profile is on. A `herdr agent start <worker name>` is judged
+as a worker start whatever else it lacks (without `--kind claude`, or without `--pane`: the missing piece gets the
+nearest existing text, and the corrected form carries `--kind claude`); a lead name and a long-lived tool tab are not
+judged.
 - **The program is `claude`.** An `hc run` under a worker name runs the bare word `claude` (also `claude.exe` on
   Windows, which is how the lines above print it) or exactly the path of the `claude` that the pre-start check ran
   (compared as the file system does: slashes alike, case-insensitive on Windows). `node build.js`, a wrapper script,
@@ -665,6 +670,9 @@ equal, or start the worker in the project directory. This rule compares that one
 - **The config stays.** If `.claude/ghorc.json` had `isolation.workerProfile` on earlier in this session and is now
   missing or unreadable, a worker start is refused (the guard keeps the time it first saw the profile on in the
   session's state file).
+The settings-file rule above (D-14) applies to an `hc run` and a `herdr tab create`; a `herdr agent start` has no `--cwd`,
+its tab was judged at its creation. A verdict that does not exist is left to the start state's own refusal, and so is a
+verdict that records no hash.
 
 ### Briefs and reports
 
@@ -697,6 +705,9 @@ In order, with the profile on:
 10. herdr `agent start`: the start order above.
 11. A config that had the profile on earlier in the session is still there.
 12. The start state allows a start ([Pre-start check](#pre-start-check)); its text is the refusal.
+
+The guard reports every refusal of one start together, so the order of this list is the order of the reads, not of the
+texts.
 
 A refusal shows the corrected form where the guard can build one: it appends the missing words (claude words before the
 task, environment words after `env` or as `--env`). With `.claude/ghorc.json` invalid and the profile on, an agent start
@@ -745,12 +756,24 @@ The reader is the lead. For the first six, run `--args` and copy the words.
   project or a worktree under .claude/worktrees` and `--cwd <value> is a variable, an expansion or ~, so the guard cannot
   tell where it points: pass a plain absolute or relative path inside the project, or $PWD (a worktree under
   .claude/worktrees counts)`. The `--cwd` of a profiled `hc run` and of `herdr tab create` must name a directory inside
-  the project; write it as a plain path.
+  the project; write it as a plain path. The same text, without the project's own directory, is given for a link or
+  junction on the way and for the Windows names listed above. Two more texts of the rule: `--cwd is missing: ...` (tab
+  create) and `--cwd <value> cannot be read by the guard: ...`. A worker of a clone role may also start in its own clone
+  (see [Start lines of a clone worker](#start-lines-of-a-clone-worker)); with `isolation.clone` off a clone directory is
+  outside the project like any other.
+- `worker profile: --cwd <value> is inside <.git or .claude> of the project, which holds the settings and hooks that steer
+  sessions; start the worker in the project directory or in a worktree under .claude/worktrees.` The start directory
+  (the `--cwd`, or for an `hc run` without `--cwd` the directory of the session, shown in place of the value) is inside
+  `.git` or `.claude`; only a worktree under `.claude/worktrees/<name>` is allowed there (apart from its own `.git` and
+  `.claude`). Start in the project directory or in a worktree. The same text (`of the project` as printed) is given when
+  the start directory is the `.git` or `.claude` of a worker's clone, or inside one; a clone has no worktree exemption, so
+  start the clone worker in its clone root or in an ordinary directory of the clone.
 - `worker profile: <start dir>/.claude/settings.json is not the file the pre-start check ran with (<project
-  dir>/.claude/settings.json); make the two the same, or start the worker in the project directory.` The directory the
-  worker starts in is not the project root and its `.claude/settings.json` differs from the root's, or cannot be read in
-  time. Copy the root's file into it, or start the worker in the project directory; run `--canary` again after any change
-  of the root's file.
+  dir>/.claude/settings.json); make the two the same, or start the worker in the project directory.` (D-14) The directory
+  the worker starts in (`--cwd`, or for an `hc run` without `--cwd` the directory the lead's command runs in) is not the
+  project root and its `.claude/settings.json` differs from the root's, or cannot be read in time. Copy the root's file
+  into it, or start the worker in the project directory; run `--canary` again after any change of the root's file. A
+  project root that has no settings file and a start directory that has none compare equal.
 - `worker profile: <program> is not the claude program the pre-start check ran (<recorded path>); start the worker with
   the word claude or with that exact path.` Start the worker with `claude` (`claude.exe` on Windows) or the path
   shown. `<recorded path>` is the program of the last pre-start check (`none recorded` when there is none; with a test
@@ -770,7 +793,7 @@ The reader is the lead. For the first six, run `--args` and copy the words.
   denies a worker start.
 - `worker profile: the profile words are not available (internal error), so the start is refused.` and `worker profile:
   the start state could not be read (<message>), so the start is refused.` An internal error; run `--status` and report
-  the message.
+  the message. When the message names a timeout (heavy machine load, see [Limits](#limits)), run the start again.
 
 ## A profiled session is confined by the same hook
 
@@ -1067,6 +1090,519 @@ rules). The brief to such a session should already avoid them (see skill `ghorc:
 - **Tools outside the list** (WebFetch, WebSearch, MCP tools, Agent): refused unless the owner lists them in
   `isolation.allowTools`.
 
+## Worker clones
+
+**What it does.** With `isolation.clone` on, a tab worker whose role is in `isolation.cloneRoles` (default:
+`implementer`, `reviewer`, `reviewer-critical`, `scout`) works in a clone of your project instead of in your checkout or a
+worktree of it. The clone lives outside the project, in `<tmp>/ghorc-<user>/clones-<hash>/<name>/`, and has its own `.git`.
+The worker edits files there; when it reports, the lead runs `clone.cjs take`, which copies the changed files into a
+worktree of your project, staged and uncommitted, and lists what it refused to copy. The lead reviews that diff and
+commits it.
+
+**A clone keeps a worker's file tools and its git away from your checkout; it does not contain the programs the worker
+runs: on native Windows an allowed command still runs with your full rights, and the files a take copies are code that
+your tests will run.**
+
+**What a clone keeps out.**
+- The worker's file tools (Read, Glob, Grep, Edit, Write) and its git work in the clone. Its own `.git` is made by
+  `git init --template=` and a fetch of one commit, so the clone has no remote, no hooks (the template is empty), and no
+  hard links into your object store; `git add`, `git commit`, `git checkout`, `git restore` and `git stash` in it do not
+  touch your checkout or its `.git`.
+- Your uncommitted changes and untracked files are not in the clone: it is made from a revision.
+- A revision whose session config differs from your checkout's HEAD is refused (text C-7), because a worker in the clone
+  would load that config. The lists are under [What take does not copy](#what-take-does-not-copy).
+- The worker's changes come back only through `take`, which reads the files with git run against your repository (never
+  with the clone's config), copies each regular file by content after checks, and refuses links, nested repositories,
+  session config and the other paths listed below.
+
+**What it does not keep out** is the sentence above, and the rest is under [Limits](#worker-clones-known-limits): an allowed command
+(`npm test`, `git commit`) is not confined; the worker's git config can name programs, and they run in its session; a
+worker that does not go through the guard is not in a clone at all.
+
+### Switch it on
+
+1. `isolation.workerProfile` must be on first ([Worker profile](#worker-profile)). With the profile off, `isolation.clone:
+   true` is a fatal config problem (text under [Keys](configuration.md#isolation)); the setup item refuses with
+   `ERROR: clone needs the worker profile: switch on item workerProfile first` (as printed by `setup.cjs`).
+2. `node "<plugin>/scripts/setup.cjs" --apply clone --clone on` (skill `ghorc:setup`, item `clone`; it is the owner's
+   decision, and `--apply all` never picks it; without `--clone` it prints `ERROR: clone needs --clone <on|off> (the owner's
+   choice)`). The diff line is `+ <file>: isolation.clone = <bool>`.
+3. git 2.41 or newer: `prepare` and `take` need `git --attr-source`, which keeps a worker's `.gitattributes` from choosing
+   filters (text C-4).
+4. Keys: `cloneRoles`, `cloneSeed`, `cloneSensitive`, `cloneMaxFileMb`, `cloneMaxTotalMb`, `cloneMaxFiles`
+   ([configuration.md](configuration.md#isolation)).
+
+`take`, `drop` and `list` work with the key off (to finish clones made earlier); `prepare` needs it on (text C-1). The
+guard side of this section (K-1 to K-4, attribution, the `clones:` line) is active only while `isolation.clone` and
+`isolation.workerProfile` are both on and the tabs guard is enabled.
+
+### The flow
+
+Lead flow today and with clones (roles in `cloneRoles`; every other role is unchanged):
+
+| step | today | with `isolation.clone` on |
+|---|---|---|
+| 1 workspace | `git fetch origin`; `git worktree add -b <b> .claude/worktrees/<b> origin/main` | `git fetch origin`; `node "<plugin>/scripts/clone.cjs" prepare --name <pkg>-implementer --from origin/main` |
+| 2 brief | `<O>/<n>-brief.md` (the outbox, with the profile) | the same, with the clone paragraph of skill `ghorc:brief` |
+| 3 start | `--cwd <worktree>` | `--cwd <C>`, `<C>` being the clone that `prepare` printed ([Start lines](#start-lines-of-a-clone-worker)) |
+| 4 work | the worker edits and commits, reports a SHA | the worker edits in the clone and reports the files (commits are optional and never taken) |
+| 5 result | the branch holds the commit | `take --name <n> --branch <b>`: staged changes in `.claude/worktrees/<b>`; the lead relays every `not taken` line to the owner verbatim, reviews `git -C <intake> diff --cached`, runs `checks.fast` there and commits |
+| 6 review | a reviewer in a worktree on the branch | `prepare --name <pkg>-reviewer --from <b>`; start it; read the VERDICT; `drop --name <pkg>-reviewer` |
+| 7 fix round | the same worker, a new commit | the same worker (Delivery rule of skill `ghorc:lead`), then `take --name <n>` again: the same intake gets the change since the last take |
+| 8 merge, full | as today | as today, in the real worktrees |
+| 9 close | close the tab; remove the worktree | close the tab right after accepting; `drop --name <n>` (`--discard` only after the owner has seen the not-taken list); remove the intake worktree as today |
+
+A closed tab leaves the clone where it is: `take` and `drop` need no live tab. Clones are never deleted automatically and
+the tmp cleanup of ghorc skips directories named `clones-*`; they accumulate until `drop`. At a handoff the lead takes
+finished clones when there is time and lists the others in STATE (`clone: <name>`); it never drops one at a handoff.
+
+### Where things are
+
+`<D>` is `<tmp>/ghorc-<user>/clones-<hash>` (the hash is of the project root; `GHORC_TMP` moves it):
+
+```
+<D>/<n>/                      the clone: the worker's working directory
+<D>/.meta/<n>.json            the registry entry (state preparing, ready or taken; base, takes, intake)
+<D>/.meta/<n>.not-taken.txt   the not-taken list of the last take or refused drop (a header line, then reason and path; a refused drop adds the never-taken files with the reason `never taken`)
+<D>/.meta/<n>.lock            held while a clone command of that name runs
+<D>/.meta/<n>.take-XXXXXX/    scratch of a running take, removed at its end (one that a killed take left is removed by the next take of that name and by its drop)
+<D>/.meta/nohooks/            an empty directory that git is pointed at for hooks in every git call of clone.cjs
+```
+
+In your repository one ref is kept per clone: `refs/ghorc/takes/<n>`, the commit that the latest take made and applied.
+`drop` deletes it.
+
+### The commands
+
+All four are `node "<plugin>/scripts/clone.cjs" <command> [options] [--cwd <dir>]`; the project is the project root of
+`--cwd` (default: the current directory). Output goes to stdout; exit code 0 done, 1 refused, 2 usage (the usage line
+goes to stderr). On a large repository run `prepare` and `take` with a Bash timeout of 600000. Every git call has a time
+limit of `GHORC_CLONE_GIT_TIMEOUT_MS` (default 600000).
+
+A directory inside a worker clone (any directory below `<D>`, a link or junction to one included) is not a project. The
+command judges the working directory, `CLAUDE_PROJECT_DIR`, `--cwd` and the `--into` of `take` before it starts any git
+call, and when one of them is inside a clone it prints C-29 and exits 1. The reason: the git config of a clone is the
+worker's, and git run for that directory would run the programs it names.
+
+**`prepare --name <n> --from <rev>`** makes the clone from the committed revision `<rev>`. Order: config (C-2, C-1), the
+profile's path check, the name (C-3), the git version (C-4), the lock (C-27) and the hooks directory (C-28), an existing
+clone (C-5), the revision (C-6), the session-config comparison (C-7), the seeds (C-30, C-8); then it builds the clone, and a
+failure at any step removes the clone and its entry (C-9). On success it prints:
+
+```
+clone: <D>/<n>
+base: <rev> <full sha>
+brief: <O>/<n>-brief.md
+report: <O>/<n>.md
+start: --cwd <D>/<n> with the words of node "<plugin>/scripts/worker-profile.cjs" --args
+```
+
+then, when they apply, `note:` lines: `note: uncommitted changes of this checkout are not in the clone (it is made from
+<rev>)` (the revision is your HEAD and the checkout has tracked changes); `note: seeds copied: <k> files, <x> MB; <j>
+links skipped`; `note: the base has submodules (<paths>); their content is not in the clone and is never taken`;
+`note: the base uses Git LFS; the clone holds pointer files only`. The clone gets a copy of your `.claude/ghorc.json` (the
+hooks of the worker's session read the config from its working directory), `core.autocrlf`, `core.eol` and, on Windows,
+`core.longpaths`; `.claude/ghorc-out/` and the seeds are in its `.git/info/exclude`. A seed path must hold no link: a
+`cloneSeed` entry that is a link, or whose path passes through one anywhere from the project root down, is refused with
+C-30 (`<first link> is a link in this checkout, and a seed path holds no links`); links inside a seeded directory are
+skipped and counted in the `note:` above.
+
+**`take --name <n> [--branch <b> | --into <dir>] [--full]`** copies what changed. It lists the changes with git run
+against your repository (`--git-dir` of the real `.git`, the clone only as work tree, a temporary index, attributes from
+the base commit), copies the changed regular files into a snapshot with checks on each (lstat before, fstat and size
+after), builds a tree, records one commit under `refs/ghorc/takes/<n>` and applies it with `git cherry-pick --no-commit`
+to the intake worktree. The first take needs `--branch <b>` (a new branch and the worktree `.claude/worktrees/<b>`, with
+`/` in the branch written as `-`, made from the base) or `--into <dir>` (an existing clean worktree of this repository).
+Later takes use the recorded intake and apply only the change since the last take; `--full` takes everything since the
+base again. The worker's own commits are never taken, only the working tree. Output on success:
+
+```
+take <n> #<k>: <w> files written, <d> deleted, staged in <intake> (branch <b>); nothing is committed.
+review: git -C <intake> diff --cached
+```
+
+`<w>` counts the files that differ from the base, so on a second take it can exceed what was newly staged. A rename that
+changes only the case of a name (`bin.dat` to `BIN.dat`) is a change: it counts as one file written and one deleted,
+because the status runs with `core.ignorecase=false`. Then, when any written or deleted path is on the tool-config lists
+([below](#what-take-does-not-copy)), one C-26 note naming them by trigger, then the not-taken block:
+
+```
+not taken (tell the owner; the files stay in <D>/<n> until drop): <m>
+- <path>: <reason>
+```
+
+When nothing changed since the last take (or the base) it prints `take <n>: nothing new since <take #k | the base <sha7>>.`
+and the not-taken block. A conflict with the branch changes nothing (C-19: the intake is put back as it was), and neither
+does any other failure of the cherry-pick (C-21, for example a path too long for the file system): the intake gets a hard
+reset to its HEAD and a clean of what the pick wrote, so `git status` there is empty again and the next take is not refused
+as dirty (C-18). The lead commits in the intake; `take` never commits.
+
+Every name that `clone.cjs` prints from a clone (the take block, the C-23 lists, the `--discard` lists, C-26, C-7) is
+escaped, so a name cannot hide itself or reorder a line: a control character (C0, DEL, C1) prints as `\xNN`, and an
+invisible format character, a separator or an unassigned or private-use character (the soft hyphen, zero-width
+characters, the bidirectional controls, the line and paragraph separators, the tag characters) prints as `\uNNNN`
+(`\u{N}` above U+FFFF). Letters, accents, CJK characters, symbols and emoji print as they are.
+
+**Which new files count.** A new file of the clone counts as changed by the rules of the **base** only: the `.gitignore`
+files of the base commit, the `info/exclude` of your repository and your own excludes file. A `.gitignore`, an
+`info/exclude` or an exclude setting that the worker wrote in the clone hides nothing from `take` or from `drop`. A file
+that only such a rule hides is listed as not taken with the reason `ignored only by a rule written in the clone` (a hidden
+directory is one entry), so the lead sees it and `drop` refuses while it exists (C-23). A file that the base ignores too
+(build output, a seeded dependency directory) is neither taken nor listed. The status that finds them lists a hidden
+directory as one entry, so a seeded `node_modules` of 20000 files adds no measurable time: a take of such a clone took
+857 ms and 822 ms against 783 ms and 828 ms with the earlier code (one run each).
+
+**`drop --name <n> [--discard]`** deletes the clone. Without `--discard` it first computes the same take and refuses
+(C-23) when any file is untaken or any path is listed as not taken, and with a live tab of that name (C-22). The C-23
+line is followed by the names, so the owner can decide: `never taken (<K>):` and `- <path>` for the first 20 changed
+files no take has copied, then `- and <K-20> more`; `listed as not taken (<M>):` and `- <path>: <reason>` for the first 20
+paths of the not-taken list, then `- and <M-20> more`. The whole list is written to `<D>/.meta/<n>.not-taken.txt`, the
+file C-23 names (each line is `<reason>`, a tab and `<path>`; a never-taken file has the reason `never taken`). Output on
+success: `dropped <n>: <D>/<n> removed, refs/ghorc/takes/<n> deleted; the intake and its branch are untouched.` (when the
+ref cannot be deleted: `... removed; refs/ghorc/takes/<n> could not be deleted (<err>); the intake and its branch are
+untouched.`). `--discard` removes whatever is left; run it only after the owner has seen the not-taken list. Before it
+deletes anything it prints how much is lost, then the same first-20 lists:
+
+```
+drop --discard: <K> files never taken and <M> paths listed as not taken are lost with <D>/<n>.
+- <path>
+- <path>: <reason>
+```
+
+(the `- and <N> more` line ends each list that has more than 20), and when the clone cannot be listed:
+`drop --discard: what was never taken could not be listed (<line>); removing the clone anyway.` A `drop` that gets past C-22 also removes
+the take work directories of that clone (`<D>/.meta/<n>.take-*`) that a killed take left behind, and every `take` removes
+the stale ones of its own clone first.
+When the tab list cannot be read, `take` and `drop` print a `note:` line and go on:
+`note: the tab list could not be read; take only after <n>'s report line.` and
+`note: the tab list could not be read; drop only after <n>'s tab is closed.`
+
+**`list`** prints one line per clone, `<n>  <state>  base <sha7>  takes <k>  <age>d  <D>/<n>`, then `orphan: <path> (no
+registry entry; remove it by hand)` for a directory without an entry, or `no clones`. It takes no lock, so it can show a
+clone that another command is taking or dropping.
+
+### What take does not copy
+
+A path that is listed as not taken stays in the clone until `drop`, and the lead tells the owner. Each reason is the exact
+word printed after the path; the first check that applies decides it:
+
+| reason | what it covers |
+|---|---|
+| `not a portable path` | a path git printed in a form that cannot be decoded, an empty, `.` or `..` component, a `.git` component (with trailing dots or blanks), a component that looks like a Windows 8.3 short name (`NAME~1`, `NAME~1.EXT`), a Windows device name (`con`, `prn`, `aux`, `nul`, `conin$`, `conout$`, `com1` to `com9`, `lpt1` to `lpt9`, also with an extension), a component ending in a dot or a blank, or with a character Windows cannot hold (`< > : " \| ? *`, a backslash, a control character) |
+| `nested repository` | an untracked directory that git shows as one entry (a directory that holds its own `.git`) |
+| `submodule` | a path that is a gitlink in the base, or a gitlink path that is not an empty real directory in the clone |
+| `session config` | the lists below, the real repository's relative `core.hooksPath` directory, and the file that a tracked link named like session config really reads (below) |
+| `sensitive (isolation.cloneSensitive)` | a path that matches an entry of `isolation.cloneSensitive` |
+| `ignored only by a rule written in the clone` | a file or directory that is hidden by a `.gitignore`, `info/exclude` or exclude setting of the clone and not by the rules of the base (see [The commands](#the-commands), "Which new files count"); it is not copied and `drop` refuses while it exists |
+| `symlink` | a symbolic link: a new one, or a base symlink the worker changed (on posix a directory symlink is listed here; on Windows a junction is `link in path`) |
+| `link in path` | a file reached through a link, or a directory that is a link |
+| `hard link` | a file with more than one link |
+| `not a regular file` | anything else that is not a plain file |
+| `too large (<x> MB, isolation.cloneMaxFileMb is <y>)` | a file over `isolation.cloneMaxFileMb` |
+| `changed while reading` | a file that changed, grew or was swapped between the checks and the copy |
+| `case collision with <other>` | a path that differs only in case from one that stays in the base or from another written path |
+
+Two silent exceptions are not listed: everything under `.claude/ghorc-out/`, and `.claude/ghorc.json` while it is
+byte for byte the copy that `prepare` made (a changed copy is `session config`). Files that the rules of the base ignore
+(the base's `.gitignore` files, your `info/exclude`, your excludes file) are never listed and never taken.
+
+The two lists for `session config`, as built (components and file names are compared case-insensitively; `*` stands for
+any run of characters):
+
+- **Path components** (any directory or file on the path): `.claude`, `.husky`, `.githooks`, `.vscode`, `.idea`,
+  `.devcontainer`, `.yarn`.
+- **File names** (the last component): `claude.md`, `claude.local.md`, `.mcp.json`, `.gitattributes`, `.gitmodules`,
+  `.lfsconfig`, `.envrc`, `.env`, `.env.*`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`, `.pre-commit-config.yaml`,
+  `.pre-commit-hooks.yaml`, `lefthook.yml`, `lefthook.yaml`, `.lefthook.yml`, `.lefthook.yaml`, `lefthook-local.yml`,
+  `lefthook-local.yaml`, `.lintstagedrc*`, `lint-staged.config.*`, `.simple-git-hooks*`, `simple-git-hooks.*`,
+  `commitlint.config.*`, `.commitlintrc*`, `.czrc`, `.huskyrc*`, `husky.config.*`, `.overcommit.yml`, `.pnpmfile.cjs`,
+  `pnpmfile.js`, `.pnp.cjs`, `.pnp.loader.mjs`, `bunfig.toml`.
+
+The same lists decide `prepare`: it refuses (C-7) a revision that differs from your HEAD in any such path (the path
+`.claude/ghorc.json` and `.claude/ghorc-out/` are exempt there too).
+
+**Tracked links.** A tracked link (mode 120000) whose own name is on the lists (`CLAUDE.md` pointing to `docs/agent.md`)
+makes the path it reads session config too, for `prepare`'s comparison and for `take`. The target is read from the
+link's content, made relative to the project and compared in lower case. It counts as written and as really read: every
+prefix of it that is itself a tracked link of the same tree (`CLAUDE.md` pointing to `a/b/notes.md` while `a` is a tracked
+link to `real`) is swapped for what it points to, again and again, with at most 40 swaps, and the target and each stage
+of the swaps count (here `a/b/notes.md` and `real/b/notes.md`). A target that leaves the project, whose link on the way
+points nowhere usable, or that does not settle within 40 swaps (a loop) is no target. Only links of the tree are read:
+a link that exists only in the working tree of a checkout is not.
+
+**Tracked links in the clone.** On Windows a clone usually holds a tracked link as a plain file that contains the target
+text, while your repository may have `core.symlinks=true`. `take` reads the clone with `core.symlinks=false` fixed on its
+git command line (neither your setting nor the clone's decides it), so a link whose stored target the worker did not
+change is no change and is not listed, and `drop` is not refused because of it. A link whose target text the worker
+changed is listed as before (`symlink`, or `session config` when its name is on the lists). A clone that holds real
+symlinks is read the same way. A worker who replaces a link with a plain file that contains exactly the stored target
+text has changed nothing a take would copy, so nothing is listed.
+
+**Tool configuration is taken, with a note.** The files below are not session config (the worker's change to them is
+often the task), so a take copies them. They run or steer programs on your machine when you test or build, open the
+editor or push, so a take that writes or deletes any of them prints one note (C-26) that names them by trigger. The lists
+as built (lower-case comparison; a pattern with `/` is compared with the whole path, `**/` stands for any depth, any
+other pattern with the file name):
+
+| trigger | files |
+|---|---|
+| test or build | `package.json`, `jest.config.*`, `vite.config.*`, `vitest.config.*`, `babel.config.*`, `.babelrc*`, `webpack.config.*`, `rollup.config.*`, `tsconfig*.json`, `conftest.py`, `pyproject.toml`, `setup.cfg`, `setup.py`, `tox.ini`, `pytest.ini`, `noxfile.py`, `makefile`, `gnumakefile`, `justfile`, `taskfile.yml`, `rakefile`, `gemfile`, `build.rs`, `**/.cargo/config`, `**/.cargo/config.toml`, `rust-toolchain`, `rust-toolchain.toml`, `go.mod`, `go.work`, `gradlew`, `gradlew.bat`, `**/gradle/wrapper/gradle-wrapper.properties`, `build.gradle`, `build.gradle.kts`, `settings.gradle`, `settings.gradle.kts`, `directory.build.props`, `directory.build.targets`, `global.json`, `deno.json`, `deno.jsonc`, `nx.json`, `turbo.json`, `cmakelists.txt`, `cmakepresets.json`, `.bazelrc` |
+| editor | `eslint.config.*`, `.eslintrc*`, `prettier.config.*`, `.prettierrc*`, `stylelint.config.*`, `.stylelintrc*`, `.devcontainer.json`, `**/.cursor/rules/*`, `.cursorrules`, `agents.md`, `**/.github/copilot-instructions.md`, `mise.toml`, `.mise.toml`, `.tool-versions`, `**/.direnv/*` |
+| CI | `**/.github/workflows/*`, `**/.github/actions/**`, `.gitlab-ci.yml`, `jenkinsfile`, `azure-pipelines.yml`, `**/.circleci/*`, `.travis.yml`, `bitbucket-pipelines.yml`, `.drone.yml` |
+
+The note names the first 20 files over all groups (test or build first, then editor, then CI; sorted inside a group) and
+` and <N> more` after them. A file name that only looks like config (`.nvmrc`, `.mailmap`, `renovate.json`) gets no note.
+The editor and CI effects are the tools' documented behaviour, not something ghorc ran. The check only flags the files;
+read that diff before you run anything in the intake. A file that is also on the session-config lists is not taken at all,
+so it never reaches this note.
+
+**`isolation.cloneSensitive`.** Each entry is normalised before it is matched: a leading `/` or `./` (any number of them)
+and a trailing `/` are dropped, so `secrets`, `secrets/`, `/secrets/**` and `./secrets` all name the directory `secrets`.
+An entry without a `*` or `?` also matches everything under that name: `secrets` covers `secrets/k.txt` and
+`secrets/deep/k.txt` (an entry with no `/` matches a file name or a directory name anywhere on the path, `config/keys`
+matches from the project root), and a glob with a `/` matches the whole relative path. Built-in matches and
+`cloneSensitive` matches are never copied, however small. An entry that can match nothing (empty after the
+normalising, or holding `..`, a drive letter or a NUL character) is a config problem
+([configuration.md](configuration.md#isolation)).
+
+### Start lines of a clone worker
+
+A clone start is a profiled start ([Start lines](#start-lines), [What the tabs guard checks at a worker start](#what-the-tabs-guard-checks-at-a-worker-start)):
+the lines are the 0.12.0 ones with `--cwd` set to the clone `<C>` (`<D>/<n>`, written out as `prepare` printed it, forward
+slashes), and they must also pass the clone checks below. `<claude words>`, `<hc env words>`, `<herdr env words>` and `<O>`
+are the lines of `worker-profile.cjs --args`. These lines were run through the tabs guard as the code stands (Windows,
+Git Bash and PowerShell, a real clone, a fake `claude`) and were allowed; the Linux forms (plain `env` and `claude`) were
+not run through it.
+
+**hc** (Git Bash and PowerShell, the same line):
+
+```bash
+hc run --bg --name <n> --cwd <C> "C:\Program Files\Git\usr\bin\env.exe" <hc env words> claude.exe -n <n> --model <m> --effort <e> <claude words> "Read <O>/<n>-brief.md and do the task in it."
+```
+
+**herdr, Git Bash:**
+
+```bash
+herdr tab create --workspace "$HERDR_WORKSPACE_ID" --no-focus --label <n> --cwd <C> <herdr env words>
+herdr pane wait-output <pane_id> --regex '[>$#%] ?$' --timeout 15000
+herdr agent start <n> --kind claude --pane <pane_id> -- -n <n> --model <m> --effort <e> <claude words>
+herdr pane read <pane_id> --source recent --lines 40
+MSYS_NO_PATHCONV=1 herdr pane run <pane_id> "Read <O>/<n>-brief.md and do the task in it."
+```
+
+**herdr, PowerShell:** the same, with `--workspace $env:HERDR_WORKSPACE_ID` and no `MSYS_NO_PATHCONV=1`.
+
+The rules that decide whether such a line passes, in the order the guard applies them (all refusals of one start are shown
+together):
+1. The name, duplicate and limit checks, and the `hc` extras (`--bg`, `--name`).
+2. For a clone role (a worker name whose kind is in `cloneRoles`): K-1 (no registry entry of this project for the
+   name), K-3 (state `preparing`), K-2 (`--cwd` is not exactly `<D>/<n>`: missing, a variable, `.`, the project, a
+   subdirectory of the clone, another clone, a link into a clone), and K-4 when `hc run` starts a program that is not
+   `claude`. `herdr agent start` has no `--cwd`, so only K-1 and K-3 apply to it; the pane's tab was created with the
+   clone as `--cwd`, and the pane that `agent start` names is not checked against it ([Limits](#worker-clones-known-limits)).
+3. For every other start, K-2 when its `--cwd` is a clone or inside the clones directory, or when an `hc run` `--cwd`
+   cannot be read: a clone belongs to the worker of its name.
+4. The profile checks ([What the tabs guard checks at a worker start](#what-the-tabs-guard-checks-at-a-worker-start)), for
+   a clone start as for any profiled start: the claude arguments, the environment words, no variable or substitution
+   (D-8), the program is `claude` or `claude.exe` or the recorded path (D-10), the environment words of the start are a
+   closed list (D-11), the start is the first command of its call (D-13), the herdr start order, and the start state.
+   The task text of a clone start is judged by K-4 (a task that spells the clone path is refused; point the worker to
+   its brief file instead).
+5. The directory rule of the profile (inside the project, judged as it really is; see [The directory of a profiled
+   start](#worker-profile)) has one exemption for a registered clone: a directory under the clones directory is not
+   judged against the project but against the clone it lies in, by the one function that `hc run --cwd`, `herdr tab
+   create --cwd` and a profiled `hc run` without `--cwd` (the session's directory) all call. Which clone is the right
+   one for the name is K-2's decision (steps 2 and 3). With `isolation.clone` off there is no exemption: a clone
+   directory is outside the project, and an `hc run --cwd <a clone directory>` is refused with the outside-the-project
+   text and no `clone:` text. The rule as built, for a directory under `<D>/<name>`:
+   - the real path of the start directory must lie inside the real path of the clone, and no component from the clone
+     root down may be a link or junction; a link on the way, a path that leaves the clone, a read that fails or does not
+     finish in time, and a registered clone directory that is itself a link or junction are refused with the same text
+     as for the project, `--cwd <value> is outside the project (<project dir>): the guard would neither count nor watch
+     the tab; start it in the project or a worktree under .claude/worktrees` (a clone that does not exist is left to K-1
+     and K-3);
+   - the clone's own `.git` and `.claude`, and anything inside them (`.git/hooks`, `.claude/ghorc-out`), are refused with
+     `worker profile: --cwd <value> is inside <.git or .claude> of the project, which holds the settings and hooks that
+     steer sessions; start the worker in the project directory or in a worktree under .claude/worktrees.` A clone has no
+     worktree exemption: `.claude/worktrees/<name>` inside a clone is refused like any `.claude` path. Names are compared
+     without case on Windows and macOS, and the Windows name rules (trailing dots and spaces, short names, colons,
+     device names, `\\?\` prefixes) apply to the part below the clone root as they do below the project root;
+   - the clone root itself and ordinary directories inside it (`<clone>/src`, a directory that does not exist yet) pass this
+     rule, and only the clone rules (K-1 to K-4) answer for them; the clones directory itself passes it too, and the clone
+     rules answer for it;
+   - an `hc run` without `--cwd` is judged by the directory of the session in the same way. A lead whose own session
+     directory is inside a clone is answered first by K-4 (the lead runs nothing in or on a clone), so the directory
+     texts above are not shown to it through the hook.
+6. D-14 is judged for a clone start too: the start directory is the clone, and the `.claude/settings.json` there must be
+   the file the pre-start check ran with (the same comparison and the same text, with the clone path in it). The clone
+   holds the `.claude/settings.json` of its base revision, which `prepare` has compared with your HEAD (C-7). So a
+   clone start passes when your checkout's file is the committed one; when your file is uncommitted, edited since the
+   check, or git-ignored (a clone then has none), the start is refused with D-14, and the fix is the one in the text:
+   make the two files the same, or start the worker in the project directory.
+
+A clone start is the first command of its call like every profiled start; a start behind another command
+(`echo hi && hc run ...`, `cd <project> && hc run ...`) is refused with the D-13 text.
+
+### What the tabs guard does for clones
+
+Only while `isolation.clone` and `isolation.workerProfile` are on; with the key off nothing here runs and nothing under
+`clones-*` is read.
+- **Attribution.** A worker whose session runs in a clone counts as this project's worker on herdr and hc: the limits
+  (`tabs.maxWorkers`), the flags (BLOCKED, STALLED, NORESULT, GONE) and the Stop block apply as for any worker.
+- **Start checks** K-1 to K-4 and the two extra texts below, as described above, with the profile checks of the start (D-13,
+  D-14) on top.
+- **K-4** on the lead's shell commands, described in the next subsection.
+- **SessionStart**: when the project has clone entries, one line is added to the SessionStart text (also when no tab backend
+  answers): `clones: <n> (<state>, <k> takes, <age>d)[, ...]: take with node "<plugin>/scripts/clone.cjs" take --name <n>;
+  drop after the merge.` Nothing is printed while there are no entries.
+- **Cost.** With the key off, none. With it on, an ordinary shell command costs one text test (about 0.3 microseconds when
+  it names nothing) and the segment pass only on a hit; a clone-role start adds seven file-system calls (one `.meta`
+  check, one registry read, five realpaths). The whole hook as a process, median of 20 runs on one machine with fake
+  backends: an ordinary command within the noise of a process start; a clone-role `hc` start 20 to 65 ms slower in earlier
+  runs and about 4 ms slower in the last (76 ms against 80 ms). No new hook and no spawn. `prepare` costs a fetch of the base's history and a checkout (seconds to minutes on a large repository); `take`
+  one status of the clone and the copies.
+
+The texts (the clone line is shown with the other refusals of the start, under a `tabs-guard:` header, and K-2 comes with a
+`Corrected form:` line that is accepted when fed back):
+
+| id | text printed | cause | what the lead does |
+|---|---|---|---|
+| K-1 | `clone: <n> has no prepared clone; while isolation.clone is on a <kind> works in one: node "<plugin>/scripts/clone.cjs" prepare --name <n> --from <rev>, then start it with --cwd <the printed clone>.` | no valid registry entry for this project (none, broken, or of another project) | run `prepare`, then start with `--cwd <C>` |
+| K-2 | `clone: <n> starts only in its own clone: --cwd <C>.` | `--cwd` is not exactly the clone (see above); also for a non-clone name whose `--cwd` is a clone | use the corrected form |
+| K-3 | `clone: <n>'s clone is not ready (state preparing); drop it and prepare again.` | a `prepare` is running or failed | `drop --name <n>`, then `prepare` again |
+| K-4 | `clone: the lead runs nothing in or on a clone (<p>): its files and .git are the worker's, and git config there runs programs (core.fsmonitor, core.pager, aliases). Read its files with the Read tool; take the result with node "<plugin>/scripts/clone.cjs" take --name <n>.` | a command names a clone (below), or `hc run` of a clone role starts a program that is not `claude` | read with the Read tool; use `take`; never run a command in or on a clone |
+| CLONE_UNREADABLE | `clone: the clones directory could not be resolved (internal error), so the start is refused.` | the guard could not resolve the clones directory | run `clone.cjs list`; if it prints the same, report the message to the owner |
+| registry read failure | `clone: the clone registry could not be read (<message>), so the start is refused.` | reading the registry entry threw an error | report `<message>` to the owner; `clone.cjs list` shows what the code sees |
+| CLONE_LATE | `clone: the time for this decision was used up before the clone registry could be read, so the start is refused.` | the guard's one 6 second deadline ran out before the registry read | run the same start again; if it repeats, the machine is slow or the disk is stalled |
+
+#### K-4: what counts as naming a clone
+
+K-4 is a check of the **command text** of the lead's Bash or PowerShell command (and of a subagent's); it is not applied to
+a worker. It is a seat belt against the lead's own mistakes, not a boundary: it reads the words of the command and refuses
+the ones that name the clones directory; it does not run the shell or model its state. A variable, an earlier `cd`, a link
+inside the project that points into a clone, or a script reaches a clone unseen.
+
+The command is split into segments (`;`, `&&`, `||`, `|`, line breaks, and a second reading with `\` as `/`) and words.
+A word **names a clone** when:
+- it contains the path of the clones directory (either spelling, the realpath form and the raw form) or the bare name
+  `clones-<hash>` of this project, anywhere in the word, also behind a variable (`%TEMP%/ghorc-x/clones-...`);
+- it has a glob character (`*`, `?`, `[`) and the part up to the last separator before the first glob character resolves
+  to the clones directory, to a directory above it, or to a place under it; or that part cannot be placed (a rooted path
+  that is not a drive form, on Windows, such as `/var/x/*`; or a variable or `~` path, or no working directory) and the
+  command text also holds `clone` in any case;
+- it has the shape of a clones-directory name with a glob (`clones*`, `clones-<glob>`, `clone*s-`) and does not point
+  inside the project;
+- it has no glob and resolves to the clones directory, to a place under it, to the system temp directory, or to a directory
+  between the temp directory and the clones directory (the ghorc temp directory included); or it expands, through bash
+  braces (`{a,b}`, `{1..3}`), to any of those; or its braces cannot be expanded with certainty (more than 64 alternatives
+  in total, a word longer than 4096 characters, or an integer range whose end or step is written with more than 15
+  digits or is not a safe integer: such a range is refused before anything is expanded).
+
+Relative words are placed with the working directory of the hook; `.` and `..` are folded; on Windows `/tmp/...` is the
+system temp directory and `/c/...`, `/mnt/c/...`, `/cygdrive/c/...` are drive forms.
+
+**Exempt:**
+- the words of a clone start that the start's own checks judge: for `herdr tab create` the values of `--cwd` and `--label`,
+  for `hc run` those of `--cwd` and `--name`, for `herdr agent start` none; the program, the other words, the environment
+  words and the task text are judged like any command. A subagent has no start exemption;
+- three kinds of words of the plugin's own clone CLI segment, and nothing else in it: the program word (exactly `node` or
+  `node.exe`, or the path of a node binary named `node` or `node.exe` that lies neither inside a clones directory nor
+  inside the project; a path that cannot be placed, such as a variable or `~`, is not exempt), the node flags
+  `--no-warnings`, `--no-deprecation` and `--enable-source-maps`, and the script word, which must resolve to exactly
+  `<plugin>/scripts/clone.cjs`; and a `--cwd` (or `--cwd=`) value that is exactly the project directory. The segment must
+  begin with `node` (no environment or assignment words in front). Every other word of that segment is judged like any
+  word: a clone name path, `--into <clone>/x`, a `--cwd <clone>`, a redirect target, a further path. So the lines in the
+  guard's own texts (`prepare --name <n> --from <rev>`, `take --name <n>`, `drop --name <n>`, `list`) pass, and
+  `node "<plugin>/scripts/clone.cjs" take --name <n> --into <clone>/x` is K-4. A command with a backtick is never exempt;
+- words that are below the temp directory but not under the clones directory (a ghorc state file, another tool's directory,
+  the project itself).
+
+**Out of reach** (these pass K-4): a path filled in only when the shell runs (a variable or a command substitution), an
+earlier `cd` in the same command or session, a link or junction, inside or outside the project, that leads to a clone (the
+rules read the spelling of the words and do not follow links: `cat <link>/a.txt` is allowed), a brace word that holds
+white space (it is read as ordinary text, so `{"a b",c}` is not expanded), another spelling of the directory that is neither of the two keys (an 8.3 short name), a relative word when the command
+text has nothing the test can see (`ls .` with the working directory inside the clones directory), braces inside quotes,
+and anything a program does with a path it builds itself.
+
+**False hits to expect** (a lead meets one of these; the refusal is not about a clone it touched):
+- a plain word that is the system temp directory or the ghorc temp directory (`ls <tmp>`, `cd <tmp>`, `find <tmp> -name x`),
+  a glob over them (`rm <tmp>/*.log`), and a glob whose fixed part is an ancestor of the clones directory (`ls <tmp>/gh*`);
+  so `ls /tmp` and `rm -rf /tmp/x-*` are refused when the clones live under that temp directory, although the command is
+  harmless;
+- on Windows, any glob over a rooted non-drive path (`ls /usr/bin/*`, `ls /*`, `rm /var/x/x*`), and `ls /tmp`;
+- a word of the shape rule outside the project: `rm clones-*.log` run from outside the project, and in the project with a
+  companion path word outside it (`cp clones-* ../backup/`); also a hex-looking name followed by a glob (`clones-dead*`).
+  A file named `clones-notes.txt`, `clones.md` or `src/clones-list.js` is not refused;
+- brace words with more than 64 alternatives (`echo {1..100}`), an integer range with an end or a step of more than 15
+  digits (`echo {1..1000000000000000}`), and a brace JSON word without blanks and with more than 64 top-level commas;
+- an unplaced glob (`$HOME/x*`, `~/x*`) in a command whose text also holds `clone` anywhere (a commit message, a branch
+  name, `git clone`);
+- a start whose task text, `--add-dir` or environment word spells the clone path (by design: write the brief to the
+  outbox and name the file);
+- `node <other>/clone.cjs ...` or a relative `node scripts/clone.cjs ...` run from a directory that is not the plugin
+  root; `NODE_OPTIONS=... node <plugin>/scripts/clone.cjs ...` and `env X=1 node ...` when the command names a clone;
+  a program word that is `./node`, `node.cmd`, `node.bat` or a `node` file in the project or a clone;
+- a clone CLI line that carries a clone path in a word other than the three exempt kinds (`--cwd <clone>`,
+  `--into <clone>/x`, `> <clone>/f`); the CLI itself refuses a `--cwd` or `--into` inside a clone (C-29), so the
+  documented lines use the project directory;
+- a subagent's start of a clone worker.
+
+When a refusal looks wrong, rewrite the command so it names no clone (use the Read tool for a clone's files and `take` for
+its result); do not look for a spelling the guard misses.
+
+### The texts of clone.cjs
+
+Every line below starts with `clone: ` as printed; `<D>` is the clones directory, `<n>` the name, `<plugin>` the plugin
+root. The reader is the lead unless the cause says the owner. Exit code 1 for each refusal.
+
+| id | text printed | cause | what the reader does |
+|---|---|---|---|
+| C-1 | `clone: isolation.clone is off in .claude/ghorc.json, so worker clones are not used.` | `prepare` with the key off | the owner switches it on (item `clone`), or the lead works without clones |
+| C-2 | `clone: .claude/ghorc.json is invalid (<reason>); fix it first (node scripts/check-config.cjs).` | the config does not load; also `take` and `drop` (not `drop --discard`) | fix the file, run the command again |
+| C-3 | `clone: <n> is not a worker name whose role is in isolation.cloneRoles (<roles>).` | the name is not `<pkg>-<role>` with a role on the list | use a valid name or a role on the list |
+| C-4 | `clone: git <v> is older than 2.41; clones need git --attr-source, which keeps a worker's .gitattributes from choosing filters. Update git.` | `prepare` or `take` with an older git | update git |
+| C-5 | `clone: <n> already has a clone (<state>) at <D>/<n>; take its result, or drop it: node "<plugin>/scripts/clone.cjs" drop --name <n>.` | a registry entry of that name exists | `take`, or `drop` |
+| C-5 (second form) | `clone: <D>/<n> exists without a registry entry; remove it by hand, then prepare again.` | a directory of that name without an entry (a failed removal, or a hand-made one) | remove the directory, `prepare` again |
+| C-6 | `clone: <rev> is not a commit in this repository (<message>).` | the revision does not resolve, or git failed | name a commit; `git fetch` first when it is a remote branch |
+| C-7 | `clone: <rev> and this checkout's HEAD differ in session config paths, which a worker in the clone would load: <paths>[ and <m> more]. Bring this checkout to that config first (the owner works with it here), or base the clone on a revision without these changes.` | `<rev>` changes a session-config path against your HEAD (at most 10 are named) | the owner brings the checkout to that config, or the lead picks another revision |
+| C-8 | `clone: seed <p> is not ignored by git in this checkout; only ignored paths (dependencies, build caches) can be seeded.` | a `cloneSeed` entry that git does not ignore in this checkout (a refusal of another kind is C-30) | the owner fixes `isolation.cloneSeed` or `.gitignore` |
+| C-9 | `clone: preparing <n> failed at <step>: <message>; the clone and its entry were removed.` | a step failed: `the clones directory`, `the registry entry`, `git init`, `the clone config`, `fetch`, `checkout`, `copying .claude/ghorc.json`, `copying the seeds` | read `<message>`, fix the cause (disk, permissions, a path with a long name), `prepare` again |
+| C-10 | `clone: no clone named <n> (node "<plugin>/scripts/clone.cjs" list shows them).` | `take` or `drop` of a name without an entry | `list`, correct the name |
+| C-11 | `clone: <n> is not ready (state preparing: a prepare is running or failed); drop it and prepare again.` | `take` of an entry still `preparing` | `drop`, `prepare` again |
+| C-12 | `clone: <n> is still working; take its result after its report line (DONE or BLOCKED).` | `take` while the tab list shows the worker `working` | wait for its report line |
+| C-13 | `clone: <k> changed files to take, more than isolation.cloneMaxFiles (<max>); nothing was taken. Generated files that belong in .gitignore are the usual cause; otherwise the owner raises the limit.` | more changed files than `cloneMaxFiles` | add generated files to `.gitignore` (in the clone's base) or the owner raises the limit |
+| C-14 | `clone: <x> MB of changed files, more than isolation.cloneMaxTotalMb (<max>); nothing was taken.` | the total size is over `cloneMaxTotalMb` | the owner raises the limit, or the worker removes the large files |
+| C-15 | `clone: the first take of <n> needs --branch <new branch> (take makes a worktree at .claude/worktrees/<branch> from the base) or --into <an existing clean worktree>.` | a first take with neither option | give one |
+| C-16 | `clone: branch <b> <why>; pick another name, or use --into <its worktree>.` | `<why>` is `is not a valid branch name` or `already exists` | another branch name, or `--into` |
+| C-17 | `clone: <dir> is not a worktree of this repository (git worktree list).` | `--into` or the recorded intake is not a worktree (or lies inside the clones directory) | name a listed worktree |
+| C-18 | `clone: the intake <dir> has uncommitted changes; commit or discard the previous take first.` | the intake is not clean | commit or discard, then `take` again |
+| C-19 | `clone: take #<k> of <n> conflicts with <branch> in <files>; the intake is back as it was. To apply it by hand: git -C <dir> cherry-pick --no-commit refs/ghorc/takes/<n>, resolve the conflicts, then commit.` | the take conflicts with the branch | apply by hand as the text says |
+| C-20 | `clone: <D>/<n> is no longer a plain directory; nothing was read.` | the clone directory was replaced by a link or a file | `drop --name <n> --discard` after the owner has looked |
+| C-21 | `clone: <step> failed: <message>; nothing was taken.` | a git call or a stage failed (`<step>` names it, `recording the take` included); a cherry-pick that fails without a conflict is here | read `<message>`; the intake is back as it was; run again |
+| C-22 | `clone: <n> still has a live tab; close it first.` | `drop` while a tab of that name is listed | close the tab, `drop` again |
+| C-23 | `clone: <n> has <k> changed files that were never taken and <m> paths listed as not taken; take them, or drop --discard once the owner has seen the list (<D>/.meta/<n>.not-taken.txt).` | `drop` with untaken files or not-taken paths; the line is followed by `never taken (<K>):` and `listed as not taken (<M>):` with the first 20 names of each, then `- and <N> more` | `take`; or the owner sees the list, then `--discard` |
+| C-24 | `clone: could not remove <D>/<n> (<code>); close programs that use it and run drop again.` | a program holds a file in the clone | close it, `drop` again |
+| C-25 | `clone: the registry entry of <n> belongs to <other>; nothing was done.` | the entry names another project root | none for this project; the entry is not yours |
+| C-26 | `clone: note: tool configuration changed in this take (<groups>); it runs or steers programs on this machine when you test or build, open the editor or push, so read that diff before running anything.` | the take wrote or deleted files of the tool-config lists; `<groups>` is `test or build: <files>; editor: <files>; CI: <files>` (a group without files is left out; 20 names in all, dealt out one at a time over the groups that have files in that order, so each shows its first names, then ` and <N> more` for the rest) (a note, exit 0) | read `git -C <intake> diff --cached -- <file>` for each file named, first |
+| C-27 | `clone: <n> is in use by another clone command (pid <pid>, since <time>); wait for it to end, or remove <D>/.meta/<n>.lock if that process is gone.` | another `prepare`, `take` or `drop` of that name holds the lock | wait; remove the lock file only when that process is gone |
+| C-28 | `clone: <D>/.meta/nohooks is not an empty real directory; git is pointed at it for hooks, so it must hold nothing. Empty it and run the command again.` | the hooks directory has content or is a link (a worker's allowed command can write there) | empty it, run again; ask the owner how it got filled |
+| C-29 | `clone: <dir> is inside a worker clone, which is not a project; run the command for the project (--cwd <project directory>).` | the working directory, `CLAUDE_PROJECT_DIR`, `--cwd` or the `--into` of `take` is inside a clone (a link or junction to one included); printed before any git call, for every command | run the command for the project: `--cwd <project directory>` |
+| C-30 | `clone: seed <s> is refused: <why>.` | `prepare` refuses a `cloneSeed` entry; `<why>` is one of the lines below. The config check reports the same reasons (`isolation.cloneSeed[<i>]: prepare would refuse this seed: <why>`) | the owner fixes `isolation.cloneSeed` (a seed that is simply not ignored is C-8) |
+
+The `<why>` of C-30, as printed:
+
+| `<why>` | the entry |
+|---|---|
+| `<first link> is a link in this checkout, and a seed path holds no links` | is a link, or passes through one (`<first link>` is that path from the project root) |
+| `it is not a string` | is not a string |
+| `it is empty` | is empty (after a leading `./` and a trailing `/` are dropped) |
+| `it is not a path relative to the project` | is absolute or starts with a drive letter |
+| `it has an empty path component` | has `//` in it |
+| `it has the component .` | is `.` or has a `.` component |
+| `it has the component ..` | has a `..` component |
+| `it names .git` | has a component `.git` (also with trailing dots or blanks) |
+| `the name <name> cannot be checked out on every platform (a reserved or short name, a trailing dot or space, or a character Windows refuses)` | has a component like `GIT~1`, `con`, `x.` or `a:b` |
+
 ## Limits
 
 These are the gaps and the false refusals the checks have today. Everything in "Holes left" is allowed today.
@@ -1335,3 +1871,85 @@ say not to start one.
   (see "When it has to run again"). A project settings file that changes while the check runs makes the verdict read
   stale afterwards (the key is computed before the sessions).
 - The two-session form ran live twice on Claude Code 2.1.332 on Windows; nothing was run on Linux or macOS.
+
+### Worker clones, known limits
+
+The sentence of [Worker clones](#worker-clones) first: a clone keeps a worker's file tools and its git away from your
+checkout; it does not contain the programs the worker runs: on native Windows an allowed command still runs with your full
+rights, and the files a take copies are code that your tests will run.
+
+What the clone and the take do not do:
+- **Programs are not confined.** An allowed command the worker runs (`npm test`, `git commit`) can write anywhere you can,
+  including your real checkout, `<D>/.meta` (the registry, the lock, the hooks directory) and the outbox. The clone
+  confines file tools and git, not programs. The git config of the clone is the worker's, so it can name programs that
+  run in its own session. Taken files are worker code: `checks.fast` in the intake runs them, as it does for a worker
+  branch today, and a changed tool-configuration file (`package.json`, a build, editor or CI config) is only flagged
+  (C-26), not refused.
+- **Case.** A case-only rename (`bin.dat` to `BIN.dat`) is taken as one file written and one deleted, because the take
+  lists the clone with `core.ignorecase=false`. On a directory that the file system treats as case-sensitive (on Windows
+  `fsutil file setCaseSensitiveInfo`), files that differ only in case are listed as not taken (`case collision with
+  <other>`) and counted by `drop`; this ran on Windows only, not on Linux or macOS.
+- **Submodule content** is neither in the clone nor taken; files that the base's rules ignore are never taken (a file that
+  only the clone's own rules hide is listed, see "Which new files count"), and untracked build output that is not ignored
+  is taken (up to the limits); LFS files are pointers in the clone, and a changed LFS file goes through the project's lfs
+  filter at the take.
+- **A junction or link in the clone that leads to your project** makes `take` list names that are outside the clone (for
+  example `jp/CLAUDE.md` for a junction `jp`) in the not-taken block that is printed to the lead. Nothing behind the link is
+  copied; the printed names are those of your own project.
+- **Tool-configuration files are taken.** C-26 is a note: the files it names (build, editor and CI configuration) are in
+  the intake, and what they run is decided by your tools when you use them.
+- **Files that the settings run are ordinary content.** A script that the project's settings run as a hook
+  (`sh scripts/hook.sh`), a `statusLine` command, an MCP server `command` or another command named in a settings file is
+  an ordinary project file for a clone. A branch you base a clone on, or a worker, can change it: `prepare` does not
+  compare it with your HEAD, and `take` copies a worker's change of it without a note and without a not-taken line. Only
+  the settings files themselves (and links to them) are session config. What the owner does: before running a session
+  in the intake, or merging it, read the diff of every file that a settings file runs (`git -C <intake> diff --cached`),
+  and choose the base revision of a clone with this in mind.
+- **An uncommitted change of `.claude/settings.json`** in your checkout is not compared by `prepare` (it compares committed
+  revisions). It is caught at the start of the worker by D-14, which compares the settings file of the start directory
+  with the file the pre-start check ran with.
+- **A `cloneSensitive` glob with many `*`** is turned into a regular expression with one `[^/]*` per `*`. A worker file name
+  that is long and almost matches such an entry can make the match slow (not run); an owner glob of that kind is unusual.
+- **Your own filters run on taken content.** The base's attributes with your git config (`filter.*.clean`, LFS) run at the
+  `git add` of the take; only the worker's attributes are kept out (`--attr-source`).
+- **Dependencies are not in a clone** unless seeded; a seed loses its links (a pnpm layout breaks), costs a copy per clone,
+  and a seed that is ignored only through a `.gitignore` that is not committed is not caught by the check of C-8 as you
+  see it. Each clone holds the full history of its base.
+- **The snapshot is per file.** A process the worker left running can change files between the reads; a file that
+  changes while it is read is caught (`changed while reading`), a set of files is not read atomically.
+- **The nested-repository defence is a second layer** (`submodule.recurse=false`, `diff.ignoreSubmodules=all`,
+  `--ignore-submodules=all`, and a check of every gitlink path): the `core.fsmonitor` route was already closed by an
+  earlier option, and other keys of a nested config were not tried.
+- **A clone path swapped for a link** between the directory check and git's status is not re-checked inside git; the
+  candidate files are still checked one by one, so the effect is a listing, and the copy refuses them (`link in path`).
+- **Windows 8.3 short names**: a component that looks like one is refused, but a real alias was not tried on this machine.
+  HFS+ and Unicode-ignorable aliases of `.git` are not recognised by ghorc (git's own `core.protectHFS` covers the checkout).
+  On posix a file swapped for a FIFO between the check and the open is guarded with `O_NONBLOCK`; no FIFO test ran.
+- **The exec bit on Windows** comes from the base; new files are 0644.
+- **Shallow or partial project repositories** were not tried: `prepare` prints git's error (C-9).
+- **`prepare` does not check `isolation.workerProfile` itself**: the cross-key is the config check (a fatal problem, so C-2).
+- **`list` and the SessionStart line read the registry without a lock.**
+- **Clones accumulate** until `drop`; the worker's ghorc ledger lines under `<C>/.claude/ghorc-out/` go with the clone.
+- **Linux `/tmp`** may be emptied at boot (not checked per distribution): set `GHORC_TMP` to a persistent directory.
+
+What the guard does not see (all of this is allowed today):
+- **K-4 judges command text.** A path filled in by a variable or a command substitution, a relative path after an earlier
+  `cd`, a link or junction (inside the project or outside it) that leads to a clone, a brace word that holds white space,
+  a script, or a program that builds the path itself reaches a clone unseen: it stops mistakes, not a determined lead.
+  The other way round, the false hits listed above are refused although the command is harmless (`ls /tmp` and
+  `rm -rf /tmp/x-*` while the clones live under that temp directory).
+- **The real-path check of a clone's start directory is a point-in-time check**, like the one for the project (a clone
+  directory replaced or recreated between the check and the start is not seen), and the Windows 8.3, stream and device
+  name rules were read from the code for a clone, not run on a clone path.
+- **On herdr** the guard binds a clone to the `--cwd` of `tab create`; the pane that `herdr agent start` names is not
+  checked against it. A shell pane made by `tab create --cwd <clone>` for a clone label lets the lead type there, and what it
+  types is checked only when the command names the clone path.
+- **A worker the guard does not see** (the cases of [The tabs guard (what it does not see)](#the-tabs-guard-what-it-does-not-see))
+  is not in a clone.
+
+Not run live:
+- No clone worker was started in a real herdr or hc tab. Starts, attribution and the `clones:` line ran against the guard
+  with recorded lists. Whether Claude Code asks the folder-trust question in each new clone is not known.
+- The take pipeline did not run on Linux: WSL2 on the test machine has git 2.34, which lacks `--attr-source`. Case collisions
+  were tested on a case-sensitive Windows directory only (not on a Linux or macOS file system), and the Linux start forms
+  were not run through the guard.

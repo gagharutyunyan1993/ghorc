@@ -74,6 +74,8 @@ function checkCiRetry(c, problems) {
 
 // isolation: values of the subagent confinement and worker profile keys, plus one cross-key rule (the profile sets the
 // permission mode, so worker.permissionArgs must be []). Wrong types are reported by the generic check; all problems are fatal.
+// literal list, also in lib/clone.cjs (CLONE_ROLE_CHOICES); integrator and release are not clone roles
+const CLONE_ROLE_CHOICES = ['implementer', 'reviewer', 'reviewer-critical', 'scout', 'consult', 'media', 'log-reader'];
 const TOOL_NAME = /^[A-Za-z]+$/;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const DOMAIN_NAME = /^(?:\*\.)?(?:localhost|[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+)$/;
@@ -115,6 +117,45 @@ function checkIsolation(c, problems, data) {
   each('denyRead', (v, at) => {
     if (typeof v !== 'string' || !v.trim()) problems.push(`${at}: must be a non-empty path`);
   });
+  // worker clones: roles, paths, limits; clone itself needs the worker profile (cross-key below)
+  each('cloneRoles', (v, at) => {
+    if (typeof v !== 'string' || !CLONE_ROLE_CHOICES.includes(v)) {
+      problems.push(`${at}: ${typeof v === 'string' ? v : JSON.stringify(v)} cannot work in a clone (allowed: ${CLONE_ROLE_CHOICES.join(', ')})`);
+    }
+  });
+  const parts = (v) => v.split(/[\\/]+/);
+  const relative = (v) => !path.isAbsolute(v) && !/^[A-Za-z]:/.test(v) && !/^[\\/]/.test(v);
+  each('cloneSeed', (v, at) => {
+    if (typeof v !== 'string' || !v.trim() || !relative(v) || v.includes('\0') || parts(v).some((p) => p === '..' || p.toLowerCase() === '.git')) {
+      problems.push(`${at}: must be a relative path inside the project without ".." or ".git"`);
+      return;
+    }
+    // the forms prepare always refuses (lib/clone.cjs seedProblem): a name that cannot be checked out everywhere, ".", a trailing dot
+    const why = require('./clone.cjs').seedProblem(v);
+    if (why) problems.push(`${at}: prepare would refuse this seed: ${why}`);
+  });
+  each('cloneSensitive', (v, at) => {
+    // a leading "/" or "./" and a trailing "/" are dropped before matching (secrets, secrets/, /secrets/** and ./secrets all name secrets)
+    if (typeof v !== 'string' || !v.trim() || /^[A-Za-z]:/.test(v.trim()) || v.includes('\0') || parts(v).includes('..')) {
+      problems.push(`${at}: must be a non-empty relative glob without ".."`);
+      return;
+    }
+    const why = require('./clone.cjs').sensitiveProblem(v);
+    if (why) problems.push(`${at}: matches nothing: it ${why}`);
+  });
+  const limit = (k, hi, whole) => {
+    const v = c[k];
+    if (typeof v !== 'number') return;
+    if (!Number.isFinite(v) || v < 1 || v > hi || (whole && !Number.isInteger(v))) {
+      problems.push(`isolation.${k}: expected a ${whole ? 'whole ' : ''}number from 1 to ${hi}, got ${v}`);
+    }
+  };
+  limit('cloneMaxFileMb', 1024, false);
+  limit('cloneMaxTotalMb', 10240, false);
+  limit('cloneMaxFiles', 100000, true);
+  if (c.clone === true && c.workerProfile !== true) {
+    problems.push('isolation.clone: needs isolation.workerProfile true (without the profile a worker in a clone can still read and write the real checkout)');
+  }
   const args = isObj(data.worker) ? data.worker.permissionArgs : undefined;
   if (c.workerProfile === true && Array.isArray(args) && args.length > 0) {
     problems.push('isolation.workerProfile: worker.permissionArgs must be [] while the worker profile is on (the profile sets the permission mode)');
