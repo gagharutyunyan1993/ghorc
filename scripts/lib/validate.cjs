@@ -203,13 +203,11 @@ function checkUnattended(c, problems, data, tpl) {
   }
   // a criticalPaths entry that can match no path protects nothing (the merge gate would skip every merge)
   if (Array.isArray(data.criticalPaths)) {
+    const { critForm } = require('./merge-gate.cjs'); // the gate's own reading of an entry: one definition of "can match no path"
     data.criticalPaths.forEach((e, i) => {
       if (typeof e !== 'string') return;
-      let g = e.trim().replace(/\\/g, '/');
-      for (let n = g.replace(/^\.\//, '').replace(/^\/+/, ''); n !== g; n = g.replace(/^\.\//, '').replace(/^\/+/, '')) g = n;
-      g = g.replace(/\/+$/, '');
-      if (!g || g === '.' || g.split('/').includes('..')) {
-        problems.push(`criticalPaths[${i}]: ${shown(e)} can match no path (it is empty after cleaning, or holds ".."); write a path or a glob below the project`);
+      if (critForm(e) === null) {
+        problems.push(`criticalPaths[${i}]: ${shown(e)} can match no path (it is empty after cleaning, holds "..", "." or an empty path component, or is an absolute path or has a drive letter); write a path or a glob below the project`);
       }
     });
   }

@@ -400,6 +400,33 @@ test('p09 model forms: provider prefix, date suffix, version suffix and context 
   }
 });
 
+test('r4 model forms: a resource path or an ARN names its last segment; opusplan is an alias that holds opus', () => {
+  const same = [
+    ['claude-sonnet-5-5', 'arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-5-5-v1:0'],
+    ['claude-sonnet-5-5', 'arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-5-5-20261001-v1:0'],
+    ['claude-sonnet-5-5', 'projects/p/locations/us-east5/publishers/anthropic/models/claude-sonnet-5-5'],
+    ['claude-sonnet-5-5', 'projects/p/locations/us-east5/publishers/anthropic/models/claude-sonnet-5-5@20261001'],
+    ['claude-sonnet-5-5', 'eu.anthropic.claude-sonnet-5-5-v1:0'],
+    ['claude-sonnet-5-5', 'global.anthropic.claude-sonnet-5-5-v1:0'],
+    ['opusplan', 'claude-opus-5-5'],
+    ['opusplan', 'opus'],
+    ['claude-opus-5-5', 'opusplan'],
+  ];
+  for (const [a, b] of same) {
+    assert.equal(R.sameModel(a, b), true, `${a} / ${b}`);
+    assert.equal(R.sameModel(b, a), true, `${b} / ${a}`);
+  }
+  for (const [a, b] of [
+    ['claude-sonnet-5-5', 'arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-opus-5-5-v1:0'],
+    ['claude-sonnet-5-5', 'projects/p/locations/us/publishers/anthropic/models/claude-sonnet-4-5'],
+    ['opusplan', 'claude-sonnet-5-5'],
+    ['sonnet', 'projects/p/locations/us/publishers/anthropic/models/claude-opus-5-5'],
+  ]) {
+    assert.equal(R.sameModel(a, b), false, `${a} / ${b}`);
+    assert.equal(R.sameModel(b, a), false, `${b} / ${a}`);
+  }
+});
+
 test('p06 samemodel: the same model in another spelling is not another model', () => {
   notUsable(judge(session({ init: { ...session().init, model: 'us.anthropic.claude-sonnet-fake-v1:0' }, models: [] })), "the reviewer ran on the implementer's model (us.anthropic.claude-sonnet-fake-v1:0)");
 });

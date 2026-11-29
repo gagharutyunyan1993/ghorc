@@ -16,6 +16,7 @@ const { atomicWrite, isAlive } = require('./tmp.cjs');
 const ID_RE = /^[a-z0-9][a-z0-9-]{0,17}$/;
 const TASK_STATES = ['queued', 'hold', 'running', 'paused', 'done', 'merged', 'waiting', 'failed'];
 const OWNER_STATES = ['queued', 'hold'];
+const END_STATES = ['done', 'merged', 'failed', 'waiting']; // the states a finished task rests in
 const STEPS = ['prepare', 'implement', 'take', 'check', 'review', 'merge', 'end'];
 const TASK_KEYS = ['id', 'title', 'text', 'from', 'state', 'runner'];
 const RUNNER_KEYS = [
@@ -276,6 +277,59 @@ function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+// Taking over a lock file that was judged stale (its text is `raw`), for the run lock and the queue lock. One taker at a time passes
+// a gate (<file>.takeover, created with the exclusive flag); under it the lock is read again and removed only when it is still
+// exactly the text that was judged stale, so a lock that another taker has created in the meantime is never moved or removed on
+// an old reading. The lock itself is never renamed: a file that is moved away and put back leaves a moment in which a third taker
+// can create the lock, and then two processes hold it. After the removal the caller creates the new lock with the exclusive flag, as
+// everyone does. A taker that does not get the gate, or finds another lock, starts again from reading the lock.
+// -> true when the stale lock is gone and this taker removed it (or it was gone already), false when nothing was removed.
+// A gate older than TAKEOVER_GATE_STALE_MS belongs to a taker that was killed inside it: it is removed. What stays open: a live
+// holder that the caller judged stale by age or by boot time (not by a dead pid) and that releases the lock in the microseconds
+// between the second reading and the removal here.
+const TAKEOVER_GATE_STALE_MS = 10000;
+function takeOverStale(file, raw) {
+  const gate = `${file}.takeover`;
+  try {
+    const fd = fs.openSync(gate, 'wx');
+    try {
+      fs.writeSync(fd, `${process.pid}\n`);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (e) {
+    if (e.code === 'EEXIST') {
+      try {
+        if (Date.now() - fs.statSync(gate).mtimeMs > TAKEOVER_GATE_STALE_MS) fs.rmSync(gate, { force: true });
+      } catch {
+        /* gone, or busy: the next round looks again */
+      }
+    }
+    return false; // another taker is inside, or the gate cannot be made: not removed
+  }
+  try {
+    let now;
+    try {
+      now = fs.readFileSync(file, 'utf8');
+    } catch (e) {
+      return e.code === 'ENOENT'; // gone already
+    }
+    if (now !== raw) return false; // not the lock that was judged: it stands
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      return false; // busy (Windows): the next round looks again
+    }
+    return true;
+  } finally {
+    try {
+      fs.rmSync(gate, { force: true });
+    } catch {
+      /* a gate that stays is removed once it is old */
+    }
+  }
+}
+
 function takeQueueLock(root, opts = {}) {
   const file = queueLockPath(root);
   const wait = Number.isFinite(opts.queueLockWaitMs) && opts.queueLockWaitMs >= 0 ? opts.queueLockWaitMs : QUEUE_LOCK_WAIT_MS;
@@ -315,13 +369,8 @@ function takeQueueLock(root, opts = {}) {
       }
       const gone = isObj(holder) && holder.host === os.hostname() && Number.isInteger(holder.pid) && holder.pid > 0 && !isAlive(holder.pid);
       if (gone || ageMs > stale) {
-        // remove it only when it is still the lock that was judged stale
-        try {
-          if (fs.readFileSync(file, 'utf8') === raw) fs.rmSync(file, { force: true });
-        } catch {
-          /* gone already, or busy: the next round tries again */
-        }
-        continue;
+        if (!takeOverStale(file, raw)) sleepSync(2 + Math.floor(Math.random() * 8)); // another taker is inside the gate
+        continue; // either way the next round reads the lock again
       }
     }
     if (Date.now() >= deadline) return { problem: QL_BUSY(file, wait) };
@@ -352,7 +401,8 @@ const sameJson = (a, b) => JSON.stringify(canon(a === undefined ? null : a)) ===
 //     reason H-1 (the owner may edit the file, but not a task a run is working with);
 //   - what only the runner writes is undone and the task held with H-1: a state that is not an owner state, any change of a
 //     `runner` object, and (for a task the update does not replace) the state and runner of the task itself;
-//   - a task of `known` that is gone from the file is put back from `known`, on hold, reason H-2.
+//   - a task of `known` that is gone from the file is put back from `known`, on hold, reason H-2; a task the run knew in an end
+//     state (done, merged, failed, waiting) comes back exactly as the run knew it, not on hold, and is still listed in `held`.
 // A file that fails validation is left alone. A bad update is a bug of the caller and throws.
 // -> { held: [ids held or restored by this call], problem: null | <text>, doc: the document as written }
 //    `held` is an array of ids; `held.entries` (not enumerable) is [{ id, why }] with what was held or undone and why.
@@ -416,6 +466,11 @@ function writeLocked(root, file, knownTasks, clean, opts) {
     if (was.runner !== undefined) back.runner = JSON.parse(JSON.stringify(was.runner));
     doc.tasks.splice(Math.min(i, doc.tasks.length), 0, back);
     const own = clean[was.id];
+    if (END_STATES.includes(was.state) && !own) {
+      // a finished task the owner tidied away mid-run comes back as the run knew it (state, reason, runner data), not on hold
+      entries.push({ id: was.id, why: 'removed from the queue file during the run' });
+      return;
+    }
     hold(back, own && own.runner !== undefined ? own.runner : back.runner, 'removed from the queue file during the run', H_2(iso));
   });
 
@@ -607,22 +662,22 @@ function acquireLock(root, opts = {}) {
     const [pid, started] = st.free ? ['?', '?'] : [st.pid, st.started];
     return { ok: false, text: st.old ? `${U_8(pid, started)} ${U_8_OLD(file)}` : U_8(pid, started), pid, started };
   };
-  if (tryCreate(file, lock)) return { ok: true, lock };
-  let st = lockState(root, opts);
-  if (!st.free && !st.stale) return refused(st);
-  if (!st.free) {
-    // remove the lock only when it is still the one that was judged stale
-    let again = null;
+  // A stale lock is taken over by takeOverStale (under its gate, removed only when it is still the lock that was judged stale, then
+  // the exclusive create); a taker that did not remove it reads the lock again, so two takers never both end up holding it.
+  for (let i = 0; i < 50; i++) {
     try {
-      again = fs.readFileSync(file, 'utf8');
-    } catch {
-      /* gone already */
+      if (tryCreate(file, lock)) return { ok: true, lock };
+    } catch (e) {
+      if (!TRANSIENT.includes(e.code)) throw e;
+      sleepSync(5 + Math.floor(Math.random() * 20)); // Windows: a file another process has just removed refuses to be created for a moment
+      continue;
     }
-    if (again === st.raw) fs.rmSync(file, { force: true });
+    const st = lockState(root, opts);
+    if (st.free) continue;
+    if (!st.stale) return refused(st);
+    if (!takeOverStale(file, st.raw)) sleepSync(2 + Math.floor(Math.random() * 8)); // another taker is inside the gate
   }
-  if (tryCreate(file, lock)) return { ok: true, lock };
-  st = lockState(root, opts);
-  return refused(st);
+  return refused(lockState(root, opts));
 }
 
 // Removes the lock when this process holds it. -> true when removed.

@@ -312,8 +312,32 @@ T('p07 crit: src/auth, src/auth/, /src/auth/** and ./src/auth all cover everythi
   assert.equal(mergeGate.gate(s.root, s.cfg, s.task).ok, true);
 });
 
+T('r4 crit: an entry matches the changed path and every directory above it (clone.globMatch against each prefix)', () => {
+  const stops = ['**/auth', 'src/auth*', 'src/auth/*', 'src/auth/**', 'src/auth', 'src/auth/', 'src/au*', '**'];
+  for (const entry of stops) {
+    const r = mkRepo({ files: { 'src/auth/sub/login.js': 'x\n' }, critical: [entry] });
+    const g = mergeGate.gate(r.root, r.cfg, r.task);
+    assert.equal(g.ok, false, entry);
+    assert.match(g.text, /^merge skipped: src\/auth\/sub\/login\.js matches criticalPaths \(/, entry);
+    assert.equal(tipOf(r.dir, 'refs/heads/unatt'), r.b0, entry);
+  }
+  // an entry that matches neither the path nor a directory above it protects nothing else
+  for (const [file, entry] of [['src/auth/sub/login.js', 'src/*/login.js'], ['docs/sub/x.md', 'docs/*.md'], ['src/authors/x.js', 'src/auth'], ['src/authors/x.js', 'src/auth/**']]) {
+    const r = mkRepo({ files: { [file]: 'x\n' }, critical: [entry] });
+    assert.equal(mergeGate.gate(r.root, r.cfg, r.task).ok, true, `${entry} does not cover ${file}`);
+  }
+});
+
+T('r4 crit: critForm reads an entry once for the gate and for the config check; absolute and dotted forms can match no path', () => {
+  assert.deepEqual(mergeGate.critForm(' ./src\\auth/ '), { g: 'src/auth' });
+  assert.deepEqual(mergeGate.critForm('/src/auth/**'), { g: 'src/auth/**' });
+  for (const dead of ['', ' ', '.', './', '/', '../x', 'a/../b', 'src/./auth', 'src//auth', 'C:/proj/src', 'C:\\proj\\src', 'c:x', '//server/share', '\\\\server\\share', '\\\\?\\C:\\proj']) {
+    assert.equal(mergeGate.critForm(dead), null, JSON.stringify(dead));
+  }
+});
+
 T('p07 crit: an entry that can never match is a gate failure with its text', () => {
-  for (const entry of ['../x', 'a/../b', '', './', '/']) {
+  for (const entry of ['../x', 'a/../b', '', './', '/', 'src//auth', 'src/./auth', 'C:/proj', '//server/share']) {
     const r = mkRepo({ files: { 'x.txt': 'x\n' } });
     const g = mergeGate.gate(r.root, { ...r.cfg, criticalPaths: [entry] }, r.task);
     assert.equal(g.ok, false, JSON.stringify(entry));

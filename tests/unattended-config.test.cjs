@@ -129,8 +129,11 @@ test('p09: the same model in another spelling, or an alias next to an id that ho
 });
 
 test('criticalPaths: an entry that can never match is a config problem with a text', () => {
-  const dead = (i, e) => `criticalPaths[${i}]: ${JSON.stringify(e)} can match no path (it is empty after cleaning, or holds ".."); write a path or a glob below the project`;
+  const dead = (i, e) => `criticalPaths[${i}]: ${JSON.stringify(e)} can match no path (it is empty after cleaning, holds "..", "." or an empty path component, or is an absolute path or has a drive letter); write a path or a glob below the project`;
   assert.deepEqual(un({}, { criticalPaths: ['src/auth', '../x', '', './', 'a/../b', '/src/auth/**'] }), [dead(1, '../x'), dead(2, ''), dead(3, './'), dead(4, 'a/../b')]);
+  assert.deepEqual(un({}, { criticalPaths: ['C:/proj', 'C:\\proj\\x', '//server/share', 'src//auth', 'src/./auth', '.', '././'] }), [
+    dead(0, 'C:/proj'), dead(1, 'C:\\proj\\x'), dead(2, '//server/share'), dead(3, 'src//auth'), dead(4, 'src/./auth'), dead(5, '.'), dead(6, '././'),
+  ]);
   assert.deepEqual(un({}, { criticalPaths: ['src/auth', 'src/auth/', '/src/auth/**', './src/auth'] }), []);
 });
 

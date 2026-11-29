@@ -57,12 +57,13 @@ function queueStop(problem) {
 const roundUsd = (x) => Math.round(x * 1e6) / 1e6;
 
 // What a session cost, the one rule for every booked session: the reported total_cost_usd when there is exactly one result event
-// and its cost is a finite number from 0 to twice the budget (a modest overshoot of --max-budget-usd is believed, a negative,
-// non-numeric or far higher figure is not); 0 when no result and no assistant event arrived (nothing ran); else the whole budget.
+// and its cost is a finite number of at least 0 (a modest overshoot of --max-budget-usd is believed as reported; a figure above
+// twice the budget is settled at twice the budget, the highest amount this rule believes; a negative or non-numeric one is not
+// believed at all); 0 when no result and no assistant event arrived (nothing ran); else the whole budget.
 function settledCost(s, budget) {
   const n = typeof s.resultCount === 'number' ? s.resultCount : s.result ? 1 : 0;
   const c = s.result ? s.result.total_cost_usd : undefined;
-  if (n === 1 && typeof c === 'number' && Number.isFinite(c) && c >= 0 && c <= budget * 2) return c;
+  if (n === 1 && typeof c === 'number' && Number.isFinite(c) && c >= 0) return Math.min(c, budget * 2);
   if (n === 0 && !s.result && s.assistantSeen === false) return 0;
   return budget;
 }
@@ -108,6 +109,7 @@ const F = {
   8: () => 'the brief changed during the session',
   9: (paths) => `the worker changed session config in its clone (${paths}); a new session there would load it`,
   10: (m) => `committing the take in the intake failed: ${m}`,
+  11: (files, more) => `the check tree differs from the commit it was made from (${files}${more > 0 ? ` and ${more} more` : ''}); the check did not run`,
 };
 const P = {
   1: (type, until, step) => `usage limit (${type || 'type unknown'}) until ${until}; resumes at step ${step}`,
@@ -124,6 +126,8 @@ const X = {
   approvedMoved: (a, b) => `the review approved ${sha7(a)}, but the intake branch is at ${sha7(b)}`,
   internal: (m) => `the runner failed on this task: ${m}`,
   notDone: (why) => `the task was not marked done: ${why}`,
+  treeForeign: (name) => `the clone ${name} has the name of a check tree, but the runner cannot show that it made it; it was left alone and the check did not run`,
+  markerRemoved: (why, cost) => `a booking marker that does not match the queue was removed (${why}); the booking in the queue stays at ${usd(cost)} USD`,
 };
 
 // What a task must have before it can end `done` (or `merged`): the last line of defence, checked on the stored runner object of
@@ -169,9 +173,12 @@ function taskNames(id, root) {
   return n;
 }
 
-// The clone a fast check runs in: a runner-owned name of the implementer kind (the clone code takes only worker names), at most 32
-// characters for an id of 18; it cannot equal `q-<id>-implementer` of any task.
-const checkTreeName = (id) => `qc${id}-implementer`;
+// The clone a fast check runs in: a runner-owned name of the implementer kind (the clone code takes only worker names), "qc" and
+// twelve random hex digits (26 characters; the clone name rule allows 32), made at the moment the tree is prepared: it cannot be
+// guessed before the run and is never an owner's clone name (a name `qc<12 hex digits>-implementer` is reserved for the runner).
+const TREE_RE = /^qc[0-9a-f]{12}-implementer$/;
+const newTreeName = () => `qc${crypto.randomBytes(6).toString('hex')}-implementer`;
+const SHA_FULL = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 // <R>: the start of a run in UTC as YYYYMMDDTHHMMSSZ
 const runIdOf = (ms) => new Date(ms).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
@@ -428,8 +435,8 @@ class Run {
   }
 
   // A run with nothing to do: a lock a dead run left is removed (it is taken over and released at once; a live run keeps it, and then
-  // nothing is touched), and the clone, the check tree and the intake of a task whose end state is written but whose cleanup a crash
-  // cut short are removed (the repeat of what `finish` does).
+  // nothing is touched), the check trees of the runner that a crash left are removed (sweepTrees), and the clone and the intake of a
+  // task whose end state is written but whose cleanup a crash cut short are removed (the repeat of what `finish` does).
   cleanIdle(doc) {
     const { root } = this;
     const lk = queue.lockState(root, { now: this.clock(), maxRunMinutes: this.un.maxRunMinutes });
@@ -438,6 +445,7 @@ class Run {
     if (!got.ok) return;
     try {
       if (!lk.free) this.say(`note: the lock of a run that is gone was removed (pid ${text1(lk.pid, 40)}, since ${text1(lk.started, 60)})`);
+      this.sweepTrees();
       this.cleanEnded(doc);
     } finally {
       queue.releaseLock(root);
@@ -455,8 +463,6 @@ class Run {
         const d = clone.drop(root, cfg, { name: names.clone, noLiveCheck: true });
         this.say(d.code === 0 ? `note: ${task.id}: the clone ${names.clone} was dropped (the end state was written before the cleanup)` : `note: ${task.id}: the clone was not dropped: ${text1(lastOf(d.lines), 300)}`);
       }
-      const treeLeft = this.dropCheckTree({ id: task.id });
-      if (treeLeft) this.say(`note: ${task.id}: the check tree was not removed: ${treeLeft}`);
       if (task.state === 'merged' && typeof r.intake === 'string' && fwd(r.intake) === names.intake && fs.existsSync(r.intake)) {
         const notes = [];
         this.removeIntake({ r, rep: { notes } });
@@ -497,6 +503,7 @@ class Run {
     const reportFile = queue.reportPath(root, this.R);
     this.version = { ghorc: readVersion(), claude: claudeVersion() };
     this.say(`run ${this.R}: ${order.length} tasks to run (${doc.tasks.length} in the queue); report ${reportFile}`);
+    this.sweepTrees(); // under the run lock no check is running: every check tree of the runner that is still here was left by a crash
     this.writeReport();
 
     let end = null;
@@ -614,6 +621,12 @@ class Run {
     this.crashPoint(t, step);
   }
 
+  // Test seam: opts.checkTreeHook(phase, dir) is called with 'prepared' (the check tree is made, the comparison is next) and with
+  // 'compared' (the comparison passed, the check command starts next); the directory is the tree's.
+  treeHook(phase, tree) {
+    if (typeof this.opts.checkTreeHook === 'function') this.opts.checkTreeHook(phase, clone.cloneDir(this.root, tree));
+  }
+
   // Test seam: opts.crashAfter { step, round? } ends the run here as a killed process would (the lock and the queue stay as they
   // are). The points are the steps written by `advance`, plus 'taken' (the take is staged and recorded, not committed), 'committed'
   // (the take is committed, the check step is not written) and 'end' (the final state is written, the clone is not dropped).
@@ -705,8 +718,7 @@ class Run {
     const rep = t.rep;
     rep.state = state;
     rep.reason = reason;
-    const treeLeft = this.dropCheckTree(t); // a tree of a check that a crash interrupted
-    if (treeLeft) rep.notes.push(`the check tree was not removed: ${treeLeft}`);
+    this.noteTreesOf(t, this.dropCheckTrees(t.id)); // a tree of a check that a crash interrupted
     if (state === 'merged') this.removeIntake(t);
     if (state === 'done' || state === 'merged') {
       const d = clone.drop(this.root, this.cfg, { name: t.names.clone, noLiveCheck: true });
@@ -830,21 +842,36 @@ class Run {
     }
   }
 
-  // A session of a run that is gone (its booking marker is still there): settled by the same rule from its stream log. A marker the
-  // queue does not agree with (the booking was never written, or the settlement already was) is dropped without a change.
+  // A session of a run that is gone (its booking marker is still there): settled by the same rule from its stream log. The marker is
+  // believed only when it parses, its fields have the right types and ranges (budget a finite number above 0 and not above
+  // unattended.taskBudgetUsd, costBefore a finite number of at least 0, sessionsBefore a whole number of at least 0, the log under the
+  // unattended directory), and the queue agrees (its cost is the marker's cost before plus the budget, its session count the marker's
+  // sessionsBefore). A marker that fails any of this is removed with a note of the report, and the booking stays as the queue has it:
+  // it never stops the run and never lowers a cost.
   settleDead(t) {
-    let m;
+    let raw;
     try {
-      m = JSON.parse(fs.readFileSync(this.bookingFile(t.id), 'utf8'));
+      raw = fs.readFileSync(this.bookingFile(t.id), 'utf8');
+    } catch (e) {
+      if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) return;
+      raw = null;
+    }
+    let m = null;
+    try {
+      m = raw === null ? null : JSON.parse(raw);
     } catch {
-      return;
+      m = null;
     }
     const num = (v) => typeof v === 'number' && Number.isFinite(v);
     const inU = isObj(m) && typeof m.log === 'string' && path.resolve(m.log).startsWith(path.resolve(this.U) + path.sep);
-    const booked = isObj(m) && num(m.budget) && num(m.costBefore) && m.budget > 0 && m.costBefore >= 0 && Number.isInteger(m.sessionsBefore) && m.task === t.id && inU
-      && Math.abs(t.r.cost - m.costBefore - m.budget) < 1e-5;
-    if (!booked) {
+    let bad = null;
+    if (!isObj(m)) bad = 'it cannot be read';
+    else if (m.task !== t.id || (m.role !== 'implementer' && m.role !== 'reviewer') || !num(m.budget) || !num(m.costBefore) || !(m.budget > 0) || m.budget > this.un.taskBudgetUsd + 1e-9
+      || m.costBefore < 0 || !Number.isInteger(m.sessionsBefore) || m.sessionsBefore < 0 || !inU) bad = 'a field is missing or out of range';
+    else if (!(Math.abs(t.r.cost - m.costBefore - m.budget) < 1e-5 && t.r.sessions === m.sessionsBefore)) bad = 'its figures differ from the queue';
+    if (bad) {
       this.dropBooking(t.id);
+      t.rep.notes.push(X.markerRemoved(bad, t.r.cost));
       return;
     }
     const s = headless.sessionFromLog(m.log);
@@ -1155,21 +1182,167 @@ class Run {
     return null;
   }
 
-  // Removes the check tree of a task (its registry entry and its directory). -> null, or the text of what failed.
-  dropCheckTree(t) {
-    const name = checkTreeName(t.id);
-    const dir = clone.cloneDir(this.root, name);
-    if (clone.readEntry(this.root, name)) {
-      const d = clone.drop(this.root, this.cfg, { name, discard: true, noLiveCheck: true });
-      if (d.code !== 0) return text1(lastOf(d.lines), 500);
+  // ----- the check trees of the runner
+  //
+  // A check tree is a clone the runner made itself under a random name (TREE_RE). The runner removes a clone only when it can show
+  // that it made it, and the proof is three things that all must hold: (1) a record <U>/checktrees/<name>.json that the runner
+  // wrote before it prepared the tree ({v, name, task, run, from: the commit, created, token}); (2) the clone's registry entry holds
+  // exactly that name, `from` and `base` equal to the record's commit, and was created after the record; (3) the token of the
+  // record stands in <clone>/.git/ghorc-check-tree, which the runner wrote right after the prepare. The name form comes first: a
+  // record that names any other clone is never followed, so a forged record cannot reach a clone the owner prepared. A clone that
+  // has the name of a check tree but fails the proof is left alone.
+
+  treeRecordDir() {
+    return path.join(this.U, 'checktrees');
+  }
+
+  treeRecordFile(name) {
+    return path.join(this.treeRecordDir(), `${name}.json`);
+  }
+
+  treeMarkerFile(name) {
+    return path.join(clone.cloneDir(this.root, name), '.git', 'ghorc-check-tree');
+  }
+
+  // The record of a tree, or null when there is none or it is not in the runner's format.
+  readTreeRecord(name) {
+    if (!TREE_RE.test(String(name))) return null;
+    try {
+      const m = JSON.parse(fs.readFileSync(this.treeRecordFile(name), 'utf8'));
+      const ok = isObj(m) && m.v === 1 && m.name === name && typeof m.task === 'string' && queue.ID_RE.test(m.task) && SHA_FULL.test(String(m.from))
+        && typeof m.token === 'string' && /^[0-9a-f]{32}$/.test(m.token) && typeof m.created === 'string' && Number.isFinite(Date.parse(m.created));
+      return ok ? m : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // Writes the record of a tree that is about to be prepared. -> the record
+  writeTreeRecord(t, name) {
+    const rec = { v: 1, name, task: t.id, run: this.R, from: t.r.head, created: new Date().toISOString(), token: crypto.randomBytes(16).toString('hex') };
+    ensureDir(this.treeRecordDir());
+    atomicWrite(this.treeRecordFile(name), `${JSON.stringify(rec)}\n`);
+    return rec;
+  }
+
+  removeTreeRecord(name) {
+    try {
+      fs.rmSync(this.treeRecordFile(name), { force: true });
+    } catch {
+      /* a record that stays names a clone that is gone, or one that is checked again at the next run */
+    }
+  }
+
+  // Can the runner show that it made the clone <name>? `rec` is its record (valid), `entry` the registry entry or null.
+  treeIsOurs(rec, entry) {
+    let marker = null;
+    try {
+      marker = fs.readFileSync(this.treeMarkerFile(rec.name), 'utf8').trim();
+    } catch {
+      /* no marker */
+    }
+    const markerOk = marker === rec.token;
+    if (!entry) return markerOk;
+    const sameClone = entry.name === rec.name && entry.from === rec.from && entry.base === rec.from && typeof entry.created === 'string' && entry.created >= rec.created;
+    // a prepare that a crash cut short has no marker yet: its entry is still `preparing`
+    return sameClone && (markerOk || entry.state === 'preparing');
+  }
+
+  // Removes the check trees of the runner (those of the task `only`, or all of them when it is null). Nothing else is ever removed.
+  // -> { removed: [{ name, task }], left: [{ name, task, text }] (not removed: a failure), foreign: [name] (a clone of such a name
+  // the runner cannot show to be its own: left alone) }
+  dropCheckTrees(only) {
+    const out = { removed: [], left: [], foreign: [] };
+    let names = [];
+    try {
+      names = fs.readdirSync(this.treeRecordDir()).map((f) => /^(qc[0-9a-f]{12}-implementer)\.json$/.exec(f)).filter(Boolean).map((m) => m[1]);
+    } catch {
+      return out; // no records
+    }
+    for (const name of names) {
+      const rec = this.readTreeRecord(name);
+      if (rec && only && rec.task !== only) continue;
+      const entry = clone.readEntry(this.root, name);
+      const dir = clone.cloneDir(this.root, name);
+      const there = Boolean(entry) || fs.existsSync(clone.entryPath(this.root, name)) || Boolean(fs.lstatSync(dir, { throwIfNoEntry: false }));
+      const task = rec ? rec.task : '?';
+      if (!there) {
+        this.removeTreeRecord(name);
+        continue;
+      }
+      if (!rec || !this.treeIsOurs(rec, entry)) {
+        this.removeTreeRecord(name); // the record does not prove anything; the clone stays
+        out.foreign.push(name);
+        continue;
+      }
+      let problem = null;
+      if (entry) {
+        const d = clone.drop(this.root, this.cfg, { name, discard: true, noLiveCheck: true });
+        if (d.code !== 0) problem = text1(lastOf(d.lines), 500);
+      }
+      if (!problem) {
+        try {
+          if (fs.lstatSync(dir, { throwIfNoEntry: false })) fs.rmSync(dir, { recursive: true, force: true }); // a prepare that died leaves a directory without an entry
+          fs.rmSync(clone.entryPath(this.root, name), { force: true });
+        } catch (e) {
+          problem = text1(e && e.message, 500);
+        }
+      }
+      if (problem) out.left.push({ name, task, text: problem });
+      else {
+        this.removeTreeRecord(name);
+        out.removed.push({ name, task });
+      }
+    }
+    return out;
+  }
+
+  // What dropCheckTrees found, as notes of a task's report.
+  noteTreesOf(t, res) {
+    for (const l of res.left) t.rep.notes.push(`the check tree was not removed: ${text1(l.text, 400)}`);
+    for (const n of res.foreign) t.rep.notes.push(X.treeForeign(n));
+  }
+
+  // The start of a run (under the run lock) and a run with nothing to do: every check tree of the runner is removed, whatever its
+  // task is (gone from the queue, ended, or to be resumed: a resume makes a new tree).
+  sweepTrees() {
+    const res = this.dropCheckTrees(null);
+    for (const r of res.removed) this.say(`note: the check tree ${r.name} (task ${text1(r.task, 40)}) of a run that is gone was removed`);
+    for (const l of res.left) this.say(`note: the check tree ${l.name} (task ${text1(l.task, 40)}) was not removed: ${text1(l.text, 300)}`);
+    for (const n of res.foreign) this.say(`note: ${n} has the name of a check tree, but the runner cannot show that it made it; the clone was left alone`);
+  }
+
+  // The tree against what the runner prepared, immediately before the check starts: HEAD is the recorded commit, no tracked file
+  // differs, and no untracked or ignored file stands outside the seeds (isolation.cloneSeed); the project's config file that the
+  // prepare copied is compared by its hash. -> null (the same), { files: [paths] } (the differences) or { problem: text }.
+  // What it cannot see: a process that writes during the check (see the report of the package).
+  treeDiff(tree, head) {
+    const dir = clone.cloneDir(this.root, tree);
+    const entry = clone.readEntry(this.root, tree);
+    if (!entry) return { problem: 'the registry entry of the tree is missing' };
+    const g = (args) => git([...hooksArg(this.root), '-c', 'core.fsmonitor=false', '-C', dir, ...args]);
+    const h = g(['rev-parse', 'HEAD']);
+    if (h.code !== 0) return { problem: text1(h.err || 'git rev-parse HEAD failed', 300) };
+    const files = [];
+    if (h.text.trim() !== head) files.push(`HEAD is at ${sha7(h.text.trim())}, not at ${sha7(head)}`);
+    const st = g(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=traditional', '--no-renames']);
+    if (st.code !== 0) return { problem: text1(st.err || 'git status failed', 300) };
+    const seeds = Array.isArray(entry.seeds) ? entry.seeds : [];
+    for (const rec of st.text.split('\0')) {
+      if (rec.length < 4) continue;
+      const code = rec.slice(0, 2);
+      const p = rec.slice(3);
+      if (p === '.claude/ghorc.json') continue; // compared by its hash below
+      if ((code === '??' || code === '!!') && seeds.some((s) => p === s || p === `${s}/` || p.startsWith(`${s}/`))) continue;
+      files.push(p);
     }
     try {
-      if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true }); // a prepare that died leaves a directory without an entry
-      fs.rmSync(clone.entryPath(this.root, name), { force: true });
-    } catch (e) {
-      return text1(e && e.message, 500);
+      const sha = crypto.createHash('sha1').update(fs.readFileSync(path.join(dir, '.claude', 'ghorc.json'))).digest('hex');
+      if (entry.ghorcJson && sha !== entry.ghorcJson) files.push('.claude/ghorc.json');
+    } catch {
+      files.push('.claude/ghorc.json');
     }
-    return null;
+    return files.length ? { files } : null;
   }
 
   // ----- step check
@@ -1193,39 +1366,59 @@ class Run {
     ensureDir(t.L);
     const log = path.join(t.L, `check-${k}.log`);
 
-    // The check runs in a clean tree made by code from exactly r.head (a runner-owned clone name; the worker's clone, with its
-    // ignored and other files that are not in the commit, is never used). A tree an interrupted check left is not reused.
-    const dropped = this.dropCheckTree(t);
-    if (dropped) return this.finish(t, 'failed', F[6]('the check tree', dropped));
-    const tree = checkTreeName(t.id);
+    // The check runs in a clean tree made by code from exactly r.head (a clone of a random runner-owned name; the worker's clone, with
+    // its ignored and other files that are not in the commit, is never used). A tree an interrupted check left is not reused; the
+    // runner removes only a tree it can show that it made, and a clone it cannot show to be its own ends the task failed.
+    const old = this.dropCheckTrees(t.id);
+    if (old.foreign.length) return this.finish(t, 'failed', X.treeForeign(old.foreign[0]));
+    if (old.left.length) return this.finish(t, 'failed', F[6]('the check tree', old.left[0].text));
+    const tree = newTreeName();
+    this.writeTreeRecord(t, tree); // before the prepare: a crash inside it leaves a tree the record names
+    const rec = this.readTreeRecord(tree);
     const made = clone.prepare(root, cfg, { name: tree, from: r.head });
     if (made.code !== 0) {
+      this.removeTreeRecord(tree);
       const line = text1(lastOf(made.lines), 600);
       const owner = /differ in session config paths/.test(line) || /^clone: seed .* is not ignored by git/.test(line);
       return this.finish(t, owner ? 'waiting' : 'failed', owner ? W[3]('the check tree', line) : F[6]('the check tree', line));
     }
+    try {
+      fs.writeFileSync(this.treeMarkerFile(tree), `${rec ? rec.token : ''}\n`);
+    } catch (e) {
+      // the tree was made a moment ago under a name nobody could know: removed without the proof it cannot give
+      clone.drop(root, cfg, { name: tree, discard: true, noLiveCheck: true });
+      this.removeTreeRecord(tree);
+      return this.finish(t, 'failed', F[6]('the check tree', text1(e && e.message, 300)));
+    }
     let res;
+    let diff = null;
     let crashed = false;
     try {
       this.crashPoint(t, 'checkTree');
-      res = await headless.runCommand({
-        command: fast,
-        cwd: clone.cloneDir(root, tree),
-        env: profile.workerEnv(cfg, root, process.env),
-        timeoutMs: Math.max(1000, Math.floor(b.minutes * this.msPerMinute)),
-        logFile: log,
-        keepLines: 60,
-      });
+      this.treeHook('prepared', tree);
+      diff = this.treeDiff(tree, r.head);
+      if (!diff) {
+        this.treeHook('compared', tree);
+        res = await headless.runCommand({
+          command: fast,
+          cwd: clone.cloneDir(root, tree),
+          env: profile.workerEnv(cfg, root, process.env),
+          timeoutMs: Math.max(1000, Math.floor(b.minutes * this.msPerMinute)),
+          logFile: log,
+          keepLines: 60,
+        });
+      }
     } catch (e) {
-      crashed = e === CRASH; // a killed process removes nothing: the resume drops the tree
+      crashed = e === CRASH; // a killed process removes nothing: the next run removes the tree
       throw e;
     } finally {
-      if (!crashed) {
-        const left = this.dropCheckTree(t);
-        if (left) t.rep.notes.push(`the check tree was not removed: ${text1(left, 400)}`);
-      }
+      if (!crashed) this.noteTreesOf(t, this.dropCheckTrees(t.id));
     }
     this.guardOthers(t); // the project's check runs code the worker influenced
+    if (diff) {
+      if (diff.problem) return this.finish(t, 'failed', F[6]('the check tree comparison', diff.problem));
+      return this.finish(t, 'failed', F[11](diff.files.slice(0, 3).map((f) => text1(f, 200)).join(', '), diff.files.length - 3));
+    }
     const pass = res.code === 0 && !res.timedOut && !res.spawnError;
     if (!pass && res.timedOut && b.cut) return this.pausedByBound(t, 'check', 'maxRunMinutes');
     if (pass) {
@@ -1451,7 +1644,7 @@ class Run {
     const held = [...this.held].filter((id) => !this.tasks.some((x) => x.id === id));
     for (const id of held) {
       const task = this.known && this.known.tasks.find((x) => x.id === id);
-      out.push('', `## ${id}: ${task ? md(text1(task.title, 120)) : ''}`, `state: hold - ${task && task.runner && task.runner.reason ? md(text1(task.runner.reason, 300)) : 'added or changed while a run was active'}`, `held: ${md(text1(this.heldWhy.get(id) || '', 500))}`);
+      out.push('', `## ${id}: ${task ? md(text1(task.title, 120)) : ''}`, `state: ${task && task.state ? task.state : 'hold'} - ${task && task.runner && task.runner.reason ? md(text1(task.runner.reason, 300)) : 'added or changed while a run was active'}`, `held: ${md(text1(this.heldWhy.get(id) || '', 500))}`);
     }
     return `${out.join('\n')}\n`;
   }
@@ -1528,7 +1721,8 @@ function resumeReason(prior) {
 // run(root, cfg, opts) -> Promise<{ code, lines }>. opts: now (a time or a function), onLine, signals (true: SIGINT and SIGTERM
 // release the lock), platform (default process.platform), msPerMinute (a test shortens the session timeouts; default 60000),
 // crashAfter { step, round? } (a test: ends the run right after the queue write that set that step, leaving the lock as a killed
-// process would; the result has code 99 and crashed true).
+// process would; the result has code 99 and crashed true), checkTreeHook(phase, dir) (a test: called with 'prepared' and 'compared'
+// around the comparison of the check tree).
 async function run(root, cfg, opts = {}) {
   return new Run(root, cfg, opts).main();
 }

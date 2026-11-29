@@ -312,29 +312,37 @@ function modelIds(s) {
   return out;
 }
 
-// A model id reduced to the model it names: lower case; a context suffix ("[1m]"), a provider prefix ("us.anthropic.",
-// "anthropic."), a version suffix ("-v1:0"), a date suffix ("-20261001", "@20261001", "-latest") removed; "5.5" read as "5-5".
+// A model id reduced to the model it names: lower case; a context suffix ("[1m]") removed; a model written as a resource path or an
+// ARN (Bedrock, Vertex) cut to its last segment (after the last "/", then after the last ":" unless what stands before it is a
+// version suffix such as "-v1:0"); a provider prefix ("us.anthropic.", "anthropic."), a version suffix ("-v1:0"), a date suffix
+// ("-20261001", "@20261001", "-latest") removed; "5.5" read as "5-5". A cut that leaves nothing keeps the whole text.
 function modelKey(m) {
   let k = String(m).trim().toLowerCase();
   k = k.replace(/\[[^\]]*\]\s*$/, '').trim();
+  const whole = k;
+  const slash = k.lastIndexOf('/');
+  if (slash >= 0) k = k.slice(slash + 1);
+  const colon = /^(.*):([^:]*)$/.exec(k);
+  if (colon && !/-v\d+$/.test(colon[1])) k = colon[2];
+  if (!k) k = whole;
   k = k.replace(/^(?:[a-z]{2,8}\.)?anthropic[./]/, '');
   k = k.replace(/-v\d+(?::\d+)?$/, '');
   k = k.replace(/@(?:\d{8}|latest)$/, '').replace(/-(?:\d{8}|latest)$/, '');
   k = k.replace(/(\d)\.(\d)/g, '$1-$2');
   return k;
 }
-// A bare alias ("sonnet", "opus") is letters only: it names a family, and any full id that carries that family as a
-// word ("claude-<family>-<version>") is the same model for this check.
+// A bare alias ("sonnet", "opus", "opusplan") is letters only: it names a family, and any id or alias that holds a word the alias
+// starts with (a full opus id and "opus" both hold "opus", which "opusplan" starts with) is the same model for this check. When in
+// doubt the answer is "the same": a false stop is the safe direction.
 const isAlias = (k) => /^[a-z]+$/.test(k);
 const tokens = (k) => k.split(/[^a-z0-9]+/).filter(Boolean);
+const aliasHolds = (alias, key) => isAlias(alias) && tokens(key).some((w) => w.length >= 3 && /^[a-z]+$/.test(w) && alias.startsWith(w));
 
 function sameModel(a, b) {
   const x = modelKey(a);
   const y = modelKey(b);
   if (x === y) return true;
-  if (isAlias(x) && tokens(y).includes(x)) return true;
-  if (isAlias(y) && tokens(x).includes(y)) return true;
-  return false;
+  return aliasHolds(x, y) || aliasHolds(y, x);
 }
 
 const note = (what) => `the session did not start read-only (${what})`;

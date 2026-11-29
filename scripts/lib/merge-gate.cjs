@@ -77,27 +77,35 @@ function worktrees(text) {
   return out;
 }
 
-// A criticalPaths entry as the owner may write it: backslashes as "/", a leading "./" or "/" dropped, a trailing "/" noted.
-// -> { g, dir } | null when nothing can match (empty after the cleaning, ".", or a ".." component).
+// A criticalPaths entry as the owner may write it: backslashes as "/", a leading "./" or "/" dropped, a trailing "/" dropped.
+// -> { g } | null when nothing can match: empty after the cleaning, ".", a ".." or "." component, an empty component ("src//auth"),
+// or an absolute form (a drive letter such as "C:\proj", a "//server" or "\\?\" path).
 function critForm(entry) {
   let g = fwd(String(entry).trim());
+  if (/^[A-Za-z]:/.test(g) || g.startsWith('//')) return null;
   for (;;) {
     const n = g.replace(/^\.\//, '').replace(/^\/+/, '');
     if (n === g) break;
     g = n;
   }
-  const dir = /\/$/.test(g);
   g = g.replace(/\/+$/, '');
-  if (!g || g === '.' || g.split('/').includes('..')) return null;
-  return { g, dir };
+  if (!g || g === '.') return null;
+  const parts = g.split('/');
+  if (parts.some((p) => p === '' || p === '.' || p === '..')) return null;
+  return { g };
 }
-// One entry against one path: the glob as clone.globMatch reads it, and an entry that is a directory (a trailing "/", or no glob
-// character) also covers everything under it.
+// One entry against one changed path: an entry covers a directory whenever it matches the directory, so the entry is matched, as
+// clone.globMatch reads a glob, against the path itself and against every ancestor directory of it. `src/auth`, `src/auth/`,
+// `src/auth*`, `**/auth`, `src/auth/*` and `src/auth/**` all stop a change of `src/auth/sub/login.js`; `src/*/login.js` and
+// `docs/*.md` do not match `src/auth/sub/login.js` or `docs/sub/x.md` (no ancestor of either matches them).
 function critMatch(rel, entry) {
   const f = critForm(entry);
   if (!f) return false;
-  if (clone.globMatch(rel, f.g)) return true;
-  return (f.dir || !/[*?]/.test(f.g)) && clone.globMatch(rel, `${f.g}/**`);
+  const parts = fwd(rel).split('/');
+  for (let n = 1; n <= parts.length; n++) {
+    if (clone.globMatch(parts.slice(0, n).join('/'), f.g)) return true;
+  }
+  return false;
 }
 
 // The branches checked out in any worktree compare without regard to letter case where the file system does not tell
@@ -306,4 +314,4 @@ function scheduleLines(root, opts = {}) {
   return lines;
 }
 
-module.exports = { gate, fastForward, scheduleLines, scheduleProblem, TEXTS: G, TR_LIMIT };
+module.exports = { gate, fastForward, scheduleLines, scheduleProblem, critForm, TEXTS: G, TR_LIMIT };

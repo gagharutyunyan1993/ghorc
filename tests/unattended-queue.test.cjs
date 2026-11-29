@@ -420,16 +420,46 @@ test('queue change during a run: a task of known that is gone from the file (p05
   assert.deepEqual(t.map((x) => x.id), ['a', 'b', 'c']);
   assert.deepEqual(t[1], { id: 'b', title: 'Title b', text: 'Text of b', from: 'dev', state: 'hold', runner: { v: 1, step: 'prepare', round: 1, reason: H2, updated: ISO } });
   assert.deepEqual(t[2], task('c'));
-  // a removed task that had runner data comes back with that data (what the run knew), not with a fresh one
-  const second = q.writeQueue(root, r.doc, { c: { state: 'done', runner: runner('c', { step: 'end' }) } }, { now: NOW });
+  // a removed task that had runner data (and was not finished) comes back with that data (what the run knew), not with a fresh one
+  const second = q.writeQueue(root, r.doc, { c: { state: 'paused', runner: runner('c', { step: 'implement' }) } }, { now: NOW });
   assert.deepEqual(second.held, []);
   put(root, doc(second.doc.tasks[0], second.doc.tasks[1]));
   const r2 = q.writeQueue(root, second.doc, {}, { now: NOW });
   assert.deepEqual(r2.held, ['c']);
   const c = r2.doc.tasks[2];
   assert.equal(c.state, 'hold');
-  assert.deepEqual({ ...c.runner, reason: null }, { ...runner('c', { step: 'end' }), reason: null });
+  assert.deepEqual({ ...c.runner, reason: null }, { ...runner('c', { step: 'implement' }), reason: null });
   assert.equal(c.runner.reason, H2);
+});
+
+test('N8 queue change during a run: a finished task (done, merged, failed, waiting) that is gone from the file is put back exactly as the run knew it, not on hold, and listed in held', () => {
+  for (const state of ['done', 'merged', 'failed', 'waiting']) {
+    const root = project();
+    const fin = { ...task('old'), state, runner: runner('old', { step: 'end', reason: `reason of ${state}` }) };
+    put(root, doc(fin, task('b')));
+    const known = q.readQueue(root).doc;
+    put(root, doc(task('b'))); // the owner tidied the finished task away while a run works
+    const r = q.writeQueue(root, known, { b: { state: 'running', runner: { v: 1, step: 'implement', round: 1 } } }, { now: NOW });
+    assert.equal(r.problem, null, state);
+    assert.deepEqual(r.held, ['old'], state);
+    assert.deepEqual(r.held.entries, [{ id: 'old', why: 'removed from the queue file during the run' }], state);
+    const back = q.readQueue(root).doc.tasks;
+    assert.deepEqual(back.map((x) => [x.id, x.state]), [['old', state], ['b', 'running']], state);
+    assert.deepEqual(back[0], fin, `${state}: state, reason and runner data are unchanged`);
+  }
+  // a task in any other state comes back on hold with H-2 (the test above); the same removal of two kinds at once
+  const root = project();
+  const fin = { ...task('old'), state: 'done', runner: runner('old', { step: 'end', reason: 'finished' }) };
+  put(root, doc(fin, task('b'), task('c')));
+  const known = q.readQueue(root).doc;
+  put(root, doc(task('c')));
+  const r = q.writeQueue(root, known, {}, { now: NOW });
+  assert.deepEqual([...r.held].sort(), ['b', 'old']);
+  const byId = Object.fromEntries(r.doc.tasks.map((x) => [x.id, x]));
+  assert.equal(byId.old.state, 'done');
+  assert.equal(byId.old.runner.reason, 'finished');
+  assert.equal(byId.b.state, 'hold');
+  assert.equal(byId.b.runner.reason, H2);
 });
 
 test('queue change during a run: the task the update is writing, removed from the file, is put back on hold too; a file emptied by a worker is restored', () => {
@@ -808,6 +838,66 @@ test('queue lock: 24 `add` calls at once (child processes) end with 24 tasks (M1
   assert.equal(ok, 24, rs.filter((r) => r.status !== 0).map((r) => r.out).join(' | '));
   assert.deepEqual(inQueue, Array.from({ length: 24 }, (_, i) => `r${i}`).sort());
   assert.deepEqual(files(root), ['.gitignore', 'queue.json']);
+});
+
+// Three child processes start at once; each prints one line and stays alive until the parent has all three lines.
+function race(code, args) {
+  return Promise.all([0, 1, 2].map((i) => new Promise((resolve) => {
+    const c = spawn(process.execPath, ['-e', code, ...args, String(i)], { windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'] });
+    let out = '';
+    c.stdout.on('data', (d) => {
+      out += d;
+      if (out.includes('\n')) resolve({ out: out.trim(), kill: () => c.kill() });
+    });
+    c.on('close', () => resolve({ out: out.trim(), kill: () => {} }));
+  }))).then((rs) => {
+    for (const r of rs) r.kill();
+    return rs.map((r) => r.out);
+  });
+}
+
+test('r4 lockrace: a stale run lock and three takers at once (child processes), 100 trials: never two holders, always one', async () => {
+  const root = project();
+  fs.mkdirSync(U(root), { recursive: true });
+  const code = `const q=require(${JSON.stringify(QUEUE_LIB)});const r=q.acquireLock(process.argv[1],{run:'x'});console.log(r.ok?'OK':'NO');setInterval(()=>{},1000);`;
+  const bad = [];
+  for (let i = 0; i < 100; i++) {
+    // a fresh dead pid every trial: Windows hands a pid to a new process soon, and a lock of a live pid is rightly not taken
+    fs.writeFileSync(path.join(U(root), 'run.lock'), lockText({ pid: deadPid() }));
+    const outs = await race(code, [root]);
+    if (outs.filter((o) => o === 'OK').length !== 1) bad.push(`trial ${i}: ${outs.join(',')}`);
+    fs.rmSync(path.join(U(root), 'run.lock'), { force: true });
+  }
+  assert.deepEqual(bad, [], 'trials in which the number of holders was not exactly one');
+  assert.deepEqual(files(root).filter((f) => f.startsWith('run.lock')), [], 'no moved-aside lock is left behind');
+});
+
+test('r4 lockrace: a stale queue lock and three `add` calls at once (child processes), 100 trials: no add is lost and no lock file is left', async () => {
+  const root = project();
+  put(root, doc(task('base')));
+  const code = `const q=require(${JSON.stringify(QUEUE_LIB)});const r=q.addTask(process.argv[1],{id:'r'+process.argv[2],title:'Race',text:'x'},{queueLockWaitMs:60000});console.log(r.ok?'OK':'NO '+JSON.stringify(r));setInterval(()=>{},1000);`;
+  let bad = 0;
+  for (let i = 0; i < 100; i++) {
+    fs.writeFileSync(queueLock(root), `${JSON.stringify({ pid: deadPid(), started: new Date().toISOString(), host: os.hostname(), token: 'x' })}\n`);
+    const outs = await race(code, [root]);
+    const ids = q.readQueue(root).doc.tasks.map((t) => t.id).sort();
+    if (outs.some((o) => o !== 'OK') || ids.join() !== 'base,r0,r1,r2') bad += 1;
+    put(root, doc(task('base'))); // the next trial starts from the same file
+    fs.rmSync(queueLock(root), { force: true });
+  }
+  assert.equal(bad, 0, 'trials in which an add failed or was lost');
+  assert.deepEqual(files(root).filter((f) => f.startsWith('queue.lock')), []);
+});
+
+test('r4 lock takeover: a live lock is refused and left as it was, and nothing is left moved aside', () => {
+  const root = project();
+  fs.mkdirSync(U(root), { recursive: true });
+  const lock = path.join(U(root), 'run.lock');
+  const live = lockText();
+  fs.writeFileSync(lock, live);
+  assert.equal(q.acquireLock(root).ok, false, 'a live lock is never taken');
+  assert.equal(fs.readFileSync(lock, 'utf8'), live, 'the live lock is untouched');
+  assert.deepEqual(files(root).filter((f) => f.includes('.stale-')), []);
 });
 
 test('queue lock: an `add` racing the runner\'s writes loses nothing and loses no write of the run (M1)', async () => {

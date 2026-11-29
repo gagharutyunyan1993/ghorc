@@ -78,7 +78,6 @@ for (const n of ['hc', 'herdr']) {
   }
 }
 const PATH0 = process.env.PATH;
-const DEAD_PID = cp.spawnSync(process.execPath, ['-e', '']).pid; // a process that is gone
 
 // A private GHORC_TMP for the test, the fake claude, no tab lists (a started hc or herdr would write the marker).
 function freshTmp() {
@@ -181,7 +180,8 @@ const runId = (res) => /^run (\d{8}T\d{6}Z):/.exec(res.lines.find((l) => l.start
 // a killed process: the lock names a pid that is gone
 const killLock = (p) => {
   const l = JSON.parse(fs.readFileSync(lockFile(p), 'utf8'));
-  fs.writeFileSync(lockFile(p), `${JSON.stringify({ ...l, pid: DEAD_PID })}\n`);
+  // a pid that is gone now (a fresh one each time: the pid of an earlier child may belong to a live process again on a busy machine)
+  fs.writeFileSync(lockFile(p), `${JSON.stringify({ ...l, pid: cp.spawnSync(process.execPath, ['-e', '']).pid })}\n`);
 };
 // a run clock the test moves
 const clockAt = (ms) => {
@@ -1160,7 +1160,10 @@ const HELD_LINE = (id) => `task ${id}: held - `;
 // A project whose check passes only through a file that git ignores (flag.txt) or a seeded directory (seeded/data.txt).
 const IGNORED_CHECK = 'node -e "process.exit(require(\'fs\').existsSync(\'flag.txt\') ? 0 : 1)"';
 const SEED_CHECK = 'node -e "process.exit(require(\'fs\').existsSync(\'seeded/data.txt\') ? 0 : 1)"';
-const treesLeft = (p) => (fs.existsSync(clone.clonesDir(p.root)) ? fs.readdirSync(clone.clonesDir(p.root)).filter((n) => n.startsWith('qc')) : []);
+const TREE = /^qc[0-9a-f]{12}-implementer$/; // the runner's own name form for a check tree
+const treesLeft = (p) => (fs.existsSync(clone.clonesDir(p.root)) ? fs.readdirSync(clone.clonesDir(p.root)).filter((n) => TREE.test(n)) : []);
+const treeEntries = (p) => clone.listEntries(p.root).entries.filter((e) => TREE.test(e.name));
+const treeRecords = (p) => { try { return fs.readdirSync(path.join(p.root, '.claude', 'unattended', 'checktrees')); } catch { return []; } };
 
 T('p07 ignored: a check that passes only through a gitignored file of the worker fails in the tree made from the head', { skip: !WIN && 'the check runs on Windows only' }, async (t) => {
   const p = setup({ fast: IGNORED_CHECK, files: { '.gitignore': 'flag.txt\n' }, un: { fixRounds: 0 } });
@@ -1174,8 +1177,9 @@ T('p07 ignored: a check that passes only through a gitignored file of the worker
   assert.equal(taskOf(p).runner.check.head, taskOf(p).runner.head, 'the check ran in a tree of exactly the head');
   assert.match(taskOf(p).runner.reason, /^the fast check failed \(exit 1\) and no fix round is left/);
   assert.equal(revs(p).length, 0, 'a failed check is never reviewed');
-  assert.equal(clone.readEntry(p.root, 'qca-implementer'), null, 'the check tree is gone');
+  assert.deepEqual(treeEntries(p), [], 'the check tree is gone');
   assert.deepEqual(treesLeft(p), [], 'no directory of a check tree is left');
+  assert.deepEqual(treeRecords(p), [], 'no ownership record is left');
 });
 
 T('p07 ignored with autoMerge: nothing merges', { skip: !WIN && 'the check runs on Windows only' }, async (t) => {
@@ -1207,14 +1211,15 @@ T('a crash at the check: the resume checks again in one tree and leaves no secon
   fake(p, { seq: 'work,approve' });
   const first = await run(p, { crashAfter: { step: 'checkTree' } });
   assert.equal(first.crashed, true, first.lines.join('\n'));
-  assert.ok(clone.readEntry(p.root, 'qca-implementer'), 'a killed run leaves the tree it made');
+  assert.equal(treeEntries(p).length, 1, 'a killed run leaves the tree it made');
   killLock(p);
   const res = await run(p);
   assert.equal(taskOf(p).state, 'done', res.lines.join('\n'));
   assert.equal(taskOf(p).runner.check.result, 'pass');
   assert.equal(impl(p).length, 1, 'the implementer step is not run again');
-  assert.equal(clone.readEntry(p.root, 'qca-implementer'), null);
+  assert.deepEqual(treeEntries(p), []);
   assert.deepEqual(treesLeft(p), []);
+  assert.deepEqual(treeRecords(p), []);
 });
 
 T('p05 delete: a task the worker removed from the queue file is back on hold and named in the report and the output', async (t) => {
@@ -1290,7 +1295,7 @@ T('nocost and a far too high cost: the whole budget stays', async (t) => {
     const res = await run(p);
     headless.runSession = orig;
     assert.equal(taskOf(p).state, 'done', `${label}: ${res.lines.join('\n')}`);
-    near(taskOf(p).runner.cost, 0.01 + budgetOf(revs(p)[0]), label);
+    near(taskOf(p).runner.cost, 0.01 + (label === 'far above' ? 2 : 1) * budgetOf(revs(p)[0]), label);
     mustBeUsd(res);
   }
 });
@@ -1440,4 +1445,153 @@ T('the help line says what is true: nothing is pushed, fetched or tagged; autoMe
   const out = r.out + r.err;
   assert.ok(!/never merges/i.test(out), out);
   assert.match(out, /Nothing is pushed,\s+fetched or tagged\. With unattended\.autoMerge \(off by default\) a task that passes the merge gate is merged by one local fast-forward/);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// r4: the check tree belongs to the runner (random name, ownership record), the tree is compared before the check, the money
+// marker is validated, a cost above twice the budget settles at twice the budget, a finished task removed mid-run comes back
+
+const NOTE_REMOVED = (task) => new RegExp(`^note: the check tree qc[0-9a-f]{12}-implementer \\(task ${task}\\) of a run that is gone was removed$`);
+const FOREIGN_NOTE = (name) => `note: ${name} has the name of a check tree, but the runner cannot show that it made it; the clone was left alone`;
+const recDir = (p) => path.join(queue.unattendedDir(p.root), 'checktrees');
+const ownerClone = (p, name, file) => {
+  const prep = clone.prepare(p.root, p.cfg(), { name, from: 'HEAD' });
+  assert.equal(prep.code, 0, prep.lines.join('\n'));
+  fs.writeFileSync(path.join(clone.cloneDir(p.root, name), file), 'uncommitted work of the owner\n');
+  fs.rmSync(p.log, { force: true }); // the prepare asked the fake for its version: the fake picks a mode by the lines in its log
+};
+
+T('r4 collide: an owner clone named like a pre-0.14 check tree (qc<task id>-implementer) is never touched, and the task still gets a check tree', { skip: !WIN && 'the check runs on Windows only' }, async () => {
+  const p = setup({ fast: 'node -e "process.exit(0)"' });
+  ownerClone(p, 'qca-implementer', 'owner-work.txt'); // the name the 0.13 runner gave the check tree of task a
+  fake(p, { seq: 'work,approve' });
+  const res = await run(p);
+  assert.equal(taskOf(p).state, 'done', res.lines.join('\n'));
+  assert.ok(clone.readEntry(p.root, 'qca-implementer'), 'the owner clone is still registered');
+  assert.ok(fs.existsSync(path.join(clone.cloneDir(p.root, 'qca-implementer'), 'owner-work.txt')), 'the owner file is still there');
+  assert.deepEqual(treesLeft(p), []);
+  assert.deepEqual(treeRecords(p), []);
+});
+
+T('r4 forged record: a record for a clone of the reserved name that the runner did not make removes nothing, and says so; a record for any other name is never followed', async () => {
+  const p = setup();
+  editQ(p, (d) => { d.tasks = []; }); // an empty queue file: an idle run
+  const name = 'qcdeadbeef0123-implementer';
+  ownerClone(p, name, 'owner-work.txt');
+  ownerClone(p, 'owner-implementer', 'keep.txt');
+  const entry = clone.readEntry(p.root, name);
+  fs.mkdirSync(recDir(p), { recursive: true });
+  const rec = (n, over = {}) => ({ v: 1, name: n, task: 'a', run: '20200101T000000Z', from: entry.from, created: '2000-01-01T00:00:00.000Z', token: 'a'.repeat(32), ...over });
+  fs.writeFileSync(path.join(recDir(p), `${name}.json`), JSON.stringify(rec(name)));
+  fs.writeFileSync(path.join(recDir(p), 'owner-implementer.json'), JSON.stringify(rec('owner-implementer')));
+  const res = await run(p);
+  assert.ok(has(res, FOREIGN_NOTE(name)), res.lines.join('\n'));
+  assert.ok(clone.readEntry(p.root, name), 'the clone with the reserved name stays');
+  assert.ok(fs.existsSync(path.join(clone.cloneDir(p.root, name), 'owner-work.txt')));
+  assert.ok(clone.readEntry(p.root, 'owner-implementer'), 'a record naming another clone is not followed');
+  assert.ok(fs.existsSync(path.join(clone.cloneDir(p.root, 'owner-implementer'), 'keep.txt')));
+  assert.ok(!fs.existsSync(path.join(recDir(p), `${name}.json`)), 'the record that proved nothing is removed');
+});
+
+T('r4 sweep: an idle run removes a check tree a crash left, whose task is gone from the queue', { skip: !WIN && 'the check runs on Windows only' }, async () => {
+  const p = setup({ fast: 'node check.js' });
+  fake(p, { seq: 'work,approve' });
+  const first = await run(p, { crashAfter: { step: 'checkTree' } });
+  assert.equal(first.crashed, true, first.lines.join('\n'));
+  assert.equal(treeEntries(p).length, 1);
+  assert.equal(treeRecords(p).length, 1);
+  killLock(p);
+  editQ(p, (d) => { d.tasks = []; });
+  const res = await run(p);
+  assert.ok(res.lines.some((l) => NOTE_REMOVED('a').test(l)), res.lines.join('\n'));
+  assert.deepEqual(treeEntries(p), []);
+  assert.deepEqual(treesLeft(p), []);
+  assert.deepEqual(treeRecords(p), []);
+});
+
+T('r4 compare: a file in the check tree that the prepare did not put there stops the check; the text names the first three files', { skip: !WIN && 'the check runs on Windows only' }, async () => {
+  const p = setup({ fast: IGNORED_CHECK, files: { '.gitignore': 'flag.txt\n' }, un: { fixRounds: 0 } });
+  fake(p, { seq: 'work,approve' });
+  const res = await run(p, {
+    checkTreeHook: (phase, dir) => {
+      if (phase !== 'prepared') return;
+      for (const f of ['flag.txt', 'p1.txt', 'p2.txt', 'p3.txt', 'p4.txt']) fs.writeFileSync(path.join(dir, f), 'x');
+    },
+  });
+  const t = taskOf(p);
+  assert.equal(t.state, 'failed', res.lines.join('\n'));
+  assert.equal(t.runner.reason, 'the check tree differs from the commit it was made from (p1.txt, p2.txt, p3.txt and 2 more); the check did not run');
+  assert.equal(revs(p).length, 0, 'a task whose check did not run is never reviewed');
+  assert.deepEqual(treesLeft(p), []);
+  assert.deepEqual(treeRecords(p), []);
+});
+
+T('r4 compare: a changed tracked file is named', { skip: !WIN && 'the check runs on Windows only' }, async () => {
+  const p = setup({ fast: 'node check.js', un: { fixRounds: 0 } });
+  fake(p, { seq: 'work,approve' });
+  const res = await run(p, { checkTreeHook: (phase, dir) => { if (phase === 'prepared') fs.appendFileSync(path.join(dir, 'a.txt'), 'planted\n'); } });
+  assert.equal(taskOf(p).state, 'failed', res.lines.join('\n'));
+  assert.equal(taskOf(p).runner.reason, 'the check tree differs from the commit it was made from (a.txt); the check did not run');
+});
+
+// A crash inside a session leaves its booking marker; a forged one must never lower the money the queue holds.
+const MARKER_NOTE = (why, cost) => `a booking marker that does not match the queue was removed (${why}); the booking in the queue stays at ${cost} USD`;
+for (const [label, why, forge] of [
+  ['unreadable', 'it cannot be read', () => 'not json at all'],
+  ['budget above taskBudgetUsd', 'a field is missing or out of range', (m) => ({ ...m, budget: 17.5, costBefore: 0 })],
+  ['negative sessionsBefore', 'a field is missing or out of range', (m) => ({ ...m, sessionsBefore: -1000 })],
+  ['log outside the unattended directory', 'a field is missing or out of range', (m) => ({ ...m, log: path.join(os.tmpdir(), 'elsewhere') })],
+  ['figures differ from the queue', 'its figures differ from the queue', (m) => ({ ...m, budget: 5, costBefore: 0 })],
+]) {
+  T(`r4 booking marker (${label}): removed with a note, the cost in the queue is not lowered`, async () => {
+    const p = setup();
+    fake(p, { seq: 'work,approve' });
+    const first = await run(p, { crashAfter: { step: 'session-implementer' } });
+    assert.equal(first.crashed, true, first.lines.join('\n'));
+    killLock(p);
+    const cost = taskOf(p).runner.cost;
+    const mf = path.join(queue.unattendedDir(p.root), 'booking', 'a.json');
+    const m = JSON.parse(fs.readFileSync(mf, 'utf8'));
+    const forged = forge(m);
+    fs.writeFileSync(mf, typeof forged === 'string' ? forged : JSON.stringify(forged));
+    const res = await run(p);
+    assert.ok(taskOf(p).runner.cost >= cost, `cost ${taskOf(p).runner.cost} is not below ${cost}`);
+    assert.ok(reportOf(p, res).includes(MARKER_NOTE(why, cost.toFixed(2))), reportOf(p, res));
+    assert.equal(fs.existsSync(mf), false, 'the marker is removed');
+  });
+}
+
+T('r4 N12: a cost above twice the budget settles at twice the budget; one between the budget and twice the budget settles as reported', async (t) => {
+  for (const [factor, settled] of [[1.5, 1.5], [3, 2]]) {
+    const p = setup();
+    fake(p, { seq: 'work,approve', cost: 0.01 });
+    afterSessions(t, ({ o, s, role }) => {
+      if (role !== 'reviewer') return;
+      s.result.total_cost_usd = factor * Number(o.args[o.args.indexOf('--max-budget-usd') + 1]);
+    });
+    const res = await run(p);
+    assert.equal(taskOf(p).state, 'done', `${factor}: ${res.lines.join('\n')}`);
+    near(taskOf(p).runner.cost, 0.01 + settled * budgetOf(revs(p)[0]), `factor ${factor}`);
+    mustBeUsd(res);
+  }
+});
+
+T('r4 N8: finished tasks the owner removes from the queue file during a run come back as they were, with no hold', async (t) => {
+  const p = setup({ tasks: ['a', 'b'] });
+  fake(p, { seq: 'work,approve,work,approve,work,approve' });
+  await run(p);
+  const before = { a: taskOf(p, 'a'), b: taskOf(p, 'b') };
+  assert.equal(before.a.state, 'done');
+  assert.equal(before.b.state, 'done');
+  queue.addTask(p.root, { id: 'c', title: 'Task c', text: 'Change fake.txt once more.' });
+  afterSessions(t, ({ role, n }) => {
+    if (role === 'implementer' && n === 1) editQ(p, (d) => { d.tasks = d.tasks.filter((x) => x.state !== 'done'); });
+  });
+  const res = await run(p);
+  assert.equal(taskOf(p, 'c').state, 'done', res.lines.join('\n'));
+  assert.deepEqual(taskOf(p, 'a'), before.a, 'a is back exactly as the run knew it');
+  assert.deepEqual(taskOf(p, 'b'), before.b, 'b is back exactly as the run knew it');
+  // listed in `held` with the text of a removed task, but the state is the one the run knew
+  for (const id of ['a', 'b']) assert.ok(res.lines.includes(`${HELD_LINE(id)}removed from the queue file during the run`), res.lines.join('\n'));
+  assert.match(reportOf(p, res), /\n## a: .*\nstate: done - .*\nheld: removed from the queue file during the run/);
 });
