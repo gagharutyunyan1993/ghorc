@@ -368,9 +368,11 @@ reads the entries as follows: backslashes become `/`, a leading `./` or `/` is d
 without `*` and `?` covers everything under it (`src/auth`, `src/auth/` and `/src/auth/**` are the same). A changed path
 is critical when an entry matches the path itself or any directory above it, so `src/auth/*`, `src/auth*` and `**/auth`
 all stop a change of `src/auth/sub/login.js`, while `src/*/login.js` does not. An entry that is empty after that, is `.`,
-holds a `..`, `.` or empty component, has a drive letter or starts with `//` is reported by `check-config.cjs` as
-`criticalPaths[<i>]: <entry as JSON> can match no path (it is empty after cleaning, holds "..", "." or an empty path component, or is an absolute path or has a drive letter); write a path or a glob below the project`
-and is fatal.
+holds a `..`, `.` or empty component, has a drive letter, starts with `//`, holds `[`, `]`, `{` or `}`, or starts
+with `!` or `~` is reported by `check-config.cjs` as
+`criticalPaths[<i>]: <entry as JSON> can match no path (it is empty after cleaning, holds "..", "." or an empty path component, is an absolute path or has a drive letter, holds "[", "]", "{" or "}", or starts with "!" or "~"); write a path or a glob below the project`
+and is fatal. A file whose real name holds brackets, such as `src/pages/[id].js`, is written with `?` in place of each
+bracket: `src/pages/?id?.js`.
 
 Project roles: if the project has `.claude/agents/*.md`, `setup --check` lists them on the `claudemd` item and
 `--apply claudemd` appends a table of them (name, model / effort from the frontmatter, first sentence of the

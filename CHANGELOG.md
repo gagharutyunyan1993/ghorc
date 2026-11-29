@@ -70,6 +70,24 @@
   `clone drop` accept `noLiveCheck` (the runner has no tab to look at); `clone.cjs` exports `configDrift` and
   `globMatch`; the ledger summary ignores lines of kind `unattended`.
 
+### Fixed (unattended work)
+- A clone with a check tree's name is removed only when the marker inside it holds the record's token; the registry
+  entry no longer stands in for the marker. A tree whose preparation a crash cut short stays, with a note, until you
+  drop it (`clone.cjs drop --name <name> --discard`); the task makes a new tree and goes on.
+- `criticalPaths`: an entry that holds `[`, `]`, `{` or `}` or starts with `!` or `~` is a dead entry (the config check
+  reports it and the merge gate skips every merge, G-11). A file whose name holds brackets is written with `?` in place
+  of each bracket (`src/pages/?id?.js`).
+- A booking marker is believed only when its log is the path the runner itself gives that task, role and session. A
+  session log rewritten by worker code, a marker and queue rewritten together, and a queue edited by hand between runs
+  stay open (see "What you trust" in `docs/unattended.md`).
+- A stale run lock behind a gate file that is not yet 10 seconds old stops the run with its own text (U-12), which
+  claims no live run; the queue lock is reported busy at its deadline. A stale gate is removed also when it is a
+  directory.
+- Worker clones: a path whose name differs from a session-config name only by characters that some file systems fold
+  (a compatibility form such as a ligature, a format character such as a zero-width joiner, a letter whose upper case
+  is an ASCII letter such as the long s) is session config for `prepare` and `take`. NTFS does not fold such names
+  (measured); macOS file systems were not run.
+
 ### Not run against a real usage limit, Task Scheduler, cron or Linux (unattended work)
 - Usage-limit recognition rests on Claude Code 2.1.332's own schema and strings and on the fake `claude` of the tests, not
   on a refused session; a miss is paused and retried, never accepted.

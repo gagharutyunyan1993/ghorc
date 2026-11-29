@@ -342,7 +342,10 @@ worker's file tools cannot edit the queue. Commands the worker runs are another 
    git hook directories, editor settings, `.env*`, symlinks, hard links or files over `isolation.cloneMaxFileMb`; the
    rest of the rules are in [isolation.md](isolation.md)) and commits them on `ghorc/q-<id>` with `-c core.hooksPath`
    pointing at an empty directory, no signing and the identity `ghorc <ghorc@localhost>`. These commits are unsigned and
-   run no hooks. Any path that was not taken ends the task `waiting`.
+   run no hooks. Any path that was not taken ends the task `waiting`. A take that changes build, editor or CI
+   configuration files prints one note about changed tool configuration (C-26); the runner writes it into the run's
+   `take-<k>.txt` and does not repeat it in the run report. With `autoMerge` on, protect such files with
+   `criticalPaths`.
 4. **check.** On Windows, `checks.fast` runs through `cmd.exe` with the worker's scrubbed environment and a timeout of
    `unattended.checkMinutes`, not in the worker's clone but in a check tree: a fresh clone that code makes from exactly
    the commit recorded for the task (the one the reviewer will read and a merge would move), outside your checkout and
@@ -350,8 +353,10 @@ worker's file tools cannot edit the queue. Commands the worker runs are another 
    git-ignored, as for any clone). The tree has a random name (`qc` and 12 hex digits, `-implementer`), made when the tree
    is prepared; before the tree is prepared the runner writes a record of it under `.claude/unattended/checktrees/`, and
    after it a marker with the record's token inside the tree. The runner removes a clone of that name form only when the
-   record, the clone's registry entry and the marker agree, so it never removes a clone you made. The tree is dropped when
-   the check ends (a failure to drop it is a report note). So
+   marker inside it holds the record's token (and the record and the clone's registry entry agree), so it never removes
+   a clone you made. A tree whose preparation a crash cut short has no marker yet: it stays, with the note below, until
+   you drop it with `clone.cjs drop --name <name> --discard`; the task then makes a new tree under a new name. The tree
+   is dropped when the check ends (a failure to drop it is a report note). So
    the check sees committed files and seeds and nothing else: a file the worker left behind in its clone and git
    ignores, an untracked file, a dependency the worker installed there, does not exist in the check tree. A check that
    passes only because of such a file now fails, and the task goes the way of any failed check: a fix round while one is
@@ -433,8 +438,9 @@ an idle run that has a queue file, whatever their task's state is. It prints, fo
 - `note: the check tree <name> (task <id>) of a run that is gone was removed`
 - `note: the check tree <name> (task <id>) was not removed: <text>` (drop it with `clone.cjs drop --name <name> --discard`)
 - `note: <name> has the name of a check tree, but the runner cannot show that it made it; the clone was left alone`: a
-  clone of the reserved name form without the runner's record and marker. The runner never removes it; it is not the
-  runner's, so look at it yourself.
+  clone of the reserved name form without the runner's record and marker, or one whose preparation a crash cut short
+  (record, no marker yet). The runner never removes it; look at it yourself and, if it is a leftover check tree, drop it
+  with `clone.cjs drop --name <name> --discard`.
 
 When no queue file exists the run prints U-4 and sweeps nothing; a tree left by a crash stays until a run that has a
 queue file.
@@ -470,7 +476,9 @@ queue file.
 - **Taking over a stale lock** (both locks) goes through a gate. One taker at a time creates `<lock>.takeover` (exclusive
   create); under it the lock is read again and removed only when it is still exactly the text that was judged stale; then
   the taker creates the new lock with the exclusive flag. A taker that does not get the gate waits a few milliseconds and
-  reads the lock again. A gate file older than 10 seconds belongs to a taker that was killed inside it and is removed.
+  reads the lock again. A gate file older than 10 seconds belongs to a taker that was killed inside it and is removed,
+  also when it is a directory. While a gate stands that is not old, a run that finds a stale run lock refuses with U-12
+  and the queue lock is reported busy at its deadline; neither claims that a run is active.
   With three processes taking over one stale lock at once, 100 trials in the tests and 600 in a probe ended with exactly one
   holder every time. What stays open: a live holder that was judged stale by file age or boot time (not by a dead process
   id) and releases the lock within microseconds between the second reading and the removal can lose a fresh lock to a
@@ -516,7 +524,9 @@ How the code applies the budgets, stated plainly:
 - **After a crash** the next run finds the marker. The marker is believed only when all of this holds: it parses; its
   `task` is the task id and its `role` is `implementer` or `reviewer`; `budget` is a finite number above 0 and not above
   `unattended.taskBudgetUsd`; `costBefore` is a finite number of at least 0; `sessionsBefore` is a whole number of at least
-  0; its `log` is under the unattended directory; and the queue agrees (the task's cost is its cost before plus the budget,
+  0; its `log` is exactly the path the runner itself gives that task, role and session
+  (`runs/<run>/<id>/implementer-<k>` or `review-<k>` for the task's latest run, with `-2`, `-3` and so on only after
+  the earlier ones exist); and the queue agrees (the task's cost is its cost before plus the budget,
   within 0.00001, and its session count is `sessionsBefore`). Then the dead session is settled by the same rule from its
   stream log under `runs/<run>/<id>/`; with no log the whole booking stays. A marker that fails any of these tests is
   removed, the booking stays as the queue has it (the cost is never lowered and the run does not stop) and the report
@@ -602,9 +612,12 @@ How the gate reads names and paths:
   `src/au*`, `**/auth` and `src/auth/**` all stop a change of `src/auth/sub/login.js`, and `src/auth` and `src/auth/**` do
   not stop `src/authors/x.js`. `src/*/login.js` does not stop `src/auth/sub/login.js` (neither the path nor a directory
   above it matches), and `docs/*.md` does not stop `docs/sub/x.md`. An entry that can match nothing is a config problem
-  and the gate skips every merge with G-11 while it is there; that is an entry that is empty after the cleaning, is `.`, holds
-  a `..`, `.` or empty component (`src//auth`), has a drive letter (`C:/x`) or starts with `//` (a UNC path, `\\server`).
-  The config check reports it. A glob with a `/` is matched against the whole path, as `isolation.cloneSensitive` is (see
+  and the gate skips every merge with G-11 while it is there; that is an entry that is empty after the cleaning, is
+  `.`, holds a `..`, `.` or empty component (`src//auth`), has a drive letter (`C:/x`), starts with `//` (a UNC path,
+  `\\server`), holds `[`, `]`, `{` or `}`, or starts with `!` or `~` (forms of other tools' patterns, which this glob
+  does not read that way). A file whose real name holds brackets,
+  such as `src/pages/[id].js`, is written with `?` in place of each bracket: `src/pages/?id?.js`. The config check
+  reports a dead entry. A glob with a `/` is matched against the whole path, as `isolation.cloneSensitive` is (see
   [isolation.md](isolation.md)).
 
 What "merged" means: one local `git update-ref` of a branch that no checkout holds, from the sha the gate read to the
@@ -697,6 +710,7 @@ control characters removed and cut to a limit.
 | U-9 | `unattended: the queue file became invalid during the run (<Q text>); the run stops and writes nothing more to it.` (exit 1) | Something broke the file mid-run (a worker, or your editor), or the queue lock could not be created for a reason other than being busy (`<Q>: the queue lock <U>/queue.lock could not be created (<message>); nothing was written`). Tasks keep the state last written. Fix the file or the cause and run again. |
 | U-10 | `unattended: the pre-start check changed during the run (<state>: <text>); the run stops.` (exit 1) | Checked again before every task: for example Claude Code updated overnight. Run `--canary`, then start again. |
 | U-11 | `unattended: a run is active (pid <p>, started <ISO>); add the task after it ends.` (`add`, exit 1) | `add` refuses while a run holds the lock. |
+| U-12 | `unattended: the lock of a run that is gone cannot be taken over while the gate file <project>/.claude/unattended/run.lock.takeover stands; if no run is active, delete it; this run starts nothing.` (exit 1) | The run lock is stale, but the gate file that a taker leaves while it takes the lock over is there and is not yet 10 seconds old (another run is taking the lock over right now), or it cannot be removed. It claims no live run. Wait ten seconds and start again; if the same text comes back and no run is active, delete the gate file named in the text. |
 
 Other lines of a run:
 
@@ -846,7 +860,7 @@ Hold:
 | G-9 | `merge skipped: <into> moved since the task's base (<base7> -> <now7>); merge by hand` |
 | G-10 | `merge skipped: git update-ref refused (<message>)` |
 | G-11 | `merge skipped: <step> failed (<message>)` (a git failure, or a doubt such as a missing sha or an unusable `criticalPaths`) |
-| G-11, dead entry | `merge skipped: the gate failed (criticalPaths holds an entry that can match no path: "<entry>")` (the entry quoted as JSON, at most 100 characters). It appears while `criticalPaths` holds an entry that is empty after cleaning, is `.`, has a `..`, `.` or empty component, has a drive letter or starts with `//`. Fix the entry (the config check names it, see below); until then no task is merged. |
+| G-11, dead entry | `merge skipped: the gate failed (criticalPaths holds an entry that can match no path: "<entry>")` (the entry quoted as JSON, at most 100 characters). It appears while `criticalPaths` holds an entry that is empty after cleaning, is `.`, has a `..`, `.` or empty component, has a drive letter, starts with `//`, holds `[`, `]`, `{` or `}`, or starts with `!` or `~`. Fix the entry (the config check names it, see below); until then no task is merged. |
 
 Example, from a run with `mergeInto: "main"` while `main` is checked out:
 
@@ -881,7 +895,7 @@ Both are fatal:
 | text | when |
 |---|---|
 | `unattended.reviewerModel: must differ from unattended.implementerModel (the reviewer runs on another model)` | The two models are the same model by the rule in step 5 of [What happens to one task](#what-happens-to-one-task): equal after normalising the id, or a family word (`sonnet`) next to an id that holds it (`claude-sonnet-<version>`). Every review would end `not usable`, so the file is refused now. |
-| `criticalPaths[<i>]: <entry as JSON> can match no path (it is empty after cleaning, holds "..", "." or an empty path component, or is an absolute path or has a drive letter); write a path or a glob below the project` | A `criticalPaths` entry that protects nothing. See [The merge gate](#the-merge-gate-and-the-automatic-merge). |
+| `criticalPaths[<i>]: <entry as JSON> can match no path (it is empty after cleaning, holds "..", "." or an empty path component, is an absolute path or has a drive letter, holds "[", "]", "{" or "}", or starts with "!" or "~"); write a path or a glob below the project` | A `criticalPaths` entry that protects nothing. A file whose real name holds brackets is written with `?` in place of each bracket (`src/pages/?id?.js`). See [The merge gate](#the-merge-gate-and-the-automatic-merge). |
 
 ## What you trust
 
@@ -928,9 +942,12 @@ Switching this on, you trust the following. Each point is a limit of the code as
   its whole budget; with the default budgets one such session uses the whole task budget, so the next run ends the task
   F-3, and the money shown is what was booked, not what was spent. The booking marker file under `booking/` can be forged
   by whatever can write under `.claude/unattended` (the same trust as the queue); a marker that fails the tests listed in
-  [Limits and cost](#limits-and-cost) is removed and never lowers the cost, and one that passes them (right types, in
-  range, matching the queue) can still make the settlement come from a log the forger chose under that directory, so the
-  worst effect is a wrong settlement of one session.
+  [Limits and cost](#limits-and-cost) is removed and never lowers the cost; its log must be the path the runner itself
+  gives the session, so a marker cannot point the settlement at another file. What stays open: the session's own log
+  is a file under `.claude/unattended` that worker code can rewrite to a cheaper result, and the runner keeps no copy
+  of what the stream said that such code cannot reach; a marker and the queue rewritten together with a small budget
+  agree with each other, so nothing looks wrong; and a queue edited by hand between runs (the cost lowered, the marker deleted) is
+  taken as written, because between runs the queue is yours. The worst effect is a wrong settlement of one session.
 - **Linux:** the runner runs no fast check (the worker's commands run in a sandbox the runner does not have), so there is
   no automatic merge there; clones need `GHORC_TMP` on a persistent directory; cron starts with a minimal environment.
   Linux was not run (see below); no posix behaviour of this runner was run.
@@ -954,12 +971,13 @@ Switching this on, you trust the following. Each point is a limit of the code as
   after 10 minutes. The queue lock is replaced after 30 seconds of file age even if its process is alive. Takeover goes
   through a gate, so two commands that judge the same stale lock at the same time do not both get it; what stays open is a
   live holder judged stale by age or boot time that releases within microseconds of the second reading, whose fresh lock
-  can then be removed by mistake. A gate file left by a killed taker blocks takeovers for 10 seconds. A clock set back
-  makes a young lock look old, or the reverse.
+  can then be removed by mistake. A gate file left by a killed taker (a directory included) blocks takeovers for 10
+  seconds, and a run that meets it stops with U-12. A clock set back makes a young lock look old, or the reverse.
 - **A check tree left by a crash stays until a run that has a queue file.** A missing queue file ends a run with U-4
   before the sweep, so a tree the crash left stays until then. The runner removes a clone of a reserved check tree name
-  (`qc` and 12 hex digits) only when it can show it made it: a record under `.claude/unattended/checktrees/`, the
-  clone's registry entry with the same commit as base, and a marker in the clone's `.git`. Someone who can write both a
+  (`qc` and 12 hex digits) only when it can show it made it: a record under `.claude/unattended/checktrees/`, a marker
+  in the clone's `.git` that holds the record's token, and the clone's registry entry with the same commit as base. A
+  tree whose preparation a crash cut short has no marker and stays until you drop it. Someone who can write both a
   record and a marker inside a clone that the owner named in that reserved form can get it removed; an owner has no
   reason to name a clone that way, and such a writer could delete the clone directly.
 - **Held tasks are not exact in two small ways.** A task put back after a removal (on hold, or as it was for a finished
