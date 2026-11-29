@@ -3128,9 +3128,9 @@ test('confine on: directory changes (k4, R3-1): a change is followed only when t
     ["'time' cd src && cat a.js > ../victim.txt", T_NOLIST],
     ['t""ime cd src && cat a.js > ../victim.txt', T_NOLIST],
     ['builtin time cd src && cat a.js > ../victim.txt', T_OUT],
-    // a path is a program file, never a builtin or a reserved word
-    ['time ./cd src && cat a.js > ../victim.txt', T_OUT],
-    ['./cd src && cat a.js > ../victim.txt', T_OUT],
+    // a path is a program file, never a builtin or a reserved word; one whose last component is a changer (./cd) leaves the directory unknown (k5)
+    ['time ./cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['./cd src && cat a.js > ../victim.txt', T_UNKNOWN],
     ['/usr/bin/time cd src && cat a.js > ../victim.txt', T_OUT],
     ['/usr/bin/time -p cd src && cat a.js > ../victim.txt', T_OUT],
     // the later words of such a line are judged from the directory before, as on main (no change is followed)
@@ -3218,7 +3218,7 @@ test('confine on: directory changes (k4b): an assignment word in front of a chan
     ['x=1 time cd src && cat a.js > ../victim.txt', T_OUT],
     ['x=1 command -v cd src && cat README.md > ../victim.txt', T_OUT],
     ['x=1 command -v cd src && cat README.md', null],
-    ['x=1 ./cd src && cat a.js > ../victim.txt', T_OUT],
+    ['x=1 ./cd src && cat a.js > ../victim.txt', T_UNKNOWN],
     ['x=1 env cd src && cat a.js > ../victim.txt', T_OUT],
     // no changer: judged as before
     ['x=1 ls && cat README.md', null],
@@ -3229,5 +3229,92 @@ test('confine on: directory changes (k4b): an assignment word in front of a chan
   table(cdProject(undefined), dBash, [
     ['x=1 cd src && cat a.js', T_NOLIST],
     ['x=1 ls && cat README.md', T_NOLIST],
+  ]);
+});
+
+// ---- round k5: a brace word that is not in command position, a command word written as a path ----------------------------------------
+
+const K5_LIST = [...K4_LIST, '/usr/bin/cd', 'Set-Content', 'Get-Content', 'Microsoft.PowerShell.Management\\Set-Location', 'Microsoft.PowerShell.ManagementSet-Location', '.\\cd', '.cd',
+  'printf', 'command', 'builtin', 'time', 'Push-Location', 'SET-LOCATION', 'CD', 'Cd', 'PUSHD', 'TIME', 'COMMAND', 'Command', 'BUILTIN', 'cd.exe'];
+
+test('confine on: directory changes (k5): a { or } that is no group word of its own where the shell reads a command word makes the directory unknown', () => {
+  const p = cdProject(K5_LIST);
+  table(p, dBash, [
+    ['echo { cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['echo a { cd src; } && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['echo } cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['xargs -I {} echo { cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['echo x > f { cd src; cat a.js; }', T_UNKNOWN],
+    // a } closes a group only after ; & or a line break
+    ['{ cd src && }', T_UNKNOWN],
+    // no changer in the line: judged as before
+    ['echo { && cat README.md', null],
+    ['echo } && cat README.md', null],
+    // real groups keep working: a { at the start, after ; & && || | ( a line break, ! time then do else and an opening {
+    ['{ cd src; cat a.js; }', null],
+    ['cd src && { cat ../README.md; }', null],
+    ['if cd src; then { cat a.js; }; fi', null],
+    ['if true; then { cd src; cat a.js; }; fi', null],
+    ['echo hi; { cd src; cat a.js; }', null],
+    ['echo hi &\n{ cd src; cat a.js; }', null],
+    ['{ cd src; cat a.js\n}', null],
+    ['{ cd src; cat a.js & }', null],
+    ['! { cd src; }', null],
+    ['time { cd src; cat a.js; }', null],
+    ['{ cd src; cat a.js > ../victim.txt; }', T_OUT],
+  ]);
+  // R4-1: a brace word in front of every kind of changer and tail
+  const tail = ' && cat a.js > ../victim.txt';
+  table(p, dBash, [
+    ...['echo { cd src', 'echo } cd src', 'echo a { cd src', 'echo { { cd src', 'echo { pushd src', 'echo { builtin cd src', 'echo { command cd src', 'echo { time cd src', 'printf %s { cd src', ': { cd src', 'true { cd src'].map((c) => [c + tail, T_UNKNOWN]),
+    ...[' && rm -rf ../victim.txt', ' && git log -n 1 > ../victim.txt', ' && cat ../x.txt'].map((t) => [`echo { cd src${t}`, T_UNKNOWN]),
+    ['echo { cd src/sub && cat b.js > ../../victim.txt', T_UNKNOWN],
+  ]);
+});
+
+test('confine on: directory changes (k5, R4-2): PowerShell has no lead words, so a changer behind command, builtin, time or ! is a change that is not placed', () => {
+  const p = cdProject(K5_LIST);
+  table(p, dPs, [
+    ...['command Set-Location src', 'command cd src', 'command -p Set-Location src', 'command Push-Location src', 'builtin Set-Location src', 'time Set-Location src', '! Set-Location src'].map((c) => [`${c} && Get-Content a.js > ../victim.txt`, T_UNKNOWN]),
+    // a plain changer and the call operator stay followed, in any letter case
+    ['& Set-Location src && Get-Content a.js', null],
+    ['Set-Location src && Get-Content a.js', null],
+    ['Set-Location src; Get-Content a.js', null],
+    ['SET-LOCATION src; Get-Content a.js', null],
+    ['Set-Location src && Get-Content ../README.md', null],
+    ['Set-Location src && Get-Content a.js > ../victim.txt', null],
+    ['Set-Location src && Get-Content a.js > ../../victim.txt', T_OUT],
+  ]);
+});
+
+test('confine on: directory changes (k5, R4-3): a Bash word that is a changer or lead word only when case is ignored is a program, so the directory is unknown', () => {
+  const p = cdProject(K5_LIST);
+  table(p, dBash, [
+    ...['CD src', 'Cd src', 'PUSHD src', 'TIME cd src', 'command CD src', 'COMMAND cd src', 'Command cd src', 'BUILTIN cd src', 'cd.exe src'].map((c) => [c + ' && cat a.js > ../victim.txt', T_UNKNOWN]),
+    ['CD src && cat README.md', T_UNKNOWN],
+    // no changer, or the lower-case builtin: as before
+    ['TIME ls && cat README.md', null],
+    ['cd src && cat a.js', null],
+  ]);
+});
+
+test('confine on: directory changes (k5): a command word written as a path whose last component is a changer is a change with an unknown target, in both shells', () => {
+  const p = cdProject(K5_LIST);
+  table(p, dBash, [
+    ['./cd src && cat a.js', T_UNKNOWN],
+    ['/usr/bin/cd src && cat a.js', T_UNKNOWN],
+    ['command ./cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    // no later command: nothing to judge against the unknown directory
+    ['./cd src', null],
+    // a path whose last component is not a changer stays a plain program
+    ['/usr/bin/time cd src && cat a.js > ../victim.txt', T_OUT],
+  ]);
+  table(p, dPs, [
+    ['Set-Location src && Microsoft.PowerShell.Management\\Set-Location .. && Set-Content -Path ../victim.txt -Value y', T_UNKNOWN],
+    ['Set-Location src && Microsoft.PowerShell.Management\\Set-Location .. && Get-Content README.md', T_UNKNOWN],
+    ['Set-Location src; Microsoft.PowerShell.Management\\Set-Location ..; Set-Content -Path ../victim.txt -Value y', T_UNKNOWN],
+    ['Set-Location src && .\\cd .. && Set-Content -Path ../victim.txt -Value y', T_UNKNOWN],
+    ['Microsoft.PowerShell.Management\\Set-Location src && Get-Content a.js', T_UNKNOWN],
+    ['Get-Content README.md', null],
   ]);
 });

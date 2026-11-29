@@ -452,6 +452,9 @@ const PS_DRIVE = /^[^\\/:\s]{2,}:(?=\S)/;
 // PowerShell providers read more than files (environment, variables, registry, certificates): a word on one is never inside.
 const PS_PROVIDER = /^(?:env|variable|function|alias|hk(?:lm|cu|cr|u|cc)|cert|wsman):(?=\S|$)|::/i;
 
+// The reserved words after which the shell reads a command word again, so a { after one of them opens a group.
+const BRACE_AFTER = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time']);
+
 // The words of a command, built the way the shell builds them: a word is a maximal run of unquoted characters and quoted
 // parts with no blank between them, and its value is that run with the quotes removed ( a"b"'c' is abc, ""/etc/x is /etc/x ).
 // Operators (< > | ; ( ) & { } and a comma) end a word. Bash: an unquoted backslash is refused (bs), inside double quotes \\ is
@@ -463,7 +466,11 @@ function buildWords(text, powershell) {
   let pending = false;
   let bs = false;
   let bareRedirect = false;
-  let braceWord = false; // Bash: a { or } that is no group word of its own (-I{}, {}, a{b,c}) is part of a word, the reader sees an operator
+  // Bash: a { or } that is no group word of its own is part of a word (-I{}, {}, a{b,c}, echo { cd, echo } cd), the reader sees an
+  // operator. A { is a group word only where the shell reads a command word, a } only after ; & or a line break.
+  let braceWord = false;
+  let afterReserved = false; // the last word was a reserved word (then do else ! time ...) in command position: a command word follows
+  let redirected = false; // a redirect operator since the command began: the next word is not read as a command word
   let fresh = true; // the next word that is not a redirect target is the program of a command
   let prog = '';
   let pos = 0; // the place of a word in its command, 0 is the program
@@ -487,6 +494,7 @@ function buildWords(text, powershell) {
       const fd = shape === 'u' && /^[0-9]+$/.test(cur) && (text[at] === '>' || text[at] === '<');
       words.push({ value: cur, target: pending, prog, start, pos, input: isInput, lead: lead === null ? '' : lead, shape, at: from, to: at, sep: start ? sepBuf : '', fd });
       if (start) sepBuf = '';
+      if (!pending) afterReserved = (start || afterReserved) && !redirected && shape === 'u' && BRACE_AFTER.has(cur);
       pending = false;
       cur = null;
       isInput = false;
@@ -529,15 +537,25 @@ function buildWords(text, powershell) {
       end(i);
       if (c === '\n') {
         fresh = true;
+        redirected = false;
         sepBuf += c;
       }
     } else if ('<>|;(),&{}'.includes(c)) {
-      if (!powershell && (c === '{' || c === '}') && (cur !== null || !(i + 1 >= text.length || /[\s;|&()<>]/.test(text[i + 1])))) braceWord = true;
+      if (!powershell && (c === '{' || c === '}')) {
+        const alone = cur === null && (i + 1 >= text.length || /[\s;|&()<>]/.test(text[i + 1]));
+        let j = i - 1;
+        while (j >= 0 && (text[j] === ' ' || text[j] === '\t')) j--;
+        const ends = j >= 0 && (text[j] === '\n' || (text[j] === ';' && text[j - 1] !== ';') || (text[j] === '&' && text[j - 1] !== '&'));
+        if (!(alone && (c === '{' ? (fresh || afterReserved) && !redirected : ends))) braceWord = true;
+      }
       end(i);
+      afterReserved = false;
       if ('|;()&{}'.includes(c)) {
         fresh = true;
+        redirected = false;
         sepBuf += c;
       }
+      if (c === '<' || c === '>') redirected = true;
       if (c === '<') input = true;
       if (c === '>') {
         pending = true;
@@ -1351,11 +1369,13 @@ function effectiveOf(g, powershell) {
     name = nameOf(ws[0].value);
     shape = ws[0].shape;
     byPath = isPath(ws[0].value);
+    // Bash names are case-sensitive: CD, TIME, COMMAND or cd.exe are programs, never the builtin or the reserved word, so what runs is not placed
+    if (!powershell && !byPath && ws[0].value !== name && (Object.prototype.hasOwnProperty.call(SH_CHANGERS, name) || LEAD_WORDS.has(name))) opaque = true;
     names.push(name);
     ws = ws.slice(1);
     return true;
   };
-  if (!take()) return { name, ws, neg, names, opaque, builtin: false };
+  if (!take()) return { name, ws, neg, names, opaque, builtin: false, byPath: false };
   for (let i = 0; i < 4 && !byPath && LEAD_WORDS.has(name); i++) {
     if (RESERVED_WORDS.has(name) && !(atStart && shape === 'u')) break;
     if (name === '!') neg = true;
@@ -1372,22 +1392,27 @@ function effectiveOf(g, powershell) {
         else strange = true;
       }
       opaque = opaque || strange;
-      if (describes && !strange) return { name, ws, neg, names, opaque, builtin: true };
+      if (describes && !strange) return { name, ws, neg, names, opaque, builtin: true, byPath: false };
     }
     if (!ws.length) break;
     if (name === 'command' || name === 'builtin') atStart = false;
     if (!take()) break;
   }
-  return { name, ws, neg, names, opaque, builtin: !byPath && !(RESERVED_WORDS.has(name) && !(atStart && shape === 'u')) };
+  // PowerShell has none of these lead words (command runs Get-Command, time and builtin are not found): a changer behind one is no change
+  // this reader can place
+  if (powershell && names.length > 1) opaque = true;
+  return { name, ws, neg, names, opaque, builtin: !byPath && !(RESERVED_WORDS.has(name) && !(atStart && shape === 'u')), byPath };
 }
 
-// { kind: 'cd' | 'push' | 'pop', name, ws, neg, text } when the command is a directory change (also behind a reserved word), else null
+// { kind: 'cd' | 'push' | 'pop', name, ws, neg, text } when the command is a directory change (also behind a reserved word), else null.
+// A word written as a path whose last component is a changer (./cd, /usr/bin/cd, a module-qualified PowerShell cmdlet) is a change whose
+// target this reader does not place (`opaque`): the shell may run a program or the cmdlet, so it is never read as no change.
 function changerOf(g, powershell, cdpath) {
   const table = powershell ? PS_CHANGERS : SH_CHANGERS;
   const e = effectiveOf(g, powershell);
-  if (!e.builtin || !Object.prototype.hasOwnProperty.call(table, e.name)) return null;
+  if (!(e.builtin || e.byPath) || !Object.prototype.hasOwnProperty.call(table, e.name)) return null;
   const text = [g.prog, ...g.ws.map((w) => w.value)].join(' ');
-  return { kind: table[e.name], name: e.name, ws: e.ws, neg: e.neg, opaque: e.opaque, cdpath: Boolean(cdpath), text: text.length > 60 ? `${text.slice(0, 60)}...` : text };
+  return { kind: table[e.name], name: e.name, ws: e.ws, neg: e.neg, opaque: e.opaque || e.byPath, cdpath: Boolean(cdpath), text: text.length > 60 ? `${text.slice(0, 60)}...` : text };
 }
 
 // The one literal target of cd or pushd, { value, physical, maybe }, or null when the text does not tell: no operand, more than one,
