@@ -1036,6 +1036,54 @@ T('configPathReason', () => {
   assert.equal(clone.TAKE_REF_PREFIX, 'refs/ghorc/takes/');
 });
 
+T('configPathReason: names that some file systems fold to a config name are session config, ordinary non-ASCII names are not', () => {
+  const r = (p, h = null, lt) => clone.configPathReason(p, {}, h, lt);
+  for (const f of [
+    '.hu\u{17f}ky/pre-commit', // long s
+    '.hus\u{212a}y/pre-commit', // Kelvin sign
+    '.v\u{17f}code/settings.json',
+    '.np\u{200c}mrc', // zero width non-joiner
+    '.claude\u{200d}/settings.json', // zero width joiner
+    '.pnpm\u{fb01}le.cjs', // the ligature fi
+    'CLAUDE\u{feff}.md', // byte order mark
+    'a/.\u{131}dea/x', // dotless i
+    '.husky\u{ff0f}pre-commit', // a fullwidth solidus folds to a "/"
+    '\u{ff0e}env', // a fullwidth dot
+  ]) assert.equal(r(f), 'session config', f);
+  for (const f of ['src/caf\u{e9}.js', 'docs/\u{440}\u{435}\u{430}\u{434}\u{43c}\u{435}.md', 'src/e\u{301}.js', 'notes/hu\u{17f}ky.txt', 'img/\u{1f468}\u{200d}\u{1f4bb}.png']) assert.equal(r(f), null, f);
+  // the folded form meets the other session config rules too
+  assert.equal(r('tools/hoo\u{200c}ks/x', 'tools/hooks'), 'session config');
+  assert.equal(r('docs/agent.md', null, ['docs/ag\u{200c}ent.md']), 'session config');
+  assert.equal(r('docs/ag\u{200c}ent.md/x', null, ['docs/agent.md']), 'session config');
+  assert.equal(r('docs/other.md', null, ['docs/ag\u{200c}ent.md']), null);
+  // a folded form that is no config name changes nothing: the plain judgment stays
+  assert.equal(clone.configPathReason('src/\u{17f}ecret.txt', { isolation: { cloneSensitive: ['*.pem'] } }, null), null);
+  assert.equal(clone.portableProblem('.g\u{200d}it/hooks/x'), true);
+  assert.equal(clone.portableProblem('\u{ff0e}git/hooks/x'), true);
+  assert.equal(clone.portableProblem('src/caf\u{e9}.js'), false);
+  assert.equal(clone.portableProblem('notes/hu\u{17f}ky.txt'), false);
+});
+
+T('take: a clone file .hu\\u017fky/pre-commit is listed as session config and does not reach the intake', (t) => {
+  freshTmp();
+  const p = project();
+  const { C } = prep(p);
+  const name = '.hu\u{17f}ky/pre-commit';
+  try {
+    wr(C, name, '#!/bin/sh\n');
+  } catch (e) {
+    t.skip(`this file system cannot create the name: ${e.code || e.message}`);
+    return;
+  }
+  wr(C, 'ok.txt', 'ok\n');
+  const r = take(p, 'a-implementer', { branch: 'pkg' });
+  assert.equal(r.code, 0, r.lines.join('\n'));
+  assert.ok(has(r.lines, `- ${name}: session config`), r.lines.join('\n'));
+  const staged = git(intakeOf(p, 'pkg'), ['ls-files']).split('\n');
+  assert.ok(staged.includes('ok.txt'));
+  assert.deepEqual(staged.filter((f) => /hu.ky/.test(f)), [], 'none reaches the intake');
+});
+
 T('gitVersionOk, cloneOn, isCloneWorker, gitEnv', () => {
   assert.equal(clone.gitVersionOk('git version 2.34.1'), false);
   assert.equal(clone.gitVersionOk('git version 2.40.9'), false);
