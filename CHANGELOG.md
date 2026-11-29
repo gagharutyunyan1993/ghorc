@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.14.0 - 2026-11-29
 
-### Added (unattended work)
+### Added
 - Unattended work, opt-in (`unattended.enabled`, off by default; needs `isolation.workerProfile`, `isolation.clone`
   and a passed pre-start check): `node scripts/unattended.cjs run` works through `.claude/unattended/queue.json` one
   task at a time with no model lead: a clone, a headless profiled implementer (`claude -p`, `dontAsk`), a take into
@@ -65,18 +65,24 @@
   `unattended` section in `docs/configuration.md`; pointers in the workflow and isolation pages, the README and the lead
   skill (clones `q-<id>-implementer` and `qc<12 hex digits>-implementer` and branches `ghorc/q-*` belong to the runner).
 
-### Changed (unattended work)
+### Changed
 - `profile.cjs` exports `killTree`, `workerEnv` and `initProblems` (the pre-start judge is unchanged); `clone take` and
   `clone drop` accept `noLiveCheck` (the runner has no tab to look at); `clone.cjs` exports `configDrift` and
   `globMatch`; the ledger summary ignores lines of kind `unattended`.
 
-### Fixed (unattended work)
+### Fixed
 - A clone with a check tree's name is removed only when the marker inside it holds the record's token; the registry
   entry no longer stands in for the marker. A tree whose preparation a crash cut short stays, with a note, until you
   drop it (`clone.cjs drop --name <name> --discard`); the task makes a new tree and goes on.
-- `criticalPaths`: an entry that holds `[`, `]`, `{` or `}` or starts with `!` or `~` is a dead entry (the config check
-  reports it and the merge gate skips every merge, G-11). A file whose name holds brackets is written with `?` in place
-  of each bracket (`src/pages/?id?.js`).
+- `criticalPaths`: an entry that holds one of `[ ] { } ( ) | , # " '` or starts with `!` or `~` is a dead entry (the
+  config check reports it and the merge gate skips every merge, G-11). A file whose name holds one of these characters
+  is written with `?` in place of each (`src/pages/?id?.js`).
+- Before each session the runner compares `.claude/settings.json` of the start directory (the clone, the intake
+  worktree) with the one of the project; a difference, also a file that exists only in the working copy or only in the
+  commit, starts no session and nothing is booked (F-12). A settings file the pre-start check ran with has to be
+  committed for unattended work.
+- `run`, `add` and `schedule-line` started inside a worker clone refuse with C-29 and write nothing; `status` stays
+  readable.
 - A booking marker is believed only when its log is the path the runner itself gives that task, role and session. A
   session log rewritten by worker code, a marker and queue rewritten together, and a queue edited by hand between runs
   stay open (see "What you trust" in `docs/unattended.md`).
@@ -86,9 +92,15 @@
 - Worker clones: a path whose name differs from a session-config name only by characters that some file systems fold
   (a compatibility form such as a ligature, a format character such as a zero-width joiner, a letter whose upper case
   is an ASCII letter such as the long s) is session config for `prepare` and `take`. NTFS does not fold such names
-  (measured); macOS file systems were not run.
+  (measured); macOS file systems were not run. The `isolation.cloneSensitive` globs are judged against the folded form
+  of a path too; a name that only looks like a session-config name after folding, such as `CLAUDE.md` in fullwidth
+  letters, is not taken although the file system keeps it apart.
+- Known limits: a forged second log file (`<base>-2.jsonl`) beside the real one settles a crashed session at its
+  figure; an owner clone with a reserved check-tree name plus a forged record and marker is removed; a local process
+  that keeps the takeover gate fresh stops every run (the text names the gate file); a settings difference that does
+  not change meaning (key order, spaces, a BOM) is refused too.
 
-### Not run against a real usage limit, Task Scheduler, cron or Linux (unattended work)
+### Not run against a real usage limit, Task Scheduler, cron or Linux
 - Usage-limit recognition rests on Claude Code 2.1.332's own schema and strings and on the fake `claude` of the tests, not
   on a refused session; a miss is paused and retried, never accepted.
 - The `schtasks` and cron lines were printed, not run; Linux was not run (no fast check there by design).
