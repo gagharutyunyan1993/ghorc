@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.0 - 2026-11-29
 
 ### Added
 - Opt-in isolation (three features, all off by default; with every key absent ghorc behaves as in 0.11.5 and no hook
@@ -60,8 +60,10 @@
   texts (a quoted `';'` ended form passed unjudged before; nested `find` to depth 3). In Bash `{}` is judged as each
   start directory of the `find` (`find src -name "*.js" -exec cat {} ';'` and `find src -exec grep -n x {} +` pass,
   `find . -exec rm {} ';'` is refused; a `{}` form is allowed only when a bounded walk of every start directory finds no
-  symbolic link or junction that leaves it, and a link that cannot be resolved or a tree of more than 3000 directories
-  refuses it too; `find -H` with `{}` is refused like `-L`; the cost is a start directory with a `node_modules/.bin` or
+  symbolic link or junction that leaves it (the walk starts at the real path of the start directory, also when the start
+  word is a link), and a link that cannot be resolved, a start directory that does not exist or a tree of more than 3000
+  directories refuses it too; `find -H` with `{}` is refused like `-L`, wherever it stands in front of the start
+  directories; the cost is a start directory with a `node_modules/.bin` or
   workspace link or a very large tree: name the files or use `find` without `-exec`; in PowerShell the `{}` forms stay
   refused), and `-execdir` and `-okdir` refuse a
   relative word of a program that is not a reader. `rm`, `rmdir`, `mv`, `unlink` and their PowerShell names refuse a
