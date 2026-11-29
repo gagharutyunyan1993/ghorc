@@ -1058,6 +1058,10 @@ T('configPathReason: names that some file systems fold to a config name are sess
   assert.equal(r('docs/other.md', null, ['docs/ag\u{200c}ent.md']), null);
   // a folded form that is no config name changes nothing: the plain judgment stays
   assert.equal(clone.configPathReason('src/\u{17f}ecret.txt', { isolation: { cloneSensitive: ['*.pem'] } }, null), null);
+  // the same folded judgment for isolation.cloneSensitive
+  const sens = { isolation: { cloneSensitive: ['secrets/**', '*.pem'] } };
+  for (const f of ['\u{17f}ecrets/key.txt', 'secrets\u{200d}/key.txt', 'cert.\u{ff50}em']) assert.equal(clone.configPathReason(f, sens, null), 'sensitive (isolation.cloneSensitive)', f);
+  for (const f of ['src/caf\u{e9}.js', 'notes/\u{17f}ecret.txt', 'cert.p\u{e9}m']) assert.equal(clone.configPathReason(f, sens, null), null, f);
   assert.equal(clone.portableProblem('.g\u{200d}it/hooks/x'), true);
   assert.equal(clone.portableProblem('\u{ff0e}git/hooks/x'), true);
   assert.equal(clone.portableProblem('src/caf\u{e9}.js'), false);

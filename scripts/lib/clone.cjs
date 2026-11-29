@@ -280,16 +280,23 @@ function configPathReason(p, cfg, hooksRel, linkTo) {
   // upper case is an ASCII letter): the folded form of the path is judged by the same rules, with the same reason.
   const folded = foldPath(rel);
   if ((folded !== lower || anyNonAscii(hooksRel, linkTo)) && sessionConfigPath(folded, hooksRel, linkTo, foldPath)) return SESSION_CONFIG;
-  for (const g of sensitiveGlobs(cfg)) {
+  const globs = sensitiveGlobs(cfg);
+  if (sensitivePath(globs, rel, comps) || (folded !== lower && sensitivePath(globs, folded, folded.split('/')))) return SENSITIVE;
+  return null;
+}
+
+// Whether one of the isolation.cloneSensitive globs matches the path (`comps`: its components).
+function sensitivePath(globs, rel, comps) {
+  for (const g of globs) {
     // a glob without "/" matches the basename anywhere (and, here, any directory name on the way: it refuses more); a glob with "/"
     // is anchored at the project root, and an entry without a glob character (a path) also covers everything under it
     if (g.slash) {
       if (g.plain) {
-        for (let i = 1; i <= comps.length; i++) if (g.re.test(comps.slice(0, i).join('/'))) return SENSITIVE;
-      } else if (g.re.test(rel)) return SENSITIVE;
-    } else if (comps.some((c) => g.re.test(c))) return SENSITIVE;
+        for (let i = 1; i <= comps.length; i++) if (g.re.test(comps.slice(0, i).join('/'))) return true;
+      } else if (g.re.test(rel)) return true;
+    } else if (comps.some((c) => g.re.test(c))) return true;
   }
-  return null;
+  return false;
 }
 
 // Files that run or steer tools on the owner's side when the owner tests, builds, opens the editor or pushes. They are not session
