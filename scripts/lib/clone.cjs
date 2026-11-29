@@ -232,6 +232,41 @@ function sensitiveGlobs(cfg) {
 }
 const baseMatch = (name, list) => list.some((b) => (b.includes('*') ? globRe(b).test(name) : b === name));
 
+// One glob against one relative path with the rules of isolation.cloneSensitive (the same cleaning and matching as
+// configPathReason): case-insensitive; a glob with "/" matches the whole path, one without matches any path component; a glob
+// with a ".." component matches nothing. -> boolean
+function globMatch(relPath, glob) {
+  const g = fwd(String(glob).trim()).replace(/^\.\//, '');
+  if (!g || g.split('/').includes('..')) return false;
+  const rel = fwd(relPath);
+  const re = globRe(g);
+  return g.includes('/') ? re.test(rel) : rel.toLowerCase().split('/').some((c) => re.test(c));
+}
+
+// The folded form of a name: per component Unicode NFKC, every format character (category Cf) removed, then upper case, then lower case.
+// A path is folded component by component and split again, so a component that folds to a "/" counts as two.
+const NON_ASCII = /[^\u0000-\u007f]/;
+const lowerName = (s) => String(s).toLowerCase();
+const foldComp = (c) => (NON_ASCII.test(c) ? c.normalize('NFKC').replace(/\p{Cf}/gu, '').toUpperCase().toLowerCase() : c.toLowerCase());
+const foldPath = (s) => String(s).split('/').map(foldComp).join('/');
+const anyNonAscii = (hooksRel, linkTo) => (typeof hooksRel === 'string' && NON_ASCII.test(hooksRel)) || (Array.isArray(linkTo) && linkTo.some((t) => NON_ASCII.test(t)));
+
+// The session config rules for one normalised path `l` (lower-cased or folded; `norm` is the function that made it, applied to hooksRel
+// and to the link targets too): a config component or base name, the hooks directory, a target of a tracked link with a config name.
+function sessionConfigPath(l, hooksRel, linkTo, norm) {
+  const comps = l.split('/');
+  const base = comps[comps.length - 1];
+  if (comps.some((c) => CONFIG_COMPONENTS.includes(c)) || baseMatch(base, CONFIG_BASENAMES)) return true;
+  if (typeof hooksRel === 'string' && hooksRel) {
+    const h = norm(hooksRel);
+    if (l === h || l.startsWith(`${h}/`)) return true;
+  }
+  return !!linkTo && linkTo.some((t) => {
+    const n = norm(t);
+    return l === n || l.startsWith(`${n}/`);
+  });
+}
+
 // hooksRel: the real repository's core.hooksPath when it is a relative path inside the project, else null.
 // linkTo: lower-case paths that tracked links with a session config NAME point to (see linkTargets); each, and everything under it,
 // is session config too.
@@ -240,23 +275,28 @@ function configPathReason(p, cfg, hooksRel, linkTo) {
   const rel = fwd(p);
   const lower = rel.toLowerCase();
   const comps = lower.split('/');
-  const base = comps[comps.length - 1];
-  if (comps.some((c) => CONFIG_COMPONENTS.includes(c)) || baseMatch(base, CONFIG_BASENAMES)) return SESSION_CONFIG;
-  if (typeof hooksRel === 'string' && hooksRel) {
-    const h = hooksRel.toLowerCase();
-    if (lower === h || lower.startsWith(`${h}/`)) return SESSION_CONFIG;
-  }
-  if (linkTo && linkTo.some((t) => lower === t || lower.startsWith(`${t}/`))) return SESSION_CONFIG;
-  for (const g of sensitiveGlobs(cfg)) {
+  if (sessionConfigPath(lower, hooksRel, linkTo, lowerName)) return SESSION_CONFIG;
+  // Some file systems treat more names as equal than toLowerCase does (compatibility forms, ignored format characters, letters whose
+  // upper case is an ASCII letter): the folded form of the path is judged by the same rules, with the same reason.
+  const folded = foldPath(rel);
+  if ((folded !== lower || anyNonAscii(hooksRel, linkTo)) && sessionConfigPath(folded, hooksRel, linkTo, foldPath)) return SESSION_CONFIG;
+  const globs = sensitiveGlobs(cfg);
+  if (sensitivePath(globs, rel, comps) || (folded !== lower && sensitivePath(globs, folded, folded.split('/')))) return SENSITIVE;
+  return null;
+}
+
+// Whether one of the isolation.cloneSensitive globs matches the path (`comps`: its components).
+function sensitivePath(globs, rel, comps) {
+  for (const g of globs) {
     // a glob without "/" matches the basename anywhere (and, here, any directory name on the way: it refuses more); a glob with "/"
     // is anchored at the project root, and an entry without a glob character (a path) also covers everything under it
     if (g.slash) {
       if (g.plain) {
-        for (let i = 1; i <= comps.length; i++) if (g.re.test(comps.slice(0, i).join('/'))) return SENSITIVE;
-      } else if (g.re.test(rel)) return SENSITIVE;
-    } else if (comps.some((c) => g.re.test(c))) return SENSITIVE;
+        for (let i = 1; i <= comps.length; i++) if (g.re.test(comps.slice(0, i).join('/'))) return true;
+      } else if (g.re.test(rel)) return true;
+    } else if (comps.some((c) => g.re.test(c))) return true;
   }
-  return null;
+  return false;
 }
 
 // Files that run or steer tools on the owner's side when the owner tests, builds, opens the editor or pushes. They are not session
@@ -297,6 +337,7 @@ function portableProblem(p) {
   for (const c of s.split('/')) {
     if (!c || c === '.' || c === '..') return true;
     if (/^\.git[. ]*$/i.test(c) || /~\d+(?:\.|$)/.test(c)) return true;
+    if (NON_ASCII.test(c) && foldComp(c).split('/').some((f) => /^\.git[. ]*$/.test(f))) return true; // the folded form of the name (see foldPath)
     if (DEVICE.test(c.split('.')[0].replace(/ +$/, ''))) return true;
     if (/[. ]$/.test(c)) return true;
     if (/[<>:"|?*\\\u0000-\u001f]/.test(c)) return true;
@@ -1343,7 +1384,8 @@ function takeRun(root, cfg, opts = {}) {
   if (!checkCloneDir(root, name)) return refuse(C[20](Df, name));
 
   const pre = [];
-  const live = liveRow(root, name);
+  // opts.noLiveCheck (the unattended runner: its worker is a headless session, there is no tab to look at) skips the tab list
+  const live = opts.noLiveCheck === true ? { row: null } : liveRow(root, name);
   if (live.row && String(live.row.status).toLowerCase() === 'working') return refuse(C[12](name));
   if (live.unreadable) pre.push(`note: the tab list could not be read; take only after ${name}'s report line.`);
 
@@ -1486,7 +1528,7 @@ function dropRun(root, cfg, opts = {}) {
   const D = clonesDir(root);
   const Df = fwd(D);
   const pre = [];
-  const live = liveRow(root, name);
+  const live = opts.noLiveCheck === true ? { row: null } : liveRow(root, name);
   if (live.row) return refuse(C[22](name));
   if (live.unreadable) pre.push(`note: the tab list could not be read; drop only after ${name}'s tab is closed.`);
 
@@ -1592,6 +1634,40 @@ function dropRun(root, cfg, opts = {}) {
   };
 }
 
+// The paths of the clone that differ from its base and are session config (the `session config` entries of compute's not-taken
+// list: what a new session started in the clone would load). Read-only: compute runs in its own mkdtemp, nothing is staged or
+// recorded. -> { paths: [sorted paths] } | { problem: <C text> }
+function configDrift(root, cfg, name) {
+  const e = readEntry(root, name);
+  if (!e) return { problem: C[10](name) };
+  const gate = enter(root, name, false);
+  if (gate.line) return { problem: gate.line };
+  let W = null;
+  try {
+    const o = openEntry(root, name);
+    if (o.line) return { problem: o.line };
+    if (o.entry.state === 'preparing') return { problem: C[11](name) };
+    if (cfg && cfg.invalid) return { problem: C[2](cfg.invalid) };
+    const ver = gitVersion();
+    if (!gitVersionOk(ver)) return { problem: C[4](versionNumber(ver.replace(/^git version\s*/i, ''))) };
+    W = fs.mkdtempSync(path.join(metaDir(root), `${name}.take-`));
+    const c = compute(root, cfg, o.entry, W);
+    if (!c.ok) return { problem: c.line };
+    return { paths: c.notTaken.filter((x) => x.reason === SESSION_CONFIG).map((x) => x.path).sort() };
+  } catch (err) {
+    return { problem: C[21]('configDrift', { err: oneLine(err && err.message) }) };
+  } finally {
+    if (W) {
+      try {
+        fs.rmSync(W, { recursive: true, force: true });
+      } catch {
+        /* a leftover work directory is harmless */
+      }
+    }
+    gate.release();
+  }
+}
+
 function list(root) {
   const bad = inClone(root);
   if (bad) return bad;
@@ -1619,6 +1695,8 @@ module.exports = {
   listEntries,
   configPathReason,
   portableProblem,
+  globMatch,
+  configDrift,
   insideClones,
   insideLine: (p) => (insideClones(p) ? C[29](fwd(p)) : null),
   seedProblem,

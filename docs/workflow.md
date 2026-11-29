@@ -259,6 +259,14 @@ The effort goes on the Agent call (`effort: "medium"`), not in the brief. A smal
 `seq`, `in_flight`, decisions, blockers, checks, authority and `unanswered_owner_messages`. It is the source of truth,
 not the conversation. While a background `full` runs, the lead waits for the notification and does not poll.
 
+## Unattended runs
+
+The cycle above has a lead. For work you want done while you are away there is an opt-in runner with no model lead:
+`node scripts/unattended.cjs run` takes the tasks of a queue file one at a time and, per task, runs a clone, a headless
+worker, the fast check, a read-only reviewer on another model and a verdict decided by code. It is off by default
+(`unattended.enabled`), and a lead session does not touch its clones (`q-<id>-implementer`, and `qc<12 hex digits>-implementer`
+for its fast check) or branches (`ghorc/q-*`). What it does and never does, what each ending asks of you and what you trust: [unattended.md](unattended.md).
+
 ## Setup items
 
 `/ghorc:setup` (or `setup.cjs --check`, then `--apply <ids>`) handles these items:

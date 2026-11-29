@@ -61,6 +61,26 @@ The project config is `<project>/.claude/ghorc.json`. `/ghorc:setup` copies a sh
     "cloneMaxTotalMb": 200,
     "cloneMaxFiles": 2000
   },
+  "unattended": {
+    "enabled": false,
+    "base": "HEAD",
+    "implementerModel": "sonnet",
+    "reviewerModel": "opus",
+    "maxTasksPerRun": 5,
+    "maxRunMinutes": 240,
+    "sessionMinutes": 45,
+    "reviewMinutes": 15,
+    "checkMinutes": 15,
+    "maxTurns": 80,
+    "reviewMaxTurns": 40,
+    "taskBudgetUsd": 10,
+    "runBudgetUsd": 30,
+    "fixRounds": 1,
+    "reviewMaxDiffLines": 4000,
+    "pauseMinutes": 60,
+    "autoMerge": false,
+    "mergeInto": ""
+  },
   "tabs": { "enabled": true, "maxWorkers": 3, "idleMin": 10, "overtimeMin": 45, "stopBlock": true, "notify": true },
   "criticalPaths": [],
   "capacity": {
@@ -289,6 +309,37 @@ it needs the profile on first (`clone needs the worker profile: switch on item w
   not taken (`too large (...)`); the other two refuse the whole take. Fatal: `isolation.<key>: expected a [whole ]number
   from 1 to <hi>, got <v>`. A value that is not a number is not flagged by the check, and the default applies.
 
+### unattended
+Opt-in unattended runner (`node scripts/unattended.cjs run`); off by default, and with the object absent nothing runs and
+no hook reads it. What it does, what it never does and what you trust when you switch it on: [unattended.md](unattended.md).
+There is no setup item: you switch it on in the file. A wrong type is reported as `unattended.<key>: expected <type>,
+got <type>`; every problem below is fatal (the runner refuses with `unattended: .claude/ghorc.json is invalid (...)`).
+`<v>` is the value as given (a string is printed in quotes).
+
+| key | default | allowed | problem for a wrong value |
+|---|---|---|---|
+| `enabled` | `false` | boolean. `true` needs `isolation.workerProfile` and `isolation.clone` true and `implementer` in `isolation.cloneRoles` (the default list has it) | `unattended.enabled: needs isolation.workerProfile and isolation.clone true and implementer in isolation.cloneRoles (an unattended worker runs only with the worker profile and in a clone)` |
+| `base` | `"HEAD"` | a revision name: not empty, no white space, not starting with `-`. The start of a task without `from` | `unattended.base: expected a revision name without spaces, not starting with "-", got <v>` |
+| `implementerModel` | `"sonnet"` | a model name: letters, digits, `.`, `-`, `[`, `]`; not starting with `-` | `unattended.implementerModel: expected a model name (letters, digits, ".", "-", "[", "]"), got <v>` |
+| `reviewerModel` | `"opus"` | the same; must not be the same model as `implementerModel`, over the merged values. Same model means equal after the case, a bracket suffix (`[1m]`), a provider prefix (`anthropic.`, `us.anthropic.`), `-v1:0`, a date (`-20261001`, `@20261001`) and `-latest` are removed and `5.5` is read as `5-5`; a resource path or ARN is first cut to its last segment; an alias (`sonnet`, `opus`, `opusplan`) is the same as an id that holds its word (`claude-sonnet-<version>`); when in doubt the two count as the same | `unattended.reviewerModel: expected a model name (letters, digits, ".", "-", "[", "]"), got <v>` and `unattended.reviewerModel: must differ from unattended.implementerModel (the reviewer runs on another model)` |
+| `maxTasksPerRun` | `5` | whole number 1 to 50 | `unattended.maxTasksPerRun: expected a whole number from 1 to 50, got <v>` |
+| `maxRunMinutes` | `240` | whole number 10 to 1440 | `unattended.maxRunMinutes: expected a whole number from 10 to 1440, got <v>` |
+| `sessionMinutes` | `45` | whole number 5 to 240 (one implementer session) | `unattended.sessionMinutes: expected a whole number from 5 to 240, got <v>` |
+| `reviewMinutes` | `15` | whole number 2 to 120 | `unattended.reviewMinutes: expected a whole number from 2 to 120, got <v>` |
+| `checkMinutes` | `15` | whole number 1 to 120 (the fast check) | `unattended.checkMinutes: expected a whole number from 1 to 120, got <v>` |
+| `maxTurns` | `80` | whole number 5 to 500 (implementer) | `unattended.maxTurns: expected a whole number from 5 to 500, got <v>` |
+| `reviewMaxTurns` | `40` | whole number 3 to 200 | `unattended.reviewMaxTurns: expected a whole number from 3 to 200, got <v>` |
+| `taskBudgetUsd` | `10` | number 0.1 to 1000 (all sessions of one task) | `unattended.taskBudgetUsd: expected a number from 0.1 to 1000, got <v>` |
+| `runBudgetUsd` | `30` | number 0.1 to 10000 (the whole run, the pre-start rerun included) | `unattended.runBudgetUsd: expected a number from 0.1 to 10000, got <v>` |
+| `fixRounds` | `1` | whole number 0 to 2 (`0` sends every finding to you) | `unattended.fixRounds: expected a whole number from 0 to 2, got <v>` |
+| `reviewMaxDiffLines` | `4000` | whole number 100 to 50000 (a larger diff ends the task `waiting`) | `unattended.reviewMaxDiffLines: expected a whole number from 100 to 50000, got <v>` |
+| `pauseMinutes` | `60` | whole number 5 to 1440 (the pause when no reset time is known, and after a session without a result) | `unattended.pauseMinutes: expected a whole number from 5 to 1440, got <v>` |
+| `autoMerge` | `false` | boolean. `true` needs `mergeInto` | `unattended.autoMerge: needs unattended.mergeInto (the local branch to merge into)` |
+| `mergeInto` | `""` | a local branch name: no white space, not starting with `-`, not `HEAD`, no `..`, and none of the other shapes git refuses in a branch name. At merge time it must also be spelled exactly like an existing branch and not be a symbolic ref (otherwise G-1 skips the merge, see [unattended.md](unattended.md#the-merge-gate-and-the-automatic-merge)) | `unattended.mergeInto: expected a local branch name (no spaces, not starting with "-", not HEAD, no ".."), got <v>` |
+
+The budgets and bounds are applied as [unattended.md](unattended.md#limits-and-cost) describes. `check-config.cjs` prints an
+unknown key (for example a typo) as `unknown key: unattended.<name>`; that one is not fatal.
+
 ### tabs
 The tabs guard (`scripts/tabs-guard.cjs`, [hooks.md](hooks.md)) for the lead's terminal tabs on hc or herdr.
 `enabled` (true): off, the guard neither denies nor reports. `maxWorkers` (3, 1..20): agent tabs allowed at once
@@ -312,7 +363,16 @@ re-review. P0/P1 still open after the last round: the package is blocked and the
 
 ### criticalPaths
 Critical areas of the project (money, contracts, policy, hooks). Edits there go to `ghorc:reviewer-critical`.
-Example: `["src/billing/**", "POLICY.md"]`.
+Example: `["src/billing/**", "POLICY.md"]`. The unattended merge gate ([unattended.md](unattended.md#the-merge-gate-and-the-automatic-merge))
+reads the entries as follows: backslashes become `/`, a leading `./` or `/` is dropped, and an entry with a trailing `/` or
+without `*` and `?` covers everything under it (`src/auth`, `src/auth/` and `/src/auth/**` are the same). A changed path
+is critical when an entry matches the path itself or any directory above it, so `src/auth/*`, `src/auth*` and `**/auth`
+all stop a change of `src/auth/sub/login.js`, while `src/*/login.js` does not. An entry that is empty after that, is `.`,
+holds a `..`, `.` or empty component, has a drive letter, starts with `//`, holds one of the characters
+`[ ] { } ( ) | , # " '`, or starts with `!` or `~` is reported by `check-config.cjs` as
+`criticalPaths[<i>]: <entry as JSON> can match no path (it is empty after cleaning, holds "..", "." or an empty path component, is an absolute path or has a drive letter, holds one of the characters [ ] { } ( ) | , # " ', or starts with "!" or "~"); write a path or a glob below the project`
+and is fatal. A file whose real name holds one of these characters, such as `src/pages/[id].js`, is written with `?` in
+place of each: `src/pages/?id?.js`.
 
 Project roles: if the project has `.claude/agents/*.md`, `setup --check` lists them on the `claudemd` item and
 `--apply claudemd` appends a table of them (name, model / effort from the frontmatter, first sentence of the

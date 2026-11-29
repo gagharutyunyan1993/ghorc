@@ -69,6 +69,7 @@ before it runs.
 | 🔒 | **Opt-in guards** | `git-guard` (no `--no-verify` and friends), `ci-retry-guard`, `capacity-guard`. |
 | 🧱 | **Isolation (opt-in)** | Subagent confinement, worker profile, pre-start check ([docs](docs/isolation.md)). |
 | | **Worker clones (opt-in)** | A worker edits a clone, not your checkout ([docs](docs/isolation.md#worker-clones)). |
+| 🌙 | **Unattended (opt-in)** | Queue runner, no model lead: worker, check, review ([docs](docs/unattended.md)). |
 | 🪶 | **Light and safe** | Zero dependencies, no network calls, opt-in per project, fails open on internal errors. |
 
 ## 🚀 Quick start (60 seconds)

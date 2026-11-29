@@ -1319,7 +1319,13 @@ any run of characters):
   `pnpmfile.js`, `.pnp.cjs`, `.pnp.loader.mjs`, `bunfig.toml`.
 
 The same lists decide `prepare`: it refuses (C-7) a revision that differs from your HEAD in any such path (the path
-`.claude/ghorc.json` and `.claude/ghorc-out/` are exempt there too).
+`.claude/ghorc.json` and `.claude/ghorc-out/` are exempt there too). A path whose name differs from a session-config
+name only by characters that some file systems fold (a compatibility form such as a ligature, a format character such
+as a zero-width joiner, a letter whose upper case is an ASCII letter such as the long s) is session config for `prepare`
+and `take`; NTFS does not fold such names (measured), and macOS file systems were not run. The
+`isolation.cloneSensitive` globs are judged against the folded form of a path too: a name that only looks like a
+session-config name after folding, such as `CLAUDE.md` written in fullwidth letters, is not taken although the file
+system keeps it apart.
 
 **Tracked links.** A tracked link (mode 120000) whose own name is on the lists (`CLAUDE.md` pointing to `docs/agent.md`)
 makes the path it reads session config too, for `prepare`'s comparison and for `take`. The target is read from the
@@ -1602,6 +1608,13 @@ The `<why>` of C-30, as printed:
 | `it has the component ..` | has a `..` component |
 | `it names .git` | has a component `.git` (also with trailing dots or blanks) |
 | `the name <name> cannot be checked out on every platform (a reserved or short name, a trailing dot or space, or a character Windows refuses)` | has a component like `GIT~1`, `con`, `x.` or `a:b` |
+## Unattended runner
+
+The worker profile and the worker clone are what the opt-in unattended runner builds on: it starts its implementer only
+with the profile and in a clone, and refuses to switch on (`unattended.enabled`) otherwise. It adds no new capability to
+the profile; on native Windows the same limits apply, and its own fast check runs the project's code with your rights, in
+a separate tree made from the committed result. The page [unattended.md](unattended.md) lists what the runner does,
+never does, and what you trust when you let it run while you are away.
 
 ## Limits
 

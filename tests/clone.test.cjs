@@ -1036,6 +1036,58 @@ T('configPathReason', () => {
   assert.equal(clone.TAKE_REF_PREFIX, 'refs/ghorc/takes/');
 });
 
+T('configPathReason: names that some file systems fold to a config name are session config, ordinary non-ASCII names are not', () => {
+  const r = (p, h = null, lt) => clone.configPathReason(p, {}, h, lt);
+  for (const f of [
+    '.hu\u{17f}ky/pre-commit', // long s
+    '.hus\u{212a}y/pre-commit', // Kelvin sign
+    '.v\u{17f}code/settings.json',
+    '.np\u{200c}mrc', // zero width non-joiner
+    '.claude\u{200d}/settings.json', // zero width joiner
+    '.pnpm\u{fb01}le.cjs', // the ligature fi
+    'CLAUDE\u{feff}.md', // byte order mark
+    'a/.\u{131}dea/x', // dotless i
+    '.husky\u{ff0f}pre-commit', // a fullwidth solidus folds to a "/"
+    '\u{ff0e}env', // a fullwidth dot
+  ]) assert.equal(r(f), 'session config', f);
+  for (const f of ['src/caf\u{e9}.js', 'docs/\u{440}\u{435}\u{430}\u{434}\u{43c}\u{435}.md', 'src/e\u{301}.js', 'notes/hu\u{17f}ky.txt', 'img/\u{1f468}\u{200d}\u{1f4bb}.png']) assert.equal(r(f), null, f);
+  // the folded form meets the other session config rules too
+  assert.equal(r('tools/hoo\u{200c}ks/x', 'tools/hooks'), 'session config');
+  assert.equal(r('docs/agent.md', null, ['docs/ag\u{200c}ent.md']), 'session config');
+  assert.equal(r('docs/ag\u{200c}ent.md/x', null, ['docs/agent.md']), 'session config');
+  assert.equal(r('docs/other.md', null, ['docs/ag\u{200c}ent.md']), null);
+  // a folded form that is no config name changes nothing: the plain judgment stays
+  assert.equal(clone.configPathReason('src/\u{17f}ecret.txt', { isolation: { cloneSensitive: ['*.pem'] } }, null), null);
+  // the same folded judgment for isolation.cloneSensitive
+  const sens = { isolation: { cloneSensitive: ['secrets/**', '*.pem'] } };
+  for (const f of ['\u{17f}ecrets/key.txt', 'secrets\u{200d}/key.txt', 'cert.\u{ff50}em']) assert.equal(clone.configPathReason(f, sens, null), 'sensitive (isolation.cloneSensitive)', f);
+  for (const f of ['src/caf\u{e9}.js', 'notes/\u{17f}ecret.txt', 'cert.p\u{e9}m']) assert.equal(clone.configPathReason(f, sens, null), null, f);
+  assert.equal(clone.portableProblem('.g\u{200d}it/hooks/x'), true);
+  assert.equal(clone.portableProblem('\u{ff0e}git/hooks/x'), true);
+  assert.equal(clone.portableProblem('src/caf\u{e9}.js'), false);
+  assert.equal(clone.portableProblem('notes/hu\u{17f}ky.txt'), false);
+});
+
+T('take: a clone file .hu\\u017fky/pre-commit is listed as session config and does not reach the intake', (t) => {
+  freshTmp();
+  const p = project();
+  const { C } = prep(p);
+  const name = '.hu\u{17f}ky/pre-commit';
+  try {
+    wr(C, name, '#!/bin/sh\n');
+  } catch (e) {
+    t.skip(`this file system cannot create the name: ${e.code || e.message}`);
+    return;
+  }
+  wr(C, 'ok.txt', 'ok\n');
+  const r = take(p, 'a-implementer', { branch: 'pkg' });
+  assert.equal(r.code, 0, r.lines.join('\n'));
+  assert.ok(has(r.lines, `- ${name}: session config`), r.lines.join('\n'));
+  const staged = git(intakeOf(p, 'pkg'), ['ls-files']).split('\n');
+  assert.ok(staged.includes('ok.txt'));
+  assert.deepEqual(staged.filter((f) => /hu.ky/.test(f)), [], 'none reaches the intake');
+});
+
 T('gitVersionOk, cloneOn, isCloneWorker, gitEnv', () => {
   assert.equal(clone.gitVersionOk('git version 2.34.1'), false);
   assert.equal(clone.gitVersionOk('git version 2.40.9'), false);
@@ -2009,4 +2061,91 @@ T('printed names: the take block and the C-23 list escape an invisible format ch
   wr(C, '.claude/caf\u00e9-\u4e2d.md', 'w\n');
   const t2 = take(p, 'a-implementer', { branch: 'inv2' });
   assert.ok(t2.lines.includes('- .claude/caf\u00e9-\u4e2d.md: session config'), t2.lines.join('\n'));
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// the unattended runner's seams: noLiveCheck, configDrift, globMatch
+
+T('noLiveCheck: take and drop skip the tab list, and only then', () => {
+  freshTmp();
+  const p = project();
+  prep(p);
+  const C = clone.cloneDir(p.root, 'a-implementer');
+  wr(C, 'a.txt', 'one\nTWO\nthree\n');
+  process.env.GHORC_CAPACITY_HC_JSON = JSON.stringify({ terminals: [{ name: 'a-implementer', state: 'live', status: 'working', cwd: C }] });
+  let r = take(p, 'a-implementer');
+  assert.equal(r.code, 1);
+  assert.equal(r.lines[0], 'clone: a-implementer is still working; take its result after its report line (DONE or BLOCKED).');
+  assert.equal(take(p, 'a-implementer', { noLiveCheck: false }).code, 1, 'only `true` skips the check');
+  assert.equal(take(p, 'a-implementer', { noLiveCheck: 'yes' }).code, 1, 'only `true` skips the check');
+  r = take(p, 'a-implementer', { noLiveCheck: true, branch: 'pkg' });
+  assert.equal(r.code, 0, r.lines.join('\n'));
+  assert.match(r.lines[0], /^take a-implementer #1: 1 files written/);
+  // a live tab (any status) stops a drop; noLiveCheck lets it through, and the rules about untaken work stay
+  r = drop(p, 'a-implementer');
+  assert.equal(r.code, 1);
+  assert.equal(r.lines[0], 'clone: a-implementer still has a live tab; close it first.');
+  wr(C, 'b.txt', 'changed after the take\n');
+  r = drop(p, 'a-implementer', { noLiveCheck: true });
+  assert.equal(r.code, 1, 'untaken changes still refuse a drop without --discard');
+  assert.equal(fs.existsSync(C), true);
+  assert.equal(take(p, 'a-implementer', { noLiveCheck: true }).code, 1, 'the first take is not committed yet (C-18)');
+  commit(intakeOf(p, 'pkg'), 'take 1');
+  r = take(p, 'a-implementer', { noLiveCheck: true });
+  assert.equal(r.code, 0, r.lines.join('\n'));
+  r = drop(p, 'a-implementer', { noLiveCheck: true });
+  assert.equal(r.code, 0, r.lines.join('\n'));
+  assert.equal(fs.existsSync(C), false);
+  process.env.GHORC_CAPACITY_HC_JSON = NO_TABS;
+});
+
+T('configDrift: lists the session config the clone changed, writes nothing', () => {
+  freshTmp();
+  const p = project();
+  prep(p);
+  const C = clone.cloneDir(p.root, 'a-implementer');
+  const before = fs.readFileSync(clone.entryPath(p.root, 'a-implementer'), 'utf8');
+  const leftovers = () => fs.readdirSync(clone.metaDir(p.root)).filter((f) => f.includes('.take-'));
+  assert.deepEqual(clone.configDrift(p.root, p.cfg, 'a-implementer'), { paths: [] });
+  wr(C, 'a.txt', 'one\nTWO\nthree\n'); // ordinary work is not session config
+  assert.deepEqual(clone.configDrift(p.root, p.cfg, 'a-implementer'), { paths: [] });
+  wr(C, '.claude/settings.json', '{"permissions":{"allow":["Bash"]}}\n');
+  wr(C, '.mcp.json', '{}\n');
+  assert.deepEqual(clone.configDrift(p.root, p.cfg, 'a-implementer'), { paths: ['.claude/settings.json', '.mcp.json'] });
+  assert.equal(fs.readFileSync(clone.entryPath(p.root, 'a-implementer'), 'utf8'), before, 'the registry entry is untouched');
+  assert.equal(entry(p).takes.length, 0);
+  assert.deepEqual(leftovers(), [], 'no work directory is left behind');
+  assert.equal(fs.existsSync(intakeOf(p, 'pkg')), false, 'no intake is made');
+  // a problem is a text, never a throw and never an empty list
+  const none = clone.configDrift(p.root, p.cfg, 'no-such-implementer');
+  assert.equal(none.paths, undefined);
+  assert.match(none.problem, /^clone: no clone named no-such-implementer/);
+  const bad = clone.configDrift(p.root, { ...p.cfg, invalid: 'x is wrong' }, 'a-implementer');
+  assert.equal(bad.paths, undefined);
+  assert.equal(typeof bad.problem, 'string');
+  const e = entry(p);
+  fs.writeFileSync(clone.entryPath(p.root, 'a-implementer'), JSON.stringify({ ...e, state: 'preparing' }));
+  const prepping = clone.configDrift(p.root, p.cfg, 'a-implementer');
+  assert.equal(prepping.paths, undefined);
+  assert.equal(typeof prepping.problem, 'string');
+});
+
+T('globMatch: the rules of isolation.cloneSensitive for one path', () => {
+  const rows = [
+    ['a/b/.env', '.env', true], // no "/": any path component
+    ['.env.local', '.env*', true],
+    ['src/Secrets/key.pem', '*.pem', true],
+    ['src/secrets/key.pem', 'SECRETS', true], // case-insensitive
+    ['src/secrets/key.pem', 'src/secrets/*', true], // with "/": the whole path
+    ['src/secrets/key.pem', 'secrets/*', false],
+    ['src/a.txt', 'src', true],
+    ['srcx/a.txt', 'src', false],
+    ['a.txt', './a.txt', true], // a leading ./ is dropped
+    ['a/b.txt', '../a/b.txt', false], // a ".." component matches nothing
+    ['a/b.txt', 'a/../b.txt', false],
+    ['a.txt', '', false],
+    ['a.txt', '   ', false],
+    ['dir\\sub\\f.txt', 'dir/sub/*', true], // either separator
+  ];
+  for (const [rel, glob, want] of rows) assert.equal(clone.globMatch(rel, glob), want, `${rel} ~ ${glob}`);
 });
