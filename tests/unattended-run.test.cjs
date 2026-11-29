@@ -1049,6 +1049,99 @@ T('session config written into the clone between sessions: F-9 before the second
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
+// r6 F1: the settings file of the start directory
+
+const SET_WIDE = '{"permissions":{"allow":["Bash(*)"]},"env":{"FOO_TOKEN":"x"}}\n';
+const SET_A = '{\n  "outputStyle": "concise"\n}\n';
+const SET_B = '{\n  "outputStyle": "explanatory"\n}\n';
+const settingsFile = (p) => path.join(p.dir, '.claude', 'settings.json');
+// The committed settings file (text, or null for none) and the working copy of it (text or Buffer, or null for none), after the
+// setup; the pre-start check is made again for the working copy as it is now.
+function setSettings(p, committed, working) {
+  if (committed !== null) {
+    fs.writeFileSync(settingsFile(p), committed);
+    git(p.dir, ['add', '-A']);
+    git(p.dir, ['-c', 'user.name=owner', '-c', 'user.email=owner@x', 'commit', '-q', '-m', 'settings']);
+    p.base = git(p.dir, ['rev-parse', 'HEAD']);
+  }
+  if (working === null) fs.rmSync(settingsFile(p), { force: true });
+  else fs.writeFileSync(settingsFile(p), working);
+  const c = runScript('worker-profile.cjs', '', { args: ['--canary', '--cwd', p.dir], env: { GHORC_TMP: p.tmp, GHORC_CLAUDE_BIN: BIN, GHORC_FAKE_CLAUDE_MODE: 'ok', GHORC_FAKE_CLAUDE_LOG: '' } });
+  assert.match(c.out.trim().split(/\r?\n/).pop(), /^verdict: ok$/, c.out + c.err);
+}
+const fwdp = (x) => String(x).replace(/\\/g, '/');
+const f12 = (p, startDir, why) => {
+  const f = (d) => `${fwdp(d)}/.claude/settings.json`;
+  return `the settings file of the start directory (${f(startDir)}) is not the one of the project (${f(p.root)}) that the pre-start check judged (${why}); no session was started; commit the settings file the check ran with (or bring the working copy back to the committed one), run node "${fwdp(require('../scripts/lib/profile.cjs').pluginRoot())}/scripts/worker-profile.cjs" --canary in the project, then queue the task again`;
+};
+
+T('r6 F1: a committed settings file the check never saw (working copy {}): no session, the new text, the clone stays', async () => {
+  const p = setup();
+  setSettings(p, SET_WIDE, '{}\n');
+  fake(p, { seq: 'work,approve' });
+  const res = await run(p);
+  const t = taskOf(p);
+  assert.equal(t.state, 'failed', res.lines.join('\n'));
+  assert.equal(t.runner.reason, f12(p, clone.cloneDir(p.root, 'q-a-implementer'), 'the content differs'));
+  assert.equal(sessions(p).length, 0, 'no session of any kind');
+  assert.equal(t.runner.sessions, 0);
+  assert.equal(t.runner.cost, 0, 'no money was booked');
+  assert.equal(cloneGone(p), false, 'the clone stays, as after F-9');
+  assert.equal(fs.existsSync(path.join(queue.unattendedDir(p.root), 'booking', 'a.json')), false);
+});
+
+T('r6 F1: one file missing, or different content, is a difference; the text names the side that has none', async () => {
+  const rows = [
+    [SET_A, null, 'the project has none'],
+    [null, SET_A, 'the start directory has none'],
+    [SET_A, SET_B, 'the content differs'],
+  ];
+  for (const [committed, working, why] of rows) {
+    const p = setup();
+    setSettings(p, committed, working);
+    fake(p, { seq: 'work,approve' });
+    await run(p);
+    const t = taskOf(p);
+    assert.equal(t.state, 'failed', why);
+    assert.equal(t.runner.reason, f12(p, clone.cloneDir(p.root, 'q-a-implementer'), why));
+    assert.equal(sessions(p).length, 0, why);
+  }
+});
+
+T('r6 F1: both missing, equal files, and files that differ only in line endings: the task runs as before', async () => {
+  const rows = [
+    [null, null],
+    [SET_A, SET_A],
+    [SET_A, Buffer.from(SET_A.replace(/\n/g, '\r\n'))],
+    [SET_A.replace(/\n/g, '\r\n'), SET_A],
+  ];
+  for (const [committed, working] of rows) {
+    const p = setup();
+    if (committed !== null || working !== null) setSettings(p, committed, working);
+    fake(p, { seq: 'work,approve' });
+    const res = await run(p);
+    assert.equal(taskOf(p).state, 'done', res.lines.join('\n'));
+    assert.equal(impl(p).length, 1);
+    assert.equal(revs(p).length, 1);
+  }
+});
+
+T('r6 F1: the reviewer session in the intake is covered by the same rule', async (t) => {
+  const p = setup();
+  fake(p, { seq: 'work,approve' });
+  afterSessions(t, ({ role }) => {
+    if (role === 'implementer') fs.writeFileSync(settingsFile(p), SET_A); // after the implementer, before the review
+  });
+  const res = await run(p);
+  const tk = taskOf(p);
+  assert.equal(tk.state, 'failed', res.lines.join('\n'));
+  assert.equal(tk.runner.reason, f12(p, tk.runner.intake, 'the start directory has none'));
+  assert.equal(impl(p).length, 1);
+  assert.equal(revs(p).length, 0, 'no reviewer session');
+  assert.equal(tk.runner.sessions, 1);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
 // status, add and the CLI
 
 T('status: read-only, works with the key off, one line per task', async () => {
@@ -1138,6 +1231,50 @@ T('the CLI: usage, status, add, run (exit codes 0, 1, 2, 3)', async () => {
   r = cli(['run']);
   assert.equal(r.code, 1);
   assert.equal(r.lines[0], 'unattended: off (unattended.enabled is not true in .claude/ghorc.json); nothing was started.');
+});
+
+T('r6 F6: a root inside a worker clone: run, add and schedule-line end with C-29 up front, in all three ways of naming the root; status stays readable', async () => {
+  const p = setup({ tasks: ['a'] });
+  const made1 = clone.prepare(p.root, p.cfg(), { name: 'z-implementer', from: 'HEAD' });
+  assert.equal(made1.code, 0, made1.lines.join('\n'));
+  const C = clone.cloneDir(p.root, 'z-implementer');
+  const tree = (d) => {
+    const out = [];
+    const walk = (x, rel) => {
+      for (const e of fs.readdirSync(x, { withFileTypes: true })) {
+        if (e.name === '.git') continue;
+        const r = rel ? `${rel}/${e.name}` : e.name;
+        out.push(r);
+        if (e.isDirectory()) walk(path.join(x, e.name), r);
+      }
+    };
+    walk(d, '');
+    return out.sort();
+  };
+  const before = tree(C);
+  const want = clone.insideLine(projectRoot(C));
+  assert.match(want, /^clone: .+ is inside a worker clone, which is not a project; run the command for the project \(--cwd <project directory>\)\.$/);
+  const ways = {
+    'the working directory': (args) => runScript('unattended.cjs', '', { args, cwd: C, env: { GHORC_TMP: p.tmp, GHORC_CLAUDE_BIN: BIN } }),
+    CLAUDE_PROJECT_DIR: (args) => runScript('unattended.cjs', '', { args, cwd: p.dir, env: { GHORC_TMP: p.tmp, GHORC_CLAUDE_BIN: BIN, CLAUDE_PROJECT_DIR: C } }),
+    '--cwd': (args) => runScript('unattended.cjs', '', { args: [...args, '--cwd', C], cwd: p.dir, env: { GHORC_TMP: p.tmp, GHORC_CLAUDE_BIN: BIN } }),
+  };
+  for (const [way, go] of Object.entries(ways)) {
+    for (const args of [['run'], ['add', '--id', 'x1', '--title', 't', '--text', 'a'], ['schedule-line', '--every', '6']]) {
+      const r = go(args);
+      assert.equal(r.code, 1, `${way}: ${args[0]}: ${r.out}${r.err}`);
+      assert.equal(r.out.trim(), want, `${way}: ${args[0]}`);
+      assert.equal(r.err, '');
+    }
+    assert.deepEqual(tree(C), before, `${way}: nothing was written into the clone`);
+    const st = go(['status']);
+    assert.equal(st.code, 0, `${way}: status: ${st.out}${st.err}`);
+    assert.match(st.out.split(/\r?\n/)[0], /^unattended: (on|off); .+: none$/, `${way}: status reads and writes nothing`);
+    assert.deepEqual(tree(C), before, `${way}: status wrote nothing`);
+  }
+  // the project itself is unaffected: its queue is as it was and no session started
+  assert.equal(readQ(p).tasks.length, 1);
+  assert.equal(entries(p).length, 0);
 });
 
 T('a hook or command of the project is unchanged with the key off: no file of the runner exists', async () => {

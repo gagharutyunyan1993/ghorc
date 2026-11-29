@@ -5,6 +5,7 @@ const path = require('node:path');
 const { load, projectRoot } = require('./lib/config.cjs');
 const unattended = require('./lib/unattended.cjs');
 const mergeGate = require('./lib/merge-gate.cjs');
+const clone = require('./lib/clone.cjs');
 
 const USAGE = unattended.USAGE;
 const HELP = [
@@ -95,12 +96,15 @@ if (bad) usage(bad);
 
 const cwd = opt['--cwd'] ? path.resolve(opt['--cwd']) : process.cwd();
 const root = projectRoot(cwd);
-const cfg = load(cwd);
+// A root inside a worker clone is no project (C-29 of the clone commands): every command but `status` (which reads files only and
+// writes nothing) ends here, before the pre-start state is looked at and before any file is written.
+const inside = cmd === 'status' ? null : clone.insideLine(root);
+const cfg = inside ? null : load(cwd);
 
-Promise.resolve(spec.handle({ root, cfg, cwd, opt }))
+Promise.resolve(inside ? { code: 1, lines: [inside] } : spec.handle({ root, cfg, cwd, opt }))
   .then((res) => {
     // `run` prints its lines as they happen (onLine); the other commands return them
-    if (cmd !== 'run') for (const l of res.lines) console.log(l);
+    if (cmd !== 'run' || inside) for (const l of res.lines) console.log(l);
     process.exitCode = res.code === 99 ? 1 : res.code;
   })
   .catch((e) => {

@@ -215,7 +215,7 @@ function checkUnattended(c, problems, data, tpl) {
     data.criticalPaths.forEach((e, i) => {
       if (typeof e !== 'string') return;
       if (critForm(e) === null) {
-        problems.push(`criticalPaths[${i}]: ${shown(e)} can match no path (it is empty after cleaning, holds "..", "." or an empty path component, is an absolute path or has a drive letter, holds "[", "]", "{" or "}", or starts with "!" or "~"); write a path or a glob below the project`);
+        problems.push(`criticalPaths[${i}]: ${shown(e)} can match no path (it is empty after cleaning, holds "..", "." or an empty path component, is an absolute path or has a drive letter, holds one of the characters [ ] { } ( ) | , # " ', or starts with "!" or "~"); write a path or a glob below the project`);
       }
     });
   }

@@ -110,6 +110,7 @@ const F = {
   9: (paths) => `the worker changed session config in its clone (${paths}); a new session there would load it`,
   10: (m) => `committing the take in the intake failed: ${m}`,
   11: (files, more) => `the check tree differs from the commit it was made from (${files}${more > 0 ? ` and ${more} more` : ''}); the check did not run`,
+  12: (start, proj, why) => `the settings file of the start directory (${start}) is not the one of the project (${proj}) that the pre-start check judged (${why}); no session was started; commit the settings file the check ran with (or bring the working copy back to the committed one), run node "${pluginRoot()}/scripts/worker-profile.cjs" --canary in the project, then queue the task again`,
 };
 const P = {
   1: (type, until, step) => `usage limit (${type || 'type unknown'}) until ${until}; resumes at step ${step}`,
@@ -983,6 +984,8 @@ class Run {
       if (d.problem) return this.finish(t, 'failed', X.drift(text1(d.problem, 600)));
       if (d.paths.length) return this.finish(t, 'failed', F[9](d.paths.slice(0, 10).map((p) => text1(p, 200)).join(', ')));
     }
+    const sd = this.settingsProblem(clone.cloneDir(root, names.clone));
+    if (sd) return this.finish(t, 'failed', sd);
 
     // the report of an earlier session is kept in the run directory
     ensureDir(t.L);
@@ -1064,6 +1067,14 @@ class Run {
     if (last === `DONE ${n}`) return this.advance(t, 'take');
     if (last.startsWith(`BLOCKED ${n}:`)) return this.finish(t, 'waiting', W[1](text1(last.slice(`BLOCKED ${n}:`.length), 300) || 'no reason given'));
     return this.finish(t, 'waiting', W[2](names.report));
+  }
+
+  // F-12: the text when the start directory of a session holds another .claude/settings.json than the project root, else null
+  settingsProblem(startDir) {
+    const why = settingsDifference(this.root, startDir);
+    if (!why) return null;
+    const f = (d) => fwd(path.join(d, '.claude', 'settings.json'));
+    return F[12](f(startDir), f(this.root), why);
   }
 
   moveReport(t, k) {
@@ -1466,6 +1477,8 @@ class Run {
     const b = this.bounds(t, un.reviewMinutes, true);
     if (b.stop) return this.boundStop(t, 'review', b);
     ensureDir(t.L);
+    const sd = this.settingsProblem(r.intake);
+    if (sd) return this.finish(t, 'failed', sd);
 
     const P0 = path.join(tmpDir(), `unattended-${rootHash(root)}`);
     fs.mkdirSync(P0, { recursive: true, mode: 0o700 });
@@ -1716,6 +1729,26 @@ class Run {
 }
 
 // The lines of the not-taken list of a take output (everything after the `not taken (...)` header).
+// How the .claude/settings.json of a session's start directory differs from the one of the project root, or null when they are the
+// same. The pre-start check judges the root's working copy; a clone or the intake worktree holds the committed file. Both missing
+// is the same; line endings are normalised on both sides; anything else (also a file that cannot be read) is a difference.
+function settingsDifference(rootDir, startDir) {
+  const read = (dir) => {
+    try {
+      return { text: fs.readFileSync(path.join(dir, '.claude', 'settings.json')).toString('latin1').replace(/\r\n?/g, '\n') };
+    } catch (e) {
+      return e && (e.code === 'ENOENT' || e.code === 'ENOTDIR') ? { missing: true } : { unreadable: true };
+    }
+  };
+  const a = read(rootDir);
+  const b = read(startDir);
+  if (a.unreadable || b.unreadable) return 'a file cannot be read';
+  if (a.missing && b.missing) return null;
+  if (a.missing) return 'the project has none';
+  if (b.missing) return 'the start directory has none';
+  return a.text === b.text ? null : 'the content differs';
+}
+
 function notTakenList(lines) {
   const i = lines.findIndex((l) => /^not taken \(/.test(l));
   return i < 0 ? [] : lines.slice(i + 1).filter((l) => /^- /.test(l));

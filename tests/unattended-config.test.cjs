@@ -129,7 +129,7 @@ test('p09: the same model in another spelling, or an alias next to an id that ho
 });
 
 test('criticalPaths: an entry that can never match is a config problem with a text', () => {
-  const dead = (i, e) => `criticalPaths[${i}]: ${JSON.stringify(e)} can match no path (it is empty after cleaning, holds "..", "." or an empty path component, is an absolute path or has a drive letter, holds "[", "]", "{" or "}", or starts with "!" or "~"); write a path or a glob below the project`;
+  const dead = (i, e) => `criticalPaths[${i}]: ${JSON.stringify(e)} can match no path (it is empty after cleaning, holds "..", "." or an empty path component, is an absolute path or has a drive letter, holds one of the characters [ ] { } ( ) | , # " ', or starts with "!" or "~"); write a path or a glob below the project`;
   assert.deepEqual(un({}, { criticalPaths: ['src/auth', '../x', '', './', 'a/../b', '/src/auth/**'] }), [dead(1, '../x'), dead(2, ''), dead(3, './'), dead(4, 'a/../b')]);
   assert.deepEqual(un({}, { criticalPaths: ['C:/proj', 'C:\\proj\\x', '//server/share', 'src//auth', 'src/./auth', '.', '././'] }), [
     dead(0, 'C:/proj'), dead(1, 'C:\\proj\\x'), dead(2, '//server/share'), dead(3, 'src//auth'), dead(4, 'src/./auth'), dead(5, '.'), dead(6, '././'),
@@ -137,7 +137,10 @@ test('criticalPaths: an entry that can never match is a config problem with a te
   // patterns of another tool: globRe reads them literally, so they match no real path
   const other = ['src/[a]uth', 'src/{auth,billing}', '!src/auth', '~/src/auth'];
   assert.deepEqual(un({}, { criticalPaths: other }), other.map((e, i) => dead(i, e)));
-  assert.deepEqual(un({}, { criticalPaths: ['src/auth', 'src/auth/', '/src/auth/**', './src/auth', 'src/au?h/**', 'src/**/*.js'] }), []);
+  // r6 F2: an alternation, a list, a comment, quotes and the extglob forms of other tools
+  const more = ['(src|lib)/auth', 'src/auth,lib/auth', 'src/auth # billing', '"src/auth"', 'src/auth/@(sub)', 'src/+(auth)', "'src/auth'", 'src/a|b', 'src/(a)'];
+  assert.deepEqual(un({}, { criticalPaths: more }), more.map((e, i) => dead(i, e)));
+  assert.deepEqual(un({}, { criticalPaths: ['src/auth', 'src/auth/', '/src/auth/**', './src/auth', 'src/au?h/**', 'src/**/*.js', 'dir/', 'src/pages/?id?.js'] }), []);
 });
 
 test('validate: unattended.base', () => {
