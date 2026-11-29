@@ -59,7 +59,11 @@
   command of `find -exec`, `-execdir`, `-ok` or `-okdir` is judged by every rule it meets on its own, with the same
   texts (a quoted `';'` ended form passed unjudged before; nested `find` to depth 3). In Bash `{}` is judged as each
   start directory of the `find` (`find src -name "*.js" -exec cat {} ';'` and `find src -exec grep -n x {} +` pass,
-  `find . -exec rm {} ';'` is refused; in PowerShell the `{}` forms stay refused), and `-execdir` and `-okdir` refuse a
+  `find . -exec rm {} ';'` is refused; a `{}` form is allowed only when a bounded walk of every start directory finds no
+  symbolic link or junction that leaves it, and a link that cannot be resolved or a tree of more than 3000 directories
+  refuses it too; `find -H` with `{}` is refused like `-L`; the cost is a start directory with a `node_modules/.bin` or
+  workspace link or a very large tree: name the files or use `find` without `-exec`; in PowerShell the `{}` forms stay
+  refused), and `-execdir` and `-okdir` refuse a
   relative word of a program that is not a reader. `rm`, `rmdir`, `mv`, `unlink` and their PowerShell names refuse a
   directory operand that is the project or holds or reaches a protected name (`... is a git path pattern or a directory
   that can reach .claude, .mcp.json or .git ...`); the cost is a directory that holds a nested `.git` or `.claude` or is
@@ -209,8 +213,12 @@ every `isolation` key absent):
   refusals; with a revision the operand is judged by the disk, not by the revision.
 - The directory rule of `rm`, `rmdir`, `mv` and `unlink` does not cover programs that write into a tree by merging
   (`cp -r`, `rsync`, `tar -x`, `unzip`, `robocopy`, `xcopy`, `dd`, `ln -sf`), a glob operand is not expanded (`rm -rf *`
-  passes), and a directory that gets a protected name from an earlier command of the same line is not seen. In `find
-  -exec` the `{}` is judged as the start directory, not as a deeper match; a nested `find` goes to depth 3.
+  passes), and a directory that gets a protected name from an earlier command of the same line is not seen. `rm -rf` of a
+  directory that holds only a junction to `.claude` is allowed and removes the junction, not its target. In `find
+  -exec` the `{}` is judged as the start directory plus a single walk for links at the moment of judging (a link made
+  later, reparse points that are not links and hard links are not seen), not as a deeper match; a nested `find` goes to
+  depth 3. Under heavy machine load the tabs guard can refuse a documented start because reading the start state timed
+  out: run it again.
 - Text typed into a pane is judged for a `claude` start only as far as the guard reads it: the text of `herdr agent
   prompt`, a program word held in a variable or substitution, an encoded or generated command, a script file, an alias or
   a copy of `claude` under another name, a start typed in pieces over several calls, keys that edit the typed text and a

@@ -111,8 +111,16 @@ is added. The main session is never checked (a profiled worker is, see [below](#
   target: `-fprint out.txt` passes, `-fprint .claude/x` does not. In Bash `{}` is judged as each start directory of the
   `find` (`.` when there is none), also inside a larger word (`{}.bak`, `{}/..`): `find src -name "*.js" -exec cat {}
   ';'` and `find src -exec grep -n x {} +` pass, `find . -exec rm {} ';'` and `find src -exec git rm -rq {}/.. ';'` are
-  refused with the git path text on `.` and on `src/..`. In PowerShell `{}` has no such reading and those forms stay
-  refused.
+  refused with the git path text on `.` and on `src/..`. A `{}` form is allowed only when a bounded walk of every
+  start directory (3000 directory reads, links never followed) finds no symbolic link or junction whose real path leaves
+  that start directory; a link that cannot be resolved, a directory that cannot be read and a tree of more than 3000
+  directories refuse it too, with the git path text on the start directory, whatever the inner program is (a reader
+  too). `find -H` together with `{}` is refused like `-L` (`... makes find follow links out of the project; use find -P
+  instead.`); `find -H src -exec cat a.js ';'` and `find src -exec grep -Hn x {} +` pass. The daily cost is a start
+  directory that holds a link leaving it (a `node_modules/.bin` link, a workspace link to a sibling package) and a very
+  large tree (a big `node_modules`): the whole `{}` form is refused, so name the files or use `find` without `-exec`.
+  The walk costs about 0.6 to 0.8 s on a tree of 3000 directories, none on a small one. In PowerShell `{}` has no such
+  reading and those forms stay refused.
 - **`rm`, `rmdir`, `mv` and `unlink` (and `Remove-Item`, `del`, `erase`, `rd`, `ri`, `Move-Item`, `mi`, `move` in
   PowerShell) may not take a directory that is the project or holds or reaches a protected name.** Every operand
   (the source and the target of `mv`, the value of `-t lib`, `--target-directory=lib` or `-Path:lib`) that is an existing
@@ -1077,6 +1085,10 @@ These are the gaps and the false refusals the checks have today. Everything in "
   of the hook process, and the slow part of an overloaded machine can be the start of the process itself, before any
   count begins: with 28 busy processes on a 28-core machine the hook took 4.1 to 7.3 seconds, and with 56 busy processes
   once 40 seconds; no refusal came from the 3 second limit there. No false refusal by it was seen either.
+- **Under heavy machine load the tabs guard can refuse a documented start.** Reading the start state runs in a child
+  process under the guard's deadline; when it times out the start is refused with `the start state could not be read
+  (<message>), so the start is refused` (seen once at about 76 % CPU load, from a worktree's `src`). Run the start
+  again; a retry passed.
 - **`cd <dir> && ...` and `git -C <dir> ...` are refused, not followed.** The command is written from the project
   directory.
 - **Files that steer sessions are only partly protected.** `.git`, `.claude` (except `ghorc-out` and `worktrees`) and
@@ -1178,7 +1190,11 @@ Subagent confinement and the worker profile's hook layer:
     `( )` like `$( )` and backticks.
 18. **`find -exec`: `{}` is judged as the start directory, not as a deeper match.** A reader cannot change anything,
     and a program that is not a reader is covered by the start-directory rule; this was not measured against a real
-    `find`. In a nested `find` the inner `{}` is judged as the outer start directory. `-execdir` and `-okdir` with a plain
+    `find`. The walk for links is a single look at the moment the hook runs: a link made after the judgment (by a test
+    run, `npm install` or an earlier command through a program the owner listed), or a directory replaced by a link in
+    that gap, is not seen. Reparse points that Node does not report as links (OneDrive placeholders, other mount points,
+    a mounted volume under the tree) and hard links are not seen either. A link inside the start directory to a
+    protected name that is inside it is covered by the start-directory rule, not by the walk. In a nested `find` the inner `{}` is judged as the outer start directory. `-execdir` and `-okdir` with a plain
     reader are not given the relative-word rule. The depth text is the not-on-the-list text although the cause is the
     depth. The list of plain readers is fixed; a reader missing from it is refused. A `find` of another system (BSD,
     busybox) may spell `-files0-from` or `-delete` differently.
@@ -1187,7 +1203,8 @@ Subagent confinement and the worker profile's hook layer:
     `robocopy /MIR`, `xcopy`, `truncate`, `shred`, `dd`, `ln -sf`. Each is a hole only when the owner lists it. A glob
     operand is not expanded (`rm -rf *` and `mv * x` pass, although `*` can match a directory that holds `.claude`; in
     PowerShell the same), and the test is made when the command is judged, so a directory that gets a protected name
-    from an earlier command of the same line is not seen.
+    from an earlier command of the same line is not seen. `rm -rf <dir>` of a directory that holds only a junction to
+    `.claude` is allowed; GNU `rm` and PowerShell remove the junction, not its target.
 20. **Text typed into a pane.** A text that starts `claude` is read through wrappers and runners, `eval`, a shell with a
     command string, an interpreter string and a package runner (see the worker start rules). What stays open:
     the text of `herdr agent prompt` (a task text to a running session can ask it to start something); a program word
