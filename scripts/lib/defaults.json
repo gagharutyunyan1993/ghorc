@@ -117,5 +117,39 @@
   },
   "agentGuard": {
     "enabled": true
+  },
+  "isolation": {
+    "subagents": "off",
+    "extraDirs": [],
+    "allowTools": [],
+    "commands": [
+      "git status",
+      "git diff",
+      "git log",
+      "git show",
+      "git add",
+      "git commit",
+      "git restore",
+      "git mv",
+      "git rm",
+      "git rev-parse",
+      "git ls-files",
+      "ls",
+      "cat",
+      "head",
+      "tail",
+      "wc",
+      "grep",
+      "pdftotext",
+      "pdftoppm",
+      "hc send"
+    ],
+    "workerProfile": false,
+    "workerTools": ["Read", "Glob", "Grep", "Edit", "Write", "Bash"],
+    "envScrub": false,
+    "dropEnv": ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"],
+    "sandbox": "auto",
+    "allowedDomains": [],
+    "denyRead": ["~/.ssh", "~/.aws", "~/.config/gh", "~/.claude", "~/.git-credentials", "~/.netrc", "~/.docker"]
   }
 }

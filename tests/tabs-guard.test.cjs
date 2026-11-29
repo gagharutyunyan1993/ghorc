@@ -1316,3 +1316,34 @@ test('corrected form: model and effort come from the role in the name, never a b
   assert.match(fix('a-consult'), /--model sonnet .*--effort low/);
   assert.match(fix('lead-next'), /--model opus .*--effort medium/);
 });
+
+test('the read deadline: set, a read with no time left is not started; not set, reads are as before; the profile state key survives a report', () => {
+  const os = require('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-dl-'));
+  const marker = path.join(dir, 'ran.txt');
+  const spy = path.join(dir, 'spy.cjs');
+  fs.writeFileSync(spy, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'x', { flag: 'a' }); process.stdout.write('{"result":{"panes":[]}}');`);
+  const env = { ...process.env, GHORC_HERDR_BIN: JSON.stringify([process.execPath, spy]), GHORC_TOOL_TIMEOUT_MS: '30000' }; // a loaded machine starts a program slowly
+  delete env.GHORC_HERDR_PANES_JSON;
+  try {
+    // no deadline set (every run of the guard without the profile): the read is made
+    assert.equal(tabs.readHerdrView(env, 'pane'), '{"result":{"panes":[]}}');
+    assert.equal(fs.existsSync(marker), true);
+    fs.rmSync(marker);
+    // a deadline that has passed: no process, the read counts as failed
+    tabs.setDeadline(Date.now() - 1);
+    assert.equal(tabs.readHerdrView(env, 'pane'), null);
+    assert.equal(tabs.readLive(env, dir, undefined, 'dl-session'), null);
+    assert.equal(fs.existsSync(marker), false);
+    // a deadline ahead: the read runs (the clamped timeout is a whole number of ms)
+    tabs.setDeadline(Date.now() + 20000.7);
+    assert.equal(tabs.readHerdrView(env, 'pane'), '{"result":{"panes":[]}}');
+  } finally {
+    tabs.setDeadline(null);
+  }
+  // the report rebuilds the state; the key that says the profile was seen on goes through it (and nothing else new is written)
+  const live = { kind: 'hc', entries: [], self: '' };
+  const r = tabs.evaluate(live, { workers: {}, profSeen: 123 }, Date.now(), { root: dir, s: tabs.settings({}), workspace: '', session: 's' });
+  assert.equal(r.state.profSeen, 123);
+  assert.equal(tabs.evaluate(live, { workers: {} }, Date.now(), { root: dir, s: tabs.settings({}), workspace: '', session: 's' }).state.profSeen, undefined);
+});

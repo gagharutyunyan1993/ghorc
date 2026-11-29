@@ -1,6 +1,7 @@
 'use strict';
 // ghorc.json check: JSON validity, known keys, types, regex compilation.
 const fs = require('node:fs');
+const path = require('node:path');
 const { findConfig, readJson, TEMPLATE } = require('./config.cjs');
 
 function isObj(v) {
@@ -71,6 +72,55 @@ function checkCiRetry(c, problems) {
   }
 }
 
+// isolation: values of the subagent confinement and worker profile keys, plus one cross-key rule (the profile sets the
+// permission mode, so worker.permissionArgs must be []). Wrong types are reported by the generic check; all problems are fatal.
+const TOOL_NAME = /^[A-Za-z]+$/;
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const DOMAIN_NAME = /^(?:\*\.)?(?:localhost|[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+)$/;
+function checkIsolation(c, problems, data) {
+  const each = (k, fn) => {
+    if (Array.isArray(c[k])) c[k].forEach((v, i) => fn(v, `isolation.${k}[${i}]`));
+  };
+  const oneOf = (k, allowed) => {
+    if (typeof c[k] === 'string' && !allowed.includes(c[k])) {
+      problems.push(`isolation.${k}: expected ${allowed.map((a) => JSON.stringify(a)).join(' or ')}, got ${JSON.stringify(c[k])}`);
+    }
+  };
+  oneOf('subagents', ['off', 'on']);
+  oneOf('sandbox', ['auto', 'off']);
+  each('extraDirs', (v, at) => {
+    if (typeof v !== 'string' || !path.isAbsolute(v)) problems.push(`${at}: not an absolute path`);
+  });
+  each('allowTools', (v, at) => {
+    if (typeof v !== 'string') return problems.push(`${at}: not a string`);
+    try {
+      new RegExp(v);
+    } catch (e) {
+      problems.push(`${at}: ${e.message}`);
+    }
+  });
+  each('commands', (v, at) => {
+    if (typeof v !== 'string' || !v.trim() || /[()\r\n]/.test(v)) problems.push(`${at}: must be a non-empty command without ( ) or a line break`);
+  });
+  if (Array.isArray(c.workerTools) && c.workerTools.length === 0) problems.push('isolation.workerTools: must name at least one tool');
+  each('workerTools', (v, at) => {
+    if (typeof v !== 'string' || !TOOL_NAME.test(v)) problems.push(`${at}: not a tool name (letters only)`);
+  });
+  each('dropEnv', (v, at) => {
+    if (typeof v !== 'string' || !ENV_NAME.test(v)) problems.push(`${at}: not an environment variable name`);
+  });
+  each('allowedDomains', (v, at) => {
+    if (typeof v !== 'string' || !DOMAIN_NAME.test(v)) problems.push(`${at}: not a domain name`);
+  });
+  each('denyRead', (v, at) => {
+    if (typeof v !== 'string' || !v.trim()) problems.push(`${at}: must be a non-empty path`);
+  });
+  const args = isObj(data.worker) ? data.worker.permissionArgs : undefined;
+  if (c.workerProfile === true && Array.isArray(args) && args.length > 0) {
+    problems.push('isolation.workerProfile: worker.permissionArgs must be [] while the worker profile is on (the profile sets the permission mode)');
+  }
+}
+
 // Returns { path, problems: string[], fatal: string[] }. path=null means there is no file (not an error).
 // fatal = the problems that make the config unusable (everything except unknown keys).
 // (a bad element of tabs.devCommands is reported but does not make the config unusable: the guard drops that one pattern)
@@ -128,6 +178,7 @@ function checkFile(file) {
   if (isObj(data.tabs)) checkTabs(data.tabs, problems);
   if (isObj(data.git)) checkGit(data.git, problems);
   if (isObj(data.ciRetry)) checkCiRetry(data.ciRetry, problems);
+  if (isObj(data.isolation)) checkIsolation(data.isolation, problems, data);
   if (Array.isArray(data.heavyCommands)) {
     data.heavyCommands.forEach((p, i) => {
       if (typeof p !== 'string') return problems.push(`heavyCommands[${i}]: not a string`);

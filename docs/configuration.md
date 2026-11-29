@@ -41,6 +41,19 @@ The project config is `<project>/.claude/ghorc.json`. `/ghorc:setup` copies a sh
   "review": { "maxFixRounds": 2 },
   "backend": { "prefer": "hc" },
   "worker": { "permissionArgs": [] },
+  "isolation": {
+    "subagents": "off",
+    "extraDirs": [],
+    "allowTools": [],
+    "commands": ["git status", "git diff", "...see isolation below..."],
+    "workerProfile": false,
+    "workerTools": ["Read", "Glob", "Grep", "Edit", "Write", "Bash"],
+    "envScrub": false,
+    "dropEnv": ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"],
+    "sandbox": "auto",
+    "allowedDomains": [],
+    "denyRead": ["~/.ssh", "~/.aws", "~/.config/gh", "~/.claude", "~/.git-credentials", "~/.netrc", "~/.docker"]
+  },
   "tabs": { "enabled": true, "maxWorkers": 3, "idleMin": 10, "overtimeMin": 45, "stopBlock": true, "notify": true },
   "criticalPaths": [],
   "capacity": {
@@ -171,7 +184,68 @@ backend present that one is used whatever the key says, and with `"herdr"` a her
 permissions, `["--permission-mode", "acceptEdits"]` for edits only, `["--permission-mode", "bypassPermissions"]` for no
 prompts; an array of strings, validated by `check-config.cjs`. Same notes as `handoff.candidatePermissionArgs`; only
 `setup.cjs --apply permissions --mode <m>` writes it (both keys, the owner's answer). The tabs guard checks that every
-worker start carries it.
+worker start carries it. With `isolation.workerProfile` on it must be `[]` (the profile sets the permission mode and
+the start carries the profile words instead; [isolation.md](isolation.md#worker-profile)).
+
+### isolation
+Opt-in limits for subagents and tab workers; every key is optional and the shipped behaviour is that of 0.11.5. Full
+description, start lines and refusal texts: [isolation.md](isolation.md). `/ghorc:setup` items `confine`
+(`--apply confine --confine <on|off>`) and `workerProfile` (`--apply workerProfile --profile <on|off>`) write
+`subagents` and `workerProfile`; they are owner decisions that `--apply all` never picks. A problem in this object is
+a fatal config error.
+- `subagents` (`"off"`): `"on"` confines a subagent's tool calls to the project ([isolation.md](isolation.md#subagent-confinement)).
+  Fail-closed while on: an internal error or an invalid config refuses the call, and every value except absent,
+  `"off"`, `false` and `null` counts as on (so `true` or `"maybe"` confine, and are fatal config errors). A config that
+  exists but cannot be read confines too. A session that has seen the key on keeps confining when the file is later
+  deleted or the key set to `"off"` (a new session reads the file again). A profiled worker session is confined whatever
+  this key says. Fatal: `isolation.subagents: expected "off" or "on", got <v>`.
+- `extraDirs` (`[]`): absolute directories a confined subagent may also read and write. Fatal:
+  `isolation.extraDirs[<i>]: not an absolute path`.
+- `allowTools` (`[]`): regexes of tool names a confined subagent may use besides the built-in list. Each pattern is
+  anchored: it must match the whole tool name, so `mcp__docs__` admits only a tool of exactly that name and
+  `mcp__docs__.*` admits every tool of the server (a behaviour change for a partial pattern written earlier). Fatal:
+  `isolation.allowTools[<i>]: <RegExp error message>`.
+- `commands`: the commands a confined subagent and a profiled worker may run. Default: `git status`, `git diff`,
+  `git log`, `git show`, `git add`, `git commit`, `git restore`, `git mv`, `git rm`, `git rev-parse`, `git ls-files`,
+  `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `pdftotext`, `pdftoppm`, `hc send` (20 entries; `rg`, `sort`, `uniq`,
+  `git grep` and `git -c` are not on it). A project list replaces the default; `checks.fast`, when it is a non-empty
+  string, is added split into its segments at `&&`, `||`, `;`, `|` and line breaks (`npm test && npm run lint` adds
+  both), and the same list is the allow list of a profiled worker's settings file, one `Bash(<entry>:*)` rule per entry
+  (a `checks.fast` that gives no usable segment adds no rule, and `worker-profile.cjs --args` and `--status` print a
+  note; list its commands here). Each entry allows every argument of that program.
+  The list keeps
+  a worker or subagent from reaching for other programs; it is not a barrier against one that deliberately uses an
+  allowed program to run code (the test command, git hooks, an option such as `--output`). Fatal:
+  `isolation.commands[<i>]: must be a non-empty command without ( ) or a line break`.
+- `workerProfile` (`false`): `true` makes every worker tab start carry the profile words that
+  `node "<plugin>/scripts/worker-profile.cjs" --args` prints, and refuses starts until the pre-start check
+  (`--canary`: two Haiku sessions, one per layer; two live runs cost 0.004839 and 0.004418 USD) has passed
+  ([isolation.md](isolation.md#pre-start-check)); the verdict also depends on the content of the project's
+  `.claude/settings.json`, and a verdict stored by an older ghorc reads as stale once. A worker start must run `claude`
+  (or the checked path), carry the profile's environment words only, be the first command of its call and start in a
+  directory inside the project (the `--cwd` of `hc run` is judged like that of `herdr tab create`; a start directory other
+  than the project root must hold a `.claude/settings.json` with the same content as the root's). It also
+  refuses starts while the project's `.claude/settings.json` holds keys that widen the profile (`permissions.allow`, an
+  any `env` entry except a short list of harmless names (`LANG`, `LC_*`, `TZ`, `TERM`, `NODE_ENV`, `CI` and the like; the
+  list is in [isolation.md](isolation.md#worker-profile)); move those keys to `.claude/settings.local.json` before a
+  profiled worker starts, and know that the worker does not get them). Costs on the hooks
+  (measured, Windows): [hooks.md](hooks.md). Fatal while `worker.permissionArgs` is not
+  `[]`: `isolation.workerProfile: worker.permissionArgs must be [] while the worker profile is on (the profile sets the
+  permission mode)`.
+- `workerTools` (`["Read","Glob","Grep","Edit","Write","Bash"]`): the tools of a profiled worker (`--tools`). Fatal:
+  `isolation.workerTools: must name at least one tool`; `isolation.workerTools[<i>]: not a tool name (letters only)`.
+- `envScrub` (`false`): `true` adds `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` to the worker's environment words. On Claude
+  Code 2.1.332 that variable makes the session start in `default` mode instead of `dontAsk`, so the pre-start check
+  refuses it (`permission mode is default, not dontAsk`). With `false` the profile removes only the `dropEnv` names;
+  other credentials in the lead's environment reach a worker's commands unless named there.
+- `dropEnv` (the four GitHub token names `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`):
+  variables removed from a profiled worker's environment. Fatal: `isolation.dropEnv[<i>]: not an environment variable name`.
+- `sandbox` (`"auto"`): `"auto"` adds the Claude Code sandbox block to a profiled worker's settings on Linux and WSL2,
+  `"off"` never. Fatal: `isolation.sandbox: expected "auto" or "off", got <v>`.
+- `allowedDomains` (`[]`): domains the sandbox may reach (none by default). Fatal:
+  `isolation.allowedDomains[<i>]: not a domain name`.
+- `denyRead` (`~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.claude`, `~/.git-credentials`, `~/.netrc`, `~/.docker`): paths the
+  sandbox hides. Fatal: `isolation.denyRead[<i>]: must be a non-empty path`.
 
 ### tabs
 The tabs guard (`scripts/tabs-guard.cjs`, [hooks.md](hooks.md)) for the lead's terminal tabs on hc or herdr.
@@ -250,7 +324,13 @@ restart. The ledger is not protected from edits.
   not before `herdr agent start` (it would not reach the session); with `hc run` (no `--env`) put `env GHORC_ROLE=worker`
   in front of the program. `lead` switches on the strict mode (`leadNoMedia`, `heavyGuard.requireLeadEnv`) and is the sure way to make a session a lead for
   `handoff.stickyOnCompact`. The value is trimmed and lowercased (`Worker` is `worker`).
-- `GHORC_TMP`: overrides the state directory `<tmp>/ghorc-<user>`.
+- `GHORC_TMP`: overrides the state directory `<tmp>/ghorc-<user>`. With the worker profile its path (and the plugin's)
+  must have no space or quote.
+- `GHORC_CLAUDE_BIN`, `GHORC_CANARY_TIMEOUT_MS` (default 300000): seams of the pre-start check
+  ([isolation.md](isolation.md#pre-start-check)); with `GHORC_CLAUDE_BIN` set the verdict is about that program.
+- `GHORC_PROFILE=1` and `GHORC_OUTBOX=<outbox>`: set by the profile's start words (`hc env:` / `herdr env:` of
+  `worker-profile.cjs --args`), not by hand. With `GHORC_ROLE=worker` they make the context hook confine every call of
+  that session and add the outbox as a writable place ([isolation.md](isolation.md#worker-profile)).
 - `GHORC_NO_AUTOSTART=1`: SessionStart never starts the watchdog.
 - `GHORC_CAPACITY_CPU_PCT`, `GHORC_CAPACITY_FREE_GB`, `GHORC_CAPACITY_HERDR_JSON`, `GHORC_CAPACITY_HC_JSON`, `GHORC_HC_BIN`, `GHORC_HERDR_BIN`, `GHORC_CAPACITY_LEDGER`,
   `GHORC_CAPACITY_SAMPLE_MS`: test seams of the capacity guard ([hooks.md](hooks.md#capacity-guardcjs)).
