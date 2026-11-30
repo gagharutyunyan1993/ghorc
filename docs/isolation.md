@@ -305,10 +305,11 @@ Every refusal is logged to the denial log. The reader of the tool, path, pattern
   `checkout`, `switch`, `reset`, `worktree`, `mv`, `rm`, `restore`) with no path (then the word shown is `git
   <subcommand>`). Name each existing file: `git restore src/a.js`, not `git restore .`. With `cd` or `git` listed the
   same text also answers a git command started in another directory (`git -C <dir>`, or git after a followed change)
-  when `<dir>` does not exist, when it holds or lies below another repository, or when another command runs before or
-  beside it in the line (not a directory change; a pipeline, a `&`, a `coproc`). For a missing directory and for that
-  other command the wording does not describe the cause, although nothing there "can reach .claude"; the fix is the
-  same: an existing directory, git first and alone, or a path from the project directory (`git status -- src`). The
+  when `<dir>` does not exist, when it holds or lies below another repository, when another command that is not a
+  directory change runs before it, or when the line holds a pipe, a background `&`, a `coproc` or a substitution
+  anywhere. For a missing directory and for that other command the wording does not describe the cause, although
+  nothing there "can reach .claude"; the fix is the same: an existing directory, git first and alone, or a path from
+  the project directory (`git status -- src`). The
   word shown is the last `-C` word, or the directory; see "Directory changes inside one command line".
 - `isolation.subagents: git <subcommand> changes files or settings that the command does not name (a patch, a mailbox, a
   configuration key), which a subagent may not do.` `<subcommand>` is `apply`, `am`, `update-index`, `read-tree`,
@@ -391,16 +392,20 @@ instead of changing directory. The bullets describe the second judgment:
   (`git -C <dir>`, or git after a followed change) is allowed only when `<dir>` exists and is a directory, no
   directory from it up to the project root (the root itself excluded) holds an entry named `.git`, `HEAD`, `commondir`
   or `gitdir` (any letter case, a test stricter than git's own; checked as written and with links resolved), and
-  nothing but directory changes runs before it in the line, nor anything at the same time: the git command may not be
-  part of a pipeline (`|` or `|&` on either side), the line may not put a command in the background with `&`, and it
-  may not hold a `coproc`. Otherwise it is refused with the git path text (quoted above), also for a missing
-  directory and for a command in front or beside it, because git takes the first repository it finds from there and
-  runs what that repository's config names. Run git from the project directory with paths (`git status -- src`), or
-  put the git command first and alone: `git -C src status && ls`, not `ls && git -C src status`;
-  `git -C src log -n 5 | head` and `cd src && git log | head` are refused, so write `git -C src log -n 5`;
-  `cd src && git status && git log -n 1` is refused (the second git has a command in front), so run the two as
-  separate command lines. Commands after the git command joined by `&&`, `||`, `;` or a line break, and git started in
-  the starting directory, are judged as before.
+  nothing but directory changes runs before it in the line, and the whole line holds nothing that runs at the same
+  time or hides a command: no pipe (`|`, `|&`), no background `&` (in PowerShell an `&` is allowed only as the call
+  operator at the start of a command), no `coproc`, no substitution (`$( )`, a backtick, `<( )`, `>( )`; in PowerShell
+  also `@( )` and a parenthesised argument) and no unclosed quote, anywhere in the line, not only next to git.
+  Otherwise it is refused with the git path text (quoted above), also for a missing directory and for another command
+  in the line, because git takes the first repository it finds from there and runs what that repository's config
+  names. Allowed as before: `&&`, `||`, `;`, line breaks, redirects including `2>&1` and `&>`, a quoted `|` or `&`, and
+  groups without any of the above (`(cd src && git status)`). Run git from the project directory with paths
+  (`git status -- src`), or put the git command first: `git -C src status && ls`, not `ls && git -C src status`.
+  `git -C src log -n 5 | head`, `cd src && git log | head`, `git -C src status && ls | cat` and
+  `git -C src log "$(cat x)"` are refused: write the git command without the pipe or substitution
+  (`git -C src log -n 5`) and put the other command in its own call. `cd src && git status && git log -n 1` is refused
+  (the second git has a command in front), so run the two as separate command lines. Git started in the starting
+  directory is judged as before.
 - **Which git gets the rule.** Only a command the code reads as `git` at the start of a command. Git behind `do`,
   `then`, `command`, `time`, `env`, `xargs`, `find -execdir`, inside a `bash -c` string, or spelled `git.exe` or `GIT`
   is judged as before this version (such lines were never judged as git).
@@ -434,7 +439,9 @@ the code gives them):
 | `(cd src && ls) && cat README.md` | allowed (the change stays inside the parentheses) |
 | `git -C src status` | allowed |
 | `git -C src status && ls` | allowed (git first) |
-| `git -C src log -n 5 \| head` | refused with the git path text (git is part of a pipeline) |
+| `git -C src log -n 5 \| head` | refused with the git path text (a pipe in the line) |
+| `git -C src status && ls \| cat` | refused with the git path text (a pipe anywhere in the line) |
+| `git -C src log -n 5 &> log.txt` | allowed (a file redirect, as for the plain `git log`) |
 | `git -C src log -n 1 > out.txt` | allowed (`out.txt` is written in the shell's directory) |
 | `mkdir -p build && cd build && make` | allowed when `mkdir` and `make` are listed |
 | `cd - && echo hi` | allowed (a text printer without a redirect) |
@@ -1813,7 +1820,7 @@ These are the gaps and the false refusals the checks have today. Everything in "
   "Git started in another directory" covers only `git -C` and followed changes.
 - **A repository made between judging and running is not seen.** The directories are read when the line is judged: a
   repository made by another tool call, or by a Write or a rename or link between judging and running, is not covered
-  (a repository made by the same line is why nothing may run before or beside git). Other ways to start git in a
+  (a repository made by the same line is why nothing may run before git or alongside it). Other ways to start git in a
   repository (an environment variable, `--git-dir`) are refused elsewhere, and the walk up stops at the project root.
 - **A callback can change the directory in a line that holds no directory change.** `mapfile -C`, `readarray -C`,
   `trap` and `eval` on the list are not seen then (as before this version): do not list them.

@@ -12,8 +12,8 @@
   glob, a loop, `eval`, `CDPATH`, `x=1 cd`, a path-written changer), every later command of that shell context is
   refused with T-B15, except text printers. A git that starts in another directory (`git -C <dir>`, or after a change)
   is refused when `<dir>` is missing or it or a directory above it (up to the project root) holds an entry named `.git`,
-  `HEAD`, `commondir` or `gitdir`, or when a command other than a change runs before it or beside it (a pipeline, a
-  background `&`, a `coproc`).
+  `HEAD`, `commondir` or `gitdir`, when a command other than a change runs before it, or when the line holds a pipe, a
+  background `&`, a `coproc`, a substitution or an unclosed quote anywhere (`&&`, `||`, `;`, `2>&1`, `&>` are fine).
   The default list is unchanged.
 
 ### Known limits

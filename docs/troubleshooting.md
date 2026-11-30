@@ -82,11 +82,13 @@ action are in that page. The beginning of each text is quoted here exactly as th
   short bundle too, `git checkout <rev> -- <path>`), a path that is not an existing file. Name the files:
   `git restore src/a.js`. With `cd` or `git` listed the same text also answers a `git -C <dir>` (or a git after a
   directory change) whose `<dir>` does not exist, holds or lies below another repository (a nested repository, a
-  submodule, `.claude/worktrees/x`), or that has another command in front of or beside it in the line (`cat a.js && git
-  -C src status`, `git -C src log -n 5 | head`, `git -C src status & ls`), although the directory may be fine: the
-  wording does not describe that cause. Run git from the project directory with paths (`git status -- src`), or put the
-  git command first and alone (`git -C src status && ls`; write `git -C src log -n 5`, not `... | head`);
-  `cd src && git status && git log -n 1` is refused, so run the two git commands as separate command lines.
+  submodule, `.claude/worktrees/x`), or that has another command in front of it, or a pipe, a background `&`, a
+  `coproc` or a substitution anywhere in the line (`cat a.js && git -C src status`, `git -C src log -n 5 | head`,
+  `git -C src status && ls | cat`, `git -C src log "$(cat x)"`), although the directory may be fine: the wording does
+  not describe that cause. Run git from the project directory with paths (`git status -- src`), or put the git
+  command first (`git -C src status && ls`) and write it without the pipe or substitution (`git -C src log -n 5`),
+  the other command in its own call; `cd src && git status && git log -n 1` is refused, so run the two git commands
+  as separate command lines.
   The same text answers `rm`, `rmdir`, `mv` and `unlink` (and `Remove-Item`, `del`, `rd`,
   `Move-Item`) of a directory that is the project or holds or reaches a protected name (`rm -rf lib` where `lib` holds
   `.claude`), a directory too large for the walk (`node_modules`), `find -execdir rm a.js ';'` (a relative word of a
