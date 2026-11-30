@@ -10,7 +10,11 @@
   `docs/nested` holds a `.claude`). Lines with a change are therefore judged more strictly than before; the only lines
   newly allowed are `git -C <dir>` lines such as `git -C src status`. When the directory cannot be told (`cd -`, a
   glob, a loop, `eval`, `CDPATH`, `x=1 cd`, a path-written changer), every later command of that shell context is
-  refused with T-B15, except text printers. The default list is unchanged.
+  refused with T-B15, except text printers. A git that starts in another directory (`git -C <dir>`, or after a change)
+  is refused when `<dir>` is missing or it or a directory above it (up to the project root) holds an entry named `.git`,
+  `HEAD`, `commondir` or `gitdir`, or when a command other than a change runs before it or beside it (a pipeline, a
+  background `&`, a `coproc`).
+  The default list is unchanged.
 
 ### Known limits
 - The directory option of other programs (`make -C`, `npm --prefix`, `tar -C`, `env -C`) is judged as a word but
@@ -20,7 +24,9 @@
   profile `cd` function or `cdable_vars` is not seen (only a line whose words are inside from both directories can be
   affected), so do not list `cd` with one; only the spelling `git` gets the
   git rules (`git.exe`, `GIT` do not); a callback of `mapfile -C`, `readarray -C`, `trap` or `eval` in a line with no
-  directory change is not seen (do not list them).
+  directory change is not seen (do not list them); the directory the line starts in is not checked as a repository, and
+  a repository made between judging and running is not seen; only a command read as `git` at the start of a command
+  gets the git rule (not `git.exe`, `GIT`, or git behind `env`, `xargs`, `time`, `command` or in `bash -c`).
 - The refusal of `add` and `run` inside a worker clone (C-29) recognises a clone only under the clones directory of the
   `GHORC_TMP` in force; with another `GHORC_TMP` value the clone is treated as a project. Use one value per project.
 

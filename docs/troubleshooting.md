@@ -80,7 +80,14 @@ action are in that page. The beginning of each text is quoted here exactly as th
   `stash push`, `checkout`, `reset`, `worktree add`, `mv`, `rm` and `restore` has no path, so `git merge -- x`, `git branch
   -f -- a b`, `git blame -- f` and `git grep x -- src` are refused too), or, with a revision (`git restore -s <rev>`, `-s` inside a
   short bundle too, `git checkout <rev> -- <path>`), a path that is not an existing file. Name the files:
-  `git restore src/a.js`. The same text answers `rm`, `rmdir`, `mv` and `unlink` (and `Remove-Item`, `del`, `rd`,
+  `git restore src/a.js`. With `cd` or `git` listed the same text also answers a `git -C <dir>` (or a git after a
+  directory change) whose `<dir>` does not exist, holds or lies below another repository (a nested repository, a
+  submodule, `.claude/worktrees/x`), or that has another command in front of or beside it in the line (`cat a.js && git
+  -C src status`, `git -C src log -n 5 | head`, `git -C src status & ls`), although the directory may be fine: the
+  wording does not describe that cause. Run git from the project directory with paths (`git status -- src`), or put the
+  git command first and alone (`git -C src status && ls`; write `git -C src log -n 5`, not `... | head`);
+  `cd src && git status && git log -n 1` is refused, so run the two git commands as separate command lines.
+  The same text answers `rm`, `rmdir`, `mv` and `unlink` (and `Remove-Item`, `del`, `rd`,
   `Move-Item`) of a directory that is the project or holds or reaches a protected name (`rm -rf lib` where `lib` holds
   `.claude`), a directory too large for the walk (`node_modules`), `find -execdir rm a.js ';'` (a relative word of a
   program that is not a reader), and the inner command of a `find -exec` that is refused by this rule on its own
