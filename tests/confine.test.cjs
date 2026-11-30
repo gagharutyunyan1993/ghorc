@@ -3425,7 +3425,7 @@ function repoProject(commands) {
     fs.mkdirSync(path.dirname(f), { recursive: true });
     fs.writeFileSync(f, body);
   };
-  for (const rel of ['src/evil/HEAD', 'src/evil/config', 'src/evil/objects/keep', 'src/evil/refs/heads/keep', 'src/evil/deeper/f.txt', 'vendor/r/.git/HEAD', 'vendor/r/a.js']) mk(rel);
+  for (const rel of ['src/evil/HEAD', 'src/evil/config', 'src/evil/objects/keep', 'src/evil/refs/heads/keep', 'src/evil/deeper/f.txt', 'vendor/r/.git/HEAD', 'vendor/r/a.js', 'src/hc/HEAD', 'src/hc/commondir', 'src/hc/deeper/f.txt', 'src/ho/HEAD', 'src/ho/deeper/f.txt', 'src/gd/gitdir', 'src/gd/deeper/f.txt']) mk(rel);
   mk('mod/.git', 'gitdir: ../.git/modules/mod');
   mk('mod/a.js');
   mk('.claude/worktrees/x/.git', 'gitdir: ../../../.git/worktrees/x');
@@ -3439,7 +3439,7 @@ function repoProject(commands) {
 }
 
 test('confine on: git -C and git after a followed change (k7): no repository but the project\'s own, nothing in front of it', () => {
-  const { p, linked } = repoProject([...CD_LIST, 'mkdir']);
+  const { p, linked } = repoProject([...CD_LIST, 'mkdir', 'head', 'coproc']);
   const refused = [
     'git -C src/evil status', 'git -C src/evil diff', 'git -C src/evil add .', 'git -C src/evil commit -m x', 'git -C src/evil/deeper status',
     'git -C vendor/r status', 'git -C vendor/r add .', 'git -C vendor/r commit -m x', 'git -C mod status', 'git -C .claude/worktrees/x status',
@@ -3449,7 +3449,7 @@ test('confine on: git -C and git after a followed change (k7): no repository but
   ];
   if (linked) refused.push('git -C rlnk status', 'cd rlnk && git status');
   for (const c of refused) dNo(dBash(p, c), PATHSPEC, `${c} -> ${dBash(p, c)}`);
-  const q = repoProject([...PS_CD_LIST, 'git status']).p;
+  const q = repoProject([...PS_CD_LIST, 'git status', 'Select-Object']).p;
   dNo(dPs(q, 'Set-Location vendor/r; git status'), PATHSPEC);
   dNo(dPs(q, 'Set-Location src/evil; git status'), PATHSPEC);
   dNo(dPs(q, 'ls; git -C src status'), PATHSPEC);
@@ -3466,6 +3466,28 @@ test('confine on: git -C and git after a followed change (k7): no repository but
     ['(cd src && git status)', null],
   ]);
   assert.equal(dPs(q, 'Set-Location src; git status'), null);
+  // k8: a directory with only HEAD and commondir, only HEAD, only gitdir (and a directory below each) is a repository too
+  for (const d of ['src/hc', 'src/hc/deeper', 'src/ho', 'src/ho/deeper', 'src/gd', 'src/gd/deeper']) {
+    dNo(dBash(p, `git -C ${d} status`), PATHSPEC, d);
+    dNo(dBash(p, `cd ${d} && git status`), PATHSPEC, d);
+  }
+  // k8: git at the same time as another command: a pipeline part, a background command, a coproc
+  for (const c of ['git -C src log -n 5 | head', 'ls | git -C src status', 'git -C src status |& cat', 'git -C src status & ls', 'ls & git -C src status', 'git -C src status &', 'ls & cat a.js && git -C src status', 'cd src && git status | cat', 'cd src && git status & true', 'coproc ls; git -C src status', 'git -C src status; coproc ls']) {
+    dNo(dBash(p, c), PATHSPEC, `${c} -> ${dBash(p, c)}`);
+  }
+  for (const c of ['Get-Content a.js | git -C src status', 'git -C src log -n 5 | Select-Object -First 1', 'git -C src status & ls']) dNo(dPs(q, c), PATHSPEC, c);
+  table(p, dBash, [
+    ['git -C src status && ls', null],
+    ['git -C src status; ls', null],
+    ['git -C src status || ls', null],
+    ['git -C src status\nls', null],
+    ['git -C src status && ls | cat', null],
+    ['git status | cat', null],
+    ['git status & ls', null],
+    ['cd src && git status && ls', null],
+  ]);
+  assert.equal(dPs(q, 'git -C src status; ls'), null);
+  assert.equal(dPs(q, '& git -C src status; ls'), null);
   // git started in the directory the hook reports is judged as before, whatever it holds
   for (const [dir, line] of [['vendor/r', 'git status'], ['src/evil', 'git status'], ['mod', 'git status'], ['src/evil', 'git -C . status']]) {
     const r = decide(p, 'Bash', { command: line }, {}, { cwd: path.join(p, dir) });
