@@ -572,7 +572,7 @@ function buildWords(text, powershell) {
   }
   end(text.length);
   if (pending) bareRedirect = true;
-  return { words, bs, bareRedirect, braceWord, tail: sepBuf }; // tail: the operators after the last command
+  return { words, bs, bareRedirect, braceWord };
 }
 
 // The path words one word value holds (R3): a word that starts with - is judged by what follows an =, by what follows the
@@ -955,6 +955,79 @@ function walkProtected(dir) {
       if (PROTECTED_NAMES.has(e.name.toLowerCase())) return true;
       if (e.isDirectory() && !e.isSymbolicLink()) stack.push(path.join(cur, e.name));
     }
+  }
+  return false;
+}
+
+// True when the raw text of a line holds anything that runs at the same time as another command or that the shell expands first: a |
+// or |& (not ||), an & that is no && and no redirect (&>, &>>, >&, <&), a coproc, <( or >(, $( or a backtick, and in PowerShell @( and a
+// ( after the first word of a command; in PowerShell an & is left alone only in command-start position (a call operator). Quotes are
+// skipped ('...' and "..."); a quote that is not closed cannot be classified and counts. Read on the text, not on the parsed groups:
+// the groups lose the nesting, the quoting and what stands between two commands.
+function lineConcurrent(text, powershell) {
+  let first = true; // the next word starts a command
+  let inWord = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    const n = text[i + 1];
+    if (c === "'" || c === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== c) j += c === '"' && text[j] === '\\' ? 2 : 1;
+      if (j >= text.length) return true;
+      i = j;
+      inWord = true;
+      first = false;
+      continue;
+    }
+    if (c === '|') {
+      if (n === '|') {
+        i++;
+        first = true;
+        inWord = false;
+        continue;
+      }
+      return true;
+    }
+    if (c === '&') {
+      if (n === '&') {
+        i++;
+        first = true;
+        inWord = false;
+        continue;
+      }
+      if (!powershell && (n === '>' || text[i - 1] === '>' || text[i - 1] === '<')) continue;
+      if (powershell && first && n !== '>') continue; // the call operator
+      return true;
+    }
+    if ((c === '<' || c === '>') && n === '(') return true;
+    if (c === '$' && n === '(') return true;
+    if (c === '`') return true;
+    if (powershell && c === '@' && n === '(') return true;
+    if (c === ';' || c === '\n' || c === '{') {
+      first = true;
+      inWord = false;
+      continue;
+    }
+    if (c === '(') {
+      if (powershell && !first) return true; // an argument expression
+      first = true;
+      inWord = false;
+      continue;
+    }
+    if (c === ')' || c === '}') {
+      first = false;
+      inWord = false;
+      continue;
+    }
+    if (/\s/.test(c)) {
+      inWord = false;
+      continue;
+    }
+    if (!inWord) {
+      if (/^coproc(?![^\s;|&(){}<>])/.test(text.slice(i))) return true;
+      inWord = true;
+    }
+    first = false;
   }
   return false;
 }
@@ -1806,7 +1879,7 @@ function shellWords(command, powershell, roots, commands, cwd, depth, mode) {
     }
   }
   const wtext = docs.words.replace(FD_REDIRECT, ' ');
-  const { words, bs, bareRedirect, braceWord, tail } = buildWords(wtext, powershell);
+  const { words, bs, bareRedirect, braceWord } = buildWords(wtext, powershell);
   if (bs) return T_B5;
   if (bareRedirect) return T_B6('a redirect without a target', roots.project);
   // the words of each command: the switches that follow links, the pathspecs of git commands
@@ -1851,19 +1924,10 @@ function shellWords(command, powershell, roots, commands, cwd, depth, mode) {
     const j = g.lead.dirs.indexOf(wd); // a -C directory is relative to the -C directories in front of it, every other word to all of them
     return chainDirs(dir, j < 0 ? g.lead.dirs : g.lead.dirs.slice(0, j));
   };
-  // what runs at the same time as a git command: a pipeline part (| or |& on either side), a command put in the background (a lone &
-  // anywhere in the line; in PowerShell only one that is no call operator) or a coproc; such a command could create a repository
-  // while git starts
-  const opsIn = (s) => (s || '').match(OPS) || [];
-  const opsOf = groups.map((g) => opsIn(g.sep));
-  const tailOps = opsIn(tail);
-  const concurrent = (gi) => {
-    if (groups.some((g) => g.prog === 'coproc')) return true;
-    const lone = (ops, first) => ops.some((o, k) => o === '&' && !(powershell && (first ? k === 0 : k > 0)));
-    if (opsOf.some((ops, i) => lone(ops, i === 0)) || tailOps.includes('&')) return true;
-    const piped = (ops) => ops.includes('|') || ops.includes('|&');
-    return piped(opsOf[gi]) || piped(gi + 1 < groups.length ? opsOf[gi + 1] : tailOps);
-  };
+  // anything in the line that runs beside or before a git command that starts in another directory (see lineConcurrent): it could
+  // create a repository while git starts, so the whole line is refused, wherever it stands
+  let concurrentLine = null;
+  const concurrent = () => (concurrentLine === null ? (concurrentLine = lineConcurrent(wtext, powershell)) : concurrentLine);
   const redirected = new Set(); // the commands with a redirect target or an input word
   for (const w of words) if ((w.target || w.input) && w.gi >= 0) redirected.add(w.gi);
   const printer = (g, gi) => (powershell ? PRINTERS_PS : PRINTERS_SH).has(effectiveOf(g, powershell).name) && !redirected.has(gi);
@@ -1896,7 +1960,7 @@ function shellWords(command, powershell, roots, commands, cwd, depth, mode) {
         }
         // git started in another directory than the hook's (-C, or after a change) must find no repository but the project's own, and
         // no other command may have run before it in the line (it could have made one)
-        if (g.prog === 'git' && lower(path.resolve(dir)) !== lower(path.resolve(home)) && (depth > 0 || groups.slice(0, gi).some((h) => !changerOf(h, powershell)) || concurrent(gi) || otherRepo(dir, roots.project))) {
+        if (g.prog === 'git' && lower(path.resolve(dir)) !== lower(path.resolve(home)) && (depth > 0 || groups.slice(0, gi).some((h) => !changerOf(h, powershell)) || concurrent() || otherRepo(dir, roots.project))) {
           return T_B10(g.lead && g.lead.dirs.length ? g.lead.dirs[g.lead.dirs.length - 1].value : dir);
         }
         const r = g.prog === 'git' ? gitReason(g.ws, dir, roots) : linkReason(g.prog, g.ws) || (isFind ? findInner(g.ws, wtext, (t) => shellReason(t, powershell, roots, commands, dir, depth + 1, mode), depth, dir) || findReason(g.ws, dir, roots) : null) || (DIR_CHANGERS.has(baseName(g.prog)) ? dirOperands(g.ws, dir, roots) : null);

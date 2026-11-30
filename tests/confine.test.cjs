@@ -3481,11 +3481,37 @@ test('confine on: git -C and git after a followed change (k7): no repository but
     ['git -C src status; ls', null],
     ['git -C src status || ls', null],
     ['git -C src status\nls', null],
-    ['git -C src status && ls | cat', null],
+    ['git -C src status && ls | cat', PATHSPEC], // k9: a pipe anywhere in the line
     ['git status | cat', null],
     ['git status & ls', null],
     ['cd src && git status && ls', null],
   ]);
+  // k9: the whole line is free of anything concurrent or substituted, wherever it stands
+  for (const c of [
+    'git -C src status <(echo x > src/HEAD)', 'git -C src log <(echo x)', 'git -C src status >(cat)', 'echo <(ls) && git -C src status', 'git -C src log "$(cat x)"', 'git -C src status $(ls)', 'git -C src log `ls`',
+    'cd src && git status; echo $(date)', '{ cd src && git status; } | cat', '(cd src && git status) | cat', 'echo x | (cd src && git status)', 'echo "a|b" | (cd src && git status)',
+    'ls & (cd src && git status)', '(cd src && git status) &', '{ ls & }; cd src && git status', 'git -C src status; echo "a" &',
+  ]) dNo(dBash(p, c), /^isolation\.subagents: /, `${c} -> ${dBash(p, c)}`);
+  for (const c of ['git -C src status <(echo x > src/HEAD)', 'echo <(ls) && git -C src status', '{ cd src && git status; } | cat', '(cd src && git status) | cat', 'echo x | (cd src && git status)', 'ls & (cd src && git status)', 'git -C src status & ls']) dNo(dBash(p, c), /^isolation\.subagents: /);
+  for (const c of ['(Set-Location src); git status & ls', 'Set-Location src; git status (Get-Date)', 'git -C src status (New-Item src/HEAD)', 'git -C src status $(New-Item src/HEAD)', 'git -C src status @(1)', '(Set-Location src) & git status', 'git -C src status; { ls } & ls', 'ls; (Set-Location src); git status & ls', '{ Set-Location src; git status } | Write-Output', 'Write-Output x | git -C src status']) {
+    dNo(dPs(q, c), /^isolation\.subagents: /, `${c} -> ${dPs(q, c)}`);
+  }
+  table(p, dBash, [
+    ['git -C src status && echo "a | b & c"', null],
+    ["git -C src commit -m 'x | y & z'", null],
+    ['git -C src status 2>&1', null],
+    ['git -C src status > out.txt 2>&1 && ls', null],
+    ['(cd src && git status)', null],
+    ['{ cd src && git status; }', null],
+    ['git -C src status && ls', null],
+    ['git -C src status; ls', null],
+    ['git status | cat', null], // the hook's own directory: judged as on main
+    ['git log $(cat x)', T_VARS],
+  ]);
+  // git log -n 5 &> log.txt: allowed when main allows the plain form (checked below against the same redirect without -C)
+  assert.equal(dBash(p, 'git -C src log -n 5 &> log.txt'), dBash(p, 'git log -n 5 &> log.txt'));
+  // a $( inside single quotes is refused by the variables rule (as on main), never by this one
+  assert.equal(dBash(p, "git -C src commit -m 'x | y & $(z)'"), dBash(p, "git commit -m 'x | y & $(z)'"));
   assert.equal(dPs(q, 'git -C src status; ls'), null);
   assert.equal(dPs(q, '& git -C src status; ls'), null);
   // git started in the directory the hook reports is judged as before, whatever it holds
