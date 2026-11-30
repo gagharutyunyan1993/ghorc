@@ -959,6 +959,47 @@ function walkProtected(dir) {
   return false;
 }
 
+// A directory git is started in other than the one the hook reports (git -C <dir>, or git after a followed change): git takes the first
+// repository it finds from there upwards, and its config can name a program to run. True when git would not find the project's own
+// repository from `dir`: it is no directory, a directory on the way up to the project root (the root itself not counted) holds a
+// .git entry or is shaped like a repository (HEAD, objects and refs, any letter case), or a directory cannot be read. Judged on the
+// path as written and on the real path.
+function otherRepo(dir, project) {
+  return once(`r|${dir}`, () => {
+    let real;
+    let top = null;
+    try {
+      real = fs.realpathSync.native(dir);
+    } catch {
+      return true;
+    }
+    try {
+      top = fs.realpathSync.native(project);
+    } catch {
+      /* the written project root stays the only stop */
+    }
+    const stops = [project, top].filter(Boolean);
+    for (const start of [dir, real]) {
+      let cur = start;
+      for (let n = 0; ; n++) {
+        if (stops.some((s) => lower(path.resolve(cur)) === lower(path.resolve(s)))) break;
+        let names;
+        try {
+          if (!fs.statSync(cur).isDirectory()) return true;
+          names = fs.readdirSync(cur).map((e) => e.toLowerCase());
+        } catch {
+          return true;
+        }
+        if (names.includes('.git') || (names.includes('head') && names.includes('objects') && names.includes('refs'))) return true;
+        const up = path.dirname(cur);
+        if (up === cur || n > 255) return true; // the project root was never reached
+        cur = up;
+      }
+    }
+    return false;
+  });
+}
+
 // git config: true when the words write (a key and a value, --add, --unset, --edit, set, ...); a read (--get, --list, get, list, or a
 // key alone) is false. `vals` are the words after the subcommand. Abbreviations of the long options count as written ones.
 function configWrites(vals) {
@@ -1730,16 +1771,17 @@ function shellReason(command, powershell, roots, commands, cwd, depth = 0, mode 
 // text of the tracked pass when it is T-B15, otherwise the text of the plain pass. A line with no change is judged once.
 const TRACKED_UNKNOWN = /^isolation\.subagents: the command changes directory with ".*" and the directory it ends in cannot be told from the text/;
 function lineReason(command, powershell, roots, commands, cwd, untracked) {
-  if (untracked) return shellReason(command, powershell, roots, commands, cwd, 0, { plain: true, tracked: false });
-  const mode = { plain: false, tracked: false };
+  if (untracked) return shellReason(command, powershell, roots, commands, cwd, 0, { plain: true, tracked: false, home: cwd });
+  const mode = { plain: false, tracked: false, home: cwd };
   const followed = shellReason(command, powershell, roots, commands, cwd, 0, mode);
   if (!mode.tracked || (followed && TRACKED_UNKNOWN.test(followed))) return followed;
-  return shellReason(command, powershell, roots, commands, cwd, 0, { plain: true, tracked: false }) || followed;
+  return shellReason(command, powershell, roots, commands, cwd, 0, { plain: true, tracked: false, home: cwd }) || followed;
 }
 
 // null, or the deny text: expansion, the working directory, the command list, then the words.
 function shellWords(command, powershell, roots, commands, cwd, depth, mode) {
   const plain = mode.plain;
+  const home = mode.home === undefined ? cwd : mode.home; // the directory the hook reports (cwd is the tracked one in a find -exec command)
   const text = String(command).replace(LINE_BREAKS, '\n'); // a lone CR and the Unicode line breaks end a line in PowerShell
   const docs = powershell ? { r1: text, words: text } : heredocs(text);
   // the usual stream types (x.txt::$DATA) hold a $, which the next rule refuses as a variable: name them for what they are
@@ -1838,6 +1880,11 @@ function shellWords(command, powershell, roots, commands, cwd, depth, mode) {
         if (dotdot) {
           const r0 = wordReason('..', dir, roots);
           if (r0) return r0;
+        }
+        // git started in another directory than the hook's (-C, or after a change) must find no repository but the project's own, and
+        // no other command may have run before it in the line (it could have made one)
+        if (g.prog === 'git' && lower(path.resolve(dir)) !== lower(path.resolve(home)) && (depth > 0 || groups.slice(0, gi).some((h) => !changerOf(h, powershell)) || otherRepo(dir, roots.project))) {
+          return T_B10(g.lead && g.lead.dirs.length ? g.lead.dirs[g.lead.dirs.length - 1].value : dir);
         }
         const r = g.prog === 'git' ? gitReason(g.ws, dir, roots) : linkReason(g.prog, g.ws) || (isFind ? findInner(g.ws, wtext, (t) => shellReason(t, powershell, roots, commands, dir, depth + 1, mode), depth, dir) || findReason(g.ws, dir, roots) : null) || (DIR_CHANGERS.has(baseName(g.prog)) ? dirOperands(g.ws, dir, roots) : null);
         if (r) return r;

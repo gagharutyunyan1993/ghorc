@@ -2624,7 +2624,7 @@ test('confine on: directory changes: git -C <dir> is the base directory of that 
     ['cd docs && git -C nested rm -r .', PATHSPEC],
     ['cd src && git -C .. status', T_OUT], // (k6)
     ['cd src && git -C ../.. status', T_OUT],
-    ['(cd docs && git -C nested log -n 1) && git -C src log -n 1', null],
+    ['(cd docs && git -C nested log -n 1) && git -C src log -n 1', PATHSPEC], // (k7) a git command runs before the second one
   ]);
   const q = cdProject(PS_CD_LIST);
   table(q, dPs, [
@@ -3411,4 +3411,64 @@ test('confine on: directory changes (k6, addition): a { after a closing ) or } i
     ['(true) && { cd src; cat a.js; }', null],
     ['{ true; } && { cd src; cat a.js; }', null],
   ]);
+});
+
+// ---- round k7: git started in another directory finds no repository but the project's own ---------------------------------------------
+
+// cdProject plus: src/evil a directory of plain files shaped like a repository (HEAD, objects, refs, config), src/evil/deeper below it,
+// vendor/r a nested repository (.git directory), mod a submodule (a .git file), .claude/worktrees/x another worktree (a .git file), a
+// link to vendor/r inside the project (null where links cannot be made)
+function repoProject(commands) {
+  const p = cdProject(commands);
+  const mk = (rel, body = 'x') => {
+    const f = path.join(p, rel);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, body);
+  };
+  for (const rel of ['src/evil/HEAD', 'src/evil/config', 'src/evil/objects/keep', 'src/evil/refs/heads/keep', 'src/evil/deeper/f.txt', 'vendor/r/.git/HEAD', 'vendor/r/a.js']) mk(rel);
+  mk('mod/.git', 'gitdir: ../.git/modules/mod');
+  mk('mod/a.js');
+  mk('.claude/worktrees/x/.git', 'gitdir: ../../../.git/worktrees/x');
+  let linked = true;
+  try {
+    fs.symlinkSync(path.join(p, 'vendor', 'r'), path.join(p, 'rlnk'), WIN ? 'junction' : 'dir');
+  } catch {
+    linked = false;
+  }
+  return { p, linked };
+}
+
+test('confine on: git -C and git after a followed change (k7): no repository but the project\'s own, nothing in front of it', () => {
+  const { p, linked } = repoProject([...CD_LIST, 'mkdir']);
+  const refused = [
+    'git -C src/evil status', 'git -C src/evil diff', 'git -C src/evil add .', 'git -C src/evil commit -m x', 'git -C src/evil/deeper status',
+    'git -C vendor/r status', 'git -C vendor/r add .', 'git -C vendor/r commit -m x', 'git -C mod status', 'git -C .claude/worktrees/x status',
+    'git -C nope status', 'git -C x.txt status', 'git -C SRC/EVIL status', 'git -C src/evil/../evil status',
+    'cd src/evil && git status', 'cd vendor/r && git commit -m x', 'pushd vendor/r && git status', 'cd src && cd evil && git status',
+    'mkdir -p t && git -C src status', 'cat a.js && git -C src status', 'git status && git -C src status', 'cd src && cat a.js && git status',
+  ];
+  if (linked) refused.push('git -C rlnk status', 'cd rlnk && git status');
+  for (const c of refused) dNo(dBash(p, c), PATHSPEC, `${c} -> ${dBash(p, c)}`);
+  const q = repoProject([...PS_CD_LIST, 'git status']).p;
+  dNo(dPs(q, 'Set-Location vendor/r; git status'), PATHSPEC);
+  dNo(dPs(q, 'Set-Location src/evil; git status'), PATHSPEC);
+  dNo(dPs(q, 'ls; git -C src status'), PATHSPEC);
+  table(p, dBash, [
+    ['git -C src status', null],
+    ['git -C src log -n 1', null],
+    ['git -C . status', null],
+    ['cd src && git status', null],
+    ['cd src && cd sub && git log -n 1', null],
+    ['git -C src status && ls', null],
+    ['git -C src/sub status', null],
+    ['cd src && git -C sub log -n 1', null],
+    ['git status', null],
+    ['(cd src && git status)', null],
+  ]);
+  assert.equal(dPs(q, 'Set-Location src; git status'), null);
+  // git started in the directory the hook reports is judged as before, whatever it holds
+  for (const [dir, line] of [['vendor/r', 'git status'], ['src/evil', 'git status'], ['mod', 'git status'], ['src/evil', 'git -C . status']]) {
+    const r = decide(p, 'Bash', { command: line }, {}, { cwd: path.join(p, dir) });
+    assert.equal(r, null, `${dir}: ${line} -> ${r}`);
+  }
 });
