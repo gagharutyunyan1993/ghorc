@@ -41,7 +41,7 @@ test('a project agent of the same name is allowed (setup item explore)', () => {
 
 test('a call without model is denied; with model it passes', () => {
   const cwd = tmpProject();
-  const r = guard(call(cwd, { subagent_type: 'methodology-toolkit:evidence-scout', prompt: 'x' }));
+  const r = guard(call(cwd, { subagent_type: 'ghorc:evidence-scout', prompt: 'x' }));
   assert.ok(isDeny(r));
   assert.match(reason(r), /pass model \(and effort\) on every Agent call/);
   assert.ok(!isDeny(guard(call(cwd, { subagent_type: 'ghorc:scout', model: 'sonnet', effort: 'medium', prompt: 'x' }))));

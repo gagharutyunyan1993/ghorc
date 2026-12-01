@@ -15,7 +15,7 @@ if (process.argv.includes('--help')) {
   console.log(
     'session-start.cjs: SessionStart hook; silent in a project without .claude/ghorc.json (it never opted in). Otherwise prints, in this order, pending watchdog alerts (count + last 2 lines), ' +
       '"ghorc <version> session=<id> role=<role>", the config status, then reminders (skill ghorc:lead for the lead, ' +
-      'a missing CLAUDE.md ghorc section, a /ghorc:setup hint). Output is at most 299 characters, built from whole lines: when it does not fit, whole lines are dropped, lowest priority first ("config: ok", alert details, alert count, CLAUDE.md hint, setup hint, ...), and it ends with "+more: run ctx"; the lead reminder is never dropped, the identity and "config invalid" lines fall back to a short form and go whole only as a last resort. ' +
+      'a missing CLAUDE.md ghorc section, a /ghorc:setup hint, and for a lead session the removal command while a second copy of the decision methods is installed at user, project or local scope). Output is at most 299 characters, built from whole lines: when it does not fit, whole lines are dropped, lowest priority first ("config: ok", alert details, alert count, CLAUDE.md hint, setup hint, ...), and it ends with "+more: run ctx"; the lead reminder and the second-copy line of the old dependency copy are never dropped (the line of a standalone copy goes first of all), the identity and "config invalid" lines fall back to a short form and go whole only as a last resort. ' +
       'Role: GHORC_ROLE is optional; an empty GHORC_ROLE on a main session prints role=lead, GHORC_ROLE=worker stays explicit. ' +
       'It appends a session line (session id, role, transcript path) to .claude/ghorc-out/ledger.jsonl for the cost report, and deletes ctx files, session state and alert offsets older than 7 days. ' +
       'A lead session starts scripts/watchdog.cjs detached only when watchdog.autostart is true (default false; opt in with /ghorc:setup, stop with watchdog.cjs --stop): one watchdog per project root, ' +
@@ -88,6 +88,8 @@ function startWatchdog(cfg, root, version, input, cwd) {
 // Nothing is cut inside a line; when lines were dropped the output ends with MORE.
 // Priorities: 0 identity, lead reminder (keep), config invalid or unreadable; 3 config warning, sticky notice; 4 watchdog note;
 // 5 setup hint, permissions hint; 6 CLAUDE.md hint; 7 alert count; 8 alert details; 9 config ok (the routine line goes first).
+// The second-copy line (a plugin besides ghorc ships the decision methods) is p 0 and keep, like the lead reminder, when the
+// copy is the orphan methodology-toolkit@ghorc; for any other copy it is p 10 and goes before everything else.
 function build(items) {
   const join = (xs) => xs.map((x) => x.t).join('\n');
   if (join(items).length <= LIMIT) return join(items);
@@ -194,6 +196,26 @@ run((input) => {
       const r = require('./setup.cjs').check(cwd);
       if (r.items.some((i) => !i.ok && !i.owner && !i.warn) || r.settingsError) reminders.push({ t: 'run /ghorc:setup', p: 5 });
       else if (r.items.some((i) => i.id === 'permissions' && !i.ok)) reminders.push({ t: 'tab worker permission mode not chosen: /ghorc:setup asks', p: 5 });
+    }
+  } catch {
+    /* optional */
+  }
+
+  // a second copy of the decision methods next to ghorc: the exact removal command. The orphan copy that ghorc 0.14.2 and older
+  // pulled in (methodology-toolkit@ghorc) is never dropped; a standalone copy may be kept on purpose, so its line goes first of all.
+  try {
+    if (isLead) {
+      const dups = require('./setup.cjs').findDupMethods(root);
+      const fits = dups.filter((d) => d.command.length <= 100); // a command is shown whole or not at all
+      if (dups.length) {
+        const first = fits.find((d) => d.key === 'methodology-toolkit@ghorc') || fits[0];
+        const more = dups.length - 1;
+        const t = first
+          ? `second copy of the decision methods: ${first.command}${more > 0 ? ` (+${more} more: /ghorc:setup)` : ''}`
+          : 'second copy of the decision methods: /ghorc:setup shows the command';
+        const orphan = first !== undefined && first.key === 'methodology-toolkit@ghorc';
+        reminders.push(orphan ? { t, p: 0, keep: true } : { t, p: 10 });
+      }
     }
   } catch {
     /* optional */

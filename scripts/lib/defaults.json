@@ -118,6 +118,9 @@
   "agentGuard": {
     "enabled": true
   },
+  "methods": {
+    "enabled": true
+  },
   "isolation": {
     "subagents": "off",
     "extraDirs": [],
