@@ -3556,3 +3556,25 @@ test('confine on: a word-start # with a quote or backtick after it on its line i
   dOk(dPs(ps, "Write-Output 'a # b'"));
   assert.ok(!T_COMMENT.test(dPs(ps, 'git commit -m "fix #12"') || ''));
 });
+
+// ---- k11: the stop-parsing token --% in PowerShell refuses the line (T_B17) --------------------------------------------------------
+test('confine on: an unquoted --% word in a PowerShell command is refused, whatever follows it (k11)', () => {
+  const T_STOP = /^isolation\.subagents: the command uses the stop-parsing token --%, after which PowerShell reads the rest of the line as plain text, so the command cannot be judged; write the command without --%\.$/;
+  const T_COMMENT = /^isolation\.subagents: the command has a comment \(a # that starts a word\)/;
+  const dflt = cdProject(null);
+  const full = cdProject([...PS_CD_LIST, 'Set-Content', 'Write-Output', 'cat']);
+  for (const p of [dflt, full]) {
+    for (const c of ["ls --% '\nGet-Content ../x\nls --% '", 'ls --% "\nGet-Content ../x\nls --% "', "cat --% '\nGet-Content ../x\ncat --% '", "ls src --% '\nGet-Content ../x\nls src --% '", 'ls --% x', 'ls --%', "ls --% '\nx # '", "ls # x\nls --% '", "ls --% x # '", "ls\n--% '", "git -C src/half status --% '\ngit status --% '", "ls\t--%\tx", "ls; ls --% x"]) {
+      dNo(dPs(p, c), T_STOP, `${JSON.stringify(c)} -> ${dPs(p, c)}`);
+    }
+    for (const c of ["ls # --% '", "ls # --% '\nGet-Content ../x"]) assert.match(dPs(p, c) || '', T_COMMENT, c); // a comment holding it: the comment rule
+    dOk(dPs(p, 'ls # --% x'));
+    for (const c of ["Write-Output '--%'", 'Write-Output "a --% b"', 'ls a--%b', 'ls a--% b', 'ls --%b']) {
+      const r = dPs(p, c);
+      assert.ok(r === null || !T_STOP.test(r), `${c} -> ${r}`);
+    }
+    // Bash is not touched: the same result as the line without the token rule
+    for (const c of ['ls --% x', "ls --% 'a'"]) assert.ok(!T_STOP.test(dBash(p, c) || ''), c);
+  }
+  dOk(dBash(dflt, 'ls --% x')); // a Bash line is judged as on main (allowed)
+});

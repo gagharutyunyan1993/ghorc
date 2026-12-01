@@ -85,7 +85,10 @@ const T_B15 = (chg, w) =>
 const T_B16 =
   `${P}the command has a comment (a # that starts a word) with a quote character or backtick after it on the same line, which can hide ` +
   'the next line from the check, so the command is refused; write the comment without quote characters and backticks, or leave it out.';
-const HINT_DIR =' Run the command from the project directory and name paths from there.';
+const T_B17 =
+  `${P}the command uses the stop-parsing token --%, after which PowerShell reads the rest of the line as plain text, so the command cannot be judged; ` +
+  'write the command without --%.';
+const HINT_DIR = ' Run the command from the project directory and name paths from there.';
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isoOf = (cfg) => (cfg && isObj(cfg.isolation) ? cfg.isolation : {});
@@ -1853,12 +1856,16 @@ const TRACKED_UNKNOWN = /^isolation\.subagents: the command changes directory wi
 // unquoted #, and <# for a block comment, whose rest of the text counts) has a ', a " or a backtick after it on its line. A comment with
 // none cannot change the quote state and the scan goes on after the line break. Where the scan cannot tell what is quoted (a $' or $"
 // string, a PowerShell here-string, a here-document operator the reader did not take, in a text that holds a #) the line is refused.
+// In PowerShell an unquoted --% that is a word of its own (blanks or the text edge around it) makes the rest of its line plain text, so
+// a quote after it opens nothing for PowerShell and a string for the scan: that line is refused (T_B17), in the same scan, so neither
+// the comment rule nor this one can hide the other.
 const COMMENT_START = /[\s;&|(){}<>`]/;
 function commentReason(command, powershell) {
   const text = String(command).replace(LINE_BREAKS, '\n');
   const s = powershell ? text : heredocs(text).words;
-  if (!s.includes('#')) return null;
-  if (powershell ? /@['"]/.test(s) : /\$['"]/.test(s)) return T_B16;
+  const noParse = powershell && s.includes('--%'); // the stop-parsing token: the rest of its line is plain text to PowerShell (T_B17)
+  if (!noParse && !s.includes('#')) return null;
+  if (powershell ? /@['"]/.test(s) : /\$['"]/.test(s)) return noParse ? T_B17 : T_B16;
   let quote = '';
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
@@ -1867,6 +1874,7 @@ function commentReason(command, powershell) {
       else if (c === quote) quote = '';
       continue;
     }
+    if (noParse && c === '-' && s.startsWith('--%', i) && (i === 0 || /\s/.test(s[i - 1])) && (i + 3 === s.length || /\s/.test(s[i + 3]))) return T_B17;
     if (c === (powershell ? '`' : '\\')) {
       i++;
       continue;
