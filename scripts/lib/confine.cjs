@@ -136,10 +136,24 @@ function colonCut(w) {
 
 // One lexical reading of p against cwd (".." folded away), links resolved, lower case on win32. A path with a segment the OS
 // reads differently from the text (win32 trailing dots) is INVALID: never inside a root.
+// win32 only: a network or device path (\\host\share, //host/share, \\?\UNC\host\share). Resolving the links of one asks the network for
+// the host, which takes seconds for a name that does not exist (the 3 s limit of the hook, T-B9, then refuses a call that is refused
+// anyway). So such a path is read as text, with no file-system call, unless a root of this judgment (the project, the working
+// directory, the transcript directory, an extra directory) is itself one: `uncFs`, set by rootsOf, keeps today's handling then.
+const uncText = (p) => WIN && /^[\\/]{2}(?![?.][\\/][A-Za-z]:)/.test(String(p));
+let uncFs = false;
+// fs.statSync for the paths of the directory walks and the like: a network path is not looked up (it throws, which every caller reads as
+// "not there", as the lookup of a host that does not exist ends); the verdict on the path is the one of the word rules.
+const statLocal = (p) => {
+  if (!uncFs && uncText(p)) throw new Error('network path');
+  return fs.statSync(p);
+};
+
 function canonAny(p, cwd) {
   let s = String(p);
   if (WIN) s = s.replace(/^\\\\[?.]\\(?=[A-Za-z]:)/, ''); // \\?\C:\x and \\.\C:\x are C:\x
   const abs = path.resolve(cwd || process.cwd(), s);
+  if (WIN && !uncFs && abs.startsWith('\\\\')) return lower(abs); // never inside a local root: refused as outside the project
   if (WIN) {
     const root = path.win32.parse(abs).root;
     const rest = abs.slice(root.length);
@@ -190,7 +204,7 @@ function physicalCanon(p, cwd) {
 // The canonical readings of a path: the lexical one, and the physical one when the text has a ".." segment.
 function readings(p, cwd) {
   const out = [canonAny(p, cwd)];
-  if (hasDotDot(p)) out.push(physicalCanon(p, cwd));
+  if (hasDotDot(p) && (uncFs || !uncText(p))) out.push(physicalCanon(p, cwd)); // a network path is not looked up
   return out;
 }
 
@@ -325,6 +339,8 @@ function outboxRoot() {
 function rootsOf(input, cfg, opts = {}) {
   const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
   const project = envProjectDir() ? path.resolve(envProjectDir()) : projectRoot(cwd);
+  const extraDirs = isoOf(cfg).extraDirs;
+  uncFs = [project, cwd, input.transcript_path, ...(Array.isArray(extraDirs) ? extraDirs : [])].some((x) => typeof x === 'string' && uncText(x));
   const write = [canonAny(project)];
   const main = mainRootOf(input, project);
   if (main) write.push(canonAny(path.join(main, '.claude', 'ghorc-out')));
@@ -1045,6 +1061,7 @@ function lineConcurrent(text, powershell) {
 // commondir), or a directory cannot be read. Judged on the path as written and on the real path.
 function otherRepo(dir, project) {
   return once(`r|${dir}`, () => {
+    if (!uncFs && uncText(dir)) return true; // a network path is not looked up
     let real;
     let top = null;
     try {
@@ -1064,7 +1081,7 @@ function otherRepo(dir, project) {
         if (stops.some((s) => lower(path.resolve(cur)) === lower(path.resolve(s)))) break;
         let names;
         try {
-          if (!fs.statSync(cur).isDirectory()) return true;
+          if (!statLocal(cur).isDirectory()) return true;
           names = fs.readdirSync(cur).map((e) => e.toLowerCase());
         } catch {
           return true;
@@ -1124,7 +1141,7 @@ function fileOperand(word, cwd, roots) {
   if (!within(vars, roots.write)) return true;
   return vars.every((v) => {
     try {
-      return fs.statSync(v).isFile();
+      return statLocal(v).isFile();
     } catch {
       return false;
     }
@@ -1145,7 +1162,7 @@ function pathExists(word, cwd, roots, creating) {
   if (!within(vars, roots.write)) return true;
   const there = (x) => {
     try {
-      fs.statSync(x);
+      statLocal(x);
       return true;
     } catch {
       return false;
@@ -1153,7 +1170,7 @@ function pathExists(word, cwd, roots, creating) {
   };
   const dirThere = (x) => {
     try {
-      return fs.statSync(x).isDirectory();
+      return statLocal(x).isDirectory();
     } catch {
       return false;
     }
@@ -1273,7 +1290,7 @@ function dirReason(word, cwd, roots) {
   for (const v of vars) {
     let st;
     try {
-      st = fs.statSync(v);
+      st = statLocal(v);
     } catch {
       continue;
     }
@@ -1349,7 +1366,7 @@ function linksLeave(word, cwd) {
   let real;
   let top;
   try {
-    if (!fs.statSync(start).isDirectory()) return false; // follows a link: find enters a start that is a link (a trailing / or /. , -H)
+    if (!statLocal(start).isDirectory()) return false; // follows a link: find enters a start that is a link (a trailing / or /. , -H)
     real = fs.realpathSync(start); // the walk is made at the real path, so a link in an earlier component is not walked as written
     top = canonAny(real, cwd);
   } catch {
@@ -1595,7 +1612,7 @@ function changeWorlds(ch, W, powershell) {
   const out = [];
   const isDirectory = (d) => {
     try {
-      return fs.statSync(d).isDirectory();
+      return statLocal(d).isDirectory();
     } catch {
       return false;
     }

@@ -477,6 +477,81 @@ test('confine on: R3 a word that starts with - is judged, R4 a single backslash 
   allowed(bash(p, 'grep -n "foo" src/a.js'));
 });
 
+// k13: a network path (\\host\share) is read as text, never looked up: the lookup of a host that does not exist takes seconds on win32
+// (1.3 s measured, 5 s seen), and the 3 s limit of the hook (T-B9) then refused the call with another text. The host name is fresh on
+// every run, so no cached answer of the system hides the time.
+test('confine on: a network path is judged as text, with no lookup of its host (k13)', () => {
+  const B = String.fromCharCode(92);
+  const p = withConfig({ commands: ['cat', 'ls', 'git', 'cd', 'Get-Content', 'Set-Location'] });
+  const host = () => `ghorc-nohost-${Math.floor(Math.random() * 1e9)}`;
+  const unc = (h, rest) => `${B}${B}${h}${B}share${rest ? B + rest : ''}`;
+  const outside = /outside the project/;
+  const lines = [
+    ['PowerShell', (h) => `git status -Path:${unc(h)}`, outside],
+    ['PowerShell', (h) => `Get-Content ${unc(h, 'f.txt')}`, outside],
+    ['PowerShell', (h) => `Get-Content ${unc(h, '..' + B + 'f.txt')}`, outside],
+    ['PowerShell', (h) => `Set-Location ${unc(h)}; git status`, outside],
+    ['PowerShell', (h) => `Set-Location ${unc(h)}; git -C ${unc(h)} status`, outside],
+    ['PowerShell', (h) => `Get-Content ${B}${B}?${B}UNC${B}${h}${B}share${B}f.txt`, outside],
+    ['PowerShell', (h) => `ls //${h}/share/*`, outside],
+    ['Bash', (h) => `cat //${h}/share/f.txt`, outside],
+    ['Bash', (h) => `cat //${h}/share/../f.txt`, outside],
+    ['Bash', (h) => `git -C //${h}/share status`, outside],
+    ['Bash', (h) => `cd //${h}/share && git status`, outside],
+  ];
+  // every file-system call made while judging, recorded: none may name a network path (the time of a lookup depends on the machine and
+  // the cache of the system, so the calls are counted as well as timed)
+  const seen = [];
+  const names = ['statSync', 'lstatSync', 'readdirSync', 'existsSync', 'realpathSync', 'accessSync', 'openSync', 'readlinkSync'];
+  const saved = Object.fromEntries(names.map((n) => [n, fs[n]]));
+  const savedNative = fs.realpathSync.native;
+  for (const n of names) {
+    fs[n] = function (...a) {
+      if (/^[\\/]{2}/.test(String(a[0]))) seen.push(`${n} ${a[0]}`);
+      return saved[n].apply(this, a);
+    };
+  }
+  fs.realpathSync.native = function (...a) {
+    if (/^[\\/]{2}/.test(String(a[0]))) seen.push(`realpathSync.native ${a[0]}`);
+    return savedNative.apply(this, a);
+  };
+  try {
+    for (const [tool, make, re] of lines) {
+      const line = make(host());
+      const t0 = Date.now();
+      const r = decide(p, tool, { command: line });
+      const ms = Date.now() - t0;
+      dNo(r, re, `${line} -> ${r}`);
+      assert.ok(ms < 2500, `${line} took ${ms} ms`);
+    }
+  } finally {
+    for (const n of names) fs[n] = saved[n];
+    fs.realpathSync.native = savedNative;
+  }
+  assert.deepEqual(seen, []);
+  for (const [tool, ti] of [['Read', (h) => ({ file_path: unc(h, 'f.txt') })], ['Write', (h) => ({ file_path: unc(h, 'f.txt'), content: 'x' })], ['Glob', (h) => ({ pattern: '*.js', path: unc(h) })], ['Grep', (h) => ({ pattern: 'x', path: unc(h) })]]) {
+    const h = host();
+    const t0 = Date.now();
+    const r = decide(p, tool, ti(h));
+    const ms = Date.now() - t0;
+    dNo(r, /is outside the project/, `${tool} ${h} -> ${r}`);
+    assert.ok(ms < 2500, `${tool} ${h} took ${ms} ms`);
+  }
+  // the same refusal through the hook as the test above runs it (the exact row of R3)
+  denied(ps(p, `git status -Path:${unc(host())}`), outside);
+  // a project that is itself given as a network path keeps its own paths: its files are inside, another host is still outside
+  if (WIN) {
+    const real = withConfig({});
+    const share = `${B}${B}localhost${B}${real.replace(':', '$')}`;
+    if (!fs.existsSync(share)) return; // no administrative share on this machine: not run
+    fs.writeFileSync(path.join(real, 'README.md'), 'x');
+    const info = (tool, ti) => decide(share, tool, ti, {}, { cwd: share });
+    assert.equal(info('Read', { file_path: `${share}${B}README.md` }), null);
+    assert.equal(info('Bash', { command: 'cat README.md' }), null);
+    dNo(info('Read', { file_path: unc(host(), 'f.txt') }), /is outside the project/);
+  }
+});
+
 test('confine on: R5 relative words, links, a glob that reaches .., the working directory (T-B6c)', () => {
   const out = outsideDir();
   const p = withConfig({});
