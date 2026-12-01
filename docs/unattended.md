@@ -77,7 +77,10 @@ All of these, in `.claude/ghorc.json`, then the pre-start check:
 Check the file with `node scripts/check-config.cjs`. `status` and `add` work with the key off; `run` refuses with U-1.
 Started with a clone of a worker as the project (the working directory, `CLAUDE_PROJECT_DIR` or `--cwd`), `run`, `add`
 and `schedule-line` refuse with C-29 (`clone: <dir> is inside a worker clone, which is not a project; run the command
-for the project (--cwd <project directory>).`) and write nothing; `status` stays readable.
+for the project (--cwd <project directory>).`) and write nothing; `status` stays readable. The refusal recognises a
+worker clone only under the clones directory of the `GHORC_TMP` in force; started with another `GHORC_TMP` value, `add`
+and `run` inside a clone are not refused and treat the clone as a project (a queue, a branch and a worktree are then
+left inside the clone; the real project is not touched), so use one `GHORC_TMP` value for a project.
 
 ## The queue
 

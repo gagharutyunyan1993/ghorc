@@ -57,15 +57,30 @@ is added. The main session is never checked (a profiled worker is, see [below](#
 - **Run commands** (`Bash`, `PowerShell`) that are written out in full: no `$` anywhere, no backtick, no backslash before
   a quote, no typographic quote or dash (PowerShell only). The command is cut into segments at `&&`, `||`, `;`, `|` and
   line breaks, and every segment must equal or start with an entry of the command list: `isolation.commands`, then the
-  segments of `checks.fast`, cut the same way (`npm test && npm run lint` allows both parts). A leading `NAME=value` fails that
+  segments of `checks.fast`, cut the same way (`npm test && npm run lint` allows both parts; a `cd` or `git` in a fast
+  check is a listed program for the directory rules below). A leading `NAME=value` fails that
   check. Last, every word of the command is read the way the shell reads it (quotes removed) and judged as a path: a
   word that starts with `/`, `~`, `\\` or `X:\`, or has a `..` segment, must lie in a writable place (not in the plugin
   directory, not in `.git`, not in the protected part of `.claude`), also when it is quoted. Redirect targets count as
   writes. A word with `*`, `?` or `[` is refused when the directory holds a link or cannot be read. The command's own
   working directory must be a readable place. `/dev/null` is exempt. `git --no-pager <subcommand>` counts as
-  `git <subcommand>`. `cd <dir> && ...` and `git -C <dir> ...` are not on the list: they are refused, not followed (the
+  `git <subcommand>`. With the default list `cd`, `pushd`, `popd`, the PowerShell forms (`Set-Location`,
+  `Push-Location`, `Pop-Location`, `cd`, `sl`, `chdir`) and `git -C <dir>` are not on it: they are refused by name (the
   refusal adds `Run the command from the project directory and name paths from there.`), so the command runs from the
-  project directory with paths written from there.
+  project directory with paths written from there. When the owner lists them, a directory change inside one command
+  line is followed: see "Directory changes inside one command line" below.
+- **A comment with a quote character.** With every command list, the default one included, a command is refused when
+  its first comment (a `#` that starts a word, outside quotes; in PowerShell any unquoted `#`, and `<#`) has a `'`,
+  a `"` or a backtick after it on the same line. The check reads that quote as the start of a string that holds the
+  next line, although the shell runs that line as a command of its own, so the line would go unjudged. Write the
+  comment without quote characters (`# do not use it`, not `# don't use it`) or leave it out. Not affected: a `#`
+  inside quotes (`git commit -m "fix #12"`), a `#` inside a word (`a#b`, `$#`), and a comment with no quote character,
+  after which the next line is judged as usual.
+- **The stop-parsing token in PowerShell.** With every command list, a PowerShell command is refused when it holds an
+  unquoted `--%` anywhere (also glued to other characters, also written with the dash characters PowerShell reads as a
+  hyphen), whatever follows it. After that token PowerShell reads the rest of the line as
+  plain text, which the check cannot read the same way, so a quote after it could hide the next line. Write the
+  command without `--%`. Not affected: `'--%'` inside quotes, and Bash.
 - **Name the files a git command changes.** The git subcommands `status`, `diff`, `log`, `show`, `rev-parse`, `ls-files`,
   `add` and `commit` are not judged this way. The pathspec subcommands are `clean`, `stash` (only `push`, `save` or no action), `checkout`, `reset`, `worktree` (only
   `add`), `mv`, `rm` and `restore`: every word that is not an option is judged as a path word; for `restore`, `rm` and
@@ -193,7 +208,8 @@ is added. The main session is never checked (a profiled worker is, see [below](#
 - **Be judged within 3 seconds.** The judging of a command runs in a worker thread, and the hook waits for it until 3
   seconds after the hook process started. A command that is not judged by then is refused (`the command could not be
   judged in time`, text below). If the thread cannot be created the call is judged in the hook's own thread, without the
-  limit.
+  limit. A network path (`\\host\share`) outside the project is refused as text with the outside-the-project text,
+  without a file-system lookup of its host, so an unknown host does not cost the seconds of that limit.
 
 **Reading the key (fail closed).** The key counts as on for every value except: absent, `"off"`, `false` and `null`. So
 `"on"`, `"ON"`, `true` and `"maybe"` all confine; the last three make the config invalid, and then every subagent call is
@@ -276,7 +292,25 @@ Every refusal is logged to the denial log. The reader of the tool, path, pattern
   it (cut at an unquoted `;`, `|`, `&` or line break, control characters removed, cut with `...` after 120 characters).
   The subagent reports back; the owner adds the command if subagents should run it. When the refused segment is `cd ...`
   or `git -C ...` the text ends with ` Run the command from the project directory and name paths from there.`: write the
-  paths from the project directory instead of changing into another one.
+  paths from the project directory instead of changing into another one. (Only the default list refuses a directory
+  change this way; see below for a list that holds `cd` or `git`.)
+- `isolation.subagents: the command changes directory with "<chg>" and the directory it ends in cannot be told from
+  the text, so <w> cannot be judged against it; use a path from the project directory instead of changing
+  directory.` The owner listed the directory change, but the directory the line is in after it cannot be told from the
+  text (the causes are listed under "Directory changes inside one command line"), and a later command of that shell
+  context needs it: any program, also one with no path word, because it works in the directory it is started in.
+  `<chg>` is the change as written (cut after 60 characters), `<w>` the word or command that cannot be judged. Write
+  the path from the project directory instead of changing directory, or run the program with a path or as a command
+  line of its own.
+- `isolation.subagents: the command has a comment (a # that starts a word) with a quote character or backtick after it
+  on the same line, which can hide the next line from the check, so the command is refused; write the comment without
+  quote characters and backticks, or leave it out.` The command holds a comment with a `'`, a `"` or a backtick after
+  the `#` on its line; see "A comment with a quote character" above. It is refused before every other judgment, with
+  every command list. Rewrite the comment (`# do not use it`) or drop it.
+- `isolation.subagents: the command uses the stop-parsing token --%, after which PowerShell reads the rest of the line
+  as plain text, so the command cannot be judged; write the command without --%.` A PowerShell command holds an
+  unquoted `--%`; see "The stop-parsing token in PowerShell" above. It is refused with every command list. Write the
+  command without `--%`.
 - `isolation.subagents: a subagent command may not use variables, substitutions or backticks while confinement is on
   (they hide paths): write the values out. Write the command without variables, substitutions and here-documents; a
   commit message goes into one or more plain -m "..." words.` Rewrite the command with the values written out and the
@@ -291,7 +325,14 @@ Every refusal is logged to the denial log. The reader of the tool, path, pattern
   restore -s <rev>`, `git checkout <rev> -- <path>`), a path that is a directory, `.` or a file that does not exist on
   disk (a file deleted since that revision is refused too); or a git subcommand that changes files (`clean`, `stash`,
   `checkout`, `switch`, `reset`, `worktree`, `mv`, `rm`, `restore`) with no path (then the word shown is `git
-  <subcommand>`). Name each existing file: `git restore src/a.js`, not `git restore .`.
+  <subcommand>`). Name each existing file: `git restore src/a.js`, not `git restore .`. With `cd` or `git` listed the
+  same text also answers a git command started in another directory (`git -C <dir>`, or git after a followed change)
+  when `<dir>` does not exist, when it holds or lies below another repository, when another command that is not a
+  directory change runs before it, or when the line holds a pipe, a background `&`, a `coproc` or a substitution
+  anywhere. For a missing directory and for that other command the wording does not describe the cause, although
+  nothing there "can reach .claude"; the fix is the same: an existing directory, git first and alone, or a path from
+  the project directory (`git status -- src`). The
+  word shown is the last `-C` word, or the directory; see "Directory changes inside one command line".
 - `isolation.subagents: git <subcommand> changes files or settings that the command does not name (a patch, a mailbox, a
   configuration key), which a subagent may not do.` `<subcommand>` is `apply`, `am`, `update-index`, `read-tree`,
   `checkout-index`, `filter-branch`, `submodule`, `replace` or `config` (a form of `config` that writes). It is refused
@@ -319,6 +360,133 @@ Every refusal is logged to the denial log. The reader of the tool, path, pattern
 - `isolation.subagents: the command could not be judged in time, so it is refused; write it shorter and simpler.` The
   command took more than 3 seconds to judge (a very long line with many repeated options, for example). Write it shorter
   and simpler, or split it.
+
+**Directory changes inside one command line.** With the default `isolation.commands` list `cd`, `pushd`, `popd`, the
+PowerShell forms and `git -C` are refused by name, as above, and a line that holds no listed directory change and no
+`git -C` is judged exactly as before. When the owner puts them (and `git`) on the list, a line that holds a directory
+change or a `git -C <dir>` is allowed only when two judgments both allow it. The first reads every word from the
+directory the line starts in, as before this version, so a `..` after a change must also stay inside from there, and
+`git -C <dir>` is not refused by name (its `<dir>` is judged as a path and the rest of the git command from the
+starting directory). The second follows the changes and refuses what reaches a protected place or leaves the project
+from the directory the command really runs in, and everything after a change whose result cannot be told. When both
+refuse, the text of the second is shown if it is the one below, otherwise the text of the first.
+
+For an owner this means: listing `cd` or `git` makes the check stricter than before for lines with a change
+(`cd .claude && rm settings.json` and `cd docs && rm -rf nested` are refused), and the only lines that pass now and did
+not before are `git -C <dir>` lines such as `git -C src status`. An agent writes the paths from the project directory
+instead of changing directory. The bullets describe the second judgment:
+
+- **What is followed.** `cd`, `pushd` and `popd` in Bash, and only when the shell itself runs the changer: it is the
+  first word of its command (after `if`, `then`, `else`, `while`, `until` or `do`), or stands behind `!`, the reserved
+  word `time` written unquoted (with at most one `-p`, then `--`), `command` (with `-p`, `--`) or `builtin` (with
+  `--`), and chains of these (`command builtin cd src`, `time command -p cd src`). Any other option word there makes
+  the directory unknown; `command -v` and `command -V` only describe a command, run nothing and change no directory.
+  A `time` that is quoted or stands behind `command` or `builtin`, and a changer behind another program (`env`,
+  `nice`, `sudo`, `xargs`) run as a separate program: nothing is a change, and the later commands are judged from the
+  directory before. A changer written as a path (`./cd`) is a change whose result is not told (see below). In
+  PowerShell `Set-Location`, `sl`, `cd`, `chdir`, `cd..`, `Push-Location`, `pushd`, `Pop-Location` and `popd` are
+  followed (a PowerShell change behind `command`, `builtin`, `time` or `!` is not placed: the directory is unknown).
+  A literal target (one word: no variable, glob, `~` or `-`) counts like any path word, and the later commands of the
+  same line are judged from the resulting directory (`..` after a link is read both ways). `pushd` and `popd` keep a
+  stack; a pop on a stack known to be empty leaves the directory. A file descriptor in front of a redirect
+  (`cd src 2>/dev/null`) and the PowerShell options `-ErrorAction <value>`, `-Verbose` and `-Debug` are not operands.
+- **A change that may not have run.** The later commands must pass from every possible directory, and one refusal
+  refuses the line. This holds for `cd docs || ...`, `cd docs; ...` (also where `cd docs` failed), `cd docs & ...`,
+  `if` and `case` branches, `! cd docs && ...` (both directories) and PowerShell `-WhatIf` and `-Confirm`. With `&&`
+  the later commands are judged only where the change worked. More than 16 possible directories become one unknown
+  directory.
+- **A target that is not there.** A literal target that does not exist, or is not a directory, when the line is judged
+  keeps the directory before the change possible too, so the later commands must pass for both: `cd nope && rm -rf .`
+  is refused, `mkdir -p build && cd build && make` passes when both pass, and
+  `mkdir -p build && cd build && cat ../README.md` is refused because from the project directory `../README.md` is
+  outside. Create the directory in one command line and use it in the next, or write the paths from the project
+  directory.
+- **Scope.** In Bash a change inside `( )`, a command substitution or one part of a pipeline stays there; `{ }`, `if`,
+  `case`, `&&`, `||` and `;` pass it on. In PowerShell a `( )` or `{ }` runs in the same session, so a change inside it
+  reaches the commands after it.
+- **`git -C <dir> <subcommand> ...`.** In the second judgment the subcommand and its path words are judged from `<dir>`.
+  `-C` may repeat, each relative to the one before, and `--no-pager` may stand beside it. A redirect target or an input
+  file of that command line belongs to the shell and is judged from the shell's directory. `--git-dir`, `--work-tree`
+  and `GIT_*` variables are refused as before. In the first judgment a file name after `git -C <dir>` (or after a
+  change) is read from the starting directory, so `git -C src restore a.js` is refused when `a.js` does not exist
+  there; write `git restore src/a.js`.
+- **Git started in another directory.** A git command that does not start in the directory the line starts in
+  (`git -C <dir>`, or git after a followed change) is allowed only when `<dir>` exists and is a directory, no
+  directory from it up to the project root (the root itself excluded) holds an entry named `.git`, `HEAD`, `commondir`
+  or `gitdir` (any letter case, a test stricter than git's own; checked as written and with links resolved), and
+  nothing but directory changes runs before it in the line, and the whole line holds nothing that runs at the same
+  time or hides a command: no pipe (`|`, `|&`), no background `&` (in PowerShell an `&` is allowed only as the call
+  operator at the start of a command), no `coproc`, no substitution (`$( )`, a backtick, `<( )`, `>( )`; in PowerShell
+  also `@( )` and a parenthesised argument) and no unclosed quote, anywhere in the line, not only next to git.
+  Otherwise it is refused with the git path text (quoted above), also for a missing directory and for another command
+  in the line, because git takes the first repository it finds from there and runs what that repository's config
+  names. Allowed as before: `&&`, `||`, `;`, line breaks, redirects including `2>&1` and `&>`, a quoted `|` or `&`, and
+  groups without any of the above (`(cd src && git status)`). Run git from the project directory with paths
+  (`git status -- src`), or put the git command first: `git -C src status && ls`, not `ls && git -C src status`.
+  `git -C src log -n 5 | head`, `cd src && git log | head`, `git -C src status && ls | cat` and
+  `git -C src log "$(cat x)"` are refused: write the git command without the pipe or substitution
+  (`git -C src log -n 5`) and put the other command in its own call. `cd src && git status && git log -n 1` is refused
+  (the second git has a command in front), so run the two as separate command lines. Git started in the starting
+  directory is judged as before.
+- **Which git gets the rule.** Only a command the code reads as `git` at the start of a command. Git behind `do`,
+  `then`, `command`, `time`, `env`, `xargs`, `find -execdir`, inside a `bash -c` string, or spelled `git.exe` or `GIT`
+  is judged as before this version (such lines were never judged as git).
+- **What makes the directory unknown.** A target that is not one literal word (`cd -`, `cd` alone, `~`, a glob, an
+  unknown option, two operands, `pushd +1`, PowerShell `-LiteralPath`, `-StackName`); PowerShell `cd\`, `cd/`, `cd~`
+  and a bare provider or drive name (`Temp:`, `C:`, `Env:`); a pop on an unknown stack; a relative target (not spelled
+  from `/`, `./`, `../`, `\` or a drive) when `CDPATH` is set in the hook's environment or named anywhere in the line;
+  a change inside a loop body (for the body and everything after it); and a change in a line that also holds `eval`,
+  `trap`, `shopt`, `source`, `.`, `alias`, `mapfile`, `readarray`, a function definition, or in PowerShell
+  `Invoke-Expression`, `iex`, `Invoke-Command`, `icm`, `Start-Job`, `function`, `filter`, or `ForEach-Object` and
+  `Where-Object` (and their short forms) with a block that holds a change (for the whole line). Also unknown: a change
+  with an assignment word in front of it (`x=1 cd src`, `CDPATH=docs cd nested`); a second `-p` after `time`;
+  `enable` in a line with a change; and a `{` or `}` written inside a word in a line with a change
+  (`xargs -I{} cd src`); a `{` or `}` that is not a group word of its own in command-word position (also after a
+  closing `)` or `}`: `echo { cd src`, `echo <(true) { cd src`); a changer written as a path (`./cd`, `/usr/bin/cd`, a
+  module-qualified PowerShell cmdlet); a PowerShell change behind `command`, `builtin`, `time` or `!`; and a Bash name
+  in another letter case (`CD`, `TIME`).
+- **What is refused then.** Every later command of that shell context, with the text above, also one without a path
+  word (`cd - && ls`, `cd - && npm test`), because a program works in the directory it is started in. Still allowed: a
+  command that only prints text and has no redirect (`echo`, `printf`, `true`, `false`, `:`, `exit`; PowerShell
+  `echo`, `Write-Output`, `Write-Host` with no pipeline after them, and `exit`). A later change with a literal
+  absolute target that passes the path rules makes the directory known again (`cd - && cd /project/src && cat a.js`;
+  with `;` in place of the second `&&` it stays refused, because the `;` also keeps the case where that `cd` failed).
+
+Examples, with `docs/nested` holding a `.claude` and a project that lists `cd`, `rm`, `cat`, `ls`, `git` (results as
+the code gives them):
+
+| Line | Result |
+|---|---|
+| `cd src && cat a.js` | allowed (both judgments) |
+| `(cd src && ls) && cat README.md` | allowed (the change stays inside the parentheses) |
+| `git -C src status` | allowed |
+| `git -C src status && ls` | allowed (git first) |
+| `git -C src log -n 5 \| head` | refused with the git path text (a pipe in the line) |
+| `git -C src status && ls \| cat` | refused with the git path text (a pipe anywhere in the line) |
+| `git -C src log -n 5 &> log.txt` | allowed (a file redirect, as for the plain `git log`) |
+| `git -C src log -n 1 > out.txt` | allowed (`out.txt` is written in the shell's directory) |
+| `mkdir -p build && cd build && make` | allowed when `mkdir` and `make` are listed |
+| `cd - && echo hi` | allowed (a text printer without a redirect) |
+| `cd src && cat ../README.md` | refused by the first judgment: `../README.md` is outside when read from the project directory |
+| `command -p cd src && cat ../README.md` | refused, same reason |
+| `git -C src restore a.js` | refused by the first judgment: `a.js` is not a file in the project directory; write `git restore src/a.js` |
+| `git -C src log -n 1 > ../out.txt` | refused: `../out.txt` is outside the project from the shell's directory |
+| `cd docs && rm -rf nested` | refused by the second: `docs/nested` holds a `.claude` |
+| `git -C .claude status` | refused with the `.claude` text |
+| `git -C vendor/r status` | refused with the git path text (`vendor/r` is a nested repository) |
+| `git -C nope status` | refused with the git path text (`nope` does not exist) |
+| `cat a.js && git -C src status` | refused with the git path text (a command in front of git) |
+| `cd nope && rm -rf .` | refused (`rm -rf .` on the project directory) |
+| `command -v cd src && cat README.md > ../victim.txt` | refused: `command -v` changes no directory, `../victim.txt` is outside |
+| `cd - && cat a.js` | refused with the text above (the directory of `cd -` is not known) |
+| `cd - && ls` | refused with the text above, although `ls` has no path word |
+| `command -x cd src && cat a.js` | refused with the text above (an option other than `-p` and `--`) |
+| `cd src && mapfile -t x < a.js && cat a.js` | refused with the text above (`mapfile` in a line with a change) |
+| `x=1 cd src && cat a.js` | refused with the text above (an assignment word in front of the change) |
+| `xargs -I{} cd src && cat a.js` | refused with the text above (a brace written inside a word) |
+| `echo { cd src && cat a.js > ../victim.txt` | refused with the text above (a `{` that is no group word) |
+| `./cd src && cat a.js` | refused with the text above (a changer written as a path) |
+| `for d in 1 2 3 4; do cd ..; done; cat c.js > victim.txt` | refused with the text above (a change in a loop body) |
 
 **Failure behaviour.** While the key is on, the branch never throws: an internal error, an invalid
 `.claude/ghorc.json` and a command that is not judged within 3 seconds refuse the call. With the key off, or absent,
@@ -1044,9 +1212,10 @@ rules). The brief to such a session should already avoid them (see skill `ghorc:
   `sort`, `git grep`, `git -c ...`. The owner adds the command to `isolation.commands`. In a profiled worker the settings
   file allows exactly the same list, so adding it there is what makes both layers accept it. Chaining is fine (`git add x
   && git commit -m "y"`); a redirect or a pipe into a listed program too.
-- **`cd <dir> && ...` and `git -C <dir> ...`.** Not followed, refused (they are not on the list, and the refusal says to
-  run the command from the project directory). Write paths from the project directory (`git status -- pkg`, not
-  `git -C pkg status`).
+- **`cd <dir> && ...` and `git -C <dir> ...` with the default list.** Refused by name (they are not on the list, and the
+  refusal says to run the command from the project directory). Write paths from the project directory
+  (`git status -- pkg`, not `git -C pkg status`). A project that lists them is described under "Directory changes
+  inside one command line".
 - **A git path word that is a glob, starts with `:`, or is a directory holding `.git`, `.claude` or `.mcp.json`**, for
   `git clean`, `stash`, `checkout`, `switch`, `reset`, `worktree`, `mv`, `rm`, `restore` (every word that is not an
   option) and the words after `--` of other git commands: `git restore .` in the project root, `git rm -- '*.js'`,
@@ -1641,8 +1810,55 @@ These are the gaps and the false refusals the checks have today. Everything in "
   process under the guard's deadline; when it times out the start is refused with `the start state could not be read
   (<message>), so the start is refused` (seen once at about 76 % CPU load, from a worktree's `src`). Run the start
   again; a retry passed.
-- **`cd <dir> && ...` and `git -C <dir> ...` are refused, not followed.** The command is written from the project
-  directory.
+- **A directory change is followed only inside one command line.** The hook judges each line from the directory it
+  reports; a `cd` in one call does not carry into the next call of the agent. With the default list `cd`, `pushd`,
+  `popd` and `git -C <dir>` are refused by name; see "Directory changes inside one command line" for a list that holds
+  them.
+- **The directory option of other programs is judged as a word, but the later words are not judged from it.**
+  `make -C docs x`, `npm --prefix docs run x`, `tar -C docs/nested -xf a.tar` and `env -C docs rm -rf nested` are
+  allowed when the programs are listed; `-C ..` or `-C .claude` stays refused, because the directory word itself is
+  judged.
+- **The command string of `bash -c` is not parsed**, so `bash -c "cd docs && rm -rf nested"` is allowed when `bash` is
+  listed. `env` in front of a program is not looked through either: `env rm -rf docs/nested` is allowed when `env` and
+  `rm` are listed.
+- **`CDPATH` is read from the hook's environment**, not from the agent's shell: when the agent's shell has one that the
+  hook does not, a `cd` target is judged by its text.
+- **A directory change made outside the line is not seen.** A function, alias or shell option from an earlier call, or a
+  script that `source` runs in a line with no change of its own, is not followed; such a line is judged from the
+  directory the hook reports, as before.
+- **A doubt is refused.** `cd x & ls` keeps both directories after the `&`, so `cd - & ls` is refused;
+  `cd src && for ...; do ...; done; cat ../README.md` is refused because the `;` carries the case where `cd src` failed;
+  `while true; do cd src; done` is refused at its own `cd src`. A line that holds a change and nests deeper than 64
+  levels is refused.
+- **A `cd` function or `shopt -s cdable_vars` in the owner's shell profile is not seen.** Claude Code starts Bash from a
+  snapshot of the profile, so such a function can send `cd <name>` somewhere else than the text says; the tracking
+  reads the text. A line with a `..` or a file name that is only inside from the followed directory is refused by the
+  first judgment, so what remains is a line whose words are all inside from both directories. For a target that does
+  not exist both directories are judged; for one that exists, a profile function that goes elsewhere is not seen. An
+  owner with such a profile should not list `cd`. A target that exists when the line is judged but is removed or
+  replaced by an earlier command of the same line (`rm -rf src && cd src`) is followed as written.
+- **The directory the line starts in is not checked as a repository.** If it is itself shaped like a repository
+  (an entry named `HEAD`, `commondir` or `gitdir`), `git status` there is judged as before this version; the rule on
+  "Git started in another directory" covers only `git -C` and followed changes.
+- **A repository made between judging and running is not seen.** The directories are read when the line is judged: a
+  repository made by another tool call, or by a Write or a rename or link between judging and running, is not covered
+  (a repository made by the same line is why nothing may run before git or alongside it). Other ways to start git in a
+  repository (an environment variable, `--git-dir`) are refused elsewhere, and the walk up stops at the project root.
+- **A callback can change the directory in a line that holds no directory change.** `mapfile -C`, `readarray -C`,
+  `trap` and `eval` on the list are not seen then (as before this version): do not list them.
+- **With `git` listed, only the spelling `git` gets the git rules.** A list entry `git.exe`, `GIT` or a path to git
+  skips them (as before this version). List `git` only.
+- **A line can take longer than the 3 second limit.** A line whose changes leave many possible directories (the cap is
+  16) and that then runs `find` or `rm -r` on a relative path in a very large tree (tens of thousands of directories)
+  can exceed it; the call is then refused with `the command could not be judged in time, so it is refused`, never
+  allowed.
+- **Ordinary lines that are refused once `cd` is listed.** `cd src && cat ../README.md` and
+  `cd src && git restore a.js` (a `..` or a file name is also read from the starting directory); `cd - && ls`;
+  `cd && npm test`; a line with a change and
+  `source`, `.`, `eval` or `shopt` (for example `cd src && source venv/bin/activate && pytest`); `cd src/* && ...`;
+  PowerShell `Set-Location -LiteralPath src; ...`; and every relative `cd` (`cd src && npm test`) when `CDPATH` is set
+  in the owner's environment, where only `cd ./src` passes. Weigh these before listing `cd`; the refusal text tells the
+  agent to write the path from the project directory.
 - **Files that steer sessions are only partly protected.** `.git`, `.claude` (except `ghorc-out` and `worktrees`) and
   `.mcp.json` are protected. `CLAUDE.md`, `CLAUDE.local.md`, `.vscode/tasks.json`, `.husky/*` and similar files are
   not, and the project is writable by design, so a subagent can leave instructions or hooks there. The profiled workers

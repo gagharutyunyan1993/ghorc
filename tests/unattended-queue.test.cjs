@@ -662,33 +662,48 @@ test('lock: a dead pid is taken over', () => {
   assert.equal(JSON.parse(bytes(root, 'run.lock')).run, '20260102T030405Z');
 });
 
-test('lock: a live pid is never stale by age alone (p10); U-8 gets a sentence about the lock file once the lock is older than maxRunMinutes + 30', () => {
+test('lock: a live pid is never stale by age alone (p10); U-8 gets a sentence about the lock file once the lock is older than maxRunMinutes + 30', (t) => {
   const root = project();
   const ago = (min) => new Date(Date.now() - min * 60000).toISOString();
   const lockFile = path.join(U(root), 'run.lock');
-  const young = ago(39);
-  put(root, lockText({ started: young }), 'run.lock');
-  let r = q.acquireLock(root, { maxRunMinutes: 10 });
-  assert.equal(r.ok, false);
-  assert.equal(r.text, U8(process.pid, young), 'not older than the bound: the plain U-8');
-  assert.equal(q.lockState(root, { maxRunMinutes: 10 }).old, false);
-  // the reviewer's p10 shape: a live owner, a lock five hours old, the default bound: the second run is refused
-  const started = ago(5 * 60);
-  put(root, lockText({ started }), 'run.lock');
-  const st = q.lockState(root);
-  assert.equal(st.stale, false);
-  assert.equal(st.old, true);
-  r = q.acquireLock(root);
-  assert.equal(r.ok, false);
-  assert.equal(r.pid, process.pid);
-  assert.equal(r.text, `${U8(process.pid, started)} The lock file ${lockFile} is older than a run can last; if no run is active (a reused process id can keep it alive), delete it.`);
-  assert.equal(JSON.parse(bytes(root, 'run.lock')).started, started, 'the lock is untouched');
+  // A lock that started before the last boot is stale (queue.cjs), so every age of a live lock here must fit the uptime of the machine.
+  // `avail` is the uptime in whole minutes less a margin for the time the test itself takes.
+  const upMin = os.uptime() / 60;
+  const avail = Math.floor(upMin) - 3;
+  const skipped = [];
+  if (avail >= 40) {
+    const young = ago(39);
+    put(root, lockText({ started: young }), 'run.lock');
+    const r = q.acquireLock(root, { maxRunMinutes: 10 });
+    assert.equal(r.ok, false);
+    assert.equal(r.text, U8(process.pid, young), 'not older than the bound: the plain U-8');
+    assert.equal(q.lockState(root, { maxRunMinutes: 10 }).old, false);
+  } else skipped.push('the lock younger than the bound (needs an uptime of 43 minutes)');
+  // the reviewer's p10 shape: a live owner, a lock older than the bound: the second run is refused. Five hours and the default bound when the
+  // machine has been up that long; else the lock is as old as the uptime allows and the bound is 31 minutes shorter than its age.
+  if (avail >= 32) {
+    const age = Math.min(5 * 60, avail);
+    const opts = age >= 5 * 60 ? {} : { maxRunMinutes: age - 31 };
+    const started = ago(age);
+    put(root, lockText({ started }), 'run.lock');
+    const st = q.lockState(root, opts);
+    assert.equal(st.stale, false);
+    assert.equal(st.old, true);
+    const r = q.acquireLock(root, opts);
+    assert.equal(r.ok, false);
+    assert.equal(r.pid, process.pid);
+    assert.equal(r.text, `${U8(process.pid, started)} The lock file ${lockFile} is older than a run can last; if no run is active (a reused process id can keep it alive), delete it.`);
+    assert.equal(JSON.parse(bytes(root, 'run.lock')).started, started, 'the lock is untouched');
+  } else skipped.push('the live lock older than the bound (needs an uptime of 35 minutes)');
   // the same with a short bound
-  put(root, lockText({ started: ago(41) }), 'run.lock');
-  assert.equal(q.lockState(root, { maxRunMinutes: 10 }).stale, false);
-  assert.equal(q.acquireLock(root, { maxRunMinutes: 10 }).ok, false);
-  // `add` keeps U-11 for it
-  assert.equal(q.addTask(root, { id: 'a', title: 'T', text: 'x' }, { maxRunMinutes: 10 }).code, 'lock');
+  if (avail >= 42) {
+    put(root, lockText({ started: ago(41) }), 'run.lock');
+    assert.equal(q.lockState(root, { maxRunMinutes: 10 }).stale, false);
+    assert.equal(q.acquireLock(root, { maxRunMinutes: 10 }).ok, false);
+    // `add` keeps U-11 for it
+    assert.equal(q.addTask(root, { id: 'a', title: 'T', text: 'x' }, { maxRunMinutes: 10 }).code, 'lock');
+  } else skipped.push('the short bound and add (needs an uptime of 45 minutes)');
+  if (skipped.length) t.diagnostic(`os.uptime() is ${Math.floor(upMin)} minutes, too short for: ${skipped.join('; ')}`);
   // a dead pid is stale at any age, and young
   put(root, lockText({ pid: deadPid(), started: ago(1) }), 'run.lock');
   assert.equal(q.lockState(root).stale, true);

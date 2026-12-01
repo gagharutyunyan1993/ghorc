@@ -51,7 +51,28 @@ action are in that page. The beginning of each text is quoted here exactly as th
   confinement is on.` The command is not on the list (the quoted text is cut after 120 characters). The owner adds it to
   `isolation.commands` (for a profiled worker this also changes the generated settings file, so run the pre-start check
   again). When the text ends with `Run the command from the project directory and name paths from there.` the command
-  began with `cd ...` or `git -C ...`: write the paths from the project directory. The quoted text can also be the
+  began with `cd ...` or `git -C ...` (the default list refuses these by name): write the paths from the project
+  directory. A project that lists them can instead see `... the command changes directory with "<chg>" and the directory
+  it ends in cannot be told from the text, so <w> cannot be judged against it; ...`: the line holds a directory change
+  whose result cannot be told (`cd -`, `~`, a glob, a change in a loop, `CDPATH`) or a command after such a change,
+  also one without a path word. Write the path from the project directory instead of changing directory, or run the
+  program with a path or as a command line of its own. A `cd` into a directory that does not exist yet is judged from
+  both directories (the one before it too), so a later `..` or `.` can be refused with an outside-the-project text:
+  create the directory in one command line and use it in the next, or write the paths from the project directory.
+  With `cd` or `git` listed a line is also read from the starting directory, so `cd src && cat ../README.md` or
+  `git -C src restore a.js` is refused with an outside-the-project or git-path text: write the path from the project
+  directory (`git restore src/a.js`, `cat src/a.js`).
+- `isolation.subagents: the command has a comment (a # that starts a word) with a quote character or backtick after it
+  on the same line, which can hide the next line from the check, so the command is refused; write the comment without
+  quote characters and backticks, or leave it out.` The command holds a comment (`# don't use it`, `# see "x"`) with a
+  `'`, a `"` or a backtick after the `#` on the same line; this is refused with every command list, the default one
+  included. Write the comment without quote characters (`# do not use it`) or leave it out. A `#` inside quotes
+  (`git commit -m "fix #12"`) or inside a word (`a#b`) is not a comment and is judged as before.
+- `isolation.subagents: the command uses the stop-parsing token --%, after which PowerShell reads the rest of the line
+  as plain text, so the command cannot be judged; write the command without --%.` A PowerShell command holds `--%`
+  outside quotes, glued to other characters or not, whatever follows it; this is refused with every command list, the default one included.
+  Write the command without `--%` (the arguments written as usual). `'--%'` inside quotes and Bash are not affected.
+  The quoted text can also be the
   program after `find -exec`, `-execdir`, `-ok` or `-okdir`, or a fourth level of nested `find` (that text names the
   inner command although the cause is the depth).
 - `isolation.subagents: a subagent command may not use variables, substitutions or backticks while confinement is on
@@ -69,7 +90,16 @@ action are in that page. The beginning of each text is quoted here exactly as th
   `stash push`, `checkout`, `reset`, `worktree add`, `mv`, `rm` and `restore` has no path, so `git merge -- x`, `git branch
   -f -- a b`, `git blame -- f` and `git grep x -- src` are refused too), or, with a revision (`git restore -s <rev>`, `-s` inside a
   short bundle too, `git checkout <rev> -- <path>`), a path that is not an existing file. Name the files:
-  `git restore src/a.js`. The same text answers `rm`, `rmdir`, `mv` and `unlink` (and `Remove-Item`, `del`, `rd`,
+  `git restore src/a.js`. With `cd` or `git` listed the same text also answers a `git -C <dir>` (or a git after a
+  directory change) whose `<dir>` does not exist, holds or lies below another repository (a nested repository, a
+  submodule, `.claude/worktrees/x`), or that has another command in front of it, or a pipe, a background `&`, a
+  `coproc` or a substitution anywhere in the line (`cat a.js && git -C src status`, `git -C src log -n 5 | head`,
+  `git -C src status && ls | cat`, `git -C src log "$(cat x)"`), although the directory may be fine: the wording does
+  not describe that cause. Run git from the project directory with paths (`git status -- src`), or put the git
+  command first (`git -C src status && ls`) and write it without the pipe or substitution (`git -C src log -n 5`),
+  the other command in its own call; `cd src && git status && git log -n 1` is refused, so run the two git commands
+  as separate command lines.
+  The same text answers `rm`, `rmdir`, `mv` and `unlink` (and `Remove-Item`, `del`, `rd`,
   `Move-Item`) of a directory that is the project or holds or reaches a protected name (`rm -rf lib` where `lib` holds
   `.claude`), a directory too large for the walk (`node_modules`), `find -execdir rm a.js ';'` (a relative word of a
   program that is not a reader), and the inner command of a `find -exec` that is refused by this rule on its own

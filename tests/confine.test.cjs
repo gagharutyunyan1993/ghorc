@@ -477,6 +477,199 @@ test('confine on: R3 a word that starts with - is judged, R4 a single backslash 
   allowed(bash(p, 'grep -n "foo" src/a.js'));
 });
 
+// k13: a network path (\\host\share) is read as text, never looked up: the lookup of a host that does not exist takes seconds on win32
+// (1.3 s measured, 5 s seen), and the 3 s limit of the hook (T-B9) then refused the call with another text. The host name is fresh on
+// every run, so no cached answer of the system hides the time.
+test('confine on: a network path is judged as text, with no lookup of its host (k13)', () => {
+  const B = String.fromCharCode(92);
+  const p = withConfig({ commands: ['cat', 'ls', 'git', 'cd', 'Get-Content', 'Set-Location'] });
+  const host = () => `ghorc-nohost-${Math.floor(Math.random() * 1e9)}`;
+  const unc = (h, rest) => `${B}${B}${h}${B}share${rest ? B + rest : ''}`;
+  const outside = /outside the project/;
+  const lines = [
+    ['PowerShell', (h) => `git status -Path:${unc(h)}`, outside],
+    ['PowerShell', (h) => `Get-Content ${unc(h, 'f.txt')}`, outside],
+    ['PowerShell', (h) => `Get-Content ${unc(h, '..' + B + 'f.txt')}`, outside],
+    ['PowerShell', (h) => `Set-Location ${unc(h)}; git status`, outside],
+    ['PowerShell', (h) => `Set-Location ${unc(h)}; git -C ${unc(h)} status`, outside],
+    ['PowerShell', (h) => `Get-Content ${B}${B}?${B}UNC${B}${h}${B}share${B}f.txt`, outside],
+    ['PowerShell', (h) => `ls //${h}/share/*`, outside],
+    ['Bash', (h) => `cat //${h}/share/f.txt`, outside],
+    ['Bash', (h) => `cat //${h}/share/../f.txt`, outside],
+    ['Bash', (h) => `git -C //${h}/share status`, outside],
+    ['Bash', (h) => `cd //${h}/share && git status`, outside],
+    // k14: a directory word with `..` (physicalCanon walks its real path step by step) of cd and git -C, and of Set-Location
+    ['Bash', (h) => `cd '${unc(h, '..' + B + '..' + B + 'x')}' && git status`, /^isolation\.subagents: /],
+    ['Bash', (h) => `cd //${h}/share/../../x && git status`, /^isolation\.subagents: /],
+    ['Bash', (h) => `git -C '${unc(h, '..' + B + '..' + B + '..' + B + 'x')}' status`, /^isolation\.subagents: /],
+    ['Bash', (h) => `git -C //${h}/share/../../../x status`, /^isolation\.subagents: /],
+    ['PowerShell', (h) => `Set-Location '${unc(h, '..' + B + 'x')}'; git status`, /^isolation\.subagents: /],
+    ['PowerShell', (h) => `Set-Location //${h}/share/../x; git status`, /^isolation\.subagents: /],
+    ['PowerShell', (h) => `git -C '${unc(h, '..' + B + '..' + B + 'x')}' status`, /^isolation\.subagents: /],
+  ];
+  // every file-system call made while judging, recorded: none may name a network path (the time of a lookup depends on the machine and
+  // the cache of the system, so the calls are counted as well as timed)
+  const seen = [];
+  const names = ['statSync', 'lstatSync', 'readdirSync', 'existsSync', 'realpathSync', 'accessSync', 'openSync', 'readlinkSync'];
+  const saved = Object.fromEntries(names.map((n) => [n, fs[n]]));
+  const savedNative = fs.realpathSync.native;
+  for (const n of names) {
+    fs[n] = function (...a) {
+      if (/^[\\/]{2}/.test(String(a[0]))) seen.push(`${n} ${a[0]}`);
+      return saved[n].apply(this, a);
+    };
+  }
+  fs.realpathSync.native = function (...a) {
+    if (/^[\\/]{2}/.test(String(a[0]))) seen.push(`realpathSync.native ${a[0]}`);
+    return savedNative.apply(this, a);
+  };
+  try {
+    for (const [tool, make, re] of lines) {
+      const line = make(host());
+      const t0 = Date.now();
+      const r = decide(p, tool, { command: line });
+      const ms = Date.now() - t0;
+      dNo(r, re, `${line} -> ${r}`);
+      assert.ok(ms < 2500, `${line} took ${ms} ms`);
+    }
+  } finally {
+    for (const n of names) fs[n] = saved[n];
+    fs.realpathSync.native = savedNative;
+  }
+  assert.deepEqual(seen, []);
+  for (const [tool, ti] of [['Read', (h) => ({ file_path: unc(h, 'f.txt') })], ['Write', (h) => ({ file_path: unc(h, 'f.txt'), content: 'x' })], ['Glob', (h) => ({ pattern: '*.js', path: unc(h) })], ['Grep', (h) => ({ pattern: 'x', path: unc(h) })]]) {
+    const h = host();
+    const t0 = Date.now();
+    const r = decide(p, tool, ti(h));
+    const ms = Date.now() - t0;
+    dNo(r, /is outside the project/, `${tool} ${h} -> ${r}`);
+    assert.ok(ms < 2500, `${tool} ${h} took ${ms} ms`);
+  }
+  // the same refusal through the hook as the test above runs it (the exact row of R3)
+  denied(ps(p, `git status -Path:${unc(host())}`), outside);
+  // a project that is itself given as a network path keeps its own paths: its files are inside, another host is still outside
+  if (WIN) {
+    const real = withConfig({});
+    const share = `${B}${B}localhost${B}${real.replace(':', '$')}`;
+    if (!fs.existsSync(share)) return; // no administrative share on this machine: not run
+    fs.writeFileSync(path.join(real, 'README.md'), 'x');
+    const info = (tool, ti) => decide(share, tool, ti, {}, { cwd: share });
+    assert.equal(info('Read', { file_path: `${share}${B}README.md` }), null);
+    assert.equal(info('Bash', { command: 'cat README.md' }), null);
+    dNo(info('Read', { file_path: unc(host(), 'f.txt') }), /is outside the project/);
+  }
+});
+
+// k14: a root that is a network path (the plugin root, the outbox of a profiled worker) keeps the handling of its paths (the file system is
+// asked), a local project does not ask for any other network path. No real share: every call on a network path is recorded and fails.
+test('confine on: a network path as the plugin root or the outbox turns the lookups back on, a local device path is no network path (k14)', () => {
+  const B = String.fromCharCode(92);
+  const p = withConfig({ commands: ['cat', 'echo'] });
+  const host = () => `ghorc-nohost-${Math.floor(Math.random() * 1e9)}`;
+  const record = (fn) => {
+    const seen = [];
+    const names = ['statSync', 'lstatSync', 'readdirSync', 'existsSync', 'realpathSync'];
+    const saved = Object.fromEntries(names.map((n) => [n, fs[n]]));
+    const savedNative = fs.realpathSync.native;
+    const gate = (n, orig, a) => {
+      if (/^[\\/]{2}/.test(String(a[0]))) {
+        seen.push(`${n} ${a[0]}`);
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }
+      return orig;
+    };
+    for (const n of names) {
+      fs[n] = function (...a) {
+        gate(n, null, a);
+        return saved[n].apply(this, a);
+      };
+    }
+    fs.realpathSync.native = function (...a) {
+      gate('realpathSync.native', null, a);
+      return savedNative.apply(this, a);
+    };
+    try {
+      fn();
+    } finally {
+      for (const n of names) fs[n] = saved[n];
+      fs.realpathSync.native = savedNative;
+    }
+    return seen;
+  };
+  const word = (h) => `${B}${B}${h}${B}share${B}f.txt`;
+  // no network root: the word is read as text, no call
+  const h0 = host();
+  assert.deepEqual(record(() => dNo(decide(p, 'Read', { file_path: word(h0) }), /is outside the project/)), []);
+  // the plugin root is a network path: the paths are judged with the file system as before (the calls are made, here they fail)
+  const h1 = host();
+  const calls1 = record(() => dNo(decide(p, 'Read', { file_path: word(h1) }, { CLAUDE_PLUGIN_ROOT: `${B}${B}${h1}${B}plug` }), /is outside the project/));
+  assert.ok(calls1.length > 0, 'plugin root: the lookups are on');
+  // the outbox of a profiled worker is a network path
+  const h2 = host();
+  const calls2 = record(() => decide(p, 'Read', { file_path: word(h2) }, { GHORC_PROFILE: '1', GHORC_ROLE: 'worker', GHORC_OUTBOX: `${B}${B}${h2}${B}out` }));
+  assert.ok(calls2.length > 0, 'outbox: the lookups are on');
+  // a local device path is no network path: the protected places keep their own texts (before k13 and again now)
+  if (WIN) {
+    const fwd = p.split(B).join('/');
+    dNo(decide(p, 'Bash', { command: `echo x > //./${fwd}/.claude/settings.json` }), /is inside a \.claude directory/);
+    dNo(decide(p, 'Bash', { command: `echo x > //./${fwd}/.git/config` }), /is inside a \.git directory/);
+  }
+});
+
+// k15: a local path that is a link to a share has a network real path. No real share: fs.realpathSync.native answers with a network path for
+// a local name, and every call on a network path is recorded and fails.
+test('confine on: a local root or link step whose real path is a network path (k15)', { skip: !WIN }, () => {
+  const B = String.fromCharCode(92);
+  const host = () => `ghorc-nohost-${Math.floor(Math.random() * 1e9)}`;
+  const withNative = (match, real, fn) => {
+    const seen = [];
+    const savedNative = fs.realpathSync.native;
+    const saved = fs.realpathSync;
+    fs.realpathSync.native = function (...a) {
+      const s = String(a[0]);
+      if (match(s)) return real;
+      if (/^[\\/]{2}/.test(s)) {
+        seen.push(s);
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }
+      return savedNative.apply(this, a);
+    };
+    try {
+      fn();
+    } finally {
+      fs.realpathSync.native = savedNative;
+      fs.realpathSync = saved;
+    }
+    return seen;
+  };
+  // (a) the project is a link to a share: its real path is a network path, so the lookups are on (as for a project written as a share)
+  const p = withConfig({ commands: ['cat', 'cd', 'git'] });
+  const h1 = host();
+  const calls = withNative(
+    (s) => s.toLowerCase() === p.toLowerCase(),
+    `${B}${B}${h1}${B}share`,
+    () => decide(p, 'Read', { file_path: `${B}${B}${h1}${B}share${B}f.txt` }),
+  );
+  assert.ok(calls.length > 0, 'a root whose real path is a network path: the lookups are on');
+  // (b) a link step of a `..` directory word that resolves to a share, in a local project: refused as a directory that cannot be judged
+  const h2 = host();
+  const seen2 = [];
+  const reason = (() => {
+    let r;
+    seen2.push(
+      ...withNative(
+        (s) => /[\\/]lnk$/i.test(s),
+        `${B}${B}${h2}${B}share`,
+        () => {
+          r = decide(p, 'Bash', { command: 'cd lnk/../x && cat f.txt' });
+        },
+      ),
+    );
+    return r;
+  })();
+  dNo(reason, /cannot be told from the text/);
+});
+
 test('confine on: R5 relative words, links, a glob that reaches .., the working directory (T-B6c)', () => {
   const out = outsideDir();
   const p = withConfig({});
@@ -1056,7 +1249,7 @@ test('worker profile: the profile mode and the text mapping of the module', () =
 // ---- the fix round after the review of 0.12.0 (b6): in-process decisions, the real hook only where a process matters ----------
 
 // The decision of check() for a subagent call in `project`: the deny text or null. The environment is set for the call only.
-function decide(project, tool, toolInput, env = {}, extra = {}) {
+function decide(project, tool, toolInput, env = {}, extra = {}, opts = {}) {
   const set = { CLAUDE_PROJECT_DIR: project, GHORC_PROFILE: '', GHORC_OUTBOX: '', GHORC_ROLE: '', GHORC_TMP: TEST_TMP, ...env };
   const saved = {};
   for (const [k, v] of Object.entries(set)) {
@@ -1066,7 +1259,7 @@ function decide(project, tool, toolInput, env = {}, extra = {}) {
   try {
     const input = { tool_name: tool, tool_input: toolInput, cwd: project, session_id: sid(), agent_id: 'agent-1', agent_type: 'ghorc:scout', ...extra };
     const cfg = config.load(project);
-    return confine.check(input, cfg, confine.rootsOf(input, cfg, env.GHORC_PROFILE === '1' ? { profiled: true } : {}));
+    return confine.check(input, cfg, confine.rootsOf(input, cfg, env.GHORC_PROFILE === '1' ? { profiled: true } : {}), opts);
   } finally {
     for (const [k, v] of Object.entries(saved)) {
       if (v === undefined) delete process.env[k];
@@ -2294,4 +2487,1321 @@ test('confine on: the off switch: a session that saw the key on stays confined (
   denied(sub(x, 'Read', read, { session_id: undefined }), /is outside the project/);
   fs.rmSync(path.join(x, '.claude', 'ghorc.json'));
   allowed(sub(x, 'Read', read, { session_id: undefined }));
+});
+
+// ---- directory changes inside one command line (0.14.1: cd, pushd, popd, git -C) --------------------------------------------------------
+
+// A project with the places the tests move between: docs/nested and lib/deep hold a .claude (a name the rules protect), lib/plain
+// does not, a/b/c/lnk is a link to src (so `..` from inside it is not the lexical parent).
+function cdProject(commands) {
+  const p = withConfig(commands ? { commands } : {});
+  const mk = (rel, body = 'x') => {
+    const f = path.join(p, rel);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, body);
+  };
+  fs.mkdirSync(path.join(p, '.git'));
+  for (const rel of ['.claude/settings.json', '.claude/worktrees/x/f.txt', 'src/a.js', 'src/sub/b.js', 'src/README.md', 'README.md', 'x.txt', 'a.tar', 'docs/nested/.claude/s.json', 'lib/deep/.claude/x', 'lib/plain/p.txt']) mk(rel);
+  mk('.mcp.json', '{}');
+  fs.mkdirSync(path.join(p, 'a', 'b', 'c'), { recursive: true });
+  fs.symlinkSync(path.join(p, 'src'), path.join(p, 'a', 'b', 'c', 'lnk'), WIN ? 'junction' : 'dir');
+  return p;
+}
+const CD_LIST = [...GIT_LIST, 'git', 'cd', 'pushd', 'popd', 'rm', 'echo', 'printf', 'true', 'false', ':', 'exit', 'test', 'make', 'npm', 'tar', 'env', 'builtin', 'command', 'time', './run.sh'];
+const PS_CD_LIST = ['Set-Location', 'sl', 'cd', 'chdir', 'Push-Location', 'pushd', 'Pop-Location', 'popd', 'Remove-Item', 'Get-Content', 'Get-ChildItem', 'Write-Output', 'Write-Host', 'exit', 'git', 'ls', 'cat', 'find'];
+const T_CLAUDE = /^isolation\.subagents: .+ is inside a \.claude directory \(or is \.mcp\.json\), which a subagent may not change outside ghorc-out and worktrees/;
+const T_GIT = /^isolation\.subagents: .+ is inside a \.git directory, which a subagent's commands may not name/;
+const T_OUT = /^isolation\.subagents: the command names .+, outside the project \(/;
+const T_VARS = /^isolation\.subagents: a subagent command may not use variables, substitutions or backticks/;
+const T_NOLIST = /^isolation\.subagents: ".*" is not on isolation\.commands/;
+const T_UNKNOWN = /^isolation\.subagents: the command changes directory with ".*" and the directory it ends in cannot be told from the text, so .+ cannot be judged against it; use a path from the project directory instead of changing directory\.$/;
+const cdUnknown = (chg, w) => `isolation.subagents: the command changes directory with "${chg}" and the directory it ends in cannot be told from the text, so ${w} cannot be judged against it; use a path from the project directory instead of changing directory.`;
+const exactly = (text) => new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`);
+// [line, null (allowed) | a pattern of the deny text] for every line
+function table(p, run, cases) {
+  for (const [line, re] of cases) {
+    const r = run(p, line);
+    if (re === null) dOk(r, `${line} -> ${r}`);
+    else dNo(r, re, `${line} -> ${r}`);
+  }
+}
+
+test('confine on: directory changes: the listed lines of the brief (step 1) have the result they get, before and after', () => {
+  const p = cdProject(CD_LIST);
+  table(p, dBash, [
+    ['cd .claude && rm settings.json', T_CLAUDE],
+    ['cd .. && cat x.txt', T_OUT],
+    ['cd src && cat a.js', null],
+    ['pushd .git && rm config && popd', T_GIT],
+    ['(cd .claude && rm settings.json)', T_CLAUDE],
+    ['cd "$D" && rm x', T_VARS],
+    ['git -C .. status', /^isolation\.subagents: the command names \.\., outside the project \(/],
+    ['git -C .claude/worktrees/x clean -fdx', PATHSPEC],
+    ['git -C src status', null],
+    ['git --git-dir=../other/.git status', PATHSPEC],
+    ['GIT_DIR=../other/.git git status', T_NOLIST],
+    ['git --work-tree=.. checkout -- .', PATHSPEC],
+    ['make -C .. x', T_OUT],
+    ['npm --prefix .. run x', T_OUT],
+    ['tar -C .claude -xf a.tar', T_CLAUDE],
+    ['env -C .claude rm settings.json', T_CLAUDE],
+  ]);
+  const q = cdProject(PS_CD_LIST);
+  table(q, dPs, [
+    ['Set-Location .claude; Remove-Item settings.json', T_CLAUDE],
+    ['cd ..; Get-Content x.txt', T_OUT],
+    ['Push-Location .git; Remove-Item config; Pop-Location', T_GIT],
+  ]);
+});
+
+test('confine on: directory changes: the later commands are judged from the directory the line is in', () => {
+  const p = cdProject(CD_LIST);
+  table(p, dBash, [
+    // a name that is protected only below the directory the line changed into
+    ['cd docs && rm -rf nested', PATHSPEC],
+    ['cd lib && rm -rf deep', PATHSPEC],
+    ['cd lib && rm -rf plain', null],
+    ['cd docs && git rm -r nested', PATHSPEC],
+    ['cd docs/nested && rm -rf .', PATHSPEC],
+    ['cd .claude/worktrees/x && rm f.txt', null],
+    // a path that is inside the project from where the line is, outside it from the start directory: refused (k6: the line is also
+    // judged from the directory the hook reports, as on main)
+    ['cd src/sub && cat ../../README.md', T_OUT],
+    ['cd src && cat ../README.md', T_OUT],
+    ['cd src && cat ../../x.txt', T_OUT],
+    // ".." after a link: the shell may be in the real directory (src), whose parent is not the lexical one
+    ['cd a/b/c/lnk && cat ../../x.txt', T_OUT],
+    ['cd a/b/c/lnk && cat ../README.md', T_OUT],
+    ['cd -P a/b/c/lnk && cat ../../x.txt', T_OUT],
+    // the lines that must stay allowed
+    ['cd src; ls', null],
+    ['cd src && git status', null],
+    ['cd src && cd .. && cat README.md', T_OUT], // the first cd leaves the .. outside from the hook's directory (k6)
+    ['cd src && cd sub && cat b.js', null],
+    ['cd src && cd .. && cd .. && cat x.txt', T_OUT],
+    ['git -C src log -n 1', null],
+    ['git -C src --no-pager log -n 1', null],
+    ['git --no-pager -C src log -n 1', null],
+    ['(cd src && ls) && cat README.md', null],
+    ['cd "$D" && echo done', T_VARS], // a variable never reaches the directory rule: the expansion rule refuses it first
+    ['builtin cd docs && rm -rf nested', PATHSPEC],
+    ['command cd docs && rm -rf nested', PATHSPEC],
+    ['time cd docs && rm -rf nested', PATHSPEC],
+  ]);
+});
+
+test('confine on: directory changes: scope follows the shell (subshell, brace group, pipeline, background, pushd stack)', () => {
+  const p = cdProject(CD_LIST);
+  table(p, dBash, [
+    // a subshell keeps its change to itself; `nested` is judged from the project root afterwards (no such directory there)
+    ['(cd docs && ls) && rm -rf nested', null],
+    ['(cd docs && ls); rm -rf nested', null],
+    ['(cd docs; ls); rm -rf nested', null],
+    ['(cd docs && rm -rf nested)', PATHSPEC],
+    ['((cd docs) && ls) && rm -rf nested', null],
+    // a brace group is the same shell
+    ['{ cd docs; } && rm -rf nested', PATHSPEC],
+    ['{ cd docs && ls; }; rm -rf nested', PATHSPEC],
+    // every part of a pipeline is a subshell in Bash
+    ['cd docs | rm -rf nested', null],
+    ['ls | cd docs | rm -rf nested', null],
+    ['cd docs | cat nested', null],
+    // a command in the background runs in a subshell, but it may not have finished: both directories are possible
+    ['cd docs & rm -rf nested', PATHSPEC],
+    ['cd docs & ls', null],
+    // pushd and popd keep a stack, one level per pushd
+    ['pushd docs && rm -rf nested && popd', PATHSPEC],
+    ['pushd docs && popd && rm -rf nested', null],
+    ['pushd docs && pushd nested && popd && popd && rm -rf nested', null],
+    ['pushd docs && pushd nested && popd && rm -rf ../docs/nested', T_OUT], // ../docs/nested is outside from the hook's directory (k6)
+    ['pushd src && cd sub && popd && cat README.md', null],
+    ['popd && ls', null],
+  ]);
+  // a stray closer and an opener without a closer do not hide a change
+  table(p, dBash, [
+    ['cd docs ) && rm -rf nested', PATHSPEC],
+    ['(cd docs && rm -rf nested', PATHSPEC],
+    ['ls ) ; cd docs ; rm -rf nested', PATHSPEC],
+  ]);
+  // PowerShell runs a pipeline in one session and a ( ) group or a script block in the same one: a change reaches all of them
+  const q = cdProject(PS_CD_LIST);
+  table(q, dPs, [
+    ['Set-Location docs | Remove-Item -Recurse nested', PATHSPEC],
+    ['Remove-Item -Recurse nested | Set-Location docs', PATHSPEC],
+    ['(Set-Location docs); Remove-Item -Recurse nested', PATHSPEC],
+    ['& { Set-Location docs }; Remove-Item -Recurse nested', PATHSPEC],
+    ['Set-Location docs; Remove-Item -Recurse nested', PATHSPEC],
+    ['sl docs; Remove-Item -Recurse nested', PATHSPEC],
+    ['chdir docs; Remove-Item -Recurse nested', PATHSPEC],
+    ['Set-Location -Path docs; Remove-Item -Recurse nested', PATHSPEC],
+    ['Set-Location -Path:docs; Remove-Item -Recurse nested', PATHSPEC],
+    ['Push-Location docs; Remove-Item -Recurse nested; Pop-Location', PATHSPEC],
+    ['Push-Location docs; Pop-Location; Remove-Item -Recurse nested', null], // the Pop-Location that has an empty stack succeeds and stays: back where the line started
+    ['Set-Location docs && Remove-Item -Recurse nested', PATHSPEC],
+    ['Set-Location src; Get-Content a.js', null],
+    ['Set-Location src && Get-Content a.js', null],
+    ['Set-Location src && Set-Location .. && Get-Content README.md', T_OUT], // the .. of the second change is outside from the hook's directory (k6)
+    ['Push-Location src && Pop-Location && Remove-Item -Recurse nested', null],
+  ]);
+});
+
+test('confine on: directory changes: a change that may not have run leaves both directories possible (one refusal refuses)', () => {
+  const p = cdProject(CD_LIST);
+  table(p, dBash, [
+    ['ls || cd docs; rm -rf nested', PATHSPEC],
+    ['test -d docs && cd docs; rm -rf nested', PATHSPEC],
+    ['test -d docs && cd docs && rm -rf nested', PATHSPEC],
+    ['cd docs; rm -rf nested', PATHSPEC], // a cd can fail: the old directory stays possible, and docs is
+    ['cd docs || cd lib; rm -rf nested', PATHSPEC],
+    ['cd docs || cd src; ls', null],
+    ['cd src || cd lib; cat a.js', null],
+    ['test -d src && cd src; cat a.js', null],
+    // the word is outside the project from one of the two directories
+    ['test -d src && cd src/sub; cat ../../README.md', T_OUT],
+    ['cd src/sub; cat ../../README.md', T_OUT],
+    ['cd src/sub && cat ../../README.md', T_OUT], // (k6) outside from the hook's directory
+    ['cd src/sub || cat ../../README.md', T_OUT],
+    // a skipped command passes its status on: `ls || cd docs && ...` can run what follows without the change
+    ['ls || cd docs && rm -rf nested', PATHSPEC],
+  ]);
+});
+
+test('confine on: directory changes: a target that cannot be told from the text makes the directory unknown (T-B15)', () => {
+  const p = cdProject(CD_LIST);
+  // the text, character for character
+  assert.equal(dBash(p, 'cd - && cat a.js'), 'isolation.subagents: the command changes directory with "cd -" and the directory it ends in cannot be told from the text, so cat cannot be judged against it; use a path from the project directory instead of changing directory.');
+  assert.equal(dBash(p, 'cd - && cat a.js'), cdUnknown('cd -', 'cat'));
+  assert.equal(dBash(p, 'cd && cat a.js'), cdUnknown('cd', 'cat'));
+  assert.equal(dBash(p, 'cd src/* && git status'), cdUnknown('cd src/*', 'git status'));
+  assert.equal(dBash(p, 'popd +1 && cd src'), cdUnknown('popd +1', 'cd'));
+  assert.equal(dBash(p, 'cd - && find . -name x'), cdUnknown('cd -', 'find'));
+  assert.equal(dBash(p, 'cd - && rm -rf nested'), cdUnknown('cd -', 'rm'));
+  assert.equal(dBash(p, 'cd - && ./run.sh'), cdUnknown('cd -', './run.sh'));
+  assert.equal(confine.profileText(dBash(p, 'cd - && cat a.js')), cdUnknown('cd -', 'cat').replace('isolation.subagents: ', 'worker profile: '));
+  table(p, dBash, [
+    // every later command of that shell context: the program works in the directory it is started in, with a path word or without
+    ['cd - && cat src/a.js', exactly(cdUnknown('cd -', 'cat'))],
+    ['cd - && cat .', exactly(cdUnknown('cd -', 'cat'))],
+    ['cd - && ls src', exactly(cdUnknown('cd -', 'ls'))],
+    ['cd - && ls', exactly(cdUnknown('cd -', 'ls'))],
+    ['cd - && ls -la', exactly(cdUnknown('cd -', 'ls'))],
+    ['cd - && npm test', exactly(cdUnknown('cd -', 'npm'))],
+    ['cd - && make', exactly(cdUnknown('cd -', 'make'))],
+    ['cd - && echo hi > out.txt', exactly(cdUnknown('cd -', 'echo'))],
+    ['cd - && git status', exactly(cdUnknown('cd -', 'git status'))],
+    ['cd - && git log -n 1', exactly(cdUnknown('cd -', 'git log'))],
+    ['cd - && git -C src status', exactly(cdUnknown('cd -', 'git status'))],
+    ['cd - && find src -name x', exactly(cdUnknown('cd -', 'find'))],
+    ['cd - && cd src', exactly(cdUnknown('cd -', 'cd'))],
+    ['cd - && pushd src', exactly(cdUnknown('cd -', 'pushd'))],
+    ['cd - && popd', exactly(cdUnknown('cd -', 'popd'))],
+    ['cd - ; cat a.js', exactly(cdUnknown('cd -', 'cat'))],
+    ['cd * && cat a.js', exactly(cdUnknown('cd *', 'cat'))],
+    ['cd src/* && cat a.js', exactly(cdUnknown('cd src/*', 'cat'))],
+    ['cd a b && cat a.js', exactly(cdUnknown('cd a b', 'cat'))],
+    ['cd -x src && cat a.js', exactly(cdUnknown('cd -x src', 'cat'))],
+    ['pushd +1 && cat a.js', exactly(cdUnknown('pushd +1', 'cat'))],
+    ['pushd && cat a.js', exactly(cdUnknown('pushd', 'cat'))],
+    ['pushd -n src && cat a.js', exactly(cdUnknown('pushd -n src', 'cat'))],
+    ['popd +1 && cat a.js', exactly(cdUnknown('popd +1', 'cat'))],
+    ['popd && cat a.js', null], // a popd on a stack that is known to be empty fails and leaves the directory: the cat never runs
+    ['pushd src && popd && popd && cat a.js', null],
+    ['pushd src && popd; popd; cat a.js', null],
+    ['builtin cd - && cat a.js', exactly(cdUnknown('builtin cd -', 'cat'))],
+    ['cat ' + quote(path.join(p, 'x.txt')) + ' && cd - && cat ' + quote(path.join(p, 'x.txt')), exactly(cdUnknown('cd -', 'cat'))],
+    // it stays unknown to the end of the line, in that shell context only
+    ['cd - && ls && cat a.js', exactly(cdUnknown('cd -', 'ls'))],
+    ['cd - && cd src && cat a.js', exactly(cdUnknown('cd -', 'cd'))],
+    ['(cd - && ls) && cat a.js', exactly(cdUnknown('cd -', 'ls'))],
+    ['(cd - && echo x) && cat a.js', null],
+    ['(cd - && cat a.js)', exactly(cdUnknown('cd -', 'cat'))],
+    ['{ cd -; } && cat a.js', exactly(cdUnknown('cd -', 'cat'))],
+    ['cd - | cat a.js', null],
+    ['cd - & cat a.js', exactly(cdUnknown('cd -', 'cat'))],
+    ['cd - || cat a.js', null], // what follows || runs only where the cd failed, in the directory the line started in
+    // allowed: a command that prints text and has no redirect
+    ['cd - && echo done', null],
+    ['cd - && echo done src/a.js', null],
+    ['cd - && printf x', null],
+    ['cd - && true', null],
+    ['cd - && false', null],
+    ['cd - && :', null],
+    ['cd - && echo hi && echo ho', null],
+    ['cd - && echo hi > ' + quote(path.join(p, 'out.txt')), exactly(cdUnknown('cd -', 'echo'))], // a redirect writes a file, whatever the path
+    ['cd - && echo hi < x.txt', exactly(cdUnknown('cd -', 'echo'))],
+    // a change to a literal absolute directory that passes the path rules makes the directory known again
+    ['cd - && cd ' + quote(p) + ' && cat x.txt', null],
+    ['cd - && cd ' + quote(path.join(p, 'src')) + ' && cat ../../x.txt', T_OUT],
+    ['cd - && cd ' + quote(path.join(p, 'docs')) + ' && rm -rf nested', PATHSPEC],
+    ['cd - ; cd ' + quote(p) + ' ; cat x.txt', exactly(cdUnknown('cd -', 'cat'))], // the cd after ; may have failed: still unknown
+    ['cd - && cd ' + quote(path.join(p, '.claude')), T_CLAUDE],
+    ['cd - && cd ' + quote(path.dirname(p)), T_OUT],
+    ['cd - && cat ' + quote(path.join(p, 'x.txt')), exactly(cdUnknown('cd -', 'cat'))],
+    ['cd - && git commit -m "a b"', exactly(cdUnknown('cd -', 'git commit'))],
+    ['cd - && rm -rf ' + quote(path.join(p, 'docs', 'nested')), exactly(cdUnknown('cd -', 'rm'))],
+  ]);
+  const q = cdProject(PS_CD_LIST);
+  table(q, dPs, [
+    ['Set-Location -LiteralPath src; Get-Content a.js', exactly(cdUnknown('Set-Location -LiteralPath src', 'Get-Content'))],
+    ['Set-Location -StackName s; Get-Content a.js', exactly(cdUnknown('Set-Location -StackName s', 'Get-Content'))],
+    ['Set-Location -Pa src; Get-Content a.js', exactly(cdUnknown('Set-Location -Pa src', 'Get-Content'))],
+    ['Set-Location; Get-Content a.js', exactly(cdUnknown('Set-Location', 'Get-Content'))],
+    ['cd -; Get-Content a.js', exactly(cdUnknown('cd -', 'Get-Content'))],
+    ['cd src/*; Get-Content a.js', exactly(cdUnknown('cd src/*', 'Get-Content'))],
+    ['Set-Location src a; Get-Content a.js', exactly(cdUnknown('Set-Location src a', 'Get-Content'))],
+    ['Pop-Location; Get-Content a.js', null], // an empty stack: Pop-Location succeeds and stays
+    ['Pop-Location -StackName s; Get-Content a.js', exactly(cdUnknown('Pop-Location -StackName s', 'Get-Content'))],
+    ['Push-Location; Get-Content a.js', exactly(cdUnknown('Push-Location', 'Get-Content'))],
+    ['Get-ChildItem | Set-Location; Get-Content a.js', exactly(cdUnknown('Set-Location', 'Get-ChildItem'))], // the whole pipeline is judged in the unknown directory
+    ['Set-Location -LiteralPath src; Get-ChildItem', exactly(cdUnknown('Set-Location -LiteralPath src', 'Get-ChildItem'))],
+    ['Set-Location -LiteralPath src; Write-Output done', null],
+    ['Set-Location -LiteralPath src; Write-Host done', null],
+    ['Set-Location -LiteralPath src; exit', null],
+    ['Set-Location -LiteralPath src; Write-Output done > out.txt', exactly(cdUnknown('Set-Location -LiteralPath src', 'Write-Output'))],
+    ['Set-Location -LiteralPath src; git status', exactly(cdUnknown('Set-Location -LiteralPath src', 'git status'))],
+    ['Set-Location -LiteralPath src; Set-Location docs', exactly(cdUnknown('Set-Location -LiteralPath src', 'Set-Location'))],
+    ['Set-Location -LiteralPath src; Set-Location ' + quote(q) + '; Get-Content x.txt', exactly(cdUnknown('Set-Location -LiteralPath src', 'Get-Content'))],
+    ['Set-Location -LiteralPath src && Set-Location ' + quote(q) + ' && Get-Content x.txt', null],
+  ]);
+  // a provider path is refused by the word rules before anything follows it
+  dNo(dPs(q, 'Set-Location env:'), /outside the project/);
+  dNo(dPs(q, 'Set-Location HKLM:\\'), /outside the project/);
+  dNo(dPs(q, 'Set-Location env:; Get-Content a.js'), T_UNKNOWN);
+  dNo(dPs(q, 'Set-Location HKLM:\\; Get-Content a.js'), T_UNKNOWN);
+});
+
+test('confine on: directory changes: git -C <dir> is the base directory of that git command, each -C relative to the one before', () => {
+  const p = cdProject(CD_LIST);
+  table(p, dBash, [
+    ['git -C src status', null],
+    ['git -C src log -n 1', null],
+    ['git -C src -C sub log -n 1', null],
+    // k6: the -C directory words are also judged as path words from the directory the hook reports, so a .. that leaves the project
+    // from there is refused, and a path that does not exist from there is refused too (as git -C was refused wholesale on main)
+    ['git -C src -C .. log -n 1', T_OUT],
+    ['git -C src -C ../.. log -n 1', T_OUT],
+    ['git -C src/sub -C ../.. log -n 1', T_OUT],
+    ['git -C .. status', /the command names \.\., outside the project/],
+    ['git -C .claude status', T_CLAUDE],
+    ['git -C .git status', T_GIT],
+    ['git -C .claude/worktrees/x status', null],
+    ['git -C docs rm -r nested', PATHSPEC],
+    ['git -C docs/nested rm -r .', PATHSPEC],
+    ['git -C docs restore nested', PATHSPEC],
+    ['git -C lib restore plain/p.txt', PATHSPEC], // plain/p.txt does not exist from the hook's directory (k6)
+    ['git -C lib restore deep/.claude/x', T_CLAUDE],
+    ['git -C docs -C nested rm -r .', PATHSPEC],
+    ['git -C src restore a.js', PATHSPEC], // a.js does not exist from the hook's directory (k6)
+    ['git -C src restore ../README.md', T_OUT],
+    ['git -C src restore ../../x.txt', T_OUT],
+    ['git -C src restore nothing.js', PATHSPEC], // a path the command changes must exist: from src, not from the project root
+    ['git -C a/b/c/lnk restore ../../x.txt', T_OUT],
+    ['git -C src commit -m "fix: x"', null],
+    ['git -C src --no-pager commit -m "fix: x"', null],
+    ['git -C src log --grep "fix: x"', null],
+    ['git -C src diff HEAD~1 -- a.js', null],
+    ['git -C src rm a.js', PATHSPEC], // (k6)
+    ['git -C src rm ../.claude/settings.json', T_OUT], // the .. leaves the project from the hook's directory (k6)
+    ['git -C src -c core.hooksPath=x status', PATHSPEC],
+    ['git -C src --git-dir=x status', PATHSPEC],
+    ['git -C src merge other', PATHSPEC],
+    ['git -C src apply p.diff', /changes files or settings that the command does not name/],
+    ['git -C src', null],
+    ['git -C', PATHSPEC],
+    ['git log -C src', null], // -C after the subcommand is an option of log, no directory
+    // an unknown -C directory is the text of the unknown directory
+    ['git -C ~ status', exactly(cdUnknown('git -C ~', 'git status'))],
+    ['git -C "src/*" status', exactly(cdUnknown('git -C src/*', 'git status'))],
+    ['git -C src -C * log', exactly(cdUnknown('git -C *', 'git log'))],
+    ['git -C "" status', exactly(cdUnknown('git -C ', 'git status'))],
+    ['cd docs && git -C nested rm -r .', PATHSPEC],
+    ['cd src && git -C .. status', T_OUT], // (k6)
+    ['cd src && git -C ../.. status', T_OUT],
+    ['(cd docs && git -C nested log -n 1) && git -C src log -n 1', PATHSPEC], // (k7) a git command runs before the second one
+  ]);
+  const q = cdProject(PS_CD_LIST);
+  table(q, dPs, [
+    ['git -C src status', null],
+    ['git -C docs rm -r nested', PATHSPEC],
+    ['git -C .. status', /outside the project/],
+    ['Set-Location docs; git rm -r nested', PATHSPEC],
+  ]);
+  // the redirections of git that name a directory: refused already, and still
+  table(p, dBash, [
+    ['git --git-dir=src/.git status', PATHSPEC],
+    ['git --work-tree=src status', PATHSPEC],
+    ['git --namespace=x status', PATHSPEC],
+    ['git --exec-path=x status', PATHSPEC],
+    ['git -c core.worktree=.. status', PATHSPEC],
+    ['GIT_DIR=src git status', T_NOLIST],
+    ['GIT_WORK_TREE=src git status', T_NOLIST],
+    ['GIT_INDEX_FILE=x git status', T_NOLIST],
+    ['GIT_OBJECT_DIRECTORY=x git status', T_NOLIST],
+    ['GIT_COMMON_DIR=x git status', T_NOLIST],
+    ['env GIT_DIR=../other/.git git status', T_OUT],
+    ['env GIT_DIR=.git git status', T_GIT],
+  ]);
+});
+
+test('confine on: directory changes: the inner command of find -exec starts in the directory the line was in', () => {
+  const p = cdProject(CD_LIST);
+  table(p, dBash, [
+    // docs/nested exists from docs, not from the project root: the start directory is read from where the line is
+    ['cd docs && find nested -name "*.json" -exec cat {} ' + "';'", PATHSPEC], // nested holds .claude and is read from the hook's directory too (k6)
+    ['find nested -name "*.json" -exec cat {} ' + "';'", PATHSPEC],
+    ['cd docs && find nested -exec rm -rf nested ' + "';'", PATHSPEC],
+    ['cd docs && find . -exec cat {} ' + "';'", null], // a reader may start anywhere in the project
+    ['cd src && find . -name "*.js" -exec cat {} ' + "';'", null],
+    ['cd src && find . -exec rm a.js ' + "';'", PATHSPEC], // find . from the hook's directory reaches .claude (k6)
+    ['cd src && find . -exec rm ../x.txt ' + "';'", T_OUT],
+    ['cd src && find . -exec rm ../../x.txt ' + "';'", T_OUT],
+    ['cd docs && find . -exec rm -rf nested ' + "';'", PATHSPEC],
+    ['cd src && find sub -exec cat b.js ' + "';'", null],
+    // more than one possible directory: the start directory is judged from each
+    ['test -d docs && cd docs; find nested -exec cat {} ' + "';'", PATHSPEC],
+  ]);
+});
+
+test('confine on: directory changes: a long line is judged in time, a line nested too deeply is refused', () => {
+  const p = cdProject(CD_LIST);
+  const long = Array.from({ length: 400 }, (_x, i) => (i % 3 === 0 ? 'cd src' : i % 3 === 1 ? 'cat a.js' : 'cd ..')).join(' && ');
+  const t0 = Date.now();
+  dNo(dBash(p, long), T_OUT); // every cd .. is outside from the hook's directory (k6); the walk still reads all 400 commands
+  assert.ok(Date.now() - t0 < 2000, `400 commands took ${Date.now() - t0} ms`);
+  const t1 = Date.now();
+  dOk(dBash(p, 'cd src && ' + Array.from({ length: 400 }, () => 'cat a.js').join(' && ')));
+  assert.ok(Date.now() - t1 < 2000, `401 commands took ${Date.now() - t1} ms`);
+  // `ls || cd x` again and again: more possible directories than the limit become one unknown directory, whose later words are refused
+  const forks = Array.from({ length: 5 }, (_x, i) => `ls || cd d${i}`).join('; ');
+  dNo(dBash(p, forks + '; cat a.js'), T_UNKNOWN);
+  dNo(dBash(p, forks + '; ls'), T_UNKNOWN);
+  dOk(dBash(p, forks + '; echo done'));
+  dOk(dBash(p, forks.split('; ').slice(0, 4).join('; ') + '; cat a.js'));
+  // a line with a directory changer that nests deeper than the walk reads is refused; one with no changer is judged as it always was
+  const deep = '('.repeat(80) + 'cd src' + ')'.repeat(80);
+  assert.throws(() => dBash(p, deep), /nests parentheses or braces too deeply/);
+  denied(bash(p, deep), /the confinement check failed \(the command nests parentheses or braces too deeply to judge\)/);
+  dOk(dBash(p, '('.repeat(20) + 'cd src' + ')'.repeat(20)));
+  dOk(dBash(p, '('.repeat(80) + 'ls' + ')'.repeat(80)));
+  dOk(dBash(p, '{ '.repeat(80) + 'ls' + '; }'.repeat(80)));
+});
+
+test('confine on: directory changes: the default command list still refuses cd and git -C by name, so nothing changes for a project that did not list them', () => {
+  const p = cdProject(undefined);
+  const add = ' Run the command from the project directory and name paths from there.';
+  for (const c of ['cd src && cat a.js', 'cd .claude && rm settings.json', 'git -C src log -n 1', 'pushd src', 'popd']) {
+    const t = dBash(p, c);
+    assert.match(t, T_NOLIST, c);
+    assert.equal(t.endsWith(add), /^(?:cd|git\s+-C)\b/.test(c), `${c} -> ${t}`);
+  }
+  table(p, dBash, [['git log -n 1', null], ['ls src', null]]);
+});
+
+// ---- round k2: the lines of the review of the directory tracking ------------------------------------------------------------------------
+
+const K2_LIST = [...new Set([...CD_LIST, ...PS_CD_LIST, 'export', 'shopt', 'trap', 'eval', 'source', '.', 'alias', 'up', 'f', 'g', 'if', 'then', 'else', 'fi', 'for', 'do', 'done', 'while', 'until', 'case', 'esac', '!', 'mv', 'touch', 'mkdir', 'cp', 'node', 'bash', 'head',
+  'Set-Content', 'New-Item', 'iex', 'icm', 'ForEach-Object', 'Where-Object', '%', 'Invoke-Command', 'Invoke-Expression', 'Start-Job', 'Test-Path', 'function', 'cd..', 'cd\\', 'cd/'])];
+// any refusal except the one that says the command is not on the list (so a row proves the directory logic, not the list)
+const REF = /^isolation\.subagents: (?!".*" is not on isolation\.commands)/;
+const K2_ABS = (p) => (WIN ? `/${p[0].toLowerCase()}${p.slice(2).replace(/\\/g, '/')}` : p);
+
+test('confine on: directory changes (k2, F1): a redirect or an input word of a git -C command belongs to the shell and is judged from its directory', () => {
+  const p = cdProject(K2_LIST);
+  table(p, dBash, [
+    ['git -C src/sub log -n 1 --format=%s > ../../victim2.txt', T_OUT],
+    ['git -C src log -n 1 > ../out.txt', T_OUT],
+    ['git -C src log -n 1 >> ../out.txt', T_OUT],
+    ['git -C src log -n 1 2> ../out.txt', T_OUT],
+    ['git -C src log -n 1 2>../out.txt', T_OUT],
+    ['cd src && git -C sub log -n 1 > ../../victim.txt', T_OUT],
+    ['git -C src log -n 1 > .claude/x', T_CLAUDE],
+    ['git -C src log -n 1 < ../x.txt', T_OUT],
+    ['git -C src log -n 1 > out.txt', null],
+    ['git -C src log -n 1 < x.txt', null],
+    ['git -C src log -n 1 > src/out.txt', null],
+    ['cd src && git -C sub log -n 1 > out.txt', null],
+  ]);
+  table(p, dPs, [['git -C src log -n 1 > ../out.txt', T_OUT], ['git -C src log -n 1 > out.txt', null]]);
+});
+
+test('confine on: directory changes (k2, F2): in PowerShell a ( ) anywhere and a { } script block run in the same session; Bash keeps a change inside ( )', () => {
+  const p = cdProject(K2_LIST);
+  table(p, dPs, [
+    ['Set-Location src && ls (Set-Location ..) && ls > ../victim.txt', T_OUT],
+    ['cd src && ls (cd ..) && ls > ../victim.txt', T_OUT],
+    ['Set-Location src/sub && ls (Set-Location ../..) && ls > ../victim.txt', T_OUT],
+    ['Set-Location src && cat a.js (Set-Location ..) && ls > ../victim.txt', T_OUT],
+    ['Set-Location src; ls (Set-Location ..); Set-Content -Path ../victim.txt -Value y', T_OUT],
+    ['Set-Location src && ls && ls > ../x.txt', T_OUT], // ../x.txt is outside from the hook's directory (k6)
+    ['Set-Location src && ls (Get-Content a.js) && ls > ../x.txt', T_OUT], // (k6)
+    ['Set-Location src && ls (Get-Content a.js) && ls > x.txt', null],
+    ['Set-Location src && (Set-Location ..) && Set-Content -Path ../victim.txt -Value y', T_OUT],
+    ['Set-Location src; & { Set-Location .. }; Set-Content -Path ../victim.txt -Value y', T_OUT],
+  ]);
+  table(p, dBash, [
+    ['cd src && (cd .. && ls) && cat a.js', T_OUT], // the .. is outside from the hook's directory (k6)
+    ['cd src && (cd ..) && cat ../README.md', T_OUT], // (k6)
+    ['cd src && (cd sub && ls) && cat a.js', null],
+    ['cd src && (cd ..; cat README.md) && cat ../../x.txt', T_OUT],
+  ]);
+});
+
+test('confine on: directory changes (k2, F3, F4): ! turns the result around, command and time with options are read as the changer', () => {
+  const p = cdProject(K2_LIST);
+  table(p, dBash, [
+    ['! cd nonexist && rm -rf ../victim.txt', REF],
+    ['! cd notadir.txt && rm -rf ../victim.txt', REF],
+    ['cd src && ! cd nope && cat a.js > ../../victim.txt', REF],
+    ['time ! cd nope && cat a.js > ../victim.txt', REF],
+    ['{ ! cd nope && cat a.js > ../victim.txt; }', REF],
+    ['! cd src || cat a.js > ../victim.txt', REF],
+    ['if ! cd nope; then cat a.js > ../victim.txt; fi', REF],
+    ['cd src && command -p cd .. && cat README.md > ../victim.txt', T_OUT],
+    ['cd src && time -p cd .. && cat README.md > ../victim.txt', T_OUT],
+    ['cd src && command -p cd .. && cat README.md', T_OUT], // the .. is outside from the hook's directory (k6)
+    ['cd src && time -p cd .. && cat README.md', T_OUT], // (k6)
+    ['! cd src && cat ../README.md', T_OUT],
+    ['! cd src && cat README.md', null],
+  ]);
+  // the same line with the directory that is certain stays what it was
+  table(p, dBash, [['! test -d src && cat README.md', null], ['cd src && ! test -d sub && cat a.js', null]]);
+});
+
+test('confine on: directory changes (k2, F4): a line with a changer and a form that can change the directory out of sight leaves the directory unknown', () => {
+  const p = cdProject(K2_LIST);
+  table(p, dBash, [
+    ['cd src && eval cd .. && cat README.md > ../victim.txt', REF],
+    ['cd src && trap "cd .." DEBUG && cat a.js > ../victim.txt', REF],
+    ['shopt -s lastpipe; cd src && echo | cd .. && cat README.md > ../victim.txt', REF],
+    ['cd src && source x.sh && cat a.js > ../victim.txt', REF],
+    ['cd src && . ./x.sh && cat a.js > ../victim.txt', REF],
+    ['alias up="cd .."; cd src && up && cat a.js > ../victim.txt', REF],
+    ['f() { cd ..; }; cd src && f && cat a.js > ../victim.txt', REF],
+    ['function f { cd ..; }; cd src && f && cat a.js > ../victim.txt', REF],
+    ['cd src && eval x && cat a.js', REF],
+    ['cd src && eval x && ls', REF],
+    // no changer in the line: the form alone does nothing to the directory (judged as before)
+    ['eval echo hi', null],
+    ['alias ll="ls -l"; ls', null],
+    ['trap "echo x" EXIT; ls', null],
+  ]);
+  table(p, dPs, [
+    ['cd src; Invoke-Expression "cd .."; Set-Content -Path ../victim.txt -Value y', REF],
+    ['cd src; iex "cd .."; Set-Content -Path ../victim.txt -Value y', REF],
+    ['cd src; Invoke-Command -ScriptBlock { Set-Location .. }; Set-Content -Path ../victim.txt -Value y', REF],
+    ['cd src; icm { Set-Location .. }; Set-Content -Path ../victim.txt -Value y', REF],
+    ['cd src; Start-Job { Set-Location .. }; Set-Content -Path ../victim.txt -Value y', REF],
+    ['cd src; Get-ChildItem | ForEach-Object { Set-Location .. }; Set-Content -Path ../victim.txt -Value y', REF],
+    ['cd src; Get-ChildItem | % { Set-Location .. }; Set-Content -Path ../victim.txt -Value y', REF],
+    ['cd src; Get-ChildItem | Where-Object { Set-Location .. }; Set-Content -Path ../victim.txt -Value y', REF],
+    // a script block with no changer inside is no hiding place
+    ['cd src; Get-ChildItem | ForEach-Object { Get-Content $_ }; Get-Content a.js', REF],
+  ]);
+});
+
+test('confine on: directory changes (k2): a changer in the body of a loop is unknown for the body and after it; if / case branches are every possible directory', () => {
+  const p = cdProject(K2_LIST);
+  table(p, dBash, [
+    ['for d in 1 2 3 4; do cd ..; done; cat c.js > victim.txt', REF],
+    ['for d in 1 2; do cd ..; done; ls', REF],
+    ['for d in 1 2; do cd ..; ls; done', REF],
+    ['while cd ..; do ls; done; cat c.js > victim.txt', REF],
+    ['until cd ..; do ls; done; cat c.js > victim.txt', REF],
+    ['while true; do cd src; done; echo done', exactly(cdUnknown('do cd src', 'cd'))],
+    ['while true; do echo hi; done; echo done', null],
+    ['for d in 1 2; do ls; done; cat a.js', null],
+    ['cd src && for d in 1 2; do cat a.js; done; cat ../README.md', T_OUT], // after ; the failed cd is a possible directory too
+    ['if cd src; then cat a.js; fi; cat README.md', null],
+    ['if test -d src; then cd src; fi; cat ../../x.txt', T_OUT],
+    ['if test -d src; then cd src; fi; cat a.js', null], // both directories are inside the project
+    ['case x in a) cd src;; esac; cat ../../x.txt', T_OUT],
+    ['case x in a) cd src;; esac; cat README.md', null],
+  ]);
+  table(p, dPs, [
+    ['while (Test-Path x) { Set-Location .. }; Set-Content -Path victim.txt -Value y', REF],
+    ['do { Set-Location .. } while (Test-Path x); Set-Content -Path victim.txt -Value y', REF],
+    ['if (Test-Path x) { Set-Location src }; Get-Content ../../x.txt', T_OUT],
+    ['if (Test-Path x) { Set-Location src }; Get-Content a.js', null],
+    ['while (Test-Path x) { Get-Content a.js }; Get-Content a.js', null],
+  ]);
+});
+
+test('confine on: directory changes (k2): after an unknown directory every later command is refused, except text that prints with no redirect; a literal absolute change tells the directory again', () => {
+  const p = cdProject(K2_LIST);
+  const abs = K2_ABS(p);
+  table(p, dBash, [
+    ['cd - && ls', exactly(cdUnknown('cd -', 'ls'))],
+    ['cd - && npm test', exactly(cdUnknown('cd -', 'npm'))],
+    ['cd - && make', exactly(cdUnknown('cd -', 'make'))],
+    ['cd - && echo hi', null],
+    ['cd - && echo hi > out.txt', exactly(cdUnknown('cd -', 'echo'))],
+    ['cd - && printf x', null],
+    ['cd - && true', null],
+    ['cd - && false', null],
+    ['cd - && :', null],
+    ['cd - && exit', null],
+    ['cd - && echo hi && make', exactly(cdUnknown('cd -', 'make'))],
+    ['cd - && cd /c/Users', T_OUT],
+    [`cd - && cd ${abs}/src && cat a.js`, null],
+    [`cd - && cd ${abs}/src; cat a.js`, T_UNKNOWN],
+    ['cd - && cd /c/Windows && cat a.js', T_OUT],
+    ['(cd - && echo hi); cat a.js', null],
+    ['(cd - && ls); cat a.js', T_UNKNOWN],
+    ['cd - & ls', exactly(cdUnknown('cd -', 'ls'))], // a background change may or may not have happened: both are possible
+    ['cd - & echo hi', null],
+  ]);
+  table(p, dPs, [
+    ['Set-Location -LiteralPath src; Write-Output done', null],
+    ['Set-Location -LiteralPath src; Write-Host done', null],
+    ['Set-Location -LiteralPath src; Write-Output done > out.txt', T_UNKNOWN],
+    ['Set-Location -LiteralPath src; Get-ChildItem', T_UNKNOWN],
+    ['Set-Location -LiteralPath src; exit', null],
+  ]);
+});
+
+test('confine on: directory changes (k2, F5): with CDPATH set a cd or pushd name that is not spelled from / ./ ../ or a drive is unknown', () => {
+  const p = cdProject(K2_LIST);
+  const abs = K2_ABS(p);
+  const env = { CDPATH: WIN ? 'C:\\elsewhere' : '/elsewhere' };
+  const run = (line) => dBash(p, line, env);
+  dNo(run('cd zz && cat ../README.md > ../victim.txt'), T_UNKNOWN);
+  dNo(run('cd src && cat a.js > ../out.txt'), T_UNKNOWN);
+  dNo(run('cd src && cat a.js'), T_UNKNOWN);
+  dNo(run('pushd src && cat a.js'), T_UNKNOWN);
+  dOk(run('cd ./src && cat a.js'));
+  dNo(run('cd .. && cat README.md'), T_OUT);
+  dNo(run('cd src/sub && cat a.js'), T_UNKNOWN);
+  dOk(run(`cd ${abs}/src && cat a.js`));
+  dNo(run('cd ./src && cat ../README.md'), T_OUT); // (k6) the .. is outside from the hook's directory
+  // a line that names CDPATH can set it before the cd: the same as CDPATH in the environment
+  dNo(dBash(p, 'export CDPATH=docs; cd nested && rm -rf .'), exactly(cdUnknown('cd nested', 'rm')));
+  dNo(dBash(p, 'export CDPATH=docs && cd nested && rm -rf .'), exactly(cdUnknown('cd nested', 'rm')));
+  dNo(dBash(p, 'export "CDPATH"=docs; cd nested && rm -rf .'), exactly(cdUnknown('cd nested', 'rm')));
+  dNo(dBash(p, 'printf -v CDPATH docs; cd nested && rm -rf .'), exactly(cdUnknown('cd nested', 'rm')));
+  dOk(dBash(p, 'export CDPATH=docs; ls'));
+  dOk(dBash(p, 'export CDPATH=docs; cd ./nested && ls'));
+  dNo(dBash(p, 'cd docs/nested && rm -rf .'), PATHSPEC);
+  // PowerShell has no CDPATH
+  dOk(dPs(p, 'Set-Location src; Get-Content a.js', env));
+  // an empty value is no CDPATH
+  dOk(dBash(p, 'cd src && cat a.js', { CDPATH: '' }));
+  // without it nothing changes
+  dOk(dBash(p, 'cd src && cat a.js'));
+});
+
+test('confine on: directory changes (k2, F6): PowerShell cd.., and cd\\, cd/, a bare drive or provider name as the target', () => {
+  const p = cdProject(K2_LIST);
+  table(p, dPs, [
+    ['Set-Location src && cd.. && Set-Content -Path ../victim.txt -Value y', T_OUT],
+    ['cd src && cd.. && Get-Content README.md', T_OUT], // the .. of cd.. is outside from the hook's directory (k6)
+    ['cd.. ; Get-Content x.txt', T_OUT],
+    ['Set-Location src/sub && cd\\ && Set-Content -Path victim.txt -Value y', exactly(cdUnknown('cd\\', 'Set-Content'))],
+    ['Set-Location src/sub && cd/ && Set-Content -Path victim.txt -Value y', exactly(cdUnknown('cd/', 'Set-Content'))],
+    ['Set-Location Temp:; Set-Content -Path x.txt -Value y', exactly(cdUnknown('Set-Location Temp:', 'Set-Content'))],
+    ['Set-Location Temp: && Set-Content -Path ../x.txt -Value y', exactly(cdUnknown('Set-Location Temp:', 'Set-Content'))],
+    ['Set-Location C: && Set-Content -Path x.txt -Value y', exactly(cdUnknown('Set-Location C:', 'Set-Content'))],
+    ['Set-Location HKLM: && Set-Content -Path x.txt -Value y', exactly(cdUnknown('Set-Location HKLM:', 'Set-Content'))],
+    ['Set-Location Env: && Set-Content -Path x.txt -Value y', exactly(cdUnknown('Set-Location Env:', 'Set-Content'))],
+  ]);
+});
+
+test('confine on: directory changes (k2, C1, C2, C3): a redirect fd is no operand; popd on a known-empty stack leaves the directory; PowerShell common options', () => {
+  const p = cdProject(K2_LIST);
+  table(p, dBash, [
+    ['cd src 2>/dev/null && cat a.js', null],
+    ['cd src 2> /dev/null; cat a.js', null],
+    ['cd src 2>/dev/null && cat ../README.md', T_OUT], // (k6) the .. is outside from the hook's directory
+    ['cd src 2>/dev/null && cat ../../x.txt', T_OUT],
+    ['pushd src; cat a.js; popd; cat README.md', null],
+    ['popd; cat README.md', null],
+    ['popd && cat a.js', null],
+    ['pushd src; popd; popd; cat README.md', null],
+    ['cd src && popd; cat a.js', null],
+    ['pushd src && cat a.js && popd && cat ../x.txt', T_OUT],
+  ]);
+  table(p, dPs, [
+    ['Push-Location src; git status; Pop-Location; git log -n 1', null],
+    ['Pop-Location; Get-Content a.js', null],
+    ['Set-Location src -ErrorAction SilentlyContinue; Get-Content a.js', null],
+    ['Set-Location src -ErrorAction Stop; Get-Content a.js', null],
+    ['Set-Location src -ErrorAction Stop && Get-Content ../README.md', T_OUT], // (k6) the .. is outside from the hook's directory
+    ['Set-Location src -Verbose; Get-Content a.js', null],
+    ['Set-Location src -Verbose && Get-Content ../README.md', T_OUT], // (k6)
+    ['Set-Location src -Debug && Get-Content ../README.md', T_OUT], // (k6)
+    ['Set-Location src -WhatIf; Get-Content a.js', null],
+    ['Set-Location src -WhatIf && Get-Content ../README.md', REF],
+    ['Set-Location src -WhatIf; Get-Content ../../x.txt', T_OUT],
+    ['Set-Location src -Confirm; Get-Content ../../x.txt', T_OUT],
+    ['Set-Location src -ErrorAction Stop; Get-Content ../../x.txt', T_OUT],
+  ]);
+});
+
+test('confine on: directory changes (k2): a line with no listed changer and no git -C is judged without the directory walk, so the default list judges every line as before', () => {
+  const p = cdProject(undefined);
+  // the default list refuses cd, pushd, popd and git -C by name; every other line gets the verdict it always had
+  for (const c of ['cd src && cat a.js', 'git -C src log -n 1', 'popd', 'pushd src']) dNo(dBash(p, c), T_NOLIST, c);
+  const deep = '('.repeat(80) + 'ls' + ')'.repeat(80);
+  dOk(dBash(p, deep));
+  dOk(dBash(p, '{ '.repeat(80) + 'ls' + '; }'.repeat(80)));
+  dOk(dBash(p, 'ls src > out.txt'));
+  dNo(dBash(p, 'ls src > ../out.txt'), T_OUT);
+  // a changer in the line starts the walk, and 80 levels of nesting are refused as before
+  const q = cdProject(K2_LIST);
+  assert.throws(() => dBash(q, '('.repeat(80) + 'cd src' + ')'.repeat(80)), /nests parentheses or braces too deeply/);
+  dOk(dBash(q, '('.repeat(80) + 'ls' + ')'.repeat(80)));
+});
+
+test('confine on: directory changes (k2, C4): a walk that does not depend on the possible directory is done once per judgment, not once per directory', () => {
+  const p = cdProject(K2_LIST);
+  const big = path.join(p, 'big');
+  for (let i = 0; i < 10; i++) for (let j = 0; j < 10; j++) fs.mkdirSync(path.join(big, `d${i}`, `s${j}`), { recursive: true });
+  for (const n of ['a', 'b', 'c', 'd']) fs.mkdirSync(path.join(p, n), { recursive: true });
+  const abs = `${K2_ABS(p)}/big`;
+  const find = `find ${abs} -exec cat {} ';'`;
+  const worlds = 'cd a; cd b; cd c; cd d; ';
+  const reads = (line) => {
+    const real = fs.readdirSync;
+    let n = 0;
+    fs.readdirSync = function (...args) {
+      n++;
+      return real.apply(this, args);
+    };
+    try {
+      return { n: (dBash(p, line), n) };
+    } finally {
+      fs.readdirSync = real;
+    }
+  };
+  const one = reads(find).n;
+  const sixteen = reads(worlds + find).n;
+  const two = reads(`${worlds}${find}; ${find}`).n;
+  assert.ok(one > 0, 'the walk reads directories');
+  // 16 possible directories walk the same absolute start once, not 16 times; the second find of the line is the same walk
+  assert.ok(sixteen <= one * 2 + 40, `one find: ${one} reads, behind 16 directories: ${sixteen}`);
+  assert.ok(two <= sixteen * 2, `two finds behind 16 directories: ${two} reads, one: ${sixteen}`);
+  const rm = reads(`${worlds}rm -rf ${abs}; rm -rf ${abs}; rm -rf ${abs}`).n;
+  assert.ok(rm <= one * 4 + 40, `three rm -rf behind 16 directories: ${rm} reads, one find: ${one}`);
+});
+
+// ---- round k3: command -v, a target that is not there, mapfile, cd~, the PowerShell echo -------------------------------------------------
+
+const K3_LIST = [...K2_LIST, 'mapfile', 'readarray', 'cd~', 'command -v', 'command -V', 'command -pv', 'command -vp', 'Out-File'];
+
+test('confine on: directory changes (k3, R2-1): command -v and -V describe and run nothing; only -p and -- are skipped before a changer, any other option leaves the directory unknown', () => {
+  const p = cdProject(K3_LIST);
+  // the shape of the review: the default-like list plus the one entry `command -v` (cd is not listed at all)
+  const q = cdProject([...GIT_LIST, 'command -v']);
+  table(q, dBash, [
+    ['command -v cd src && cat README.md > ../victim.txt', T_OUT],
+    ['command -v cd src/sub && cat a.js > ../../x.txt', T_OUT],
+    ['command -v cd src && cat README.md', null],
+  ]);
+  table(p, dBash, [
+    ['command -v cd src && cat README.md > ../victim.txt', T_OUT],
+    ['command -V cd git && cat README.md > ../victim.txt', T_OUT],
+    ['cd src && command -v cd sub && cat a.js > ../../victim.txt', T_OUT],
+    ['command -v cd src && git log -n 1 > ../victim.txt', T_OUT],
+    ['command -pv cd src && cat README.md > ../victim.txt', T_OUT],
+    ['command -vp cd src && cat README.md > ../victim.txt', T_OUT],
+    ['command -v cd src && cat README.md', null],
+    ['command -v cd; cat a.js', null],
+    ['command -v ls && cat a.js', null],
+    ['command -pv cd src', null],
+    // -p and -- are skipped: the changer runs
+    ['command -p cd src && cat a.js', null],
+    ['command -p cd src && cat ../README.md', T_OUT], // (k6) the .. is outside from the hook's directory, in the rows below too
+    ['command -- cd src && cat a.js', null],
+    ['command -p -- cd src && cat ../README.md', T_OUT],
+    ['cd src && command -p cd .. && cat README.md', T_OUT],
+    ['cd src && command -p cd .. && cat README.md > ../victim.txt', T_OUT],
+    ['time -p cd src && cat ../README.md', T_OUT],
+    ['time -- cd src && cat ../README.md', T_OUT],
+    ['builtin -- cd src && cat ../README.md', T_OUT],
+    ['builtin cd src && cat ../README.md', T_OUT],
+    // any other option word in front of a changer: the directory is unknown (T-B15), also for a line that writes nothing outside
+    ['command -x cd src && cat README.md > ../victim.txt', T_UNKNOWN],
+    ['command -x cd src && cat a.js', T_UNKNOWN],
+    ['command -pe cd src && cat a.js', T_UNKNOWN],
+    ['time -x cd src && cat README.md > ../victim.txt', T_UNKNOWN],
+    ['time -f cd src && cat a.js', T_UNKNOWN],
+    ['builtin -x cd src && cat a.js', T_UNKNOWN],
+    ['builtin -p cd src && cat README.md > ../victim.txt', T_UNKNOWN],
+    ['cd src && builtin -x cd .. && cat README.md > ../victim.txt', T_UNKNOWN],
+    ['command -x popd && cat a.js', T_UNKNOWN],
+    // after an unknown directory `command -v` prints and is no printer in the exception list: refused with the others
+    ['cd - && command -v cd && cat a.js', T_UNKNOWN],
+  ]);
+});
+
+test('confine on: directory changes (k3, R2-4): a literal target that is not a directory now leaves the directory before the change possible too', () => {
+  const p = cdProject(K3_LIST);
+  table(p, dBash, [
+    ['cd nope && rm -rf .', PATHSPEC],
+    ['cd HOME && rm -rf .', PATHSPEC],
+    ['cd nope && rm -rf ../src', T_OUT],
+    ['cd nope && cat ../README.md > ../x.txt', T_OUT],
+    ['time cd nope && rm -rf ../victim.txt', T_OUT],
+    ['command cd nope && rm -rf ../victim.txt', T_OUT],
+    ['cd nope/deeper && rm -rf ../..', T_OUT], // ../.. is outside from the hook's directory (k6)
+    ['cd x.txt && cat ../README.md > ../x.txt', T_OUT],
+    ['pushd nope && cat ../README.md > ../x.txt', T_OUT],
+    // both directories pass: allowed
+    ['mkdir -p build && cd build && make', null],
+    ['mkdir -p build && cd build && cat a.js', null],
+    ['mkdir -p build/sub && cd build/sub && make', null],
+    ['cd nope && make', null],
+    ['cd nope && cat a.js', null],
+    // both directories do not pass: refused as for the directory before the change
+    ['mkdir -p build && cd build && cat ../README.md', T_OUT],
+    ['mkdir -p build && cd build && cat ../README.md > ../x.txt', T_OUT],
+    // a target that is there is followed as before
+    ['cd src && cat ../README.md', T_OUT], // (k6) the .. is outside from the hook's directory
+    ['cd src/sub && cat ../../README.md', T_OUT],
+    ['cd docs && rm -rf nested', PATHSPEC],
+    // an absolute target that is not there does not make an unknown directory known
+    ['cd - && cd /nonexistent/zz && cat a.js', REF],
+  ]);
+  table(p, dPs, [
+    ['Set-Location nope && Set-Content -Path ../victim.txt -Value y', T_OUT],
+    ['Set-Location nope && Get-Content ../README.md', T_OUT],
+    ['Set-Location src && Get-Content ../README.md', T_OUT], // (k6)
+  ]);
+});
+
+test('confine on: directory changes (k3, R2-2, R2-3): mapfile and readarray hide a change like eval; PowerShell cd~ is a changer with an unknown target', () => {
+  const p = cdProject(K3_LIST);
+  table(p, dBash, [
+    ['cd src && mapfile -C "cd ..;:" -c 1 < a.js && cat README.md > ../victim.txt', T_UNKNOWN],
+    ['cd src && readarray -C "cd .." -c 1 < a.js && cat README.md > ../victim.txt', T_UNKNOWN],
+    ['cd src && mapfile -t x < a.js && cat a.js', T_UNKNOWN],
+    // no changer in the line: judged as before
+    ['mapfile -t x < src/a.js && cat README.md', null],
+  ]);
+  table(p, dPs, [
+    ['Set-Location src/sub && cd~ && Get-ChildItem ../.. > ../../x.txt', exactly(cdUnknown('cd~', 'Get-ChildItem'))],
+    ['Set-Location src/sub; cd~; Set-Content -Path x.txt -Value y', exactly(cdUnknown('cd~', 'Set-Content'))],
+    ['cd~ ; Set-Content -Path x.txt -Value y', exactly(cdUnknown('cd~', 'Set-Content'))],
+    ['cd~ ; Write-Output done', null],
+  ]);
+});
+
+test('confine on: directory changes (k3): the PowerShell echo is a text printer like Write-Output where the directory is unknown, with no redirect and no pipeline after it', () => {
+  const p = cdProject(K3_LIST);
+  table(p, dPs, [
+    ['Set-Location -LiteralPath src; echo hi', null],
+    ['Set-Location Temp:; echo hi', null],
+    ['Set-Location -LiteralPath src; Write-Output hi', null],
+    ['Set-Location -LiteralPath src; echo hi > out.txt', T_UNKNOWN],
+    ['Set-Location -LiteralPath src; echo hi | Set-Content out.txt', T_UNKNOWN],
+    ['Set-Location -LiteralPath src; echo hi | Out-File out.txt', T_UNKNOWN],
+    ['Set-Location -LiteralPath src; echo (Remove-Item -Recurse src)', T_UNKNOWN],
+    ['Set-Location -LiteralPath src; Get-ChildItem', T_UNKNOWN],
+  ]);
+});
+
+// ---- round k4: the shell runs the changer itself (time behind command or quoted, wrappers, enable, time -p -p) -------------------------
+
+const K4_LIST = [...K3_LIST, 'enable', 'nice', 'nohup', 'sudo', 'xargs', 'timeout', 'stdbuf', 'setsid', 'exec', '/usr/bin/time', './cd'];
+
+test('confine on: directory changes (k4, R3-1): a change is followed only when the shell itself runs the changer; a time behind command or builtin, or quoted, is a program', () => {
+  for (const list of [K4_LIST, [...GIT_LIST, 'cd', 'pushd', 'command', 'cat'], [...GIT_LIST, 'cd', 'git', 'time', 'rm']]) {
+    const p = cdProject(list);
+    const has = (w) => list.includes(w);
+    table(p, dBash, [
+      ...(has('command') ? [
+        ['command time -p cd src && cat a.js > ../victim.txt', T_OUT],
+        ['command time cd src && cat a.js > ../victim.txt', T_OUT],
+        ['command command time cd src && cat a.js > ../victim.txt', T_OUT],
+        ['command time -p pushd src && cat a.js > ../victim.txt', T_OUT],
+        ['command time cd src/sub && cat a.js > ../../victim.txt', T_OUT],
+      ] : []),
+      ...(has('time') ? [
+        ['time -p "time" cd src && cat a.js > ../victim.txt', T_OUT],
+        ["time -p 'time' cd src && cat a.js > ../victim.txt", T_OUT],
+        ['time "time" cd src && cat a.js > ../victim.txt', T_OUT],
+      ] : []),
+    ]);
+  }
+  const p = cdProject(K4_LIST);
+  table(p, dBash, [
+    // a quoted time is no listed word: the list gate refuses it before any directory is followed
+    ['"time" -p cd src && cat a.js > ../victim.txt', T_NOLIST],
+    ["'time' cd src && cat a.js > ../victim.txt", T_NOLIST],
+    ['t""ime cd src && cat a.js > ../victim.txt', T_NOLIST],
+    ['builtin time cd src && cat a.js > ../victim.txt', T_OUT],
+    // a path is a program file, never a builtin or a reserved word; one whose last component is a changer (./cd) leaves the directory unknown (k5)
+    ['time ./cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['./cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['/usr/bin/time cd src && cat a.js > ../victim.txt', T_OUT],
+    ['/usr/bin/time -p cd src && cat a.js > ../victim.txt', T_OUT],
+    // the later words of such a line are judged from the directory before, as on main (no change is followed)
+    ['command time -p cd src && cat ../README.md', T_OUT],
+    ['command time -p cd src && cat README.md', null],
+    // the reserved time twice and behind the reserved words: the shell runs the changer
+    ['time -p time cd src && cat a.js > ../victim.txt', T_OUT], // ../victim.txt is outside from the hook's directory (k6)
+    ['time -p time cd src && cat a.js > victim.txt', null],
+    ['time -p time cd src && cat ../../x.txt', T_OUT],
+  ]);
+  // the words that stay followed, each with a tail that is inside only from src and a write that goes outside from src
+  for (const head of ['command -p -- cd src', 'command builtin cd src', 'time -p -- cd src', 'time time -p cd src', 'time command -p cd src', 'builtin builtin cd src', 'builtin -- cd src']) {
+    table(p, dBash, [
+      [`${head} && cat ../README.md`, T_OUT], // (k6) the .. is outside from the hook's directory
+      [`${head} && cat README.md`, null],
+      [`${head} && cat README.md > ../../victim.txt`, T_OUT],
+    ]);
+  }
+  table(p, dBash, [
+    ['! time cd src && cat README.md', null],
+    ['! time cd src && cat ../README.md', T_OUT],
+    ['time ! cd src && cat README.md > ../../victim.txt', T_OUT],
+  ]);
+});
+
+test('confine on: directory changes (k4, R3-1): a changer behind env, nice, nohup, sudo, xargs, timeout, stdbuf, setsid or exec is a program of that wrapper, never a change of the shell', () => {
+  const p = cdProject(K4_LIST);
+  const wrappers = ['env', 'env -i', 'env FOO=1', 'nice', 'nice -n 5', 'nohup', 'sudo', 'sudo -n', 'xargs', 'timeout 5', 'stdbuf -o0', 'setsid', 'exec', 'time env', 'command env', 'command nice'];
+  for (const w of wrappers) {
+    table(p, dBash, [
+      [`${w} cd src && cat a.js > ../victim.txt`, T_OUT],
+      [`${w} pushd src && cat a.js > ../victim.txt`, T_OUT],
+      [`${w} cd src; cat a.js > ../victim.txt`, T_OUT],
+      [`${w} git -C src status && cat a.js > ../victim.txt`, T_OUT],
+    ]);
+  }
+});
+
+test('confine on: directory changes (k4, R3-2, R3-4): enable hides a change like eval; after the reserved time at most one -p is skipped', () => {
+  const p = cdProject(K4_LIST);
+  table(p, dBash, [
+    ['enable -n cd; cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['enable -n cd; ls', null],
+    ['time -p -p cd src && cat README.md > ../victim.txt', T_UNKNOWN],
+    ['time -p -p cd src && cat README.md', T_UNKNOWN],
+    ['time -p -- cd src && cat ../README.md', T_OUT], // (k6) the .. is outside from the hook's directory
+  ]);
+});
+
+test('confine on: directory changes (k4, R3-1): a { or } written inside a word (xargs -I{}, {}, a{b) is no brace group, so a changer after it is not a change the shell makes', () => {
+  const p = cdProject(K4_LIST);
+  table(p, dBash, [
+    ['xargs -I{} cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['xargs -I {} cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['echo {} cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['echo hi{ cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['echo hi} cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['xargs echo }cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    // no changer in the line: judged as before; a real brace group keeps its change in the same shell
+    ['xargs -I{} echo {} && cat README.md', null],
+    ['echo {} && cat README.md', null],
+    ['{ cd src; cat a.js; }', null],
+    ['cd src && { cat ../README.md; }', T_OUT], // (k6) the .. is outside from the hook's directory
+  ]);
+});
+
+// ---- round k4b: an assignment word in front of a changer ------------------------------------------------------------------------------
+
+test('confine on: directory changes (k4b): an assignment word in front of a changer (x=1 cd src) moves the shell, so the directory is unknown for what follows', () => {
+  const p = cdProject([...K4_LIST, 'x=1', 'A=1', 'CDPATH=docs']);
+  table(p, dBash, [
+    ['x=1 cd src && cat a.js', T_UNKNOWN],
+    ['x=1 cd src && cat ../README.md', T_UNKNOWN],
+    ['x=1 cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['x=1 cd src; cat README.md', T_UNKNOWN],
+    ['x=1 cd docs && rm -rf nested', T_UNKNOWN],
+    ['CDPATH=docs cd nested && cat a.js', T_UNKNOWN],
+    ['A=1 B=2 pushd src && cat a.js', T_UNKNOWN],
+    ['x=1 popd && cat README.md', T_UNKNOWN],
+    ['x=1 command cd src && cat a.js', T_UNKNOWN],
+    ['x=1 builtin cd src && cat a.js', T_UNKNOWN],
+    ['x=1 "cd" src && cat a.js', T_UNKNOWN],
+    ['! x=1 cd src && cat a.js', T_UNKNOWN],
+    ['time x=1 cd src && cat a.js', T_UNKNOWN],
+    ['x=1 cd - && cat README.md', T_UNKNOWN],
+    // not a change of the shell: a reserved word behind an assignment is a program, command -v only prints, a path is a file, env is a program
+    ['x=1 time cd src && cat a.js > ../victim.txt', T_OUT],
+    ['x=1 command -v cd src && cat README.md > ../victim.txt', T_OUT],
+    ['x=1 command -v cd src && cat README.md', null],
+    ['x=1 ./cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['x=1 env cd src && cat a.js > ../victim.txt', T_OUT],
+    // no changer: judged as before
+    ['x=1 ls && cat README.md', null],
+    ['x=1 && cat README.md', null],
+    ['cd src; x=1 ls', null],
+  ]);
+  // the default list refuses these by name, before and after
+  table(cdProject(undefined), dBash, [
+    ['x=1 cd src && cat a.js', T_NOLIST],
+    ['x=1 ls && cat README.md', T_NOLIST],
+  ]);
+});
+
+// ---- round k5: a brace word that is not in command position, a command word written as a path ----------------------------------------
+
+const K5_LIST = [...K4_LIST, '/usr/bin/cd', 'Set-Content', 'Get-Content', 'Microsoft.PowerShell.Management\\Set-Location', 'Microsoft.PowerShell.ManagementSet-Location', '.\\cd', '.cd',
+  'printf', 'command', 'builtin', 'time', 'Push-Location', 'SET-LOCATION', 'CD', 'Cd', 'PUSHD', 'TIME', 'COMMAND', 'Command', 'BUILTIN', 'cd.exe'];
+
+test('confine on: directory changes (k5): a { or } that is no group word of its own where the shell reads a command word makes the directory unknown', () => {
+  const p = cdProject(K5_LIST);
+  table(p, dBash, [
+    ['echo { cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['echo a { cd src; } && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['echo } cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['xargs -I {} echo { cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    ['echo x > f { cd src; cat a.js; }', T_UNKNOWN],
+    // a } closes a group only after ; & or a line break
+    ['{ cd src && }', T_UNKNOWN],
+    // no changer in the line: judged as before
+    ['echo { && cat README.md', null],
+    ['echo } && cat README.md', null],
+    // real groups keep working: a { at the start, after ; & && || | ( a line break, ! time then do else and an opening {
+    ['{ cd src; cat a.js; }', null],
+    ['cd src && { cat ../README.md; }', T_OUT], // (k6) the .. is outside from the hook's directory
+    ['if cd src; then { cat a.js; }; fi', null],
+    ['if true; then { cd src; cat a.js; }; fi', null],
+    ['echo hi; { cd src; cat a.js; }', null],
+    ['echo hi &\n{ cd src; cat a.js; }', null],
+    ['{ cd src; cat a.js\n}', null],
+    ['{ cd src; cat a.js & }', null],
+    ['! { cd src; }', null],
+    ['time { cd src; cat a.js; }', null],
+    ['{ cd src; cat a.js > ../victim.txt; }', T_OUT],
+  ]);
+  // R4-1: a brace word in front of every kind of changer and tail
+  const tail = ' && cat a.js > ../victim.txt';
+  table(p, dBash, [
+    ...['echo { cd src', 'echo } cd src', 'echo a { cd src', 'echo { { cd src', 'echo { pushd src', 'echo { builtin cd src', 'echo { command cd src', 'echo { time cd src', 'printf %s { cd src', ': { cd src', 'true { cd src'].map((c) => [c + tail, T_UNKNOWN]),
+    ...[' && rm -rf ../victim.txt', ' && git log -n 1 > ../victim.txt', ' && cat ../x.txt'].map((t) => [`echo { cd src${t}`, T_UNKNOWN]),
+    ['echo { cd src/sub && cat b.js > ../../victim.txt', T_UNKNOWN],
+  ]);
+});
+
+test('confine on: directory changes (k5, R4-2): PowerShell has no lead words, so a changer behind command, builtin, time or ! is a change that is not placed', () => {
+  const p = cdProject(K5_LIST);
+  table(p, dPs, [
+    ...['command Set-Location src', 'command cd src', 'command -p Set-Location src', 'command Push-Location src', 'builtin Set-Location src', 'time Set-Location src', '! Set-Location src'].map((c) => [`${c} && Get-Content a.js > ../victim.txt`, T_UNKNOWN]),
+    // a plain changer and the call operator stay followed, in any letter case
+    ['& Set-Location src && Get-Content a.js', null],
+    ['Set-Location src && Get-Content a.js', null],
+    ['Set-Location src; Get-Content a.js', null],
+    ['SET-LOCATION src; Get-Content a.js', null],
+    ['Set-Location src && Get-Content ../README.md', T_OUT], // (k6) the .. is outside from the hook's directory
+    ['Set-Location src && Get-Content a.js > ../victim.txt', T_OUT], // (k6)
+    ['Set-Location src && Get-Content a.js > victim.txt', null],
+    ['Set-Location src && Get-Content a.js > ../../victim.txt', T_OUT],
+  ]);
+});
+
+test('confine on: directory changes (k5, R4-3): a Bash word that is a changer or lead word only when case is ignored is a program, so the directory is unknown', () => {
+  const p = cdProject(K5_LIST);
+  table(p, dBash, [
+    ...['CD src', 'Cd src', 'PUSHD src', 'TIME cd src', 'command CD src', 'COMMAND cd src', 'Command cd src', 'BUILTIN cd src', 'cd.exe src'].map((c) => [c + ' && cat a.js > ../victim.txt', T_UNKNOWN]),
+    ['CD src && cat README.md', T_UNKNOWN],
+    // no changer, or the lower-case builtin: as before
+    ['TIME ls && cat README.md', null],
+    ['cd src && cat a.js', null],
+  ]);
+});
+
+test('confine on: directory changes (k5): a command word written as a path whose last component is a changer is a change with an unknown target, in both shells', () => {
+  const p = cdProject(K5_LIST);
+  table(p, dBash, [
+    ['./cd src && cat a.js', T_UNKNOWN],
+    ['/usr/bin/cd src && cat a.js', T_UNKNOWN],
+    ['command ./cd src && cat a.js > ../victim.txt', T_UNKNOWN],
+    // no later command: nothing to judge against the unknown directory
+    ['./cd src', null],
+    // a path whose last component is not a changer stays a plain program
+    ['/usr/bin/time cd src && cat a.js > ../victim.txt', T_OUT],
+  ]);
+  table(p, dPs, [
+    ['Set-Location src && Microsoft.PowerShell.Management\\Set-Location .. && Set-Content -Path ../victim.txt -Value y', T_UNKNOWN],
+    ['Set-Location src && Microsoft.PowerShell.Management\\Set-Location .. && Get-Content README.md', T_UNKNOWN],
+    ['Set-Location src; Microsoft.PowerShell.Management\\Set-Location ..; Set-Content -Path ../victim.txt -Value y', T_UNKNOWN],
+    ['Set-Location src && .\\cd .. && Set-Content -Path ../victim.txt -Value y', T_UNKNOWN],
+    ['Microsoft.PowerShell.Management\\Set-Location src && Get-Content a.js', T_UNKNOWN],
+    ['Get-Content README.md', null],
+  ]);
+});
+
+// ---- round k6: a line is judged twice, with the directory changes followed and from the directory the hook reports ----------------------
+
+const K6_LIST = [...new Set([...K5_LIST, ...K2_LIST, 'ls', 'cat', 'find', 'mkdir', 'env', 'xargs', 'printf', 'command', 'builtin', 'time', 'enable', 'nice', 'x=1', 'A=1', 'CDPATH=docs', 'git', 'echo', 'test', 'true', 'rm'])];
+const K6_TAILS = [' && cat ../README.md', ' && cat README.md', ' && cat a.js > ../victim.txt', ' && rm -rf ../victim.txt', ' && rm -rf nested', ' && cat ../../x.txt', '; cat ../README.md', ' || cat a.js > ../victim.txt', ' > ../out.txt', ' && ls .. > out.txt', ''];
+const K6_HEADS = [
+  // plain changes, F1-F6
+  'cd src', 'cd src/sub', 'cd ..', 'cd docs', 'cd lib', 'cd nope', 'cd -', 'cd', 'cd src; cd ..', 'cd src && cd ..', 'pushd src', 'pushd src && popd', 'popd', 'cd src || cd docs', 'ls || cd src',
+  'test -d src && cd src', '(cd src)', '(cd src;', '{ cd src;', '{ cd src; }', 'cd src &', 'cd src |', 'cd src > out.txt;', 'cd src 2>/dev/null', '! cd nope', '! cd src', 'if cd src; then', 'while cd src; do', 'for x in 1 2; do cd src; done;',
+  'cd a/b/c/lnk', 'cd -P a/b/c/lnk', 'cd .claude/worktrees/x',
+  // R2-1 to R2-4, R3-1 to R3-4
+  'builtin cd src', 'command cd src', 'command -p cd src', 'command -- cd src', 'command -v cd src', 'command -V cd src', 'command -x cd src', 'command time -p cd src', 'command time cd src', 'time cd src', 'time -p cd src',
+  'time -p -p cd src', 'time -p -- cd src', 'time -p time cd src', 'time time cd src', '! time cd src', 'time ! cd src', 'builtin builtin cd src', 'builtin time cd src', '"time" cd src', "'time' cd src", 't""ime cd src',
+  'enable -n cd; cd src', 'eval cd src;', 'mapfile -t x < a.js; cd src', 'cd nope/deeper', 'cd x.txt', 'cd notadir.txt',
+  // wrappers, assignments, case, paths
+  'env cd src', 'nice cd src', 'nohup cd src', 'sudo cd src', 'xargs cd src', 'timeout 5 cd src', 'stdbuf -o0 cd src', 'setsid cd src', 'exec cd src', 'x=1 cd src', 'A=1 B=2 pushd src', 'CDPATH=docs cd nested', 'x=1 command cd src',
+  'CD src', 'Cd src', 'PUSHD src', 'TIME cd src', 'command CD src', 'COMMAND cd src', 'BUILTIN cd src', 'cd.exe src', './cd src', '/usr/bin/cd src', '/usr/bin/time cd src', 'time ./cd src',
+  // braces and process substitution (R4-1 and the addition)
+  'echo { cd src', 'echo } cd src', 'echo a { cd src', 'echo { { cd src', 'echo { pushd src', 'echo { builtin cd src', 'echo { command cd src', 'echo { time cd src', 'printf %s { cd src', ': { cd src', 'true { cd src',
+  'echo <(true) { cd src', 'cat <(echo a) { cd src', 'echo (true) { cd src', 'xargs -I{} cd src', 'xargs -I {} cd src', 'echo {} cd src', 'echo hi{ cd src', 'echo hi} cd src', 'xargs echo }cd src',
+  // git -C
+  'git -C src status', 'git -C .. status', 'git -C src -C .. log -n 1', 'git -C src -C ../.. log -n 1', 'git -C src/sub -C ../.. log -n 1', 'git -C src log -n 1', 'git --no-pager -C src log -n 1', 'git -C src --no-pager log -n 1',
+  'git -C docs rm -r nested', 'git -C docs/nested rm -r .', 'git -C .claude status', 'git -C .claude/worktrees/x clean -fdx', 'git -C src restore a.js', 'git -C src restore ../README.md', 'git -C src rm a.js', 'git -C lib restore plain/p.txt',
+  'cd src && git -C .. status', 'cd src && git -C sub log -n 1', 'cd docs && git -C nested rm -r .', 'git -C ~ status', 'git -C "src/*" status', 'git -C "" status', 'git -C src commit -m "fix: x"',
+];
+const K6_PS_HEADS = [
+  'Set-Location src', 'Set-Location ..', 'Set-Location docs', 'Set-Location nope', 'Push-Location src', 'Pop-Location', 'sl src', 'cd src', 'cd..', 'cd\\', 'cd~', 'Set-Location -LiteralPath src', 'Set-Location src -ErrorAction Stop',
+  'Set-Location src -WhatIf', 'command Set-Location src', 'builtin Set-Location src', 'time Set-Location src', '! Set-Location src', '& Set-Location src', 'SET-LOCATION src', 'Microsoft.PowerShell.Management\\Set-Location src', '.\\cd src',
+  'Set-Location src && Microsoft.PowerShell.Management\\Set-Location ..', 'Set-Location src && Set-Location ..', 'git -C src status', 'git -C .. status', 'Set-Location src; ls (Set-Location ..)',
+];
+const K6_PS_TAILS = [' && Get-Content ../README.md', ' && Get-Content README.md', ' && Set-Content -Path ../victim.txt -Value y', ' && Remove-Item -Recurse nested', '; Get-Content ../README.md', ' || Set-Content -Path ../victim.txt -Value y', ''];
+// every -C <dir> pair of a git command removed
+const noDashC = (line) => line.replace(/\bgit((?:\s+--no-pager)?)((?:\s+-C\s+(?:"[^"]*"|'[^']*'|\S+))+)/g, 'git$1');
+
+test('confine on: directory changes (k6): a line allowed with the changes followed is allowed with no tracking at all once its git -C pairs are removed', () => {
+  const p = cdProject(K6_LIST);
+  const corpus = [];
+  for (const h of K6_HEADS) for (const t of K6_TAILS) corpus.push(['Bash', h + t]);
+  for (const h of K6_PS_HEADS) for (const t of K6_PS_TAILS) corpus.push(['PowerShell', h + t]);
+  assert.ok(corpus.length >= 400, `the corpus has ${corpus.length} lines`);
+  let allowed = 0;
+  const broken = [];
+  for (const [tool, line] of corpus) {
+    const r = decide(p, tool, { command: line });
+    if (r !== null) continue;
+    allowed++;
+    const plain = decide(p, tool, { command: noDashC(line) }, {}, {}, { untracked: true });
+    if (plain !== null) broken.push(`${tool}: ${line} -> ${plain}`);
+  }
+  assert.ok(allowed >= 100, `only ${allowed} of ${corpus.length} lines are allowed: the property would hold for nothing`);
+  assert.deepEqual(broken, []);
+  // the line of the review that the walk alone let through: ../victim.txt is outside from the hook's directory
+  dNo(dBash(p, 'echo { cd src && cat a.js > ../victim.txt'), T_UNKNOWN);
+  assert.match(decide(p, 'Bash', { command: 'echo { cd src && cat a.js > ../victim.txt' }, {}, {}, { untracked: true }) || '', T_OUT);
+});
+
+test('confine on: directory changes (k6): the text shown is the unknown-directory text when the tracked pass gives it, otherwise the text of the plain pass', () => {
+  const p = cdProject(K6_LIST);
+  table(p, dBash, [
+    ['cd src && cat ../README.md', T_OUT],
+    ['cd - && cat ../README.md', T_UNKNOWN],
+    ['cd src && cat ../../x.txt', T_OUT],
+    ['git -C .claude status', T_CLAUDE],
+    ['git -C src status', null],
+    ['cd src && cat a.js', null],
+    ['(cd src && ls) && cat README.md', null],
+  ]);
+});
+
+test('confine on: directory changes (k6, addition): a { after a closing ) or } is not in command position', () => {
+  const p = cdProject(K6_LIST);
+  table(p, dBash, [
+    ...['echo <(true) { cd src', 'cat <(echo a) { cd src', 'echo (true) { cd src', '(true) { cd src', 'echo <(true) { pushd src', 'echo <(true) { builtin cd src', 'echo <(true) { time cd src', 'echo <(true) { { cd src'].map((c) => [c + ' && cat a.js > ../victim.txt', T_UNKNOWN]),
+    ...[' && rm -rf ../victim.txt', ' && cat ../x.txt', ' && cat README.md > ../victim.txt'].map((t) => [`echo <(true) { cd src${t}`, T_UNKNOWN]),
+    ['echo <(true) { cd src/sub && cat b.js > ../../victim.txt', T_UNKNOWN],
+    ['echo $(true) { cd src && cat a.js > ../victim.txt', T_VARS],
+    // a { at the start, after an operator or after a reserved word is still a group
+    ['true && { cd src; cat a.js; }', null],
+    ['(true); { cd src; cat a.js; }', null],
+    ['(true) && { cd src; cat a.js; }', null],
+    ['{ true; } && { cd src; cat a.js; }', null],
+  ]);
+});
+
+// ---- round k7: git started in another directory finds no repository but the project's own ---------------------------------------------
+
+// cdProject plus: src/evil a directory of plain files shaped like a repository (HEAD, objects, refs, config), src/evil/deeper below it,
+// vendor/r a nested repository (.git directory), mod a submodule (a .git file), .claude/worktrees/x another worktree (a .git file), a
+// link to vendor/r inside the project (null where links cannot be made)
+function repoProject(commands) {
+  const p = cdProject(commands);
+  const mk = (rel, body = 'x') => {
+    const f = path.join(p, rel);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, body);
+  };
+  for (const rel of ['src/evil/HEAD', 'src/evil/config', 'src/evil/objects/keep', 'src/evil/refs/heads/keep', 'src/evil/deeper/f.txt', 'vendor/r/.git/HEAD', 'vendor/r/a.js', 'src/hc/HEAD', 'src/hc/commondir', 'src/hc/deeper/f.txt', 'src/ho/HEAD', 'src/ho/deeper/f.txt', 'src/gd/gitdir', 'src/gd/deeper/f.txt']) mk(rel);
+  mk('mod/.git', 'gitdir: ../.git/modules/mod');
+  mk('mod/a.js');
+  mk('.claude/worktrees/x/.git', 'gitdir: ../../../.git/worktrees/x');
+  let linked = true;
+  try {
+    fs.symlinkSync(path.join(p, 'vendor', 'r'), path.join(p, 'rlnk'), WIN ? 'junction' : 'dir');
+  } catch {
+    linked = false;
+  }
+  return { p, linked };
+}
+
+test('confine on: git -C and git after a followed change (k7): no repository but the project\'s own, nothing in front of it', () => {
+  const { p, linked } = repoProject([...CD_LIST, 'mkdir', 'head', 'coproc']);
+  const refused = [
+    'git -C src/evil status', 'git -C src/evil diff', 'git -C src/evil add .', 'git -C src/evil commit -m x', 'git -C src/evil/deeper status',
+    'git -C vendor/r status', 'git -C vendor/r add .', 'git -C vendor/r commit -m x', 'git -C mod status', 'git -C .claude/worktrees/x status',
+    'git -C nope status', 'git -C x.txt status', 'git -C SRC/EVIL status', 'git -C src/evil/../evil status',
+    'cd src/evil && git status', 'cd vendor/r && git commit -m x', 'pushd vendor/r && git status', 'cd src && cd evil && git status',
+    'mkdir -p t && git -C src status', 'cat a.js && git -C src status', 'git status && git -C src status', 'cd src && cat a.js && git status',
+  ];
+  if (linked) refused.push('git -C rlnk status', 'cd rlnk && git status');
+  for (const c of refused) dNo(dBash(p, c), PATHSPEC, `${c} -> ${dBash(p, c)}`);
+  const q = repoProject([...PS_CD_LIST, 'git status', 'Select-Object']).p;
+  dNo(dPs(q, 'Set-Location vendor/r; git status'), PATHSPEC);
+  dNo(dPs(q, 'Set-Location src/evil; git status'), PATHSPEC);
+  dNo(dPs(q, 'ls; git -C src status'), PATHSPEC);
+  table(p, dBash, [
+    ['git -C src status', null],
+    ['git -C src log -n 1', null],
+    ['git -C . status', null],
+    ['cd src && git status', null],
+    ['cd src && cd sub && git log -n 1', null],
+    ['git -C src status && ls', null],
+    ['git -C src/sub status', null],
+    ['cd src && git -C sub log -n 1', null],
+    ['git status', null],
+    ['(cd src && git status)', null],
+  ]);
+  assert.equal(dPs(q, 'Set-Location src; git status'), null);
+  // k8: a directory with only HEAD and commondir, only HEAD, only gitdir (and a directory below each) is a repository too
+  for (const d of ['src/hc', 'src/hc/deeper', 'src/ho', 'src/ho/deeper', 'src/gd', 'src/gd/deeper']) {
+    dNo(dBash(p, `git -C ${d} status`), PATHSPEC, d);
+    dNo(dBash(p, `cd ${d} && git status`), PATHSPEC, d);
+  }
+  // k8: git at the same time as another command: a pipeline part, a background command, a coproc
+  for (const c of ['git -C src log -n 5 | head', 'ls | git -C src status', 'git -C src status |& cat', 'git -C src status & ls', 'ls & git -C src status', 'git -C src status &', 'ls & cat a.js && git -C src status', 'cd src && git status | cat', 'cd src && git status & true', 'coproc ls; git -C src status', 'git -C src status; coproc ls']) {
+    dNo(dBash(p, c), PATHSPEC, `${c} -> ${dBash(p, c)}`);
+  }
+  for (const c of ['Get-Content a.js | git -C src status', 'git -C src log -n 5 | Select-Object -First 1', 'git -C src status & ls']) dNo(dPs(q, c), PATHSPEC, c);
+  table(p, dBash, [
+    ['git -C src status && ls', null],
+    ['git -C src status; ls', null],
+    ['git -C src status || ls', null],
+    ['git -C src status\nls', null],
+    ['git -C src status && ls | cat', PATHSPEC], // k9: a pipe anywhere in the line
+    ['git status | cat', null],
+    ['git status & ls', null],
+    ['cd src && git status && ls', null],
+  ]);
+  // k9: the whole line is free of anything concurrent or substituted, wherever it stands
+  for (const c of [
+    'git -C src status <(echo x > src/HEAD)', 'git -C src log <(echo x)', 'git -C src status >(cat)', 'echo <(ls) && git -C src status', 'git -C src log "$(cat x)"', 'git -C src status $(ls)', 'git -C src log `ls`',
+    'cd src && git status; echo $(date)', '{ cd src && git status; } | cat', '(cd src && git status) | cat', 'echo x | (cd src && git status)', 'echo "a|b" | (cd src && git status)',
+    'ls & (cd src && git status)', '(cd src && git status) &', '{ ls & }; cd src && git status', 'git -C src status; echo "a" &',
+  ]) dNo(dBash(p, c), /^isolation\.subagents: /, `${c} -> ${dBash(p, c)}`);
+  for (const c of ['git -C src status <(echo x > src/HEAD)', 'echo <(ls) && git -C src status', '{ cd src && git status; } | cat', '(cd src && git status) | cat', 'echo x | (cd src && git status)', 'ls & (cd src && git status)', 'git -C src status & ls']) dNo(dBash(p, c), /^isolation\.subagents: /);
+  for (const c of ['(Set-Location src); git status & ls', 'Set-Location src; git status (Get-Date)', 'git -C src status (New-Item src/HEAD)', 'git -C src status $(New-Item src/HEAD)', 'git -C src status @(1)', '(Set-Location src) & git status', 'git -C src status; { ls } & ls', 'ls; (Set-Location src); git status & ls', '{ Set-Location src; git status } | Write-Output', 'Write-Output x | git -C src status']) {
+    dNo(dPs(q, c), /^isolation\.subagents: /, `${c} -> ${dPs(q, c)}`);
+  }
+  table(p, dBash, [
+    ['git -C src status && echo "a | b & c"', null],
+    ["git -C src commit -m 'x | y & z'", null],
+    ['git -C src status 2>&1', null],
+    ['git -C src status > out.txt 2>&1 && ls', null],
+    ['(cd src && git status)', null],
+    ['{ cd src && git status; }', null],
+    ['git -C src status && ls', null],
+    ['git -C src status; ls', null],
+    ['git status | cat', null], // the hook's own directory: judged as on main
+    ['git log $(cat x)', T_VARS],
+  ]);
+  // git log -n 5 &> log.txt: allowed when main allows the plain form (checked below against the same redirect without -C)
+  assert.equal(dBash(p, 'git -C src log -n 5 &> log.txt'), dBash(p, 'git log -n 5 &> log.txt'));
+  // a $( inside single quotes is refused by the variables rule (as on main), never by this one
+  assert.equal(dBash(p, "git -C src commit -m 'x | y & $(z)'"), dBash(p, "git commit -m 'x | y & $(z)'"));
+  assert.equal(dPs(q, 'git -C src status; ls'), null);
+  assert.equal(dPs(q, '& git -C src status; ls'), null);
+  // git started in the directory the hook reports is judged as before, whatever it holds
+  for (const [dir, line] of [['vendor/r', 'git status'], ['src/evil', 'git status'], ['mod', 'git status'], ['src/evil', 'git -C . status']]) {
+    const r = decide(p, 'Bash', { command: line }, {}, { cwd: path.join(p, dir) });
+    assert.equal(r, null, `${dir}: ${line} -> ${r}`);
+  }
+});
+
+// ---- k10: a comment with a quote character or backtick on its line refuses the line (T_B16) ---------------------------------------
+test('confine on: a word-start # with a quote or backtick after it on its line is refused; other comments are judged as before (k10)', () => {
+  const T_COMMENT = /^isolation\.subagents: the command has a comment \(a # that starts a word\) with a quote character or backtick after it on the same line, which can hide the next line from the check, so the command is refused; write the comment without quote characters and backticks, or leave it out\.$/;
+  const PS_LIST = [...PS_CD_LIST, 'Set-Content'];
+  const bashLists = [cdProject(null), cdProject([...CD_LIST, 'cat', 'ls'])];
+  const ps = cdProject(PS_LIST);
+  const refusedBash = [
+    "ls #'\ncat ../x #'", 'ls #"\ncat ../x #"', 'ls #`\ncat ../x #`', "ls # it's", "ls #'\ncat ../x", "ls;#'\ncat ../x #'", "ls; #' \ncat ../x #'", "ls\n# fine\ncat x #'\ncat ../x #'",
+    "git -C src/half status & echo x #'\ncat ../x #'", "cd src/half #'\ngit status & echo x #'", "(ls #'\n) cat ../x", "ls </dev/null #'\ncat ../x #'", "cat $'a' # x", "ls <<EOF # x\nEOF #'",
+  ];
+  for (const p of bashLists) {
+    for (const c of refusedBash) dNo(dBash(p, c), /^isolation\.subagents: /, `${JSON.stringify(c)} -> ${dBash(p, c)}`);
+    for (const c of ["ls #'\ncat ../x #'", 'ls #"\ncat ../x #"', 'ls #`\ncat ../x #`', "ls # it's", "ls; #' \ncat ../x #'", "git -C src/half status & echo x #'\ncat ../x #'", "cd src/half #'\ngit status & echo x #'"]) {
+      dNo(dBash(p, c), T_COMMENT, `${JSON.stringify(c)} -> ${dBash(p, c)}`);
+    }
+    // judged as before: the second line is still read, and refused for what it names
+    dNo(dBash(p, 'ls # x\ncat ../x'), T_OUT);
+    for (const c of ['ls # a plain comment', 'ls # x\ncat README.md', 'ls "a # b\'s"', "ls 'a # b'", 'git commit -m "fix #12: it\'s done"', 'ls a#b', 'ls file#1']) {
+      const r = dBash(p, c);
+      assert.ok(r === null || !T_COMMENT.test(r), `${c} -> ${r}`);
+    }
+    for (const c of ['echo $#', 'echo ${#x}']) assert.ok(!T_COMMENT.test(dBash(p, c) || ''), c);
+  }
+  dOk(dBash(bashLists[0], 'ls # a plain comment'));
+  dOk(dBash(bashLists[0], "ls 'a # b'"));
+  dOk(dBash(bashLists[0], 'ls a#b'));
+  for (const c of ["ls # '\ncat ../x # '", 'ls # "\ncat ../x # "', "ls <# ' #>\ncat ../x <# ' #>", "ls #'\ncat ../x", "ls # it's", 'ls #`\ncat ../x #`', "ls <# x\n' #>"]) {
+    dNo(dPs(ps, c), T_COMMENT, `${JSON.stringify(c)} -> ${dPs(ps, c)}`);
+  }
+  dNo(dPs(ps, 'ls # x\ncat ../x'), T_OUT);
+  dOk(dPs(ps, 'ls # a plain comment'));
+  assert.ok(!T_COMMENT.test(dPs(ps, 'ls <# a block #>') || '')); // main reads <# as a redirect and refuses it, as before
+  dOk(dPs(ps, "Write-Output 'a # b'"));
+  assert.ok(!T_COMMENT.test(dPs(ps, 'git commit -m "fix #12"') || ''));
+});
+
+// ---- k11: the stop-parsing token --% in PowerShell refuses the line (T_B17) --------------------------------------------------------
+test('confine on: an unquoted --% word in a PowerShell command is refused, whatever follows it (k11)', () => {
+  const T_STOP = /^isolation\.subagents: the command uses the stop-parsing token --%, after which PowerShell reads the rest of the line as plain text, so the command cannot be judged; write the command without --%\.$/;
+  const T_COMMENT = /^isolation\.subagents: the command has a comment \(a # that starts a word\)/;
+  const dflt = cdProject(null);
+  const full = cdProject([...PS_CD_LIST, 'Set-Content', 'Write-Output', 'cat']);
+  for (const p of [dflt, full]) {
+    for (const c of ["ls --% '\nGet-Content ../x\nls --% '", 'ls --% "\nGet-Content ../x\nls --% "', "cat --% '\nGet-Content ../x\ncat --% '", "ls src --% '\nGet-Content ../x\nls src --% '", 'ls --% x', 'ls --%', "ls --% '\nx # '", "ls # x\nls --% '", "ls --% x # '", "ls\n--% '", "git -C src/half status --% '\ngit status --% '", "ls\t--%\tx", "ls; ls --% x"]) {
+      dNo(dPs(p, c), T_STOP, `${JSON.stringify(c)} -> ${dPs(p, c)}`);
+    }
+    for (const c of ["ls # --% '", "ls # --% '\nGet-Content ../x"]) assert.match(dPs(p, c) || '', T_COMMENT, c); // a comment holding it: the comment rule
+    dOk(dPs(p, 'ls # --% x'));
+    // k14: any unquoted token refuses, whatever stands around it (these three were "not T_B17" in k11)
+    for (const c of ['ls a--%b', 'ls a--% b', 'ls --%b', "ls --%,'\nRemove-Item ../x\nls --%,'", "ls --%, '\nRemove-Item ../x\nls --%, '", 'ls --%;', 'ls (--%)', "cat --%,'\nGet-Content ../x\ncat --%,'", 'ls --%)']) {
+      dNo(dPs(p, c), T_STOP, `${JSON.stringify(c)} -> ${dPs(p, c)}`);
+    }
+    for (const c of ["Write-Output '--%'", 'Write-Output "a --% b"']) {
+      const r = dPs(p, c);
+      assert.ok(r === null || !T_STOP.test(r), `${c} -> ${r}`);
+    }
+    // Bash is not touched: the same result as the line without the token rule
+    for (const c of ['ls --% x', "ls --% 'a'"]) assert.ok(!T_STOP.test(dBash(p, c) || ''), c);
+  }
+  dOk(dBash(dflt, 'ls --% x')); // a Bash line is judged as on main (allowed)
+});
+
+// ---- k12: PowerShell reads U+2013, U+2014 and U+2015 as a hyphen, so the token may be written with them ---------------------------
+test('confine on: the stop-parsing token written with an en dash, an em dash or a horizontal bar is refused as well (k12)', () => {
+  const T_STOP = /^isolation\.subagents: the command uses the stop-parsing token --%, after which PowerShell reads the rest of the line as plain text, so the command cannot be judged; write the command without --%\.$/;
+  const dflt = cdProject(null);
+  const full = cdProject([...PS_CD_LIST, 'Set-Content', 'Write-Output', 'cat']);
+  const dashes = ['-', ...[0x2013, 0x2014, 0x2015].map((c) => String.fromCharCode(c))];
+  let rows = 0;
+  for (const p of [dflt, full]) {
+    for (const a of dashes) {
+      for (const b of dashes) {
+        if (a === '-' && b === '-') continue; // k11
+        const tok = `${a}${b}%`;
+        for (const c of [`ls ${tok} '\nGet-Content ../x\nls ${tok} '`, `ls ${tok} "\nGet-Content ../x\nls ${tok} "`, `ls ${tok} x`, `ls src ${tok} '\nx # '`, `ls # x\nls ${tok} '`]) {
+          dNo(dPs(p, c), T_STOP, `${JSON.stringify(c)} -> ${dPs(p, c)}`);
+          rows++;
+        }
+        for (const c of [`Write-Output '${tok}'`, `Write-Output "a ${tok} b"`]) {
+          const r = dPs(p, c);
+          assert.ok(r === null || !T_STOP.test(r), `${c} -> ${r}`);
+          rows++;
+        }
+        dNo(dPs(p, `ls a${tok}b`), T_STOP, tok); // k14: was "not T_B17" in k12
+        rows++;
+        assert.ok(!T_STOP.test(dBash(p, `ls ${tok} x`) || ''), tok); // Bash is untouched
+      }
+    }
+  }
+  assert.equal(rows, 2 * 15 * 8);
 });

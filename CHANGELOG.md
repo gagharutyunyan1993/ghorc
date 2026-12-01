@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.14.1 - 2026-12-01
+
+### Changed
+- When the owner lists `cd`, `pushd`, `popd`, the PowerShell forms or `git`, a subagent line with a directory change or
+  a `git -C <dir>` is allowed only when two judgments both allow it: one reads every word from the starting directory,
+  as before this version (so a `..` after a change must also stay inside from there), the other follows the changes
+  and judges each later command from the directory it runs in (`cd docs && rm -rf nested` is refused when
+  `docs/nested` holds a `.claude`). Lines with a change are therefore judged more strictly than before; the only lines
+  newly allowed are `git -C <dir>` lines such as `git -C src status`. When the directory cannot be told (`cd -`, a
+  glob, a loop, `eval`, `CDPATH`, `x=1 cd`, a path-written changer), every later command of that shell context is
+  refused with T-B15, except text printers. A git that starts in another directory (`git -C <dir>`, or after a change)
+  is refused when `<dir>` is missing or it or a directory above it (up to the project root) holds an entry named `.git`,
+  `HEAD`, `commondir` or `gitdir`, when a command other than a change runs before it, or when the line holds a pipe, a
+  background `&`, a `coproc`, a substitution or an unclosed quote anywhere (`&&`, `||`, `;`, `2>&1`, `&>` are fine).
+  The default list is unchanged.
+
+### Fixed
+- A subagent's shell command with a comment (a `#` that starts a word) holding a quote character or backtick hid the
+  following line from the check, with any commands list, the default one included. Such a command is now refused;
+  write the comment without quote characters (`# do not use it`, not `# don't use it`) or leave it out.
+- A subagent's PowerShell command with the stop-parsing token `--%` anywhere outside quotes ran its rest unjudged when a
+  quote followed the token. Such a command is now refused, with any commands list; write it without `--%`.
+- A network path (`\\host\share`) outside the project is refused as text with the outside-the-project text, without a
+  file-system lookup of its host. Before, the lookup of an unknown host could take seconds, and the command was then
+  refused with the could-not-be-judged-in-time text.
+
+### Known limits
+- The directory option of other programs (`make -C`, `npm --prefix`, `tar -C`, `env -C`) is judged as a word but
+  the later words are not judged from it; the string of `bash -c` is not parsed; `env` in front of a program is not
+  looked through; a directory change does not carry into the next command of the agent; `CDPATH` is read from the
+  hook's environment, not from the agent's shell; a change made outside the line (an earlier call) is not seen; a
+  profile `cd` function or `cdable_vars` is not seen (only a line whose words are inside from both directories can be
+  affected), so do not list `cd` with one; only the spelling `git` gets the
+  git rules (`git.exe`, `GIT` do not); a callback of `mapfile -C`, `readarray -C`, `trap` or `eval` in a line with no
+  directory change is not seen (do not list them); the directory the line starts in is not checked as a repository, and
+  a repository made between judging and running is not seen; only a command read as `git` at the start of a command
+  gets the git rule (not `git.exe`, `GIT`, or git behind `env`, `xargs`, `time`, `command` or in `bash -c`).
+- The refusal of `add` and `run` inside a worker clone (C-29) recognises a clone only under the clones directory of the
+  `GHORC_TMP` in force; with another `GHORC_TMP` value the clone is treated as a project. Use one value per project.
+
 ## 0.14.0 - 2026-11-29
 
 ### Added
