@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.14.1 - 2026-12-01
 
 ### Changed
 - When the owner lists `cd`, `pushd`, `popd`, the PowerShell forms or `git`, a subagent line with a directory change or
@@ -20,8 +20,11 @@
 - A subagent's shell command with a comment (a `#` that starts a word) holding a quote character or backtick hid the
   following line from the check, with any commands list, the default one included. Such a command is now refused;
   write the comment without quote characters (`# do not use it`, not `# don't use it`) or leave it out.
-- A subagent's PowerShell command with the stop-parsing token `--%` as a word of its own ran its rest unjudged when a
+- A subagent's PowerShell command with the stop-parsing token `--%` anywhere outside quotes ran its rest unjudged when a
   quote followed the token. Such a command is now refused, with any commands list; write it without `--%`.
+- A network path (`\\host\share`) outside the project is refused as text with the outside-the-project text, without a
+  file-system lookup of its host. Before, the lookup of an unknown host could take seconds, and the command was then
+  refused with the could-not-be-judged-in-time text.
 
 ### Known limits
 - The directory option of other programs (`make -C`, `npm --prefix`, `tar -C`, `env -C`) is judged as a word but
