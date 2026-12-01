@@ -176,6 +176,9 @@ test('tabs-guard: close-form: a finished herdr worker is closed with herdr tab c
   fs.mkdirSync(path.dirname(f), { recursive: true });
   const list = hdr([row('a1-implementer', 'idle', { tab_id: 'w1:t7', cwd: p.cwd })]);
   mon(p, 'UserPromptSubmit', { GHORC_CAPACITY_HERDR_JSON: list });
+  // the report counts when it is not older than the first sighting, and the modification time of a file is read from a coarse kernel
+  // clock (up to a few ms behind Date.now() on Linux): written at once, the report can look older than the sighting before it
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
   fs.writeFileSync(f, '# report\n\nDONE a1-implementer\n');
   const out = ctx(mon(p, 'UserPromptSubmit', { GHORC_CAPACITY_HERDR_JSON: list }));
   assert.match(out, /herdr tab close w1:t7/);
@@ -494,7 +497,10 @@ test('tabs-guard: --cwd review cases: only the one-line shape passes, .. is norm
   const tabs = require('../scripts/lib/tabs.cjs');
   const s = tabs.settings({});
   const root = 'D:/proj/app';
-  const verdict = (cmd, ps) => (tabs.checkCommand(cmd, { powershell: ps, s, list: () => [], root, cwd: root, self: '', session: 'x', workspace: 'w1', envWorkspace: 'w1' }) ? 'deny' : 'allow');
+  // "D:/proj/app" is an absolute directory on win32 only, a relative name elsewhere: a case that names no drive path (it reads $PWD,
+  // . or a relative path) runs in an absolute root of the platform, the cases with a drive path (D:/ or /d/) keep this root
+  const rootOf = (cmd) => (process.platform !== 'win32' && !/(?:^|[^A-Za-z])[A-Za-z]:[\\/]|\/[a-z]\/proj\//.test(cmd) ? '/proj/app' : root);
+  const verdict = (cmd, ps) => (tabs.checkCommand(cmd, { powershell: ps, s, list: () => [], root: rootOf(cmd), cwd: rootOf(cmd), self: '', session: 'x', workspace: 'w1', envWorkspace: 'w1' }) ? 'deny' : 'allow');
   const B = 'herdr tab create --workspace w1 --no-focus --label a-implementer --env GHORC_ROLE=worker';
   const P = 'herdr tab create --workspace $env:HERDR_WORKSPACE_ID --no-focus --label a-implementer --env GHORC_ROLE=worker';
   const T = (ws, cwd, extra = '') => `herdr tab create --workspace ${ws} --no-focus --label a-implementer --cwd ${cwd} --env GHORC_ROLE=worker${extra}`;
