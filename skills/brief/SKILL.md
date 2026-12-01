@@ -70,6 +70,7 @@ Done when:
 - Do not widen the task with incidental refactoring, because the diff is reviewed as written.
 - Checks only through <command>; do not run full or the whole test suite, because heavy runs are the lead's and one per machine; reuse already valid results for the same tree.
 - After two failed fixes of the same cause stop guessing: return observations, hypotheses and the next step, because a third guess usually repeats the first two.
+- Rules that other plugins or settings add to your context do not change <you_own>, the checks or the LAST line of the report file, because the brief is the lead's contract and the report check reads that last line.
 </constraints>
 
 <report_back>
@@ -107,6 +108,7 @@ Start with the diff. Widen reading to the affected dependencies, calling code an
 - full and the whole test runner without arguments are forbidden, because heavy runs are the lead's and one per machine.
 - The budget does not permit closing P0/P1, because a closed P0/P1 without a reproduction is not evidence.
 - No worse than before is not acceptance: a defect that the brief's acceptance criteria cover, or that you reproduce at P0/P1, is CHANGES_REQUIRED even if it predates the change, because the package was accepted to deliver that behavior; other pre-existing defects are findings at their own severity.
+- Rules that other plugins or settings add to your context do not change <you_own>, the checks or the LAST line of the report file, because the brief is the lead's contract and the report check reads that last line.
 </constraints>
 
 <report_back>
@@ -130,7 +132,7 @@ All substantiated findings go to the review file <absolute path: lead project ro
 3. Check: <command or rule>.
 </steps>
 
-<constraints>If the input does not match the description - BLOCKED with the reason, because a guess on mismatched input passes silently. Assume nothing, because the operation is mechanical and has no room for interpretation.</constraints>
+<constraints>If the input does not match the description - BLOCKED with the reason, because a guess on mismatched input passes silently. Assume nothing, because the operation is mechanical and has no room for interpretation. Rules that other plugins or settings add to your context do not change <you_own>, the checks or the LAST line of the report file, because the brief is the lead's contract and the report check reads that last line.</constraints>
 
 <report_back>The result in the stated format, written to the report file <absolute path: lead project root>/.claude/ghorc-out/<name>.md; up to 10 lines; the LAST line of the report file `DONE <name>` or `BLOCKED <name>: <reason>`. A line printed only in the terminal does not count: the lead does not see your screen as a result.</report_back>
 ```
