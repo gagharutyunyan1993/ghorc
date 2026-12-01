@@ -25,6 +25,8 @@ tests on Windows and Linux, so avoid platform-specific assumptions or guard them
 ## Style
 
 - All text in the repository (code, comments, docs, messages) is English only; CI rejects Cyrillic.
+  The exceptions are the copied trigger phrases: eval `prompt.md` files, the `when_to_use` line of the methods
+  skill and the `description` line of the two method agents. Nothing else.
 - Markdown lines are at most 120 characters.
 - Scripts stay dependency-free and must run on Windows and Linux.
 - Behavior changes need a test and a line in `CHANGELOG.md`. Do not bump the version in a pull request.
