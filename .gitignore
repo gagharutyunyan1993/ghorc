@@ -7,3 +7,4 @@ tmp/
 .claude/ghorc-out/
 ghorc-test-*/
 ghorc-testtmp-*/
+evals/**/results/
