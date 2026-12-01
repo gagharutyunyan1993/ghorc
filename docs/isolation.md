@@ -77,9 +77,10 @@ is added. The main session is never checked (a profiled worker is, see [below](#
   inside quotes (`git commit -m "fix #12"`), a `#` inside a word (`a#b`, `$#`), and a comment with no quote character,
   after which the next line is judged as usual.
 - **The stop-parsing token in PowerShell.** With every command list, a PowerShell command is refused when it holds an
-  unquoted `--%` as a word of its own, whatever follows it. After that token PowerShell reads the rest of the line as
+  unquoted `--%` anywhere (also glued to other characters, also written with the dash characters PowerShell reads as a
+  hyphen), whatever follows it. After that token PowerShell reads the rest of the line as
   plain text, which the check cannot read the same way, so a quote after it could hide the next line. Write the
-  command without `--%`. Not affected: `'--%'` inside quotes, a `--%` inside a longer word, and Bash.
+  command without `--%`. Not affected: `'--%'` inside quotes, and Bash.
 - **Name the files a git command changes.** The git subcommands `status`, `diff`, `log`, `show`, `rev-parse`, `ls-files`,
   `add` and `commit` are not judged this way. The pathspec subcommands are `clean`, `stash` (only `push`, `save` or no action), `checkout`, `reset`, `worktree` (only
   `add`), `mv`, `rm` and `restore`: every word that is not an option is judged as a path word; for `restore`, `rm` and
@@ -207,7 +208,8 @@ is added. The main session is never checked (a profiled worker is, see [below](#
 - **Be judged within 3 seconds.** The judging of a command runs in a worker thread, and the hook waits for it until 3
   seconds after the hook process started. A command that is not judged by then is refused (`the command could not be
   judged in time`, text below). If the thread cannot be created the call is judged in the hook's own thread, without the
-  limit.
+  limit. A network path (`\\host\share`) outside the project is refused as text with the outside-the-project text,
+  without a file-system lookup of its host, so an unknown host does not cost the seconds of that limit.
 
 **Reading the key (fail closed).** The key counts as on for every value except: absent, `"off"`, `false` and `null`. So
 `"on"`, `"ON"`, `true` and `"maybe"` all confine; the last three make the config invalid, and then every subagent call is
