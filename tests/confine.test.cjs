@@ -3520,3 +3520,39 @@ test('confine on: git -C and git after a followed change (k7): no repository but
     assert.equal(r, null, `${dir}: ${line} -> ${r}`);
   }
 });
+
+// ---- k10: a comment with a quote character or backtick on its line refuses the line (T_B16) ---------------------------------------
+test('confine on: a word-start # with a quote or backtick after it on its line is refused; other comments are judged as before (k10)', () => {
+  const T_COMMENT = /^isolation\.subagents: the command has a comment \(a # that starts a word\) with a quote character or backtick after it on the same line, which can hide the next line from the check, so the command is refused; write the comment without quote characters and backticks, or leave it out\.$/;
+  const PS_LIST = [...PS_CD_LIST, 'Set-Content'];
+  const bashLists = [cdProject(null), cdProject([...CD_LIST, 'cat', 'ls'])];
+  const ps = cdProject(PS_LIST);
+  const refusedBash = [
+    "ls #'\ncat ../x #'", 'ls #"\ncat ../x #"', 'ls #`\ncat ../x #`', "ls # it's", "ls #'\ncat ../x", "ls;#'\ncat ../x #'", "ls; #' \ncat ../x #'", "ls\n# fine\ncat x #'\ncat ../x #'",
+    "git -C src/half status & echo x #'\ncat ../x #'", "cd src/half #'\ngit status & echo x #'", "(ls #'\n) cat ../x", "ls </dev/null #'\ncat ../x #'", "cat $'a' # x", "ls <<EOF # x\nEOF #'",
+  ];
+  for (const p of bashLists) {
+    for (const c of refusedBash) dNo(dBash(p, c), /^isolation\.subagents: /, `${JSON.stringify(c)} -> ${dBash(p, c)}`);
+    for (const c of ["ls #'\ncat ../x #'", 'ls #"\ncat ../x #"', 'ls #`\ncat ../x #`', "ls # it's", "ls; #' \ncat ../x #'", "git -C src/half status & echo x #'\ncat ../x #'", "cd src/half #'\ngit status & echo x #'"]) {
+      dNo(dBash(p, c), T_COMMENT, `${JSON.stringify(c)} -> ${dBash(p, c)}`);
+    }
+    // judged as before: the second line is still read, and refused for what it names
+    dNo(dBash(p, 'ls # x\ncat ../x'), T_OUT);
+    for (const c of ['ls # a plain comment', 'ls # x\ncat README.md', 'ls "a # b\'s"', "ls 'a # b'", 'git commit -m "fix #12: it\'s done"', 'ls a#b', 'ls file#1']) {
+      const r = dBash(p, c);
+      assert.ok(r === null || !T_COMMENT.test(r), `${c} -> ${r}`);
+    }
+    for (const c of ['echo $#', 'echo ${#x}']) assert.ok(!T_COMMENT.test(dBash(p, c) || ''), c);
+  }
+  dOk(dBash(bashLists[0], 'ls # a plain comment'));
+  dOk(dBash(bashLists[0], "ls 'a # b'"));
+  dOk(dBash(bashLists[0], 'ls a#b'));
+  for (const c of ["ls # '\ncat ../x # '", 'ls # "\ncat ../x # "', "ls <# ' #>\ncat ../x <# ' #>", "ls #'\ncat ../x", "ls # it's", 'ls #`\ncat ../x #`', "ls <# x\n' #>"]) {
+    dNo(dPs(ps, c), T_COMMENT, `${JSON.stringify(c)} -> ${dPs(ps, c)}`);
+  }
+  dNo(dPs(ps, 'ls # x\ncat ../x'), T_OUT);
+  dOk(dPs(ps, 'ls # a plain comment'));
+  assert.ok(!T_COMMENT.test(dPs(ps, 'ls <# a block #>') || '')); // main reads <# as a redirect and refuses it, as before
+  dOk(dPs(ps, "Write-Output 'a # b'"));
+  assert.ok(!T_COMMENT.test(dPs(ps, 'git commit -m "fix #12"') || ''));
+});

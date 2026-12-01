@@ -82,7 +82,10 @@ const T_B14 =
 const T_B15 = (chg, w) =>
   `${P}the command changes directory with "${chg}" and the directory it ends in cannot be told from the text, so ${w} cannot be judged ` +
   'against it; use a path from the project directory instead of changing directory.';
-const HINT_DIR = ' Run the command from the project directory and name paths from there.';
+const T_B16 =
+  `${P}the command has a comment (a # that starts a word) with a quote character or backtick after it on the same line, which can hide ` +
+  'the next line from the check, so the command is refused; write the comment without quote characters and backticks, or leave it out.';
+const HINT_DIR =' Run the command from the project directory and name paths from there.';
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isoOf = (cfg) => (cfg && isObj(cfg.isolation) ? cfg.isolation : {});
@@ -1843,7 +1846,58 @@ function shellReason(command, powershell, roots, commands, cwd, depth = 0, mode 
 // judges every word from the real one, so nothing is allowed that a line without the change would not be. Shown when both refuse: the
 // text of the tracked pass when it is T-B15, otherwise the text of the plain pass. A line with no change is judged once.
 const TRACKED_UNKNOWN = /^isolation\.subagents: the command changes directory with ".*" and the directory it ends in cannot be told from the text/;
+
+// A comment runs to the end of its line, so a quote in it opens nothing, but the quote scan of the words reads it as an opening quote
+// that holds the next line (`ls #'` + line break + `cat ../x #'`). The parser is not taught comments: a line is refused (T_B16) when the
+// FIRST # outside quotes that starts a word (Bash: the start, a blank, or one of ; & | ( ) { } < > and a backtick; PowerShell: every
+// unquoted #, and <# for a block comment, whose rest of the text counts) has a ', a " or a backtick after it on its line. A comment with
+// none cannot change the quote state and the scan goes on after the line break. Where the scan cannot tell what is quoted (a $' or $"
+// string, a PowerShell here-string, a here-document operator the reader did not take, in a text that holds a #) the line is refused.
+const COMMENT_START = /[\s;&|(){}<>`]/;
+function commentReason(command, powershell) {
+  const text = String(command).replace(LINE_BREAKS, '\n');
+  const s = powershell ? text : heredocs(text).words;
+  if (!s.includes('#')) return null;
+  if (powershell ? /@['"]/.test(s) : /\$['"]/.test(s)) return T_B16;
+  let quote = '';
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (quote) {
+      if (c === (powershell ? '`' : '\\') && quote === '"') i++;
+      else if (c === quote) quote = '';
+      continue;
+    }
+    if (c === (powershell ? '`' : '\\')) {
+      i++;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      continue;
+    }
+    if (!powershell && c === '<' && s[i + 1] === '<') {
+      if (s[i + 2] !== '<' && !readHeredocs(text).all.size) return T_B16; // a here-document the reader did not take: its body is unread
+      i += 2;
+      continue;
+    }
+    if (powershell && c === '<' && s[i + 1] === '#') {
+      if (/['"`]/.test(s.slice(i + 2))) return T_B16;
+      const end = s.indexOf('#>', i + 2);
+      i = end < 0 ? s.length : end + 1;
+      continue;
+    }
+    if (c !== '#' || !(powershell || i === 0 || COMMENT_START.test(s[i - 1]))) continue;
+    const e = s.indexOf('\n', i);
+    const stop = e < 0 ? s.length : e;
+    if (/['"`]/.test(s.slice(i, stop))) return T_B16;
+    i = stop;
+  }
+  return null;
+}
+
 function lineReason(command, powershell, roots, commands, cwd, untracked) {
+  const comment = commentReason(command, powershell);
+  if (comment) return comment;
   if (untracked) return shellReason(command, powershell, roots, commands, cwd, 0, { plain: true, tracked: false, home: cwd });
   const mode = { plain: false, tracked: false, home: cwd };
   const followed = shellReason(command, powershell, roots, commands, cwd, 0, mode);
