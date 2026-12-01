@@ -76,6 +76,10 @@ is added. The main session is never checked (a profiled worker is, see [below](#
   comment without quote characters (`# do not use it`, not `# don't use it`) or leave it out. Not affected: a `#`
   inside quotes (`git commit -m "fix #12"`), a `#` inside a word (`a#b`, `$#`), and a comment with no quote character,
   after which the next line is judged as usual.
+- **The stop-parsing token in PowerShell.** With every command list, a PowerShell command is refused when it holds an
+  unquoted `--%` as a word of its own, whatever follows it. After that token PowerShell reads the rest of the line as
+  plain text, which the check cannot read the same way, so a quote after it could hide the next line. Write the
+  command without `--%`. Not affected: `'--%'` inside quotes, a `--%` inside a longer word, and Bash.
 - **Name the files a git command changes.** The git subcommands `status`, `diff`, `log`, `show`, `rev-parse`, `ls-files`,
   `add` and `commit` are not judged this way. The pathspec subcommands are `clean`, `stash` (only `push`, `save` or no action), `checkout`, `reset`, `worktree` (only
   `add`), `mv`, `rm` and `restore`: every word that is not an option is judged as a path word; for `restore`, `rm` and
@@ -301,6 +305,10 @@ Every refusal is logged to the denial log. The reader of the tool, path, pattern
   quote characters and backticks, or leave it out.` The command holds a comment with a `'`, a `"` or a backtick after
   the `#` on its line; see "A comment with a quote character" above. It is refused before every other judgment, with
   every command list. Rewrite the comment (`# do not use it`) or drop it.
+- `isolation.subagents: the command uses the stop-parsing token --%, after which PowerShell reads the rest of the line
+  as plain text, so the command cannot be judged; write the command without --%.` A PowerShell command holds an
+  unquoted `--%`; see "The stop-parsing token in PowerShell" above. It is refused with every command list. Write the
+  command without `--%`.
 - `isolation.subagents: a subagent command may not use variables, substitutions or backticks while confinement is on
   (they hide paths): write the values out. Write the command without variables, substitutions and here-documents; a
   commit message goes into one or more plain -m "..." words.` Rewrite the command with the values written out and the

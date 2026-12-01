@@ -20,6 +20,8 @@
 - A subagent's shell command with a comment (a `#` that starts a word) holding a quote character or backtick hid the
   following line from the check, with any commands list, the default one included. Such a command is now refused;
   write the comment without quote characters (`# do not use it`, not `# don't use it`) or leave it out.
+- A subagent's PowerShell command with the stop-parsing token `--%` as a word of its own ran its rest unjudged when a
+  quote followed the token. Such a command is now refused, with any commands list; write it without `--%`.
 
 ### Known limits
 - The directory option of other programs (`make -C`, `npm --prefix`, `tar -C`, `env -C`) is judged as a word but

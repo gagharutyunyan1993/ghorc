@@ -68,6 +68,10 @@ action are in that page. The beginning of each text is quoted here exactly as th
   `'`, a `"` or a backtick after the `#` on the same line; this is refused with every command list, the default one
   included. Write the comment without quote characters (`# do not use it`) or leave it out. A `#` inside quotes
   (`git commit -m "fix #12"`) or inside a word (`a#b`) is not a comment and is judged as before.
+- `isolation.subagents: the command uses the stop-parsing token --%, after which PowerShell reads the rest of the line
+  as plain text, so the command cannot be judged; write the command without --%.` A PowerShell command holds `--%`
+  as a word of its own, whatever follows it; this is refused with every command list, the default one included.
+  Write the command without `--%` (the arguments written as usual). `'--%'` inside quotes and Bash are not affected.
   The quoted text can also be the
   program after `find -exec`, `-execdir`, `-ok` or `-okdir`, or a fourth level of nested `find` (that text names the
   inner command although the cause is the depth).
