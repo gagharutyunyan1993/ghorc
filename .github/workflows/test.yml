@@ -25,6 +25,10 @@ jobs:
           msg=$(grep -A14 '^not ok' test.log | head -c 5000 | awk '{printf "%s%%0A", $0}')
           echo "::error title=failing tests::$msg"
           exit 1
+      - name: Leak guard, pattern pass
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: node scripts/check-public.cjs --ci
       - name: No Cyrillic in tracked files (copied trigger phrases excepted)
         if: matrix.os == 'ubuntu-latest'
         shell: bash
