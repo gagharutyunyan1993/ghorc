@@ -1,12 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.14.2 - 2026-12-01
 
 ### Fixed
 - The unattended runner read a stream line of a session that was longer than the line limit as an ordinary event
   when the whole line, with its newline, arrived in one piece (seen on Windows with Node 20, where a pipe delivers
   large pieces). Such a line is now dropped and counted as noise, as a long line that arrives in several pieces
   already was.
+- The test suite now passes on Linux and on GitHub's Windows runners. Tests that assumed Windows paths, a machine
+  that had been up for hours, or a temporary directory without a short name were made to fit the platform; no
+  behaviour of the plugin changed.
 
 ## 0.14.1 - 2026-12-01
 
