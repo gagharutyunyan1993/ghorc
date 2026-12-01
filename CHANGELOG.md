@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- The unattended runner read a stream line of a session that was longer than the line limit as an ordinary event
+  when the whole line, with its newline, arrived in one piece (seen on Windows with Node 20, where a pipe delivers
+  large pieces). Such a line is now dropped and counted as noise, as a long line that arrives in several pieces
+  already was.
+
 ## 0.14.1 - 2026-12-01
 
 ### Changed
