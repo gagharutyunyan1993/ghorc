@@ -73,6 +73,36 @@ what was not run live: [docs/isolation.md](docs/isolation.md#worker-clones-known
   `skills/methodology-driven-thinking/SKILL.md` exists in its install directory (existence, no contents; a network path
   is skipped).
 
+## Leak guard and per-user files (0.16.0)
+
+`scripts/check-public.cjs` checks what a push to a public remote would publish against a denylist you keep outside
+every repository. It runs as a git pre-push hook (`--install-hook`) and reads local refs only; it makes no network
+call of its own (in a partial clone git itself may download the objects a scan needs). It fails closed: with a
+missing, empty or unparsable denylist a push to a public remote is blocked (exit code 2).
+`--ci` prints neither a term nor file content. The hook is a file in one clone's `.git/`, so it does not cover a push
+made by a worker clone, by the unattended runner (both run git with an empty hooks directory) or by a clone you did
+not install it in. Flags and messages: [docs/features.md](docs/features.md#leak-guard).
+
+A scan leaves out only what is already public: commits that the remote itself reports and tips the guard recorded for
+the same push URL, spelled the same way, after a clean scan (`ghorc-check-public.seen` in the common git directory;
+another spelling of the same repository costs a full scan). Remote-tracking refs are not trusted, so a re-pointed
+remote is scanned from the root. In a shallow clone nothing is recorded and the hook says on stderr that the history
+is truncated. For a remote that is already public the owner runs `check-public.cjs --baseline <remote>` once after
+`--install-hook`; it exits 2 for a missing remote, a shallow clone and a remote whose URL is not among its push URLs.
+Never run it after `git remote set-url`: the guard cannot tell a re-pointed remote from an unchanged one, and the old
+history would count as public (run `git fetch --prune <remote>` first if in doubt).
+A changed denylist, allowlist or guard text rescans everything. A ref that points to a tree or a blob is a finding.
+A binary file is scanned as text too (about 0.4 s per MB). A foreign pre-push hook gets the guard block pasted at its
+top; `--preflight` accepts it only with the exact printed lines (a call followed by `|| true`, `; exit 0` or `&` does
+not count) and reports the hook as missing otherwise.
+
+`~/.ghorc/` holds `denylist.txt` and `user.json` (`GHORC_HOME`, `GHORC_DENYLIST_FILE` and `GHORC_USER_FILE` move
+them). No Claude Code hook of ghorc reads `denylist.txt`; only the pre-push guard does. The setup item `denylist`
+checks only that the file exists.
+
+Local-files mode (setup item `localFiles`) adds `.claude/ghorc.json` to `.git/info/exclude`, so a shared repository
+does not get a file you do not own. It refuses "no" in a public repository and warns when the file is already tracked.
+
 ## Failure behavior
 
 On an internal error (bad stdin, unreadable state, exception) the guard hooks fail open: the tool call proceeds. The

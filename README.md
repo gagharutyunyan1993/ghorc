@@ -376,6 +376,8 @@ claude plugin marketplace remove ghorc
 | [handoff.md](docs/handoff.md) | handing the lead shift to a fresh session |
 | [with-herdr.md](docs/with-herdr.md) | optional terminal integration (`hc` and `herdr` backends) |
 | [troubleshooting.md](docs/troubleshooting.md) | denials, status line, watchdog, updating |
+| [features.md](docs/features.md) | each feature: what it does, its key, the default, how to turn it off |
+| [leak-response.md](docs/leak-response.md) | what to do when something private reached a public remote |
 | [evidence.md](docs/evidence.md) | what to measure and how |
 
 Also: [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md).

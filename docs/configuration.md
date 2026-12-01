@@ -451,6 +451,14 @@ asks the question once and writes the key (`setup.cjs --interview features`); `-
   `worker-profile.cjs --args`), not by hand. With `GHORC_ROLE=worker` they make the context hook confine every call of
   that session and add the outbox as a writable place ([isolation.md](isolation.md#worker-profile)).
 - `GHORC_NO_AUTOSTART=1`: SessionStart never starts the watchdog.
+- `GHORC_OWNER=1`: marks the owner of the machine; only then does the setup item `denylist` ask for `~/.ghorc/denylist.txt`
+  and `userPrefs` warn about a missing `publicRemotes` ([features.md](features.md#governance-0160)).
+- `GHORC_DENYLIST_FILE=<path>`: replaces `~/.ghorc/denylist.txt` for `check-public.cjs` and the setup item `denylist`.
+- `GHORC_USER_FILE=<path>`: replaces `~/.ghorc/user.json` for `user-prefs.cjs` and the setup items.
+- `GHORC_CHECK_VERBOSE=1`: the pre-push hook of `check-public.cjs` prints how many commits a push held (default: silent).
+- `GHORC_DENYLIST=<text>`: the denylist as text, for CI only. `check-public.cjs --ci` uses it when it is set (it then
+  also scans the tracked files for the terms); the workflow does not set it yet.
+- `GHORC_HOME=<dir>`: replaces the home directory, as it does for setup (tests set it to a temporary directory).
 - `GHORC_CAPACITY_CPU_PCT`, `GHORC_CAPACITY_FREE_GB`, `GHORC_CAPACITY_HERDR_JSON`, `GHORC_CAPACITY_HC_JSON`, `GHORC_HC_BIN`, `GHORC_HERDR_BIN`, `GHORC_CAPACITY_LEDGER`,
   `GHORC_CAPACITY_SAMPLE_MS`: test seams of the capacity guard ([hooks.md](hooks.md#capacity-guardcjs)).
 - `GHORC_SESSION`: the session id `heavy-slot.cjs run` writes into its claim (also read by `ctx.cjs`); without it

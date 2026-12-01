@@ -8,3 +8,11 @@ tmp/
 ghorc-test-*/
 ghorc-testtmp-*/
 evals/**/results/
+/STATE.md
+/HANDOFF.md
+/STATE-lessons.md
+/.claude/ghorc-profile.md
+/.claude/ghorc-tickets/
+/.claude/ghorc.json
+/.claude/worktrees/
+/.claude/settings.local.json
