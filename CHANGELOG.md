@@ -1,5 +1,115 @@
 # Changelog
 
+## 0.16.0 - 2026-12-01
+
+### Security-relevant
+- A leak guard, `scripts/check-public.cjs`, for pushes to a public remote. As a git `pre-push` hook it scans what the
+  push would publish: the added lines of every commit, commit messages, branch and tag names, tag annotations, changed
+  paths, author and committer name and e-mail, and binary files that a push adds or changes. A file is binary by its new
+  content (a NUL byte in an added line, no UTF-16 mark); one that is plain text again at the pushed tip is not flagged.
+  A binary is scanned as text too, at about 0.4 s per MB, also when it is allowlisted. Text is compared after
+  URL-decoding (twice), NFKC, removal of zero-width characters, lower-casing and folding of look-alike letters, line by
+  line and as joined runs of added lines. A per-user file (`ghorc-profile.md`, `STATE.md`, `HANDOFF.md`,
+  `STATE-lessons.md`, or anything under `ghorc-tickets/`) is flagged when a push adds or changes it; `peruser <path>` in
+  the allowlist exempts a path, and only `templates/STATE.md` and `templates/HANDOFF.md` are exempt by exact path. The
+  terms are yours: `~/.ghorc/denylist.txt` (`GHORC_DENYLIST_FILE` overrides the path), entries `word:`, `sub:`, `re:`
+  and `id:`. No term is shipped, and no agent writes or reads that file. A `word:` term of fewer than 5 characters
+  matches whole words only. Known exceptions sit next to it in `~/.ghorc/allowlist.txt`, one per line, with the kinds
+  `binary`, `allow <path|prefix/> <N>`, `identity <email|@domain>` and `peruser <path>`.
+- A remote counts as public when its URL contains, case-insensitively, one of the `publicRemotes` entries of
+  `~/.ghorc/user.json`, or when the repository root holds the ghorc plugin manifest. The guard compares the URL that
+  the push goes to; setup compares the URL and push URL of every remote, as git resolves them. An entry is `host/owner`
+  or `host/owner/repo`; it matches the ssh and the https form of the URL (scheme, user name, a port after the host and
+  a trailing `.git` are ignored). Only the URL is compared.
+- What is left out of a scan as already public: commits that the remote itself reports (the remote ids that git hands to
+  the hook, when they exist locally) and tips that the guard recorded for the same push URL, spelled the same way (the
+  string git passes, trimmed; a local path is made absolute), after a clean scan, in `ghorc-check-public.seen` in the
+  common git directory. Another spelling of the same repository has its own record and costs a full scan.
+  Remote-tracking refs are not trusted, so a remote that was re-pointed with `git remote set-url` is scanned from the
+  root. A changed denylist, allowlist or guard text empties the record and everything is scanned again; a missing or
+  damaged record means a full scan, never a pass. In a shallow clone the guard records nothing and the hook prints on
+  stderr that the history it can see is truncated; graft files are ignored. For a remote that is already public, run
+  `--baseline <remote>` once after `--install-hook`: it records what that remote's tracking refs hold as public for its
+  push URLs, prints how many tips and scans nothing. It exits 2 in three cases: the remote does not exist, the
+  repository is shallow, or the remote's URL is not among its push URLs (a separate pushurl): those refs describe
+  another repository than the one that is pushed to. Never run it after `git remote set-url`: it cannot tell a
+  re-pointed remote from an unchanged one (run `git fetch --prune <remote>` first if in doubt). Delete the record after
+  a history rewrite. `GHORC_CHECK_VERBOSE=1` makes the hook print how many commits a push held.
+- A pushed ref that points to a tree or a blob (a tag on one, say) holds no commit: it is a finding, "a ref on a tree
+  or blob is not scanned" (exit 1).
+- The guard fails closed: a missing, empty or unparsable denylist blocks the push (exit 2, and a bad entry is reported
+  as `entry #N invalid`, never with its text). Exit codes: 0 clean, 1 finding, 2 the guard cannot run. A finding shows
+  file, line and entry number; a path or ref that holds a hit is named by number, and the matched term and the name only
+  with `--show`. `--ci` prints neither term nor content. The guard makes no network call of its own; in a partial clone
+  git itself may download the objects a scan needs.
+- Flags: `--range <a..b>`, `--baseline <remote>`, `--preflight` (prints `hook: installed|missing` and `denylist:
+  present|missing|empty|unparsable`), `--install-hook`, `--ci`, `--show`, `--help`.
+- The hook is installed by you, not by an update: run `node scripts/check-public.cjs --install-hook` in the checkout (it
+  writes `.git/hooks/pre-push` and a copy of the script in `.git/`, also from a linked worktree, and does not overwrite
+  a foreign hook or a `core.hooksPath`), then `--preflight`. For a foreign hook it prints a block to paste at the TOP of
+  that hook (it saves stdin once, runs the guard on it, and gives stdin back to the rest of the hook), or a wrapper
+  recipe for a hook that is not a shell script. `--preflight` accepts a chained hook only with the exact lines that were
+  printed (a call followed by `|| true`, `; exit 0` or `&` counts as `hook: missing`), and reports `hook: missing`
+  while the guard call is not the first command. `git push --no-verify` skips the
+  hook. Pushes made by clones and by the unattended runner use their own `core.hooksPath`, so they do not run it.
+- The CI step "Leak guard, pattern pass" (`--ci`, no secret) looks at tracked files for user names in home paths, hosts
+  outside an allowlist, e-mail addresses, tracker-like ids and tracked per-user files.
+- Local-files mode for a shared repository (setup item `localFiles`): "yes" adds `.claude/ghorc.json` to
+  `.git/info/exclude`. "No" is refused in a public repository (a remote matches `publicRemotes`, or the ghorc manifest
+  is in the root). The file counts as local when it is excluded or ignored (`git check-ignore`). Setup also reports a
+  file that is excluded but already tracked, with the command to untrack it.
+
+### Added
+- `scripts/user-prefs.cjs` (`set <key> <json>`, `get <key>`) and the per-user file `~/.ghorc/user.json`
+  (`GHORC_USER_FILE` overrides the path). The only key is `publicRemotes`, a list of `host/owner` or `host/owner/repo`
+  entries (an ssh host alias is written `alias/owner`); `[]` is an answer. Entries are stored in their normalised form
+  (no scheme, no user part, no port). `set <key> -` reads the JSON from stdin. `set` and the setup item print how many
+  entries they hold, never the entries. The file is written atomically, and its directory gets mode 0700 when it creates
+  it.
+- Three setup items, all warning items that `--apply all` skips: `localFiles`, `userPrefs` (a warning only when
+  `GHORC_OWNER=1` and `publicRemotes` is unset) and `denylist` (owner only, `GHORC_OWNER=1`; checks that the file
+  exists and never opens it). The setup now has 30 items. `--interview` takes `localFiles` and `userPrefs` as well as
+  `features`. Free text arrives only through `--answers-stdin`. An answer, and a `set` value, is refused when any string
+  or key in it, also after URL-decoding, holds credentials in a URL, a `Bearer` token, an `Authorization: Token` (or
+  `Basic`) header, a PEM header, an ssh public key, a TOKEN, SECRET, PASSWORD or KEY assignment (`=` or `:`, spaces
+  and a quote allowed, also inside names such as `API_KEY`), a JWT, a known token prefix (`ghp_`, `github_pat_`,
+  `glpat-`, `glrt-`, `xox`, `sk-`, `sk_live_`, `sk_test_`, `hf_`, `ya29.`, `AKIA`, `AIza`, `npm_`) or an e-mail
+  address; so is a URL whose user part is a token (33 or more characters, or holding a `:`). A remote written as a URL
+  or as `host.example:owner/repo` is not taken for an assignment or an address, whatever its host or user is called.
+  A `publicRemotes` entry must name a host with a dot, or an owner after a host alias (`alias/owner`); a bare word
+  is refused. Nothing is written then.
+- The status output includes a feature block: whether the project opted in, then each shipped feature (today
+  `methods`) with its value and where the value comes from (project or default).
+- `docs/features.md` (each feature, its key, default and how to turn it off), `docs/leak-response.md` (what to do after
+  a leak) and notes on the new files and variables in the README, `SECURITY.md`, `CONTRIBUTING.md`,
+  `docs/configuration.md`, `docs/troubleshooting.md` and `docs/hooks.md`.
+- A precedence clause in the three brief templates and in the agents implementer, integrator, reviewer,
+  reviewer-critical and scout: rules that other plugins or settings add to a worker's context do not change its
+  `<you_own>`, its checks or the last line of its report file. The implementer also has three reuse-first rules.
+- `.gitignore` lines for the per-user files (`/STATE.md`, `/HANDOFF.md`, `/STATE-lessons.md`, the profile and ticket
+  files), `/.claude/ghorc.json`, `/.claude/worktrees/` and `/.claude/settings.local.json`.
+
+### Not verified before this release
+- The guard and the hook were not run on macOS (Windows with Git for Windows was; Ubuntu and Node 20 and 22 only in CI).
+- The hook on a real push to a public remote with the real denylist was not run: no agent has or reads that list. The
+  owner runs `--install-hook` and `--preflight` in the checkout first.
+- That a skill can be switched off through permissions is described in `docs/features.md` as advisory: it was not
+  tested.
+- The CI pass that uses a secret denylist is not wired: the CI step has no secret and checks shapes only. It comes
+  later.
+- A guard block chained into another tool's pre-push hook was tested only with a simulated hook, not with that tool.
+- Encodings that the normalisation does not undo (HTML entities, escape sequences, base64) pass the guard.
+- `--ci` does not check the author and committer e-mails of commits; the hook does.
+- A term split over lines that two different commits added is not joined.
+- Files stored outside git objects (large-file storage) are not seen by the guard.
+- Partial clones (`--filter`) were tried only locally by the reviewer; two pushes at the same moment may lose a recorded
+  tip (the next push scans more, never less); every push in the tests goes to a local bare remote, none to a real code
+  host.
+- A binary in the middle of a push, at a path that is plain text at the pushed tip, is not flagged (a limit of the
+  binary rule).
+- An update does not refresh the installed hook copy: run `--install-hook` again. The guard warns when its copy
+  differs from the tracked script.
+
 ## 0.15.0 - 2026-12-01
 
 ### Upgrading from 0.14.x
