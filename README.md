@@ -4,8 +4,9 @@
 
 ### Stop paying Opus prices for `cat`, `grep` and `npm test`.
 
-**Multi-agent orchestration for Claude Code.** An Opus lead plans, cheaper Sonnet and Haiku subagents do the reading,
-and hooks **enforce** the rules instead of hoping the model remembers them.
+**Multi-agent orchestration for Claude Code, with built-in decision methods and a red-team critic.** An Opus lead
+plans, cheaper Sonnet and Haiku subagents do the reading, and hooks **enforce** the rules instead of hoping the model
+remembers them.
 
 [![CI][ci-badge]][ci]
 [![Version][version-badge]](CHANGELOG.md)
@@ -70,7 +71,8 @@ before it runs.
 | 🧱 | **Isolation (opt-in)** | Subagent confinement, worker profile, pre-start check ([docs](docs/isolation.md)). |
 | | **Worker clones (opt-in)** | A worker edits a clone, not your checkout ([docs](docs/isolation.md#worker-clones)). |
 | 🌙 | **Unattended (opt-in)** | Queue runner, no model lead: worker, check, review ([docs](docs/unattended.md)). |
-| 🪶 | **Light and safe** | Zero dependencies, no network calls, opt-in per project, fails open on internal errors. |
+| 🧠 | **Decision methods** | `/ghorc:method`, a red-team critic, a scout ([docs](docs/configuration.md#methods)). |
+| 🪶 | **Light and safe** | Zero dependencies, hooks make no network calls, guards opt-in, fails open on errors. |
 
 ## 🚀 Quick start (60 seconds)
 
@@ -93,13 +95,18 @@ That's it. Give the lead a task and watch it delegate.
 > **Just want to look?** Run one session without installing: `claude --plugin-dir <path-to-clone>`.
 
 <details>
-<summary><b>Install details</b>: dependency, permission modes, per-project opt-in, upgrading</summary>
+<summary><b>Install details</b>: decision methods, permission modes, per-project opt-in, upgrading</summary>
 
 <br>
 
-The install also brings [methodology-toolkit](https://github.com/gagharutyunyan1993/methodology-toolkit) (the critic,
-evidence scout and decision methods the lead uses), as a dependency from the same marketplace. If you already have it
-from its own marketplace, keep one copy: two copies of one plugin load, but only one runs its hooks.
+The decision methods (the skill `ghorc:methodology-driven-thinking`, the command `/ghorc:method`, the agents
+`ghorc:red-team-critic` and `ghorc:evidence-scout`) are part of ghorc since 0.15.0; the marketplace no longer lists
+the separate methodology-toolkit plugin. If you installed ghorc before, remove the old dependency copy once:
+`claude plugin uninstall methodology-toolkit@ghorc` (add `--scope project` or `--scope local` when it was installed at
+that scope, and run it inside each project where ghorc was installed at that scope; the command defaults to user
+scope). If you also have the standalone toolkit from its own
+marketplace, keep one copy: two copies list the same skill, and both run a report hook. `/ghorc:setup` reports a second
+copy with the exact command for its scope (item `dupMethods`) and can switch the methods off (`methods.enabled`).
 
 `/ghorc:setup` asks you how tab workers and candidate leads start: `bypass` (no permission prompts; ghorc's hooks still
 deny), `acceptEdits` or `prompts` (the default until you choose; an unattended tab then stops on each prompt). The
@@ -107,8 +114,11 @@ answer goes to `worker.permissionArgs` and `handoff.candidatePermissionArgs`
 ([configuration](docs/configuration.md#worker)). It also asks who closes the old lead's tab after a handoff, the new
 lead or you (the default); the answer goes to `handoff.allowSendKeysExit`.
 
-ghorc installs for all projects but does nothing in a project until it has `.claude/ghorc.json`: no hook denies or
-reminds there, and the status line writes no files into it. `/ghorc:setup` creates that file. It checks the status
+ghorc installs for all projects. Its guards do nothing in a project until it has `.claude/ghorc.json`: no guard denies
+or reminds there, and the status line writes no files into it. The one exception is the report check of the two method
+agents, which acts in every project (see [hooks](docs/hooks.md#report-checkcjs)).
+
+`/ghorc:setup` creates `.claude/ghorc.json`. It checks the status
 line, the autocompact threshold, `.claude/ghorc.json`, the `CLAUDE.md` section and the git exclude, proposes
 `heavyCommands` from your `package.json` scripts, and applies only the items you confirm.
 
@@ -303,7 +313,9 @@ lead when the context fills up.
 
 <br>
 
-No. ghorc does nothing in a project until `/ghorc:setup` creates `.claude/ghorc.json` there.
+Hardly. ghorc's guards do nothing in a project until `/ghorc:setup` creates `.claude/ghorc.json` there. What is on in
+every project: the decision-methods skill and the two method agents are listed, and a report check runs when one of
+those agents stops (`methods.enabled: false` in the project file switches the methods off).
 </details>
 
 <details>
@@ -312,7 +324,8 @@ No. ghorc does nothing in a project until `/ghorc:setup` creates `.claude/ghorc.
 <br>
 
 No. The hooks make no network calls and send nothing anywhere; your model provider still receives your prompts as
-usual. State lives in `<os tmp>/ghorc-<user>`; nothing is written into the project but `.claude/ghorc-out/`. Details:
+usual. The one agent that reaches the web is `ghorc:evidence-scout`, and only when a research task calls for sourced
+facts. State lives in `<os tmp>/ghorc-<user>`; nothing is written into the project but `.claude/ghorc-out/`. Details:
 [SECURITY.md](SECURITY.md).
 </details>
 

@@ -1,23 +1,13 @@
 {
   "name": "ghorc",
-  "description": "Marketplace for the ghorc orchestration plugin and the methodology-toolkit it depends on.",
+  "description": "Marketplace for the ghorc orchestration plugin, with built-in decision methods and a red-team critic.",
   "owner": { "name": "Gagik Harutyunyan" },
   "plugins": [
     {
       "name": "ghorc",
       "source": "./",
-      "description": "An Opus lead plans, Sonnet subagents work, hooks block repeated reads and worker test-suite runs.",
-      "version": "0.14.2",
-      "dependencies": ["methodology-toolkit"]
-    },
-    {
-      "name": "methodology-toolkit",
-      "source": {
-        "source": "git-subdir",
-        "url": "gagharutyunyan1993/methodology-toolkit",
-        "path": "plugins/methodology-toolkit"
-      },
-      "description": "Structured decision-making: /method, the methodology-driven-thinking skill, red-team-critic and evidence-scout subagents. Installed with ghorc as its dependency; maintained in its own repository."
+      "description": "Multi-agent orchestration, with built-in decision methods and a red-team critic: an Opus lead plans, Sonnet subagents work, hooks block repeated reads and worker test-suite runs.",
+      "version": "0.15.0"
     }
   ]
 }

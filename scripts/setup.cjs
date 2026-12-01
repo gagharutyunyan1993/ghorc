@@ -117,6 +117,22 @@ const TAB_CLOSERS = { lead: true, owner: false };
 // --apply confine --confine <on|off> and --apply workerProfile --profile <on|off>: the owner's choice, never defaulted.
 const SWITCH = ['on', 'off'];
 
+// The checkbox screen of /ghorc:setup (item `features`, --interview features): one box per shipped feature, each with the
+// project key it writes (true when checked, false when not). Only shipped boxes are listed; a re-run shows the current state.
+const FEATURE_BOXES = [{ id: 'methods', key: 'methods.enabled', label: 'decision methods and red-team critic' }];
+
+// Item `dupMethods`: another plugin that ships the decision methods skill (the standalone methodology-toolkit, or the copy that
+// ghorc 0.14.2 and older pulled in as a dependency) next to ghorc lists the skill twice and runs a second report check on
+// ghorc's two agents. The enabledPlugins of the user, project and local settings are scanned.
+const METHODS_SKILL = 'methodology-driven-thinking';
+const METHODS_PLUGIN = 'methodology-toolkit'; // the plugin that shipped the skill before ghorc did
+const DEPENDENCY_COPY = `${METHODS_PLUGIN}@ghorc`; // listed even while disabled: it is an orphan install of an older ghorc
+// A plugin key is used (printed, counted) only in this shape: a repository's settings file is not trusted text.
+// The plugin name and the marketplace name are at most 64 characters each.
+const PLUGIN_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}@[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+// `claude plugin uninstall` defaults to user scope, so a copy found at project or local scope needs its flag.
+const removalCommand = (key, scope) => `claude plugin uninstall ${key}${scope === 'project' || scope === 'local' ? ` --scope ${scope}` : ''}`;
+
 function readJson(file) {
   try {
     return JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -125,8 +141,33 @@ function readJson(file) {
   }
 }
 
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+// "a.b" in obj, or undefined
+function getPath(obj, dotted) {
+  let v = obj;
+  for (const part of dotted.split('.')) v = isObject(v) && Object.hasOwn(v, part) ? v[part] : undefined;
+  return v;
+}
+
+function setPath(obj, dotted, value) {
+  const parts = dotted.split('.');
+  let o = obj;
+  for (const part of parts.slice(0, -1)) {
+    o[part] = isObject(o[part]) ? o[part] : {};
+    o = o[part];
+  }
+  o[parts[parts.length - 1]] = value;
+}
+
 function home() {
   return process.env.GHORC_HOME && process.env.GHORC_HOME.trim() ? process.env.GHORC_HOME : os.homedir();
+}
+
+// The Claude config directory in use: CLAUDE_CONFIG_DIR when set, else <home>/.claude (GHORC_HOME overrides home in tests).
+function claudeConfigDir() {
+  const d = process.env.CLAUDE_CONFIG_DIR;
+  return typeof d === 'string' && d.trim() ? d : path.join(home(), '.claude');
 }
 
 // Project root of a CLI tool: git toplevel of cwd (--cwd overrides cwd); CLAUDE_PROJECT_DIR is ignored (lib/root.cjs).
@@ -297,6 +338,71 @@ function editProjectConfig(root, mutate) {
   mutate(obj);
   fs.writeFileSync(dst, JSON.stringify(obj, null, 2) + '\n');
   return dst;
+}
+
+// Plugins other than ghorc that ship the decision methods skill, found in the enabledPlugins of the user, project and local
+// settings: [{ key, scope, enabled, command }] (one entry per key and scope). A plugin counts when it is the old
+// methodology-toolkit by name, or when its installed copy holds the skill. A disabled entry is listed only for the dependency
+// copy, whose install stays behind until it is uninstalled. `root` is the project root; the user scope is the Claude config
+// directory in use (CLAUDE_CONFIG_DIR, else <home>/.claude). Only keys of the plain name@marketplace shape count, and only the
+// running ghorc copy (ghorc@ghorc, or the key installed at PLUGIN_ROOT) is left out.
+function findDupMethods(root) {
+  const claudeDir = claudeConfigDir();
+  const files = [
+    ['user', path.join(claudeDir, 'settings.json')],
+    ['project', path.join(root, '.claude', 'settings.json')],
+    ['local', path.join(root, '.claude', 'settings.local.json')],
+  ];
+  const installed = readJson(path.join(claudeDir, 'plugins', 'installed_plugins.json'));
+  const rowsOf = (key) => {
+    const all = isObject(installed) && isObject(installed.plugins) && Object.hasOwn(installed.plugins, key) ? installed.plugins[key] : [];
+    return Array.isArray(all) ? all : [];
+  };
+  // a network path is never handed to the file system (on Windows it would reach out to that host)
+  const local = (p) => typeof p === 'string' && p !== '' && !/^[\\/]{2}/.test(p);
+  const running = path.resolve(PLUGIN_ROOT);
+  const isRunning = (key) => key === 'ghorc@ghorc' || rowsOf(key).some((r) => isObject(r) && local(r.installPath) && path.resolve(r.installPath) === running);
+  const ships = (key) =>
+    key.split('@')[0] === METHODS_PLUGIN ||
+    rowsOf(key).some((r) => isObject(r) && local(r.installPath) && fs.existsSync(path.join(r.installPath, 'skills', METHODS_SKILL, 'SKILL.md')));
+  const found = [];
+  for (const [scope, file] of files) {
+    const settings = readJson(file);
+    const plugins = isObject(settings) && isObject(settings.enabledPlugins) ? settings.enabledPlugins : {};
+    for (const [key, value] of Object.entries(plugins)) {
+      if (!PLUGIN_KEY.test(key) || isRunning(key) || !ships(key)) continue;
+      const enabled = value !== false;
+      if (enabled || key === DEPENDENCY_COPY) found.push({ key, scope, enabled, command: removalCommand(key, scope) });
+    }
+  }
+  return found;
+}
+
+// The checkbox screen: { screen, project, boxes: [{ id, label, key, checked }] }. Without a project file there is no box to
+// show (the project is not opted in); `checked` is the current value, true while the key is unset (the default).
+function featuresScreen(cwd) {
+  const root = findRoot(cwd);
+  const file = path.join(root, '.claude', 'ghorc.json');
+  const project = fs.existsSync(file);
+  const cfg = project ? readJson(file) || {} : {};
+  const boxes = project ? FEATURE_BOXES.map((b) => ({ id: b.id, label: b.label, key: b.key, checked: getPath(cfg, b.key) !== false })) : [];
+  return { screen: 'features', project, boxes };
+}
+
+// --interview features --answers-stdin: `answers` is { checked: [box ids] }. Every listed box is written true, every other
+// box false, so the file records the choice (the item turns ok). Nothing is written when an answer is wrong.
+function applyFeatures(cwd, answers) {
+  const screen = featuresScreen(cwd);
+  if (!screen.project) throw new Error('no .claude/ghorc.json in this project: opt it in first (setup.cjs --apply config)');
+  if (!isObject(answers) || !Array.isArray(answers.checked) || answers.checked.some((x) => typeof x !== 'string')) {
+    throw new Error('answers must be JSON like {"checked": ["methods"]}: the ids of the checked boxes ([] unchecks all)');
+  }
+  const unknown = answers.checked.filter((id) => !FEATURE_BOXES.some((b) => b.id === id));
+  if (unknown.length) throw new Error(`unknown box(es): ${unknown.join(', ')} (known: ${FEATURE_BOXES.map((b) => b.id).join(', ')})`);
+  const dst = editProjectConfig(findRoot(cwd), (o) => {
+    for (const b of FEATURE_BOXES) setPath(o, b.key, answers.checked.includes(b.id));
+  });
+  return { dst, diff: FEATURE_BOXES.map((b) => `+ ${dst}: ${b.key} = ${answers.checked.includes(b.id)}`) };
 }
 
 // Builds the item list: { id, scope, what, current, recommended, why, ok, owner, warn }.
@@ -641,6 +747,42 @@ function check(cwd, opts = {}) {
     ok: cloneChosen,
     writeAnyway: true, // a named apply with a --clone always writes it: the owner may change the choice
   });
+  // The checkbox screen (decision methods and red-team critic): ok as soon as the project file records the choice, true or false.
+  // No project file: nothing to ask yet. Never part of "all"; answered through --interview features, not through --apply.
+  const methodsVal = sub('methods').enabled;
+  const methodsChosen = typeof methodsVal === 'boolean';
+  const hasProject = fs.existsSync(cfgFile);
+  add({
+    id: 'features',
+    scope: 'project',
+    warn: true,
+    applicable: false,
+    what: `${cfgFile}: methods.enabled`,
+    current: !hasProject ? 'no project file' : methodsChosen ? (methodsVal ? 'decision methods on' : 'decision methods off') : 'not chosen (on)',
+    recommended: !hasProject
+      ? 'opt the project in first (--apply config)'
+      : methodsChosen
+        ? 'as chosen'
+        : 'show the checkbox screen: --interview features; then pass the answers: --interview features --answers-stdin',
+    why: 'decision methods and red-team critic (skill, /ghorc:method, the two agents and their report check); unchecked, the skill stops at its preamble and the report check stays off in this project',
+    ok: !hasProject || methodsChosen,
+    boxes: featuresScreen(cwd).boxes,
+  });
+  // A second copy of the decision methods (the standalone methodology-toolkit, or the dependency copy of ghorc 0.14.2 and older)
+  // at user, project or local scope: listed so the owner can remove it; the removal is a `claude plugin` command, not an apply.
+  const dups = findDupMethods(root);
+  add({
+    id: 'dupMethods',
+    scope: 'project',
+    warn: true,
+    applicable: false,
+    what: `enabledPlugins of ${path.join(claudeConfigDir(), 'settings.json')}, ${path.join(root, '.claude', 'settings.json')} and ${localFile}`,
+    current: dups.length ? dups.map((d) => `${d.key} (${d.scope}${d.enabled ? '' : ', disabled'})`).join('; ') : 'none',
+    recommended: dups.length ? [...new Set(dups.map((d) => d.command))].join(' ; ') : 'one copy: ghorc ships the decision methods',
+    why: 'ghorc ships the decision methods itself; a second copy lists the skill twice and runs a second report check on ghorc agents; remove it with the command shown (run it yourself, setup does not)',
+    ok: dups.length === 0,
+    found: dups,
+  });
   const permArgs = sub('handoff').candidatePermissionArgs;
   const permSet = Array.isArray(permArgs) && permArgs.length > 0;
   const real = items.filter((i) => !i.warn);
@@ -659,6 +801,8 @@ function appendLine(file, line) {
 }
 
 function apply(cwd, ids, opts = {}) {
+  if (ids.includes('features')) throw new Error('features is answered with the checkbox screen: setup.cjs --interview features, then --interview features --answers-stdin');
+  if (ids.includes('dupMethods')) throw new Error(`dupMethods has no apply: run the removal command that --check shows (for example ${removalCommand(DEPENDENCY_COPY)}; a copy listed at project or local scope needs --scope project or --scope local)`);
   const permMode = ids.includes('permissions') ? opts.mode : undefined;
   if (ids.includes('permissions') && !Object.hasOwn(PERMISSION_MODES, String(permMode))) {
     throw new Error(`permissions needs --mode <${Object.keys(PERMISSION_MODES).join('|')}> (the owner's choice)`);
@@ -911,17 +1055,17 @@ function statusBlock(cwd) {
   return out;
 }
 
-module.exports = { check, apply, restoreStatusLine, statusBlock, findRoot, proposeHeavy, MARKER };
+module.exports = { check, apply, restoreStatusLine, statusBlock, findRoot, proposeHeavy, findDupMethods, featuresScreen, applyFeatures, MARKER };
 
 if (require.main === module) {
   const args = process.argv.slice(2);
   const opt = (n) => (args.includes(n) ? args[args.indexOf(n) + 1] : undefined);
   const cwd = opt('--cwd') || process.cwd();
   const project = args.includes('--project');
-  if (args.includes('--help') || (!args.includes('--check') && !args.includes('--apply') && !args.includes('--restore'))) {
+  if (args.includes('--help') || (!args.includes('--check') && !args.includes('--apply') && !args.includes('--restore') && !args.includes('--interview'))) {
     console.log(
       'setup.cjs --check [--project] [--cwd <dir>]: report each setup item (scope, current -> recommended, why) as human lines plus a final JSON line. ' +
-        'Items marked WARN (heavy, watchdog, explore, permissions, leadTabClose, confine, workerProfile, clone, bypassPrompt, effortGlobal, and the opt-in guards capacity, heavySlots, pushGuard, stickyOnCompact, gitGuard, ciRetry) never make the setup unclean and are applied only when named (not by "all"); ' +
+        'Items marked WARN (heavy, watchdog, explore, permissions, leadTabClose, confine, workerProfile, clone, bypassPrompt, effortGlobal, features, dupMethods, and the opt-in guards capacity, heavySlots, pushGuard, stickyOnCompact, gitGuard, ciRetry) never make the setup unclean and are applied only when named (not by "all"); ' +
         'heavy prints a proposed regex list from the package.json scripts (root and app/). --status adds the role, guards, watchdog and recent denials.\n' +
         'setup.cjs --apply <all|statusLine,statusLineStale,pct,idle,model,effort,effortGlobal,permissions,leadTabClose,confine,workerProfile,clone,bypassPrompt,config,claudemd,exclude,heavy,watchdog,explore,capacity,heavySlots,pushGuard,stickyOnCompact,gitGuard,ciRetry> [--mode <bypass|acceptEdits|prompts>] [--closer <lead|owner>] [--confine <on|off>] [--profile <on|off>] [--clone <on|off>] [--project] [--cwd <dir>]: apply the chosen items; ' +
         'backs up ~/.claude/settings.json first, touches only the listed keys and prints a diff. ' +
@@ -930,11 +1074,29 @@ if (require.main === module) {
         'Applying statusLine saves the replaced status line (once) in ~/.claude/ghorc-statusline-backup.json; ' +
         'setup.cjs --restore statusline puts it back (or removes the key when there was none) and deletes the backup. ' +
         '--check prints "statusline: ghorc (previous saved)", "ghorc", "other" or "none". ' +
-        'With --project a broken global settings.json is only a WARN line: project items still apply.',
+        'With --project a broken global settings.json is only a WARN line: project items still apply. ' +
+        'setup.cjs --interview features [--answers-stdin] [--cwd <dir>]: the checkbox screen of /ghorc:setup (item features). Without --answers-stdin it prints the screen as one JSON line ' +
+        '({screen, project, boxes: [{id, label, key, checked}]}; no boxes while the project has no .claude/ghorc.json). With --answers-stdin it reads {"checked": [box ids]} from stdin, writes every box of the screen ' +
+        '(true when listed, false when not; today the box methods writes methods.enabled), prints the diff and then the new screen. features and dupMethods have no --apply: dupMethods only lists a second copy of ' +
+        'the decision methods at user, project or local scope (found[] in the JSON) with the removal command, for example claude plugin uninstall methodology-toolkit@ghorc (a copy at project or local scope gets --scope project or --scope local).',
     );
     process.exit(0);
   }
   try {
+    if (args.includes('--interview')) {
+      if (opt('--interview') !== 'features') throw new Error('--interview knows only: features');
+      if (args.includes('--answers-stdin')) {
+        let answers;
+        try {
+          answers = JSON.parse(fs.readFileSync(0, 'utf8'));
+        } catch {
+          throw new Error('--answers-stdin: stdin must hold JSON like {"checked": ["methods"]}');
+        }
+        console.log(applyFeatures(cwd, answers).diff.join('\n'));
+      }
+      console.log(JSON.stringify(featuresScreen(cwd)));
+      process.exit(0);
+    }
     if (args.includes('--restore')) {
       const what = String(opt('--restore') || '').toLowerCase();
       if (what !== 'statusline') throw new Error('--restore knows only: statusline');

@@ -243,8 +243,9 @@ function checkUnattended(c, problems, data, tpl) {
 
 // Returns { path, problems: string[], fatal: string[] }. path=null means there is no file (not an error).
 // fatal = the problems that make the config unusable (everything except unknown keys).
-// (a bad element of tabs.devCommands is reported but does not make the config unusable: the guard drops that one pattern)
-const isFatal = (p) => !p.startsWith('unknown key') && !/^tabs\.devCommands\[\d+\]:/.test(p);
+// (a bad element of tabs.devCommands is reported but does not make the config unusable: the guard drops that one pattern;
+// a problem under methods is reported but not fatal either: the key only switches the decision methods, no guard reads it)
+const isFatal = (p) => !p.startsWith('unknown key') && !/^tabs\.devCommands\[\d+\]:/.test(p) && !/^methods[.:]/.test(p);
 function result(path, problems) {
   return { path, problems, fatal: problems.filter(isFatal) };
 }

@@ -1,5 +1,93 @@
 # Changelog
 
+## 0.15.0 - 2026-12-01
+
+### Upgrading from 0.14.x
+
+ghorc 0.15.0 ships the decision methods itself. Older ghorc installed them as a second plugin
+(`methodology-toolkit@ghorc`, a dependency of ghorc). That copy is not removed for you: it may stay
+installed after the update, and until you remove it two copies answer (the skill is listed twice,
+`/methodology-toolkit:method` and
+`/ghorc:method` both exist, and two report checks run on the same agents). Do this once:
+
+1. `claude plugin marketplace update ghorc`
+2. `claude plugin update ghorc@ghorc`, then restart the lead session before it starts workers.
+3. Remove the old copy. The command defaults to user scope, so a copy installed for a project or locally needs its
+   scope, and the project and local commands are run inside each project where ghorc was installed at that scope:
+   - user scope: `claude plugin uninstall methodology-toolkit@ghorc`
+   - project scope: `claude plugin uninstall methodology-toolkit@ghorc --scope project`
+   - local scope: `claude plugin uninstall methodology-toolkit@ghorc --scope local`
+4. Check: `claude plugin list` no longer shows `methodology-toolkit@ghorc`. `/ghorc:setup` lists any copy that is left
+   (item `dupMethods`) with the exact command for its scope, and in a project that has `.claude/ghorc.json` the
+   lead's session start prints one line about it. Other projects get no notice, so run step 3 yourself.
+
+If you also installed the standalone toolkit from its own marketplace, keep one copy: remove it with
+`claude plugin uninstall methodology-toolkit@methodology-toolkit` (add `--scope project` or `--scope local` when it was
+installed there). Both copies work side by side, but the skill then shows up twice and two report checks run.
+
+Old names in saved notes, briefs and reports: `methodology-toolkit:red-team-critic`,
+`methodology-toolkit:evidence-scout` and `methodology-toolkit:methodology-driven-thinking` now mean
+`ghorc:red-team-critic`, `ghorc:evidence-scout` and `ghorc:methodology-driven-thinking`; the command is `/ghorc:method`.
+There is no new minimum Claude Code version. A ghorc older than 0.15.0 reports `methods` as an unknown key in a
+project file that sets `methods.enabled`.
+
+### Added
+- The decision-methods skill `ghorc:methodology-driven-thinking` (33 method cards) and the command `/ghorc:method`
+  (`ghorc:method`, started by you only), moved into ghorc together with the two agents `ghorc:red-team-critic` and
+  `ghorc:evidence-scout` (the old names are listed above) and their 37 eval cases under `evals/`.
+- A report check, `scripts/report-check.cjs`, on SubagentStop and on the SubagentHandback tool, for those two agents
+  only (exact agent type). It checks that the final report is the one JSON object the agent is told to return and sends
+  it back once with the list of problems; the second try passes. It sends a report back only after its counter file was
+  written and read back in a private tmp directory, and leaves no counter file otherwise. A ghorc tmp directory that
+  is yours but open to group or others (a umask of 002 does that) is set to 0700 first; a link or another user's
+  directory is never touched and the check stays silent. Its log, `report-checks.jsonl` in the ghorc tmp
+  folder, holds the time, event, agent, attempt and error kinds (words of a fixed list), never text from the report;
+  it is renamed to `.jsonl.1` at 1 MB (if that fails, the log line is skipped, the check still works), and counter
+  files older than 7 days are removed. Manual check:
+  `node scripts/report-check.cjs --file <path> --kind <red-team-critic|evidence-scout>`.
+- `scripts/check-skills.cjs` (also run in CI): checks the skills, the agents and the 33 method cards against each
+  other (names, routing table, card references, agent descriptions, the size of the skills listing).
+- The project key `methods.enabled` (default true). With `false`, the skill stops at its first step (it reads
+  `.claude/ghorc.json` with the Read tool and points to `/ghorc:setup`), a typed `/ghorc:method` still runs, and the
+  report check does nothing in that project. `node scripts/check-config.cjs --get methods.enabled` prints the value.
+- `/ghorc:setup` has a checkbox screen (item `features`, `setup.cjs --interview features`) with one box, decision
+  methods and red-team critic, pre-checked, and an item `dupMethods` that lists a second copy of the methods at user,
+  project or local scope with its removal command (setup removes nothing). Both are warning items: `--apply all` skips
+  them. The setup now has 27 items.
+- One SessionStart line for the lead when a second copy is found. For the old dependency copy it is never dropped; for
+  a standalone copy it is the first line to go when the 299 characters run out.
+
+### Changed
+- The marketplace no longer lists the separate methodology-toolkit plugin and ghorc no longer depends on it. The
+  descriptions of the marketplace and of ghorc say what ghorc ships: orchestration, with built-in decision methods and a
+  red-team critic.
+- The English-only rule has three named exceptions, copied trigger phrases in other languages: the eval `prompt.md`
+  files, the `when_to_use` line of the methods skill and the `description` line of the two method agents. The CI step
+  now also fails when `git grep` itself fails (before, a missing UTF-8 locale made it print ok).
+- What is on in every project, with or without `.claude/ghorc.json`: the report check (for its two agents only), and
+  the skill, the command and the two agents are available as soon as ghorc is installed at user scope. The rest of
+  ghorc still acts only in projects that opted in. `methods.enabled: false` switches the skill and the report check off
+  for a project. The hooks make no network calls; the agent `ghorc:evidence-scout` uses WebSearch and WebFetch, so with
+  `isolation.subagents` on it needs those tools in `isolation.allowTools`.
+- The SessionStart line and the setup item print the removal command with the scope the copy was found at, and ignore
+  a plugin key that is not a plain `name@marketplace`. The user scope is read from `CLAUDE_CONFIG_DIR` when it is set,
+  else from `~/.claude`.
+
+### Not verified before this release
+- The report check was never run against a real Claude Code client: whether SubagentStop and the hand-back tool send
+  `agent_type` with the `ghorc:` prefix, what `last_assistant_message` holds, and how two blocking hooks merge while an
+  old copy is still installed are read from the code and tested with payloads written by hand.
+- The skill was not run inside ghorc against its eval cases: those runs are billed and were not approved yet. The 37
+  cases were copied, not re-run.
+- The removal commands and their `--scope` flag come from the help of `claude plugin uninstall` (2.1.333); an uninstall
+  of an orphan copy whose marketplace entry is gone was not run live.
+- What a plugin update does with a dependency copy that nothing needs any more was not checked on a real install.
+- The report check on a Linux machine with a group-writable ghorc tmp directory was not run on a real install; a test
+  covers it.
+- The scope in the printed removal command is the settings file where the plugin key was found; it can differ from the
+  scope the copy was installed at. `claude plugin list` shows the real scope.
+- Not run: Node 20, macOS.
+
 ## 0.14.2 - 2026-12-01
 
 ### Fixed

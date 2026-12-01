@@ -27,7 +27,7 @@ let denyCtx = null;
 // Appends "<iso time> <session8> <hook> <reason>" to <tmp>/denials.log. Never throws.
 function logDenial(sessionId, hook, reason) {
   try {
-    fs.mkdirSync(tmpDir(), { recursive: true });
+    fs.mkdirSync(tmpDir(), { recursive: true, mode: 0o700 });
     const sid8 = safeId(sessionId).slice(0, 8);
     const text = String(reason).replace(/\s+/g, ' ').slice(0, 300);
     fs.appendFileSync(path.join(tmpDir(), 'denials.log'), `${new Date().toISOString()} ${sid8} ${hook} ${text}\n`);
@@ -48,6 +48,12 @@ function deny(reason) {
       },
     }),
   );
+}
+
+// The stop decision of a Stop or SubagentStop hook: the agent goes on working with `reason` as its next instruction.
+// Unlike deny() it is not written to the denial log: the reason may quote the text it complains about.
+function block(reason) {
+  process.stdout.write(JSON.stringify({ decision: 'block', reason }));
 }
 
 function safeId(s) {
@@ -102,4 +108,4 @@ function run(fn, hookName) {
   process.exit(0);
 }
 
-module.exports = { readStdin, parseInput, deny, logDenial, safeId, stateDir, readState, writeState, run };
+module.exports = { readStdin, parseInput, deny, block, logDenial, safeId, stateDir, readState, writeState, run };

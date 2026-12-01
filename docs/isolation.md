@@ -40,6 +40,12 @@ is added. The main session is never checked (a profiled worker is, see [below](#
   both ends, see the note under the keys table). The agent type `ghorc:consult`
   also keeps the chrome MCP tools (`mcp__chrome-devtools__*`, `mcp__claude-in-chrome__*`). WebFetch, WebSearch, Agent,
   Task, Monitor, other MCP tools and unknown tools are refused.
+
+  **The evidence scout needs two entries.** The agent `ghorc:evidence-scout` searches the web with `WebSearch` and
+  `WebFetch`. While `isolation.subagents` is `"on"` both are refused, and the scout reports `web_access: false`. To let it
+  work, add `"WebSearch"` and `"WebFetch"` to `isolation.allowTools`. ghorc makes no exemption for the scout: it reads
+  untrusted web text, so the owner decides. The other method agent, `ghorc:red-team-critic` (Read, Glob, Grep), needs
+  nothing.
 - **Read** inside the project, inside `<main checkout>/.claude/ghorc-out` when the project is a linked worktree, inside
   the session's memory directory (`memory` next to the session transcript), inside every `isolation.extraDirs` entry, and
   inside the plugin directory (with the Read, Glob and Grep tools only).

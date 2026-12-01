@@ -94,7 +94,8 @@ The project config is `<project>/.claude/ghorc.json`. `/ghorc:setup` copies a sh
     "leadNamePrefix": "lead-"
   },
   "git": { "guard": false, "protectedBranches": ["main", "master"] },
-  "ciRetry": { "enabled": false, "freeRetries": 1, "hardCap": 3, "windowHours": 24 }
+  "ciRetry": { "enabled": false, "freeRetries": 1, "hardCap": 3, "windowHours": 24 },
+  "methods": { "enabled": true }
 }
 ```
 
@@ -419,6 +420,19 @@ without a reason. `hardCap` (3, 1..100, not below `freeRetries`): from this many
 is denied (report to the owner). `windowHours` (24, above 0 and at most 720): the rolling window. Between the two a
 restart needs `<project root>/.claude/ghorc-out/ci-retry-reason.md` written within 30 minutes and after the last
 restart. The ledger is not protected from edits.
+
+### methods
+The decision methods and the red-team critic that ship with ghorc: the skill `ghorc:methodology-driven-thinking`, `/ghorc:method`,
+and the agents `ghorc:red-team-critic` and `ghorc:evidence-scout` with their report check
+([hooks.md](hooks.md#report-checkcjs)). `enabled` (true): they are on. `false`: the skill stops at its first step (it reads `.claude/ghorc.json` in the project root with the Read tool, no
+shell command, stops on `false` and points to `/ghorc:setup`; a missing or unreadable file, or any other value, means it
+goes on) and the report check does nothing in this project. A typed `/ghorc:method` is an explicit request and runs
+anyway. The two agents stay callable, and the skill listing still shows the skill; to remove them altogether disable the
+plugin. `node scripts/check-config.cjs --get methods.enabled` prints the merged value (`true`, `false` or `no-project`)
+for scripts. Without a `.claude/ghorc.json` the methods are on and `--get` prints `no-project`. `/ghorc:setup` item `features`
+asks the question once and writes the key (`setup.cjs --interview features`); `--apply all` never does. A wrong type under
+`methods` is reported by `check-config.cjs` but is not fatal. In a linked worktree without its own
+`.claude/ghorc.json` the hook uses the main checkout's file, while the skill reads the file of the directory it runs in.
 
 ## Environment variables
 - `GHORC_ROLE`: optional. Empty on a main session means `lead` for most hooks; the sticky handoff block treats a roleless session as a lead only when its terminal proves it (see `stickyOnCompact`). `worker` marks a terminal worker (no lead reminder, heavy

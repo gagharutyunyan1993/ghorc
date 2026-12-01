@@ -98,7 +98,7 @@ function validity(file) {
   const { fatal } = require('./validate.cjs').checkFile(file);
   const reason = fatal.length ? fatal[0] : null;
   try {
-    fs.mkdirSync(tmp.tmpDir(), { recursive: true });
+    fs.mkdirSync(tmp.tmpDir(), { recursive: true, mode: 0o700 });
     cache[file] = { mtimeMs: st.mtimeMs, size: st.size, tpl, reason };
     tmp.atomicWrite(cacheFile, JSON.stringify(cache));
   } catch {

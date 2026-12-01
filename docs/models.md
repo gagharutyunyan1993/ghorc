@@ -54,8 +54,8 @@ run the gap between Fable and Opus comes down to uncached input and output, beca
 | Architecture with clear constraints | lead or an ad hoc agent | opus / medium | high, then fable / medium | Bounded design is everyday engineering |
 | Architecture plan for a major change | ad hoc agent or the lead | fable / medium | high | "Architecture planning": Fable |
 | Dispute, arbiter, disputed P0 | ad hoc agent | fable / medium | high | "Past high, test the next model up at a lower effort" |
-| Critic of a significant decision or plan | `methodology-toolkit:red-team-critic` | opus / medium | high; fable / medium for a migration, data-model or external-contract decision | A judgement call stays on the main model; the fresh context, not another model, makes the critic independent of an Opus author; Fable (twice Opus on uncached input and output) only where a wrong call is hardest to reverse |
-| Sourced facts for product, market or vendor questions | `methodology-toolkit:evidence-scout` | sonnet / medium | high | Search work at the model's default; the facts feed a decision, so Sonnet rather than Haiku |
+| Critic of a significant decision or plan | `ghorc:red-team-critic` | opus / medium | high; fable / medium for a migration, data-model or external-contract decision | A judgement call stays on the main model; the fresh context, not another model, makes the critic independent of an Opus author; Fable (twice Opus on uncached input and output) only where a wrong call is hardest to reverse |
+| Sourced facts for product, market or vendor questions | `ghorc:evidence-scout` | sonnet / medium | high | Search work at the model's default; the facts feed a decision, so Sonnet rather than Haiku |
 | Merge conflict, red check | `integrator` | sonnet / medium | high, then opus / medium | Conflicts are well-scoped; an unclear red cause is debugging |
 | Release (only on the owner's word) | `release` | sonnet / medium | none | A fixed procedure |
 

@@ -1,10 +1,12 @@
 # Hooks, status line, watchdog and scripts
 
-ghorc registers nine hook scripts (the call ledger has two entries; the git and CI retry guards are opt-in) in `hooks/hooks.json`. They are plain Node.js, make no network calls and never
+ghorc registers eleven hook scripts (the call ledger has three entries; the git and CI retry guards are opt-in) in `hooks/hooks.json`. They are plain Node.js, make no network calls and never
 rewrite a command or a file: a PreToolUse hook either stays silent (the call proceeds) or prints a deny decision with a
-reason. Every deny is also appended to the denial log (below).
+reason. Every deny is also appended to the denial log (below), except the one of `report-check.cjs`: its reason would
+copy a string of the report into a shared log.
 
-**Only in projects that opted in.** ghorc is installed at user scope, so its hooks run in every project. They act only
+**Only in projects that opted in** (one exception, `report-check.cjs`, see its section). ghorc is installed at user
+scope, so its hooks run in every project. They act only
 where `.claude/ghorc.json` exists (found from the cwd, its ancestors or the main repository root of a linked worktree;
 an unreadable file still counts). Without one every hook is silent: nothing is denied, blocked, reminded or written
 (no ledger, no watchdog, no ctx files), and the status line shows its line but writes no ctx file for it. `/ghorc:setup` (item `config`) opts a project in.
@@ -701,6 +703,33 @@ worker, a candidate lead): the session id, `GHORC_ROLE`, the hook's `source` and
 (never derived: `~/.claude/projects` may be a link). SessionEnd appends a `sessionEnd` totals snapshot of a transcript
 up to 300 MB, so the report keeps the session after Claude Code deletes old transcripts.
 
+## report-check.cjs
+
+**When it fires.** SubagentStop (`report-check.cjs stop`) and PreToolUse on `SubagentHandback`, both with a 10 s timeout. The
+SubagentStop matcher is `^ghorc:(red-team-critic|evidence-scout)$`: only those two agents are checked, by exact type.
+It acts in every project, with or without `.claude/ghorc.json`; this is the one hook that does. A project switches it
+off with `methods.enabled: false` in its project file.
+
+**What it does.** Reads the final message of the agent (`last_assistant_message`) and checks that it is one JSON report
+of the shape the agent is told to return (fields, enums, types). A report that fails is sent back once with the list of
+problems (`decision: block` at SubagentStop, a deny at the hand-back); the second failure passes through. The send-back
+happens only after the counter file of that run was written (and read back) in a private tmp directory: when the tmp
+directory or `report-retries/` is not a private directory of yours (one that is yours but open to group or others, as a
+umask of 002 makes it, is first set to 0700), a link or a counter path is in the way, or any write
+fails, the counter file is removed or never made and the report passes. It never rewrites the report. Manual check: `node scripts/report-check.cjs --file <path> --kind <red-team-critic|evidence-scout>`
+(exit 0 valid, 1 invalid).
+
+**What it stores.** `<os tmp>/ghorc-<user>/report-checks.jsonl`: time, event, agent, attempt, result and `kinds`, the
+error kinds, each a word of a fixed list in the code (`no-final-report`, `not-json`, `not-object`, `missing-key`,
+`unexpected-key`, `wrong-type`, `duplicate-id`, `missing-id`, `unknown-reference`, `empty-value`, `bad-value`), never a
+string from the report. At 1 MB the file is renamed to `report-checks.jsonl.1` (an older one is replaced). It also keeps a
+one-line counter file per agent run, and a marker file after a hand-back, under `report-retries/` there; report-check
+removes those older than 7 days whenever it writes (the 7-day sweep of `tmp.cjs` removes the folder when nothing has
+touched it for 7 days).
+
+**Failure behavior.** Any internal error, an unreadable input or a missing `agent_id` passes the stop. It always exits 0
+in hook mode.
+
 ## session-start.cjs
 
 **When it fires.** SessionStart. It never denies anything.
@@ -835,7 +864,10 @@ its next poll. It also exits when its project root no longer exists.
   recommended setup ([workflow.md](workflow.md#setup-items)); `--status` adds the role, guard, watchdog and denial
   lines.
 - `check-config.cjs [--cwd <dir>] [--sample "<command>"]...`: validates `ghorc.json`, shows which `heavyCommands`
-  match each sample; exit code 1 on errors.
+  match each sample; exit code 1 on errors. `--get <section.key>` prints one merged value (or `no-project`).
+- `report-check.cjs --file <path> --kind <red-team-critic|evidence-scout>`: checks a saved agent report by hand.
+- `check-skills.cjs [root]`: the size caps of skill listings, agent descriptions and SKILL.md files, and the checks
+  of the methods package (CI runs it).
 
 ## Project root and config lookup
 

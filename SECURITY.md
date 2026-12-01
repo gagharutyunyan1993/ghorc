@@ -15,6 +15,11 @@ ghorc installs Claude Code hooks, so here is exactly what they do and do not do.
   worker start that breaks the naming, model, effort, permission or limit rules, lists the lead's worker tabs, blocks
   Stop while one waits on a dialog or is finished but open, and may show a herdr notification. It runs `herdr agent
   list` / `hc ls --json` (and `herdr notification show`) to do that.
+- `report-check.cjs` (SubagentStop and PreToolUse on `SubagentHandback`): acts for the agents `ghorc:red-team-critic`
+  and `ghorc:evidence-scout` only, in every project. It reads the final message of that one agent and logs only the
+  time, the event, the agent, the attempt and error kinds (words from a fixed list in the code, never a string from
+  the report). It asks for one correction at most, and only after its counter file was written in a private tmp
+  directory; if that is not possible it leaves no counter, asks for nothing and fails open.
 - Deny decisions are rule-based and carry a reason; the hooks never rewrite a command or a file.
 
 ## Permission mode of the sessions ghorc starts
@@ -57,11 +62,16 @@ what was not run live: [docs/isolation.md](docs/isolation.md#worker-clones-known
 
 ## What the hooks cannot do
 
-- They make no network calls: the scripts use no HTTP, socket or fetch API.
+- They make no network calls: the scripts use no HTTP, socket or fetch API. (The agent `ghorc:evidence-scout` is not
+  a hook: it uses Claude Code's WebSearch and WebFetch tools when a research task calls for sourced facts.)
 - They do not send file contents, prompts or transcripts anywhere. The only child processes are `git` (project root
   lookup, status line), the watchdog itself, and the command you configure yourself as the watchdog `--notify` action.
 - They read your project's `.claude/ghorc.json` and the Claude Code transcript directory (watchdog, size only); they
-  do not read other projects.
+  do not read other projects. `/ghorc:setup` and the SessionStart reminder of a lead session also read the
+  `enabledPlugins` of your user settings (in `CLAUDE_CONFIG_DIR`, else `~/.claude`), project settings and local
+  settings, and `plugins/installed_plugins.json` in that directory. For an enabled plugin they only test whether
+  `skills/methodology-driven-thinking/SKILL.md` exists in its install directory (existence, no contents; a network path
+  is skipped).
 
 ## Failure behavior
 
@@ -80,8 +90,12 @@ Per-session read counters, watchdog pid, state and log files, and the config val
 `<os tmp dir>/ghorc-<user>` (`GHORC_TMP` replaces that path). The status line writes
 `<os tmp>/ghorc-<user>/ctx/<root hash>/ctx-<session_id>.json` there too, never into the project.
 With `isolation.clone` on, worker clones and their registry live in `<os tmp>/ghorc-<user>/clones-<root hash>/`;
-the cleanup never deletes them. `GHORC_HOOK_DUMP=<file>`, if you set it, appends raw hook input to that file; it is
-off by default, so remove the dump when you share it, because it contains tool arguments.
+the cleanup never deletes them. `report-check.cjs` keeps `report-checks.jsonl` there (renamed to `.jsonl.1` at 1 MB)
+and a counter file per agent run under `report-retries/` (files older than 7 days are removed when it writes). It sets
+a tmp directory of yours that others can write to back to 0700, and does nothing when the directory is a link or
+another user's, or when the log path is a link.
+`GHORC_HOOK_DUMP=<file>`, if you set it, appends raw hook input to that file; it is off by default, so remove the dump
+when you share it, because it contains tool arguments.
 
 ## Reporting a vulnerability
 

@@ -3105,7 +3105,7 @@ function readTabState(session) {
 // Writes the state and drops the state files of other sessions that are older than 7 days.
 function writeTabState(session, state, now = Date.now()) {
   try {
-    fs.mkdirSync(tmpDir(), { recursive: true });
+    fs.mkdirSync(tmpDir(), { recursive: true, mode: 0o700 });
     atomicWrite(stateFile(session), JSON.stringify(state));
     for (const f of fs.readdirSync(tmpDir())) {
       if (!/^(?:tabs|backend)-.*\.json$/.test(f)) continue; // backend-*: the verdict cache of lib/backend.cjs

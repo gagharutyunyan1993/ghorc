@@ -86,7 +86,7 @@ function saveVerdict(session, env, backendName, now) {
   if (!session) return;
   try {
     if (backendName === 'herdr') {
-      fs.mkdirSync(tmpDir(), { recursive: true });
+      fs.mkdirSync(tmpDir(), { recursive: true, mode: 0o700 });
       atomicWrite(cacheFile(session), JSON.stringify({ backend: 'herdr', pane: String(env.HERDR_PANE_ID || ''), at: now }));
     } else fs.rmSync(cacheFile(session), { force: true });
   } catch {

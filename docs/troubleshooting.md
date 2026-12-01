@@ -444,7 +444,8 @@ Code really sends.
 During development `claude --plugin-dir <path-to-ghorc>` loads the working tree; edits apply on the next start. The
 checks are `npm test` (it runs only `tests/*.test.cjs`, so `examples/` never joins the run) and
 `claude plugin validate .`. Tests set `GHORC_TMP` and `GHORC_WATCHDOG_ROOT` to temp directories and never touch the
-real `~/.claude/projects`; one test fails on any Cyrillic character in the repository.
+real `~/.claude/projects`; one test fails on any Cyrillic character in the repository, except the copied trigger phrases (eval `prompt.md` files,
+the `when_to_use` line of the methods skill, the `description` line of the two method agents).
 
 **Versioning.** Bump `version` in `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` and `package.json`
 together and add a `CHANGELOG.md` entry; an installed copy sees no update without a version change. See also

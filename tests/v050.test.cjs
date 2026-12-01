@@ -209,16 +209,22 @@ test('#9 agent descriptions are one line and start with the role name', () => {
   }
 });
 
-test('#1 #18 manifests: marketplace ghorc, version 0.14.2 everywhere, plugin metadata', () => {
+test('#1 #18 manifests: marketplace ghorc, version 0.15.0 everywhere, plugin metadata', () => {
   const j = (f) => JSON.parse(fs.readFileSync(path.join(ROOT, f), 'utf8'));
   const mp = j('.claude-plugin/marketplace.json');
   const pl = j('.claude-plugin/plugin.json');
   assert.equal(mp.name, 'ghorc');
-  assert.equal(mp.plugins[0].version, '0.14.2');
-  assert.equal(pl.version, '0.14.2');
-  assert.equal(j('package.json').version, '0.14.2');
+  assert.equal(mp.plugins[0].version, '0.15.0');
+  assert.equal(pl.version, '0.15.0');
+  assert.equal(j('package.json').version, '0.15.0');
   assert.equal(pl.license, 'MIT');
   assert.ok(pl.repository && pl.homepage);
-  assert.match(fs.readFileSync(path.join(ROOT, 'CHANGELOG.md'), 'utf8'), /^# Changelog\n\n(## Unreleased\n[\s\S]*?)?## 0\.14\.2 - \d{4}-\d\d-\d\d\n[\s\S]*?## 0\.14\.1 - \d{4}-\d\d-\d\d\n[\s\S]*?## 0\.14\.0 - \d{4}-\d\d-\d\d\n[\s\S]*?## 0\.13\.0 - \d{4}-\d\d-\d\d\n[\s\S]*?## 0\.12\.0 - \d{4}-\d\d-\d\d\n[\s\S]*?## 0\.11\.5 - \d{4}-\d\d-\d\d\n[\s\S]*?## 0\.11\.4 - \d{4}-\d\d-\d\d\n[\s\S]*?## 0\.11\.3 - \d{4}-\d\d-\d\d\n[\s\S]*?## 0\.11\.2 - \d{4}-\d\d-\d\d\n[\s\S]*?## 0\.11\.1 - \d{4}-\d\d-\d\d\n[\s\S]*?## 0\.11\.0 - \d{4}-\d\d-\d\d\n[\s\S]*## 0\.10\.0 - \d{4}-\d\d-\d\d\n[\s\S]*## 0\.9\.0 - \d{4}-\d\d-\d\d\n[\s\S]*## 0\.8\.0 - [\s\S]*## 0\.7\.0 - [\s\S]*## 0\.6\.1 -[\s\S]*## 0\.6\.0 -[\s\S]*## 0\.5\.1/);
+  // 0.15.0: the decision methods ship inside ghorc, so the marketplace lists ghorc alone and nothing depends on a second plugin
+  assert.deepEqual(mp.plugins.map((p) => p.name), ['ghorc']);
+  assert.ok(!('dependencies' in mp.plugins[0]) && !('dependencies' in pl));
+  assert.ok(!/methodology-toolkit/.test(JSON.stringify(mp)) && !/methodology-toolkit/.test(JSON.stringify(pl)));
+  for (const d of [mp.description, mp.plugins[0].description, pl.description]) assert.match(d, /decision methods and a red-team critic/);
+  assert.ok(pl.keywords.includes('decision-methods') && pl.keywords.includes('red-team'));
+  assert.match(fs.readFileSync(path.join(ROOT, 'CHANGELOG.md'), 'utf8'), /^# Changelog\n\n(## Unreleased\n[\s\S]*?)?## 0\.15\.0 - \d{4}-\d\d-\d\d\n[\s\S]*?## 0\.14\.2 - \d{4}-\d\d-\d\d\n[\s\S]*?## 0\.14\.1 - \d{4}-\d\d-\d\d\n[\s\S]*?## 0\.14\.0 - \d{4}-\d\d-\d\d\n[\s\S]*?## 0\.13\.0 - \d{4}-\d\d-\d\d\n[\s\S]*?## 0\.12\.0 - \d{4}-\d\d-\d\d\n[\s\S]*?## 0\.11\.5 - \d{4}-\d\d-\d\d\n[\s\S]*?## 0\.11\.4 - \d{4}-\d\d-\d\d\n[\s\S]*?## 0\.11\.3 - \d{4}-\d\d-\d\d\n[\s\S]*?## 0\.11\.2 - \d{4}-\d\d-\d\d\n[\s\S]*?## 0\.11\.1 - \d{4}-\d\d-\d\d\n[\s\S]*?## 0\.11\.0 - \d{4}-\d\d-\d\d\n[\s\S]*## 0\.10\.0 - \d{4}-\d\d-\d\d\n[\s\S]*## 0\.9\.0 - \d{4}-\d\d-\d\d\n[\s\S]*## 0\.8\.0 - [\s\S]*## 0\.7\.0 - [\s\S]*## 0\.6\.1 -[\s\S]*## 0\.6\.0 -[\s\S]*## 0\.5\.1/);
   assert.ok(TEST_TMP);
 });
