@@ -62,6 +62,12 @@ action are in that page. The beginning of each text is quoted here exactly as th
   With `cd` or `git` listed a line is also read from the starting directory, so `cd src && cat ../README.md` or
   `git -C src restore a.js` is refused with an outside-the-project or git-path text: write the path from the project
   directory (`git restore src/a.js`, `cat src/a.js`).
+- `isolation.subagents: the command has a comment (a # that starts a word) with a quote character or backtick after it
+  on the same line, which can hide the next line from the check, so the command is refused; write the comment without
+  quote characters and backticks, or leave it out.` The command holds a comment (`# don't use it`, `# see "x"`) with a
+  `'`, a `"` or a backtick after the `#` on the same line; this is refused with every command list, the default one
+  included. Write the comment without quote characters (`# do not use it`) or leave it out. A `#` inside quotes
+  (`git commit -m "fix #12"`) or inside a word (`a#b`) is not a comment and is judged as before.
   The quoted text can also be the
   program after `find -exec`, `-execdir`, `-ok` or `-okdir`, or a fourth level of nested `find` (that text names the
   inner command although the cause is the depth).

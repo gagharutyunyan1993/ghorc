@@ -69,6 +69,13 @@ is added. The main session is never checked (a profiled worker is, see [below](#
   refusal adds `Run the command from the project directory and name paths from there.`), so the command runs from the
   project directory with paths written from there. When the owner lists them, a directory change inside one command
   line is followed: see "Directory changes inside one command line" below.
+- **A comment with a quote character.** With every command list, the default one included, a command is refused when
+  its first comment (a `#` that starts a word, outside quotes; in PowerShell any unquoted `#`, and `<#`) has a `'`,
+  a `"` or a backtick after it on the same line. The check reads that quote as the start of a string that holds the
+  next line, although the shell runs that line as a command of its own, so the line would go unjudged. Write the
+  comment without quote characters (`# do not use it`, not `# don't use it`) or leave it out. Not affected: a `#`
+  inside quotes (`git commit -m "fix #12"`), a `#` inside a word (`a#b`, `$#`), and a comment with no quote character,
+  after which the next line is judged as usual.
 - **Name the files a git command changes.** The git subcommands `status`, `diff`, `log`, `show`, `rev-parse`, `ls-files`,
   `add` and `commit` are not judged this way. The pathspec subcommands are `clean`, `stash` (only `push`, `save` or no action), `checkout`, `reset`, `worktree` (only
   `add`), `mv`, `rm` and `restore`: every word that is not an option is judged as a path word; for `restore`, `rm` and
@@ -289,6 +296,11 @@ Every refusal is logged to the denial log. The reader of the tool, path, pattern
   `<chg>` is the change as written (cut after 60 characters), `<w>` the word or command that cannot be judged. Write
   the path from the project directory instead of changing directory, or run the program with a path or as a command
   line of its own.
+- `isolation.subagents: the command has a comment (a # that starts a word) with a quote character or backtick after it
+  on the same line, which can hide the next line from the check, so the command is refused; write the comment without
+  quote characters and backticks, or leave it out.` The command holds a comment with a `'`, a `"` or a backtick after
+  the `#` on its line; see "A comment with a quote character" above. It is refused before every other judgment, with
+  every command list. Rewrite the comment (`# do not use it`) or drop it.
 - `isolation.subagents: a subagent command may not use variables, substitutions or backticks while confinement is on
   (they hide paths): write the values out. Write the command without variables, substitutions and here-documents; a
   commit message goes into one or more plain -m "..." words.` Rewrite the command with the values written out and the

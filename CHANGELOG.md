@@ -16,6 +16,11 @@
   background `&`, a `coproc`, a substitution or an unclosed quote anywhere (`&&`, `||`, `;`, `2>&1`, `&>` are fine).
   The default list is unchanged.
 
+### Fixed
+- A subagent's shell command with a comment (a `#` that starts a word) holding a quote character or backtick hid the
+  following line from the check, with any commands list, the default one included. Such a command is now refused;
+  write the comment without quote characters (`# do not use it`, not `# don't use it`) or leave it out.
+
 ### Known limits
 - The directory option of other programs (`make -C`, `npm --prefix`, `tar -C`, `env -C`) is judged as a word but
   the later words are not judged from it; the string of `bash -c` is not parsed; `env` in front of a program is not
