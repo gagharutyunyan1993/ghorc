@@ -47,9 +47,24 @@ function ensureCtxDir(root) {
     } catch (e) {
       if (e.code !== 'EEXIST') return null;
     }
-    if (!privateDir(d)) return null;
+    if (!repairPrivateDir(d)) return null;
   }
   return dirs[2];
+}
+// privateDir, after one repair: a real directory (lstat, not a link) owned by this uid that group or others can write to
+// (a mkdir under umask 002 makes 0775) is chmod-ed to 0700 and checked again. A link, a file or a directory of another uid
+// is never touched. Windows: the same as privateDir. The callers that must refuse such a directory (worker profile, clones,
+// the unattended runner) keep using privateDir.
+function repairPrivateDir(d) {
+  if (typeof process.getuid === 'function') {
+    try {
+      const st = fs.lstatSync(d);
+      if (st.isDirectory() && st.uid === process.getuid() && (st.mode & 0o022) !== 0) fs.chmodSync(d, 0o700);
+    } catch {
+      /* the check below decides */
+    }
+  }
+  return privateDir(d);
 }
 // A real directory (not a symlink); on POSIX owned by this uid and not writable by group or others.
 function privateDir(d) {
@@ -172,7 +187,7 @@ function unreadAlerts(root, sid) {
 // Marks alerts read up to the byte offset `upTo` (the end of the last line that was shown).
 function markAlertsRead(root, sid, upTo) {
   try {
-    fs.mkdirSync(tmpDir(), { recursive: true });
+    fs.mkdirSync(tmpDir(), { recursive: true, mode: 0o700 });
     atomicWrite(offsetFile(root, sid), String(upTo));
   } catch {
     /* optional */
@@ -300,6 +315,7 @@ module.exports = {
   ctxFile,
   ensureCtxDir,
   privateDir,
+  repairPrivateDir,
   pidFile,
   heartbeatFile,
   logFile,

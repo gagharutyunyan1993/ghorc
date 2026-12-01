@@ -122,7 +122,7 @@ function readFlag(sid) {
 
 function writeFlag(sid, flag) {
   try {
-    fs.mkdirSync(tmpDir(), { recursive: true });
+    fs.mkdirSync(tmpDir(), { recursive: true, mode: 0o700 });
     atomicWrite(flagFile(sid), JSON.stringify(flag));
   } catch {
     /* without the file the flag lives for this call only: fail-open */
