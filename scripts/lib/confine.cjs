@@ -1859,11 +1859,14 @@ const TRACKED_UNKNOWN = /^isolation\.subagents: the command changes directory wi
 // In PowerShell an unquoted --% that is a word of its own (blanks or the text edge around it) makes the rest of its line plain text, so
 // a quote after it opens nothing for PowerShell and a string for the scan: that line is refused (T_B17), in the same scan, so neither
 // the comment rule nor this one can hide the other.
+// PowerShell reads U+2013, U+2014 and U+2015 as a hyphen, so any two of the four dashes followed by % is the token.
+const STOP_DASH = /^[-–—―]$/;
+const STOP_TOKEN = /[-–—―]{2}%/;
 const COMMENT_START = /[\s;&|(){}<>`]/;
 function commentReason(command, powershell) {
   const text = String(command).replace(LINE_BREAKS, '\n');
   const s = powershell ? text : heredocs(text).words;
-  const noParse = powershell && s.includes('--%'); // the stop-parsing token: the rest of its line is plain text to PowerShell (T_B17)
+  const noParse = powershell && STOP_TOKEN.test(s); // the stop-parsing token: the rest of its line is plain text to PowerShell (T_B17)
   if (!noParse && !s.includes('#')) return null;
   if (powershell ? /@['"]/.test(s) : /\$['"]/.test(s)) return noParse ? T_B17 : T_B16;
   let quote = '';
@@ -1874,7 +1877,7 @@ function commentReason(command, powershell) {
       else if (c === quote) quote = '';
       continue;
     }
-    if (noParse && c === '-' && s.startsWith('--%', i) && (i === 0 || /\s/.test(s[i - 1])) && (i + 3 === s.length || /\s/.test(s[i + 3]))) return T_B17;
+    if (noParse && STOP_DASH.test(c) && STOP_DASH.test(s[i + 1] || '') && s[i + 2] === '%' && (i === 0 || /\s/.test(s[i - 1])) && (i + 3 === s.length || /\s/.test(s[i + 3]))) return T_B17;
     if (c === (powershell ? '`' : '\\')) {
       i++;
       continue;

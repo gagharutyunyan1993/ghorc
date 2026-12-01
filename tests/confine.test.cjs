@@ -3578,3 +3578,31 @@ test('confine on: an unquoted --% word in a PowerShell command is refused, whate
   }
   dOk(dBash(dflt, 'ls --% x')); // a Bash line is judged as on main (allowed)
 });
+
+// ---- k12: PowerShell reads U+2013, U+2014 and U+2015 as a hyphen, so the token may be written with them ---------------------------
+test('confine on: the stop-parsing token written with an en dash, an em dash or a horizontal bar is refused as well (k12)', () => {
+  const T_STOP = /^isolation\.subagents: the command uses the stop-parsing token --%, after which PowerShell reads the rest of the line as plain text, so the command cannot be judged; write the command without --%\.$/;
+  const dflt = cdProject(null);
+  const full = cdProject([...PS_CD_LIST, 'Set-Content', 'Write-Output', 'cat']);
+  const dashes = ['-', '–', '—', '―'];
+  let rows = 0;
+  for (const p of [dflt, full]) {
+    for (const a of dashes) {
+      for (const b of dashes) {
+        if (a === '-' && b === '-') continue; // k11
+        const tok = `${a}${b}%`;
+        for (const c of [`ls ${tok} '\nGet-Content ../x\nls ${tok} '`, `ls ${tok} "\nGet-Content ../x\nls ${tok} "`, `ls ${tok} x`, `ls src ${tok} '\nx # '`, `ls # x\nls ${tok} '`]) {
+          dNo(dPs(p, c), T_STOP, `${JSON.stringify(c)} -> ${dPs(p, c)}`);
+          rows++;
+        }
+        for (const c of [`Write-Output '${tok}'`, `Write-Output "a ${tok} b"`, `ls a${tok}b`]) {
+          const r = dPs(p, c);
+          assert.ok(r === null || !T_STOP.test(r), `${c} -> ${r}`);
+          rows++;
+        }
+        assert.ok(!T_STOP.test(dBash(p, `ls ${tok} x`) || ''), tok); // Bash is untouched
+      }
+    }
+  }
+  assert.equal(rows, 2 * 15 * 8);
+});
