@@ -156,7 +156,7 @@ test('setup.cjs: --check finds everything missing, --apply all makes it clean, o
     const parse = (o) => JSON.parse(o.trim().split('\n').pop());
     const before = parse(runScript('setup.cjs', '', { args: ['--check', '--cwd', proj], env }).out);
     assert.equal(before.clean, false);
-    assert.ok(before.items.filter((i) => i.id !== 'statusLineStale' && i.id !== 'heavy' && i.id !== 'effort' && i.id !== 'bypassPrompt' && i.id !== 'model' && i.id !== 'effortGlobal').every((i) => !i.ok), 'all items missing (effort is ok without a top-level key; bypassPrompt is ok while nothing starts in bypass; an unset global model is the account default; no effort leaks)');
+    assert.ok(before.items.filter((i) => i.id !== 'statusLineStale' && i.id !== 'heavy' && i.id !== 'effort' && i.id !== 'bypassPrompt' && i.id !== 'model' && i.id !== 'effortGlobal' && i.id !== 'features' && i.id !== 'dupMethods').every((i) => !i.ok), 'all items missing (effort is ok without a top-level key; bypassPrompt is ok while nothing starts in bypass; an unset global model is the account default; no effort leaks; features has nothing to ask without a project file and dupMethods finds no second copy)');
     const ap = runScript('setup.cjs', '', { args: ['--apply', 'all', '--cwd', proj], env });
     assert.equal(ap.code, 0, ap.out + ap.err);
     const after = parse(runScript('setup.cjs', '', { args: ['--check', '--cwd', proj], env }).out);
@@ -188,19 +188,48 @@ test('statusline writes a raw sample once and does not overwrite it', () => {
   }
 });
 
-test('no Cyrillic anywhere in the repository files', () => {
+// Cyrillic is allowed only where trigger phrases are copied: the eval prompts, the `when_to_use:` line of the
+// methodology skill and the `description:` line of its two agents. Same rule as the CI step in .github/workflows/test.yml.
+const CYRILLIC_ALLOWED = [
+  /^evals\/.*\/prompt\.md$/,
+  /^skills\/methodology-driven-thinking\/SKILL\.md:\d+:when_to_use: /,
+  /^agents\/(red-team-critic|evidence-scout)\.md:\d+:description: /,
+];
+
+test('no Cyrillic anywhere in the repository files, except the allowlist', () => {
   const root = path.join(__dirname, '..');
+  const cyr = new RegExp('[' + '\\u0400-\\u04FF' + ']');
   const bad = [];
   const walk = (d) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-      if (e.name === '.git' || e.name === 'node_modules') continue;
+      // .claude holds untracked worktrees and local state, not repository files
+      if (e.name === '.git' || e.name === 'node_modules' || (d === root && e.name === '.claude')) continue;
       const p = path.join(d, e.name);
-      if (e.isDirectory()) walk(p);
-      else if (new RegExp("["+"\\u0400-\\u04FF"+"]").test(fs.readFileSync(p, 'utf8'))) bad.push(p);
+      if (e.isDirectory()) { walk(p); continue; }
+      const name = path.relative(root, p).split(path.sep).join('/');
+      if (CYRILLIC_ALLOWED[0].test(name)) continue;
+      fs.readFileSync(p, 'utf8').split(/\r?\n/).forEach((line, i) => {
+        if (cyr.test(line) && !CYRILLIC_ALLOWED.slice(1).some((re) => re.test(`${name}:${i + 1}:${line}`))) {
+          bad.push(`${name}:${i + 1}`);
+        }
+      });
     }
   };
   walk(root);
   assert.deepEqual(bad, []);
+});
+
+test('the Cyrillic allowlist is narrow: it does not excuse other lines of the allowed files', () => {
+  const ok = (s) => CYRILLIC_ALLOWED.slice(1).some((re) => re.test(s));
+  assert.ok(ok('skills/methodology-driven-thinking/SKILL.md:4:when_to_use: x'));
+  assert.ok(ok('agents/red-team-critic.md:3:description: x'));
+  assert.ok(ok('agents/evidence-scout.md:3:description: x'));
+  assert.ok(!ok('skills/methodology-driven-thinking/SKILL.md:30:Body line'));
+  assert.ok(!ok('agents/red-team-critic.md:12:Body line'));
+  assert.ok(!ok('agents/reviewer.md:3:description: x'));
+  assert.ok(!ok('skills/lead/SKILL.md:4:when_to_use: x'));
+  assert.ok(!CYRILLIC_ALLOWED[0].test('docs/prompt.md'));
+  assert.ok(CYRILLIC_ALLOWED[0].test('evals/methodology/08-x/prompt.md'));
 });
 
 void TEST_TMP;

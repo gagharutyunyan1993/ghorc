@@ -25,14 +25,31 @@ jobs:
           msg=$(grep -A14 '^not ok' test.log | head -c 5000 | awk '{printf "%s%%0A", $0}')
           echo "::error title=failing tests::$msg"
           exit 1
-      - name: No Cyrillic in tracked files
+      - name: No Cyrillic in tracked files (copied trigger phrases excepted)
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
-          if git grep -nP '[\x{0400}-\x{04FF}]' -- . ':!.github'; then
+          # git grep exits 0 on a match, 1 on none and above 1 when it failed (a locale without UTF-8, a bad pattern): that
+          # must fail the step, so its own status is read, not the status of the pipeline
+          set +e
+          hits=$(git grep -nP '[\x{0400}-\x{04FF}]' -- . ':!.github' ':(exclude,glob)evals/**/prompt.md')
+          status=$?
+          set -e
+          if [ "$status" -gt 1 ]; then
+            echo "git grep failed (status $status): the Cyrillic check did not run"
+            exit 1
+          fi
+          bad=$(printf '%s\n' "$hits" \
+            | grep -vE '^(skills/methodology-driven-thinking/SKILL\.md:[0-9]+:when_to_use: |agents/(red-team-critic|evidence-scout)\.md:[0-9]+:description: )' \
+            || true)
+          if [ -n "$bad" ]; then
+            printf '%s\n' "$bad"
             echo "Cyrillic text found"
             exit 1
           fi
+      - name: Skill and agent checks
+        shell: bash
+        run: node scripts/check-skills.cjs
       - name: README line length (120)
         if: matrix.os == 'ubuntu-latest'
         shell: bash
