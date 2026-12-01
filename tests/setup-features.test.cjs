@@ -35,12 +35,12 @@ function settings(dir, name, enabledPlugins) {
   fs.writeFileSync(path.join(dir, '.claude', name), JSON.stringify({ enabledPlugins }));
 }
 
-test('the setup lists 27 items; features and dupMethods are warn items, so the setup stays clean without them', () => {
+test('the setup lists 30 items; features and dupMethods are warn items, so the setup stays clean without them', () => {
   const home = mk('ghorc-sf-home-');
   const proj = tmpProject();
   try {
     const all = items(home, proj);
-    assert.equal(all.length, 27, all.map((i) => i.id).join(','));
+    assert.equal(all.length, 30, all.map((i) => i.id).join(','));
     for (const id of ['features', 'dupMethods']) assert.equal(all.find((i) => i.id === id).warn, true, id);
     const clean = (c) => lastJson(c.out).clean;
     const before = clean(setup(home, proj, ['--check']));
