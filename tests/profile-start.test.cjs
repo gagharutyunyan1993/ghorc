@@ -999,7 +999,10 @@ test('profile on: on Windows the case of a variable name does not hide an assign
 test('profile on: on Linux the case of a variable name matters', { skip: WIN }, () => {
   const p = ready();
   assert.match(reasonOf(pre(p, hc(p, { env: `${ENV} -u gh_token -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN GHORC_ROLE=worker` }))), /GH_TOKEN must be removed/);
-  allowed(pre(p, hc(p, { env: `${ENV} ${p.w.hcEnv} gh_token=abc` })));
+  // gh_token=abc is no assignment of GH_TOKEN, but a word the profile does not set: the closed list of D-11 refuses it under its own name
+  const other = reasonOf(pre(p, hc(p, { env: `${ENV} ${p.w.hcEnv} gh_token=abc` })));
+  assert.match(other, /gh_token is an environment word the profile does not set/);
+  assert.doesNotMatch(other, /must be removed/);
 });
 
 test('profile on: a start of the profile with a lead name, a long-lived name or a name that is no name', () => {
@@ -1123,7 +1126,7 @@ test('profile on: the exact recorded path is accepted, compared like the file sy
     allowed(pre(p, hc(p, { prog: file.toUpperCase() })));
   }
   // another directory, a relative path, claude.cmd / claude.ps1 next to it: refused, the text names the recorded path
-  for (const prog of [path.join(dir, 'sub', path.basename(file)).replace(/\\/g, '/'), `${path.dirname(file)}/claude.cmd`, `${path.dirname(file)}/claude.ps1`, './claude', path.relative(p.cwd, file).replace(/\\/g, '/'), file.replace(/\.exe$/, '.ps1')]) {
+  for (const prog of [path.join(dir, 'sub', path.basename(file)).replace(/\\/g, '/'), `${path.dirname(file)}/claude.cmd`, `${path.dirname(file)}/claude.ps1`, './claude', path.relative(p.cwd, file).replace(/\\/g, '/'), file.replace(/(\.exe)?$/, '.ps1')]) {
     const r = pre(p, hc(p, { prog }));
     assert.ok(denied(r), prog);
     assert.ok(reasonOf(r).includes(d10(prog, file)), `${prog}: ${reasonOf(r)}`);

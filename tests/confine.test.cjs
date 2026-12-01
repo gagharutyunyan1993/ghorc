@@ -290,7 +290,9 @@ test('confine on: PowerShell', () => {
   denied(ps(p, 'cat $env:USERPROFILE'), /may not use variables, substitutions or backticks/);
   denied(ps(p, 'cat ${env:USERPROFILE}'), /variables, substitutions or backticks/);
   denied(ps(p, 'cat C:\\Windows\\win.ini'), /the command names C:\\Windows\\win\.ini, outside the project/);
-  denied(ps(p, 'cat ..\\..\\x'), /outside the project/);
+  // a backslash separates path steps on win32 only: PowerShell on Linux hands it to a native command (cat) as one name
+  if (WIN) denied(ps(p, 'cat ..\\..\\x'), /outside the project/);
+  else allowed(ps(p, 'cat ..\\..\\x'));
   denied(ps(p, 'cat \\\\server\\share\\x'), /outside the project/);
   denied(ps(p, 'git status; Invoke-WebRequest https://x'), /is not on isolation\.commands/);
   denied(ps(p, '& curl https://x'), /is not on isolation\.commands/);
@@ -486,12 +488,15 @@ test('confine on: a network path is judged as text, with no lookup of its host (
   const host = () => `ghorc-nohost-${Math.floor(Math.random() * 1e9)}`;
   const unc = (h, rest) => `${B}${B}${h}${B}share${rest ? B + rest : ''}`;
   const outside = /outside the project/;
+  // a directory change to \\host\share: on win32 a network path outside the project; elsewhere a backslash name that is no directory
+  // the text can tell, so the later commands are refused with the text of an unknown directory (still a refusal)
+  const cdTo = WIN ? outside : /^isolation\.subagents: .*cannot be told from the text/;
   const lines = [
     ['PowerShell', (h) => `git status -Path:${unc(h)}`, outside],
     ['PowerShell', (h) => `Get-Content ${unc(h, 'f.txt')}`, outside],
     ['PowerShell', (h) => `Get-Content ${unc(h, '..' + B + 'f.txt')}`, outside],
-    ['PowerShell', (h) => `Set-Location ${unc(h)}; git status`, outside],
-    ['PowerShell', (h) => `Set-Location ${unc(h)}; git -C ${unc(h)} status`, outside],
+    ['PowerShell', (h) => `Set-Location ${unc(h)}; git status`, cdTo],
+    ['PowerShell', (h) => `Set-Location ${unc(h)}; git -C ${unc(h)} status`, cdTo],
     ['PowerShell', (h) => `Get-Content ${B}${B}?${B}UNC${B}${h}${B}share${B}f.txt`, outside],
     ['PowerShell', (h) => `ls //${h}/share/*`, outside],
     ['Bash', (h) => `cat //${h}/share/f.txt`, outside],
@@ -538,6 +543,7 @@ test('confine on: a network path is judged as text, with no lookup of its host (
   }
   assert.deepEqual(seen, []);
   for (const [tool, ti] of [['Read', (h) => ({ file_path: unc(h, 'f.txt') })], ['Write', (h) => ({ file_path: unc(h, 'f.txt'), content: 'x' })], ['Glob', (h) => ({ pattern: '*.js', path: unc(h) })], ['Grep', (h) => ({ pattern: 'x', path: unc(h) })]]) {
+    if (!WIN) continue; // outside win32 \\host\share is a plain relative name: a tool path with it is a file inside the project
     const h = host();
     const t0 = Date.now();
     const r = decide(p, tool, ti(h));
@@ -562,7 +568,7 @@ test('confine on: a network path is judged as text, with no lookup of its host (
 
 // k14: a root that is a network path (the plugin root, the outbox of a profiled worker) keeps the handling of its paths (the file system is
 // asked), a local project does not ask for any other network path. No real share: every call on a network path is recorded and fails.
-test('confine on: a network path as the plugin root or the outbox turns the lookups back on, a local device path is no network path (k14)', () => {
+test('confine on: a network path as the plugin root or the outbox turns the lookups back on, a local device path is no network path (k14)', { skip: !WIN && 'a network path (\\\\host\\share) and a device path (//./) exist on win32 only' }, () => {
   const B = String.fromCharCode(92);
   const p = withConfig({ commands: ['cat', 'echo'] });
   const host = () => `ghorc-nohost-${Math.floor(Math.random() * 1e9)}`;
@@ -3044,7 +3050,7 @@ test('confine on: directory changes (k2): after an unknown directory every later
     ['cd - && cd /c/Users', T_OUT],
     [`cd - && cd ${abs}/src && cat a.js`, null],
     [`cd - && cd ${abs}/src; cat a.js`, T_UNKNOWN],
-    ['cd - && cd /c/Windows && cat a.js', T_OUT],
+    [`cd - && cd ${WIN ? '/c/Windows' : '/etc'} && cat a.js`, T_OUT], // a literal absolute change to a directory that exists here
     ['(cd - && echo hi); cat a.js', null],
     ['(cd - && ls); cat a.js', T_UNKNOWN],
     ['cd - & ls', exactly(cdUnknown('cd -', 'ls'))], // a background change may or may not have happened: both are possible
@@ -3151,12 +3157,16 @@ test('confine on: directory changes (k2): a line with no listed changer and no g
   dOk(dBash(q, '('.repeat(80) + 'ls' + ')'.repeat(80)));
 });
 
-test('confine on: directory changes (k2, C4): a walk that does not depend on the possible directory is done once per judgment, not once per directory', () => {
+test('confine on: directory changes (k2, C4): a walk that does not depend on the possible directory is done once per judgment, not once per directory', (t) => {
   const p = cdProject(K2_LIST);
   const big = path.join(p, 'big');
   for (let i = 0; i < 10; i++) for (let j = 0; j < 10; j++) fs.mkdirSync(path.join(big, `d${i}`, `s${j}`), { recursive: true });
   for (const n of ['a', 'b', 'c', 'd']) fs.mkdirSync(path.join(p, n), { recursive: true });
-  const abs = `${K2_ABS(p)}/big`;
+  // find refuses a start directory written with anything but letters, digits, _ . / - (T-B10, before any walk), and os.tmpdir() of a
+  // Windows CI runner is spelled with a short name (RUNNER~1): the start is written with the real (long) name of the project
+  const real = WIN ? K2_ABS(fs.realpathSync.native(p)) : K2_ABS(p);
+  const abs = `${real}/big`;
+  if (!/^[\w./-]+$/.test(abs)) return t.skip(`the find start ${abs} has characters that find refuses; the temporary directory of this machine needs another name`);
   const find = `find ${abs} -exec cat {} ';'`;
   const worlds = 'cd a; cd b; cd c; cd d; ';
   const reads = (line) => {

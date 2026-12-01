@@ -118,6 +118,9 @@ const wr = (C, f, v) => {
 const intakeOf = (p, b) => path.join(p.dir, '.claude', 'worktrees', b);
 const entry = (p, name = 'a-implementer') => clone.readEntry(p.root, name);
 const link = (target, at) => fs.symlinkSync(target, at, WIN ? 'junction' : 'dir');
+// How the list of paths not taken names a linked directory `jx` that holds `file`: git lists the files below a Windows junction
+// (the path has a link in it), and the directory symlink itself on posix (the path is a symlink)
+const jxLine = (file) => (WIN ? `jx/${file}: link in path` : 'jx: symlink');
 const canLinkFile = (() => {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-clone-lnk-'));
   made.push(d);
@@ -699,7 +702,7 @@ T('drop', () => {
   // --discard says what is lost before it deletes (the lines come back with the result when no `say` is given)
   assert.deepEqual(r.lines, [
     `drop --discard: 0 files never taken and 1 paths listed as not taken are lost with ${D}/a-implementer.`,
-    '- jx/target.txt: link in path',
+    `- ${jxLine('target.txt')}`,
     `dropped a-implementer: ${D}/a-implementer removed, refs/ghorc/takes/a-implementer deleted; the intake and its branch are untouched.`,
   ]);
   assert.equal(fs.existsSync(C), false);
@@ -1882,12 +1885,12 @@ T('drop: C-23 names the files never taken (first 20, then a count) and drop --di
   assert.equal(r.lines[21], '- n/f18.txt');
   assert.equal(r.lines[22], '- and 4 more');
   assert.equal(r.lines[23], 'listed as not taken (1):');
-  assert.equal(r.lines[24], '- jx/t.txt: link in path');
+  assert.equal(r.lines[24], `- ${jxLine('t.txt')}`);
   assert.equal(r.lines.length, 25);
   // the file C-23 points at holds the whole list
   const f = fs.readFileSync(clone.notTakenPath(p.root, 'a-implementer'), 'utf8').split(/\r?\n/);
   assert.ok(f[0].startsWith('# a-implementer drop refused '));
-  assert.ok(f.includes('never taken\tn/f22.txt') && f.includes('link in path\tjx/t.txt'), f.join('\n'));
+  assert.ok(f.includes('never taken\tn/f22.txt') && f.includes(WIN ? 'link in path\tjx/t.txt' : 'symlink\tjx'), f.join('\n'));
   // --discard: how many, the first 20 names, then the deletion; with `say` the lines are printed before the deletion
   const said = [];
   const d = clone.drop(p.root, p.cfg, { name: 'a-implementer', discard: true, say: (l) => said.push(`${fs.existsSync(C)}|${l}`) });
@@ -1897,7 +1900,7 @@ T('drop: C-23 names the files never taken (first 20, then a count) and drop --di
   assert.equal(said[1], 'true|- a.txt');
   assert.equal(said[20], 'true|- n/f18.txt');
   assert.equal(said[21], 'true|- and 4 more');
-  assert.equal(said[22], 'true|- jx/t.txt: link in path');
+  assert.equal(said[22], `true|- ${jxLine('t.txt')}`);
   assert.deepEqual(d.lines, [`dropped a-implementer: ${D}/a-implementer removed, refs/ghorc/takes/a-implementer deleted; the intake and its branch are untouched.`]);
   // the CLI prints them before the dropped line
   const q = project();

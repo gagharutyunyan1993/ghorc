@@ -41,6 +41,9 @@ const files = (root) => fs.readdirSync(U(root)).sort();
 
 // a process that has ended: its pid is dead
 const deadPid = () => spawnSync(process.execPath, ['-e', '']).pid;
+// The start of a live lock `ms` ago, as long as the machine allows: a lock that started before the last boot is stale (queue.cjs), and a
+// fresh CI runner has been up for a few minutes only, so the age is at most half the uptime.
+const liveStart = (ms) => new Date(Date.now() - Math.min(ms, Math.floor((os.uptime() * 1000) / 2))).toISOString();
 const lockText = (over = {}) => JSON.stringify({ pid: process.pid, started: new Date().toISOString(), host: os.hostname(), run: null, ...over });
 const U8 = (pid, started) => `unattended: another run is active (pid ${pid}, started ${started}); this run starts nothing.`;
 
@@ -605,7 +608,7 @@ test('addTask: a bad new task gives Q-3, Q-5, Q-6, Q-7 and creates nothing; Q-11
 
 test('addTask: a live lock is U-11; a stale lock does not stop it', () => {
   const root = project();
-  const started = new Date(Date.now() - 60000).toISOString();
+  const started = liveStart(60000);
   put(root, lockText({ started }), 'run.lock');
   assert.deepEqual(q.addTask(root, { id: 'a', title: 'T', text: 'x' }), {
     ok: false,
@@ -643,7 +646,7 @@ test('lock: acquire writes {pid, started, host, run}; a second acquire is U-8; r
 
 test('lock: a live pid (the test\'s own) is U-8', () => {
   const root = project();
-  const started = new Date(Date.now() - 5 * 60000).toISOString();
+  const started = liveStart(5 * 60000);
   put(root, lockText({ started }), 'run.lock');
   const r = q.acquireLock(root);
   assert.equal(r.ok, false);

@@ -283,7 +283,9 @@ T('one task done: a commit by ghorc, the clone dropped, the report, two ledger l
   const t = taskOf(p);
   assert.equal(t.state, 'done');
   assert.equal(t.runner.step, 'end');
-  assert.match(t.runner.reason, /^committed on ghorc\/q-a \([0-9a-f]{7}\) in .+; review approve; check not run \(checks\.fast is empty\); waiting for the owner$/);
+  // the check is not run on Linux at all (the reason is the platform's), on Windows because checks.fast is empty here
+  const why = WIN ? 'checks\\.fast is empty' : "Linux: the worker's commands run in a sandbox the runner does not have";
+  assert.match(t.runner.reason, new RegExp(`^committed on ghorc/q-a \\([0-9a-f]{7}\\) in .+; review approve; check not run \\(${why}\\); waiting for the owner$`));
   assert.equal(t.runner.base, p.base);
   assert.equal(t.runner.branch, 'ghorc/q-a');
   assert.equal(t.runner.clone, 'q-a-implementer');
@@ -309,7 +311,7 @@ T('one task done: a commit by ghorc, the clone dropped, the report, two ledger l
   assert.match(rep, /base [0-9a-f]{7} \(HEAD\); branch ghorc\/q-a at [0-9a-f]{7} in .+; see: git -C .+ log -p [0-9a-f]{7}\.\.ghorc\/q-a/);
   assert.match(rep, /implementer: claude-sonnet-fake, 2 sessions, 0\.02 USD; result line:\n```\nDONE q-a-implementer\n```/);
   assert.match(rep, /take #1: 1 written, 0 deleted; not taken: 0/);
-  assert.match(rep, /check: not run \(checks\.fast is empty\)/);
+  assert.match(rep, new RegExp(`check: not run \\(${why}\\)`));
   assert.match(rep, /review: approve by claude-opus-fake; summary and findings:\n```\nsummary: Does the task\.\n```/);
   assert.match(rep, /clone: dropped/);
   // two sessions: the implementer in the clone, the reviewer in the intake, on another model
@@ -1655,7 +1657,7 @@ T('r5 V5: a record plus a registry entry edited to look like an unfinished prepa
   assert.deepEqual(treeRecords(p), [], 'the records that proved nothing are removed');
 });
 
-T('r5 cut-short prepare: a record with no marker (a prepare a crash cut short) is left alone with the same note until the owner drops the clone', async () => {
+T('r5 cut-short prepare: a record with no marker (a prepare a crash cut short) is left alone with the same note until the owner drops the clone', { skip: !WIN && 'the check runs on Windows only' }, async () => {
   const p = setup({ fast: 'node check.js' });
   fake(p, { seq: 'work,approve' });
   const first = await run(p, { crashAfter: { step: 'checkTree' } });

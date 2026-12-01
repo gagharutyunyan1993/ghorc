@@ -239,7 +239,11 @@ function makeReader(s, maxLine) {
       const nl = text.indexOf('\n', start);
       if (nl < 0) break;
       if (skipping) skipping = false;
-      else handle(pending + text.slice(start, nl));
+      else {
+        const line = pending + text.slice(start, nl);
+        if (line.length > maxLine) s.noise += 1; // a long line that arrives whole, with its newline, is dropped like one that arrives in pieces
+        else handle(line);
+      }
       pending = '';
       start = nl + 1;
     }
