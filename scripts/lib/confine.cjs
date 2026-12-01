@@ -188,6 +188,8 @@ function physicalCanon(p, cwd) {
   } catch {
     /* keep the text */
   }
+  // A step that is not written as a network path but resolves to one (a link to a share) cannot be judged as text.
+  if (!uncFs && uncText(cur)) return INVALID;
   for (const seg of rest) {
     if (!seg || seg === '.') continue;
     if (seg === '..') {
@@ -202,6 +204,7 @@ function physicalCanon(p, cwd) {
     } catch {
       cur = next;
     }
+    if (!uncFs && uncText(cur)) return INVALID;
   }
   return lower(cur);
 }
@@ -364,6 +367,8 @@ function rootsOf(input, cfg, opts = {}) {
   if (Array.isArray(extra)) for (const d of extra) if (typeof d === 'string' && path.isAbsolute(d)) write.push(canonAny(d));
   const writable = [...new Set(write)];
   const read = [...new Set([...writable, canonAny(pluginRoot())])];
+  // a root written as a local path whose real path is a network path (a link to a share) turns the lookups on as well
+  if (!uncFs && [...read, canonAny(cwd)].some((x) => uncText(x))) uncFs = true;
   return { read, write: writable, project };
 }
 

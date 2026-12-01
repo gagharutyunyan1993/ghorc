@@ -616,6 +616,60 @@ test('confine on: a network path as the plugin root or the outbox turns the look
   }
 });
 
+// k15: a local path that is a link to a share has a network real path. No real share: fs.realpathSync.native answers with a network path for
+// a local name, and every call on a network path is recorded and fails.
+test('confine on: a local root or link step whose real path is a network path (k15)', { skip: !WIN }, () => {
+  const B = String.fromCharCode(92);
+  const host = () => `ghorc-nohost-${Math.floor(Math.random() * 1e9)}`;
+  const withNative = (match, real, fn) => {
+    const seen = [];
+    const savedNative = fs.realpathSync.native;
+    const saved = fs.realpathSync;
+    fs.realpathSync.native = function (...a) {
+      const s = String(a[0]);
+      if (match(s)) return real;
+      if (/^[\\/]{2}/.test(s)) {
+        seen.push(s);
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }
+      return savedNative.apply(this, a);
+    };
+    try {
+      fn();
+    } finally {
+      fs.realpathSync.native = savedNative;
+      fs.realpathSync = saved;
+    }
+    return seen;
+  };
+  // (a) the project is a link to a share: its real path is a network path, so the lookups are on (as for a project written as a share)
+  const p = withConfig({ commands: ['cat', 'cd', 'git'] });
+  const h1 = host();
+  const calls = withNative(
+    (s) => s.toLowerCase() === p.toLowerCase(),
+    `${B}${B}${h1}${B}share`,
+    () => decide(p, 'Read', { file_path: `${B}${B}${h1}${B}share${B}f.txt` }),
+  );
+  assert.ok(calls.length > 0, 'a root whose real path is a network path: the lookups are on');
+  // (b) a link step of a `..` directory word that resolves to a share, in a local project: refused as a directory that cannot be judged
+  const h2 = host();
+  const seen2 = [];
+  const reason = (() => {
+    let r;
+    seen2.push(
+      ...withNative(
+        (s) => /[\\/]lnk$/i.test(s),
+        `${B}${B}${h2}${B}share`,
+        () => {
+          r = decide(p, 'Bash', { command: 'cd lnk/../x && cat f.txt' });
+        },
+      ),
+    );
+    return r;
+  })();
+  dNo(reason, /cannot be told from the text/);
+});
+
 test('confine on: R5 relative words, links, a glob that reaches .., the working directory (T-B6c)', () => {
   const out = outsideDir();
   const p = withConfig({});
