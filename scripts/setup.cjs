@@ -11,8 +11,13 @@ const { slotConfig } = require('./lib/slots.cjs');
 const PLUGIN_ROOT = path.join(__dirname, '..');
 const MARKER = '<!-- ghorc -->';
 const EXCLUDE_LINES = ['.claude/ghorc-out/']; // the ctx files live in the tmp dir since 0.11
+// Item `localFiles` ("yes", a shared repository): the project file stays out of git. Apart from EXCLUDE_LINES, because the item
+// `exclude` is part of "--apply all" and this one is the user's answer.
+const LOCAL_FILE_LINES = ['.claude/ghorc.json'];
 const cg = require('./lib/ctxguard.cjs');
 const { load } = require('./lib/config.cjs');
+const userPrefs = require('./user-prefs.cjs');
+const { secretShape } = userPrefs; // free text of --answers-stdin never holds a secret (shared with user-prefs.cjs set)
 
 // Autocompact must fire ABOVE ctxHandoff, or a compaction drops the counter before the context guard reacts.
 // Recommended: ctxHandoff + 35K tokens as a share of the window, rounded up (1M window: 30). A value that
@@ -405,6 +410,114 @@ function applyFeatures(cwd, answers) {
   return { dst, diff: FEATURE_BOXES.map((b) => `+ ${dst}: ${b.key} = ${answers.checked.includes(b.id)}`) };
 }
 
+const { normRemote } = userPrefs; // one comparable form of a remote URL or a publicRemotes entry (defined in user-prefs.cjs)
+
+// Every URL git would use for a remote of this repository (fetch urls and push urls, after insteadOf), or [].
+function remoteUrls(root) {
+  const urls = [];
+  try {
+    const names = git(['remote'], root);
+    if (names.status !== 0) return urls;
+    for (const name of String(names.stdout).split(/\r?\n/).map((x) => x.trim()).filter(Boolean)) {
+      for (const flags of [[], ['--push']]) {
+        const r = git(['remote', 'get-url', ...flags, '--all', name], root);
+        if (r.status === 0) urls.push(...String(r.stdout).split(/\r?\n/).map((x) => x.trim()).filter(Boolean));
+      }
+    }
+  } catch {
+    /* no git */
+  }
+  return urls;
+}
+
+// Why the repository counts as public, or null: the URL of any remote (url and pushurl) matches an entry of publicRemotes (user
+// file; both sides go through normRemote, then a substring test), or its root holds the ghorc manifest. No network lookup.
+function publicReason(root) {
+  const manifest = readJson(path.join(root, '.claude-plugin', 'plugin.json'));
+  if (isObject(manifest) && manifest.name === 'ghorc') return 'the repository holds the ghorc manifest';
+  const prefs = userPrefs.read();
+  const entries = prefs.state === 'ok' && Array.isArray(prefs.data.publicRemotes) ? prefs.data.publicRemotes.filter((x) => typeof x === 'string').map(normRemote).filter(Boolean) : [];
+  if (!entries.length) return null;
+  const urls = remoteUrls(root).map(normRemote);
+  return urls.some((u) => entries.some((e) => u.includes(e))) ? 'a remote matches publicRemotes' : null;
+}
+
+// State of the project file for item `localFiles`, all derived from git (a "no" is not stored).
+function localFilesState(root) {
+  const file = path.join(root, '.claude', 'ghorc.json');
+  const project = fs.existsSync(file);
+  const { file: excludeFile, git: hasGit } = excludePath(root);
+  const have = (readText(excludeFile) || '').split(/\r?\n/);
+  let excluded = LOCAL_FILE_LINES.every((l) => have.includes(l));
+  let tracked = false;
+  if (project && hasGit) {
+    try {
+      tracked = git(['ls-files', '--error-unmatch', '--', '.claude/ghorc.json'], root).status === 0;
+    } catch {
+      /* no git */
+    }
+  }
+  // ignored through .gitignore or any other ignore source counts as local too (git check-ignore: 0 = ignored)
+  if (!excluded && hasGit) {
+    try {
+      excluded = git(['check-ignore', '-q', '--', '.claude/ghorc.json'], root).status === 0;
+    } catch {
+      /* no git */
+    }
+  }
+  return { file, project, hasGit, excludeFile, excluded, tracked, public: hasGit ? publicReason(root) : null };
+}
+
+const LOCAL_FILES_QUESTION = 'Is this a shared repository whose files you do not own? (yes keeps ghorc files local)';
+const PUBLIC_REMOTES_QUESTION = 'Remotes you consider public (comma list, each as host/owner or host/owner/repo)';
+
+function localFilesScreen(cwd) {
+  const st = localFilesState(findRoot(cwd));
+  return { screen: 'localFiles', question: LOCAL_FILES_QUESTION, project: st.project, git: st.hasGit, public: st.public !== null, publicReason: st.public, excluded: st.excluded, tracked: st.tracked };
+}
+
+// --interview localFiles --answers-stdin: `answers` is { shared: true | false }. yes adds the exclude line (also before the
+// project file exists); no changes nothing and is refused in a public repository (its files must stay local).
+function applyLocalFiles(cwd, answers) {
+  if (!isObject(answers) || typeof answers.shared !== 'boolean' || Object.keys(answers).length !== 1) {
+    throw new Error('answers must be JSON like {"shared": true}: true = a shared repository, keep the ghorc files local; false = commit them');
+  }
+  const st = localFilesState(findRoot(cwd));
+  if (!st.hasGit) throw new Error('this is not a git repository: there is no exclude file to write');
+  if (!answers.shared) {
+    if (st.public) throw new Error(`refused: ${st.public}, so the ghorc files must stay local (answer yes)`);
+    return { diff: [`no change: the files stay as they are; this answer is not stored${st.excluded ? `, and the exclude line in ${st.excludeFile} stays until you remove it` : ''}`] };
+  }
+  const diff = [];
+  for (const line of LOCAL_FILE_LINES) {
+    if ((readText(st.excludeFile) || '').split(/\r?\n/).includes(line)) continue;
+    appendLine(st.excludeFile, line);
+    diff.push(`+ ${st.excludeFile}: ${line}`);
+  }
+  if (!diff.length) diff.push(`${st.excludeFile}: ${LOCAL_FILE_LINES.join(', ')} already there`);
+  if (st.tracked) diff.push('warning: .claude/ghorc.json is already tracked, so the exclude line does not hide it; run `git rm --cached .claude/ghorc.json` yourself and commit');
+  return { diff };
+}
+
+function userPrefsScreen() {
+  const p = userPrefs.read();
+  const v = p.state === 'ok' && Array.isArray(p.data.publicRemotes) ? p.data.publicRemotes : null;
+  // the stored entries are counted, never printed
+  return { screen: 'userPrefs', file: userPrefs.userFile(), invalid: p.state === 'invalid', keys: [{ key: 'publicRemotes', question: PUBLIC_REMOTES_QUESTION, set: v !== null, count: v === null ? 0 : v.length }] };
+}
+
+// --interview userPrefs --answers-stdin: `answers` is { publicRemotes: [strings] } ([] is an answer: no remote counts as public).
+function applyUserPrefs(answers) {
+  if (!isObject(answers) || !Object.hasOwn(answers, 'publicRemotes') || Object.keys(answers).some((k) => !userPrefs.KEYS.includes(k))) {
+    throw new Error('answers must be JSON like {"publicRemotes": ["example.test/org"]} ([] is an answer)');
+  }
+  const r = userPrefs.set('publicRemotes', answers.publicRemotes);
+  return { diff: [`+ ${r.file}: publicRemotes: ${userPrefs.countOf(r.value)}`] };
+}
+
+const INTERVIEWS = ['features', 'localFiles', 'userPrefs'];
+const ANSWER_EXAMPLE = { features: '{"checked": ["methods"]}', localFiles: '{"shared": true}', userPrefs: '{"publicRemotes": ["example.test/org"]}' };
+
 // Builds the item list: { id, scope, what, current, recommended, why, ok, owner, warn }.
 // opts.project: the autocompact item targets <root>/.claude/settings.local.json instead of the global user settings.
 // warn items do not make the setup unclean and are not part of "all"; with applicable they can still be applied by name.
@@ -783,6 +896,65 @@ function check(cwd, opts = {}) {
     ok: dups.length === 0,
     found: dups,
   });
+  // Local-files mode (a shared repository): the project file stays out of git. State is derived from git; a "no" is not stored.
+  // Answered through --interview localFiles, never through --apply. Never part of "all".
+  const lf = localFilesState(root);
+  let lfCurrent = 'not decided';
+  let lfOk = false;
+  if (!lf.project) [lfCurrent, lfOk] = ['no project file', true];
+  else if (!lf.hasGit) [lfCurrent, lfOk] = ['n/a (not a git repository)', true];
+  else if (lf.excluded && lf.tracked) lfCurrent = 'excluded, but the file is already tracked';
+  else if (lf.excluded) [lfCurrent, lfOk] = ['local (excluded)', true];
+  else if (lf.tracked) [lfCurrent, lfOk] = ['tracked (shared with the repository)', true];
+  add({
+    id: 'localFiles',
+    scope: 'project',
+    warn: true,
+    applicable: false,
+    what: `${lf.excludeFile}: ${LOCAL_FILE_LINES.join(', ')}`,
+    current: lfCurrent,
+    recommended: lf.excluded && lf.tracked
+      ? 'run `git rm --cached .claude/ghorc.json` yourself and commit: the exclude line does not hide a tracked file'
+      : lfOk
+        ? 'as it is'
+        : `ask "${LOCAL_FILES_QUESTION}", then pass the answer: --interview localFiles --answers-stdin${lf.public ? `; ${lf.public}, so only yes is accepted` : ''}`,
+    why: 'a shared repository must not receive ghorc files you do not own: yes adds .claude/ghorc.json to the git exclude file; no changes nothing and is refused in a public repository',
+    ok: lfOk,
+    public: lf.public !== null,
+  });
+  // Per-user answers (<home>/.ghorc/user.json, written by scripts/user-prefs.cjs). Asked of the owner (GHORC_OWNER=1) or when the
+  // user names it; an unreadable file is always reported.
+  const ownerEnv = process.env.GHORC_OWNER === '1';
+  const up = userPrefs.read();
+  const remotes = up.state === 'ok' && Array.isArray(up.data.publicRemotes) ? up.data.publicRemotes : null;
+  add({
+    id: 'userPrefs',
+    scope: 'user',
+    warn: true,
+    applicable: false,
+    what: `${userPrefs.userFile()}: publicRemotes`,
+    current: up.state === 'invalid' ? 'not a JSON object' : remotes ? userPrefs.countOf(remotes) : 'not set',
+    recommended: up.state === 'invalid' ? 'fix or remove the file by hand' : remotes ? 'as set' : `ask "${PUBLIC_REMOTES_QUESTION}" ([] is an answer), then pass it: --interview userPrefs --answers-stdin`,
+    why: 'tells setup and the leak guard which remotes are public: there the ghorc files stay local; asked of the owner (GHORC_OWNER=1) or when you name it',
+    ok: up.state !== 'invalid' && (!ownerEnv || remotes !== null),
+  });
+  // Owner-only: the denylist of the leak guard sits outside every repository. Only its existence is checked, the file is never opened.
+  const denylistFile = process.env.GHORC_DENYLIST_FILE && process.env.GHORC_DENYLIST_FILE.trim() ? process.env.GHORC_DENYLIST_FILE : path.join(home(), '.ghorc', 'denylist.txt');
+  const denylistThere = ownerEnv && fs.existsSync(denylistFile);
+  add({
+    id: 'denylist',
+    scope: 'user',
+    warn: true,
+    applicable: false,
+    ownerOnly: true,
+    what: `${denylistFile}: exists`,
+    current: !ownerEnv ? 'not checked (GHORC_OWNER is not 1)' : denylistThere ? 'present' : 'missing',
+    recommended: ownerEnv
+      ? 'create the file yourself, outside every repository (no agent writes or reads it), then run in your ghorc checkout: node scripts/check-public.cjs --install-hook and node scripts/check-public.cjs --preflight'
+      : 'owner only: set GHORC_OWNER=1 to have it checked',
+    why: 'the leak guard blocks a push to a public remote while the denylist is missing, empty or unparsable; this item only checks that the file exists',
+    ok: !ownerEnv || denylistThere,
+  });
   const permArgs = sub('handoff').candidatePermissionArgs;
   const permSet = Array.isArray(permArgs) && permArgs.length > 0;
   const real = items.filter((i) => !i.warn);
@@ -803,6 +975,8 @@ function appendLine(file, line) {
 function apply(cwd, ids, opts = {}) {
   if (ids.includes('features')) throw new Error('features is answered with the checkbox screen: setup.cjs --interview features, then --interview features --answers-stdin');
   if (ids.includes('dupMethods')) throw new Error(`dupMethods has no apply: run the removal command that --check shows (for example ${removalCommand(DEPENDENCY_COPY)}; a copy listed at project or local scope needs --scope project or --scope local)`);
+  if (ids.includes('localFiles') || ids.includes('userPrefs')) throw new Error('localFiles and userPrefs are answered with their own screen: setup.cjs --interview localFiles | userPrefs, then the same with --answers-stdin');
+  if (ids.includes('denylist')) throw new Error('denylist has no apply: the owner creates the file by hand, outside every repository (setup never writes or reads it)');
   const permMode = ids.includes('permissions') ? opts.mode : undefined;
   if (ids.includes('permissions') && !Object.hasOwn(PERMISSION_MODES, String(permMode))) {
     throw new Error(`permissions needs --mode <${Object.keys(PERMISSION_MODES).join('|')}> (the owner's choice)`);
@@ -1025,7 +1199,20 @@ function apply(cwd, ids, opts = {}) {
   return { applied: todo.map((i) => i.id), diff };
 }
 
-// Lines for /ghorc:status: role, guards, heavy patterns, watchdog, last denials.
+// Feature block of /ghorc:status: opted in yes or no, then one line per shipped feature box with its effective value and where
+// the value comes from (project: the key is in the project file; default: it is not, so the shipped default applies).
+function featureLines(cwd, cfg) {
+  const file = require('./lib/config.cjs').findConfig(cwd, { cli: true });
+  const project = file ? readJson(file) : null;
+  const lines = [file ? 'status: opted in: yes' : 'status: opted in: no (run /ghorc:setup)'];
+  for (const b of FEATURE_BOXES) {
+    const set = typeof getPath(project, b.key) === 'boolean';
+    lines.push(`status: feature ${b.id}: ${getPath(cfg, b.key) === false ? 'off' : 'on'} (${set ? 'project' : 'default'})`);
+  }
+  return lines;
+}
+
+// Lines for /ghorc:status: role, guards, heavy patterns, watchdog, feature block, last denials.
 function statusBlock(cwd) {
   const tmp = require('./lib/tmp.cjs');
   const cfg = require('./lib/config.cjs').load(cwd, { cli: true });
@@ -1048,6 +1235,7 @@ function statusBlock(cwd) {
         ? 'status: tabs-guard off'
         : `status: tabs-guard on (maxWorkers=${t.maxWorkers ?? '?'}, idle ${t.idleMin ?? '?'}m, overtime ${t.overtimeMin ?? '?'}m, Stop block ${t.stopBlock === false ? 'off' : 'on'})`;
     })(),
+    ...featureLines(cwd, cfg),
     `status: denials ${d.total} total` + (d.total ? ` (${Object.entries(d.counts).map(([k, v]) => `${k}=${v}`).join(', ')}), last ${d.last.length}:` : ''),
     ...d.last.map((l) => `  ${l}`),
   ];
@@ -1055,7 +1243,7 @@ function statusBlock(cwd) {
   return out;
 }
 
-module.exports = { check, apply, restoreStatusLine, statusBlock, findRoot, proposeHeavy, findDupMethods, featuresScreen, applyFeatures, MARKER };
+module.exports = { check, apply, restoreStatusLine, statusBlock, findRoot, proposeHeavy, findDupMethods, featuresScreen, applyFeatures, secretShape, normRemote, MARKER };
 
 if (require.main === module) {
   const args = process.argv.slice(2);
@@ -1065,7 +1253,7 @@ if (require.main === module) {
   if (args.includes('--help') || (!args.includes('--check') && !args.includes('--apply') && !args.includes('--restore') && !args.includes('--interview'))) {
     console.log(
       'setup.cjs --check [--project] [--cwd <dir>]: report each setup item (scope, current -> recommended, why) as human lines plus a final JSON line. ' +
-        'Items marked WARN (heavy, watchdog, explore, permissions, leadTabClose, confine, workerProfile, clone, bypassPrompt, effortGlobal, features, dupMethods, and the opt-in guards capacity, heavySlots, pushGuard, stickyOnCompact, gitGuard, ciRetry) never make the setup unclean and are applied only when named (not by "all"); ' +
+        'Items marked WARN (heavy, watchdog, explore, permissions, leadTabClose, confine, workerProfile, clone, bypassPrompt, effortGlobal, features, dupMethods, localFiles, userPrefs, denylist, and the opt-in guards capacity, heavySlots, pushGuard, stickyOnCompact, gitGuard, ciRetry) never make the setup unclean and are applied only when named (not by "all"); ' +
         'heavy prints a proposed regex list from the package.json scripts (root and app/). --status adds the role, guards, watchdog and recent denials.\n' +
         'setup.cjs --apply <all|statusLine,statusLineStale,pct,idle,model,effort,effortGlobal,permissions,leadTabClose,confine,workerProfile,clone,bypassPrompt,config,claudemd,exclude,heavy,watchdog,explore,capacity,heavySlots,pushGuard,stickyOnCompact,gitGuard,ciRetry> [--mode <bypass|acceptEdits|prompts>] [--closer <lead|owner>] [--confine <on|off>] [--profile <on|off>] [--clone <on|off>] [--project] [--cwd <dir>]: apply the chosen items; ' +
         'backs up ~/.claude/settings.json first, touches only the listed keys and prints a diff. ' +
@@ -1078,23 +1266,32 @@ if (require.main === module) {
         'setup.cjs --interview features [--answers-stdin] [--cwd <dir>]: the checkbox screen of /ghorc:setup (item features). Without --answers-stdin it prints the screen as one JSON line ' +
         '({screen, project, boxes: [{id, label, key, checked}]}; no boxes while the project has no .claude/ghorc.json). With --answers-stdin it reads {"checked": [box ids]} from stdin, writes every box of the screen ' +
         '(true when listed, false when not; today the box methods writes methods.enabled), prints the diff and then the new screen. features and dupMethods have no --apply: dupMethods only lists a second copy of ' +
-        'the decision methods at user, project or local scope (found[] in the JSON) with the removal command, for example claude plugin uninstall methodology-toolkit@ghorc (a copy at project or local scope gets --scope project or --scope local).',
+        'the decision methods at user, project or local scope (found[] in the JSON) with the removal command, for example claude plugin uninstall methodology-toolkit@ghorc (a copy at project or local scope gets --scope project or --scope local). ' +
+        'setup.cjs --interview <localFiles|userPrefs> [--answers-stdin] [--cwd <dir>]: the same two-step screen for the items localFiles and userPrefs. localFiles takes {"shared": true|false} (true adds .claude/ghorc.json to the git exclude file; false changes nothing and is refused in a public repository: the url or pushurl of any remote matches publicRemotes, or the root holds the ghorc manifest; the file also counts as local when git check-ignore says it is ignored). ' +
+        'userPrefs takes {"publicRemotes": ["host/owner", "host/owner/repo", ...]} ([] is an answer; an entry matches the https and the ssh form of a remote url, upper or lower case) and writes <home>/.ghorc/user.json through scripts/user-prefs.cjs (GHORC_USER_FILE overrides the path); the screen and --check print how many entries are stored, never the entries. ' +
+        'The item denylist (owner only: GHORC_OWNER=1) checks that <home>/.ghorc/denylist.txt exists (GHORC_DENYLIST_FILE overrides the path) and never opens it; it has no interview and no apply. ' +
+        'Free text arrives only through --answers-stdin, never on the command line, and is refused when it holds a secret shape (credentials in a URL, a Bearer token, a PEM header, TOKEN/SECRET/PASSWORD/KEY=value, a known token prefix, an e-mail address).',
     );
     process.exit(0);
   }
   try {
     if (args.includes('--interview')) {
-      if (opt('--interview') !== 'features') throw new Error('--interview knows only: features');
+      const which = opt('--interview');
+      if (which === 'denylist') throw new Error('denylist has no interview: the owner creates the denylist file by hand (see the item denylist of --check)');
+      if (!INTERVIEWS.includes(which)) throw new Error(`--interview knows only: ${INTERVIEWS.join(', ')}`);
       if (args.includes('--answers-stdin')) {
         let answers;
         try {
           answers = JSON.parse(fs.readFileSync(0, 'utf8'));
         } catch {
-          throw new Error('--answers-stdin: stdin must hold JSON like {"checked": ["methods"]}');
+          throw new Error(`--answers-stdin: stdin must hold JSON like ${ANSWER_EXAMPLE[which]}`);
         }
-        console.log(applyFeatures(cwd, answers).diff.join('\n'));
+        const secret = secretShape(answers);
+        if (secret) throw new Error(userPrefs.refusal(secret));
+        const r = which === 'features' ? applyFeatures(cwd, answers) : which === 'localFiles' ? applyLocalFiles(cwd, answers) : applyUserPrefs(answers);
+        console.log(r.diff.join('\n'));
       }
-      console.log(JSON.stringify(featuresScreen(cwd)));
+      console.log(JSON.stringify(which === 'features' ? featuresScreen(cwd) : which === 'localFiles' ? localFilesScreen(cwd) : userPrefsScreen()));
       process.exit(0);
     }
     if (args.includes('--restore')) {

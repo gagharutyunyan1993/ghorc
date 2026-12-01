@@ -846,6 +846,13 @@ dead, whose version differs or whose heartbeat is older than two intervals. It k
 foreign process): it writes a new pid file, and an older watchdog that sees a pid other than its own there exits on
 its next poll. It also exits when its project root no longer exists.
 
+## The leak-guard git hook
+
+`scripts/check-public.cjs --install-hook` writes `.git/hooks/pre-push`. It is a git hook, not a Claude Code hook: it is
+not in `hooks/hooks.json` and the count of eleven above does not change. It runs when you push from that clone, checks
+the pushed range against the denylist in `~/.ghorc/` and exits 1 on a finding or 2 when it cannot run. A worker clone and
+the unattended runner run git with an empty hooks directory, so they never trigger it ([features.md](features.md#leak-guard)).
+
 ## Scripts (`scripts/`, run with `node`, all accept `--help`)
 
 - `statusline.cjs` (stdin): the status line; writes `<os tmp>/ghorc-<user>/ctx/<root hash>/ctx-<session_id>.json` (only in a project with `.claude/ghorc.json`).
@@ -866,6 +873,8 @@ its next poll. It also exits when its project root no longer exists.
 - `check-config.cjs [--cwd <dir>] [--sample "<command>"]...`: validates `ghorc.json`, shows which `heavyCommands`
   match each sample; exit code 1 on errors. `--get <section.key>` prints one merged value (or `no-project`).
 - `report-check.cjs --file <path> --kind <red-team-critic|evidence-scout>`: checks a saved agent report by hand.
+- `check-public.cjs [--range <a..b>] [--preflight] [--install-hook] [--ci] [--show]` and `user-prefs.cjs set|get <key>`:
+  the leak guard and the per-user answers ([features.md](features.md#governance-0160)).
 - `check-skills.cjs [root]`: the size caps of skill listings, agent descriptions and SKILL.md files, and the checks
   of the methods package (CI runs it).
 

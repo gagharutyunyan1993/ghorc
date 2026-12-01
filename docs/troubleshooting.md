@@ -406,6 +406,16 @@ an alert offset file and read counters; for everyone `denials.log` and `config-v
 With `isolation.clone` on, worker clones live in `<tmp>/ghorc-<user>/clones-<root hash>/<name>` with their registry in
 `.meta/` next to them; the cleanup leaves `clones-*` alone ([isolation.md](isolation.md#worker-clones)).
 
+Per-user files that no project owns live in `~/.ghorc/`: `denylist.txt` for the leak guard and `user.json` with the
+`publicRemotes` answer (`GHORC_DENYLIST_FILE` and `GHORC_USER_FILE` move one file each).
+The installed leak-guard hook is `.git/hooks/pre-push` with a copy of the script at `.git/ghorc-check-public.cjs`, both in
+the `.git` directory of the clone and never tracked. In the common git directory (the main clone's `.git`, also from a
+linked worktree) the guard keeps `ghorc-check-public.seen`: the tips it scanned clean for each push URL
+(spelled the same way), so that a later push does not scan them again (delete it to force a full scan; a changed
+denylist, allowlist or guard text empties it).
+`node scripts/check-public.cjs --preflight` reports the state of the hook and its copy. It says `hook: missing` for a
+foreign pre-push hook until the block that `--install-hook` printed sits at the top of that hook.
+
 ## Install scopes and updating
 
 `claude plugin install ghorc@ghorc` takes `--scope`:

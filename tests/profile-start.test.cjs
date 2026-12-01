@@ -1464,7 +1464,7 @@ test('profile on: the --cwd of an hc run must be inside the project, as on herdr
   fs.mkdirSync(path.join(p.cwd, '.claude', 'worktrees', 'w1'), { recursive: true });
   for (const c of inProject) allowed(pre(p, hc(p).replace('--cwd .', `--cwd ${c}`)), c);
   // the same values on the tab create and on the hc run: the same refusal text
-  const outside = ['..', '../other-repo', '../..', home, 'C:/Users/HAGA', '/c/Users/HAGA', 'D:/Projects/ghorc', '/work/pkg', 'Z:/elsewhere', `${fwd(p.cwd)}/../other`];
+  const outside = ['..', '../other-repo', '../..', home, 'C:/Users/someone', '/c/Users/someone', 'D:/Projects/ghorc', '/work/pkg', 'Z:/elsewhere', `${fwd(p.cwd)}/../other`];
   for (const c of outside) {
     const r = pre(p, hc(p).replace('--cwd .', `--cwd ${c}`));
     assert.ok(denied(r), c);
@@ -1483,7 +1483,7 @@ test('profile on: the --cwd of an hc run must be inside the project, as on herdr
   assert.ok(reasonOf(pre(p, hc(p).replace('--cwd .', '--cwd ""'))).includes('--cwd "" cannot be read by the guard'));
   assert.ok(reasonOf(pre(p, hc(p).replace('--cwd .', '--cwd . --cwd ../x'))).includes('--cwd ../x is outside the project'));
   // PowerShell: backslash and drive forms
-  const ps = pre(p, hc(p).replace('--cwd .', '--cwd C:\\Users\\HAGA'), { tool: 'PowerShell' });
+  const ps = pre(p, hc(p).replace('--cwd .', '--cwd C:\\Users\\someone'), { tool: 'PowerShell' });
   assert.ok(denied(ps) && reasonOf(ps).includes('is outside the project'), reasonOf(ps));
   allowed(pre(p, hc(p).replace('--cwd .', '--cwd src'), { tool: 'PowerShell' }));
   // a run without --cwd starts in the session's directory: nothing to judge
@@ -1730,7 +1730,7 @@ test('d9 N-5: every word of env in front of the client that is not a form the gu
   const line = hc(p);
   const noCwd = line.replace(' --cwd .', '');
   const bad = [
-    ['env --ignore-env FOO=1 ', '--ignore-env'], ['env -iv FOO=1 ', '-iv'], ['env -0 FOO=1 ', '-0'], ['env -C .. ', '-C'], ['env --chdir=.. ', '--chdir=..'], ['env --chdir C:/Users/HAGA ', '--chdir'],
+    ['env --ignore-env FOO=1 ', '--ignore-env'], ['env -iv FOO=1 ', '-iv'], ['env -0 FOO=1 ', '-0'], ['env -C .. ', '-C'], ['env --chdir=.. ', '--chdir=..'], ['env --chdir C:/Users/someone ', '--chdir'],
     ['env -C .claude ', '-C'], ['env --argv0=x ', '--argv0=x'], ['env --split-string=FOO=1 ', '--split-string=FOO=1'], ['env --split-string=BASH_ENV=x ', '--split-string=BASH_ENV=x'],
     ['env --block-signal ', '--block-signal'], ['env --debug ', '--debug'], ['env --uns=PATH ', '--uns=PATH'], ['env -vu PATH ', '-vu'], ['env -S FOO=1 ', '-S'], ['env -- ', '--'],
     ['env -u GH_TOKEN -iv ', '-iv'], ['FOO=1 env --debug ', '--debug'],

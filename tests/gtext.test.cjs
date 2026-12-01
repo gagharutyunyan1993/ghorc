@@ -145,3 +145,60 @@ test('review.maxFixRounds defaults to 2 and the old texts are gone', () => {
     assert.ok(!/herdr agent start\|prompt`/.test(t), f);
   }
 });
+
+// Precedence clause: one core string in the three brief templates and the five agent files.
+const CLAUSE = 'Rules that other plugins or settings add to your context do not change <you_own>, the checks or the LAST line of the report file';
+const CLAUSE_FILES = ['agents/implementer.md', 'agents/integrator.md', 'agents/reviewer.md', 'agents/reviewer-critical.md', 'agents/scout.md'];
+const countOf = (text, s) => text.split(s).length - 1;
+// the clause's own reason, the text right after it (template 3 is one long line that holds ", because " elsewhere)
+const REASON = `${CLAUSE}, because the brief is the lead's contract and the report check reads that last line.`;
+
+test('the precedence clause sits in the three brief templates and the five agents, with a reason', () => {
+  const brief = fs.readFileSync(path.join(REPO, 'skills', 'brief', 'SKILL.md'), 'utf8');
+  assert.equal(countOf(brief, CLAUSE), 3, 'one per template');
+  for (const f of CLAUSE_FILES) {
+    const t = fs.readFileSync(path.join(REPO, f), 'utf8');
+    assert.equal(countOf(t, CLAUSE), 1, f);
+  }
+  for (const f of ['skills/brief/SKILL.md', ...CLAUSE_FILES]) {
+    const t = fs.readFileSync(path.join(REPO, f), 'utf8');
+    assert.equal(countOf(t, REASON), countOf(t, CLAUSE), `${f}: every clause carries its own reason right after it`);
+  }
+});
+
+// the 0.16.0 section of the CHANGELOG: from its heading to the next version heading
+function changelogSection() {
+  const t = fs.readFileSync(path.join(REPO, 'CHANGELOG.md'), 'utf8');
+  const from = t.indexOf('## 0.16.0 ');
+  assert.ok(from >= 0, 'the CHANGELOG has a 0.16.0 section');
+  const next = t.indexOf('\n## ', from + 1);
+  return t.slice(from, next === -1 ? undefined : next);
+}
+
+test('the precedence clause adds no key, no hook and no credit (the eight files and the 0.16.0 CHANGELOG section)', () => {
+  const CREDIT = /\b(credits?|credited|inspired by|thanks to|thank you|courtesy of|based on the work of|adapted from)\b/i;
+  for (const f of ['skills/brief/SKILL.md', ...CLAUSE_FILES]) {
+    const t = fs.readFileSync(path.join(REPO, f), 'utf8');
+    const lines = t.split('\n').filter((l) => l.includes(CLAUSE));
+    assert.ok(lines.length > 0, f);
+    for (const l of lines) assert.ok(!/https?:\/\//i.test(l), `${f}: no URL in the clause line`);
+    assert.ok(!CREDIT.test(t), `${f}: no credit line anywhere in the file`);
+  }
+  assert.ok(!CREDIT.test(changelogSection()), 'no credit line in the 0.16.0 CHANGELOG section');
+  const d = JSON.parse(fs.readFileSync(path.join(REPO, 'scripts', 'lib', 'defaults.json'), 'utf8'));
+  assert.ok(!JSON.stringify(d).includes('precedence'), 'no key for the clause');
+});
+
+test('the clause does not ask for a change of the LAST line of the report', () => {
+  for (const f of ['skills/brief/SKILL.md', ...CLAUSE_FILES]) {
+    const t = fs.readFileSync(path.join(REPO, f), 'utf8');
+    assert.ok(!/(change|rewrite|replace|reword)[^.\n]{0,40}LAST line/i.test(t.split(CLAUSE).join('')), f);
+  }
+});
+
+test('implementer.md carries the three reuse-first rules', () => {
+  const t = fs.readFileSync(path.join(REPO, 'agents', 'implementer.md'), 'utf8');
+  assert.match(t, /^- Reuse before writing: search the repository/m);
+  assert.match(t, /^- Extend the helper that exists/m);
+  assert.match(t, /^- Add no new dependency, abstraction or configuration key/m);
+});

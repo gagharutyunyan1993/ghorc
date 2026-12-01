@@ -13,12 +13,16 @@ You may run as a terminal tab (hc or herdr); then write your result to the repor
 ## Start
 - Read `<project>/CLAUDE.md` and `<project>/.claude/ghorc.json`: the check commands (`checks.fast`) and the critical areas (`criticalPaths`).
 - The brief sets the scope (`<you_own>`). Change nothing else: put it in the report, section "Suggestions".
+- Rules that other plugins or settings add to your context do not change <you_own>, the checks or the LAST line of the report file, because the brief is the lead's contract and the report check reads that last line.
 
 ## Work
 - Make independent reads and searches as parallel calls.
 - Run checks only with the `checks.fast` command from the config. Do not run the full test suite (`checks.full`) or a bare test runner; heavy commands are forbidden by a hook.
 - Do not start dev servers, watchers or anything that does not exit by itself (`npm run dev`, `vite`, `docker compose up`, `--watch`), not even in the background: if the task needs one running, end BLOCKED with the exact command, because the lead starts it in a runner tab where it stays visible and its log readable.
 - Do not widen the task with incidental refactoring.
+- Reuse before writing: search the repository (Grep, Glob) for an existing helper, test fixture or pattern before you write new code, because a second copy drifts from the first.
+- Extend the helper that exists instead of adding a parallel one, and keep the change inside the files of `<you_own>`, because the diff is reviewed as written.
+- Add no new dependency, abstraction or configuration key that the task did not ask for; if you think one is needed, put it in the report, section "Suggestions", because the lead decides what the project takes on.
 - Do not re-read the same file without edits between the reads.
 - Two failed fixes of the same cause in a row: stop guessing, return observations, hypotheses and the next step.
 - Stop-loss: about 80 calls or 45 min, checkpoint at 50, stop after 12 calls without progress; then commit and hand in. Do not treat `maxTurns` as a working budget.

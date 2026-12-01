@@ -22,6 +22,17 @@ claude plugin validate .
 Both must pass. Tests use temporary directories and `GHORC_TMP`, and never touch your real `~/.claude`. CI runs the
 tests on Windows and Linux, so avoid platform-specific assumptions or guard them with `process.platform`.
 
+## Release checklist
+
+- Run `node scripts/check-public.cjs --preflight`: the hook is installed and the denylist is present.
+- In a clone whose remote is already public, run `node scripts/check-public.cjs --baseline <remote>` once after
+  `--install-hook`, so the guard knows what is public (never for a remote that was just re-pointed; it exits 2 in a
+  shallow clone and for a remote whose URL is not among its push URLs). The guard keeps that record in
+  `ghorc-check-public.seen` in the common git directory; a changed denylist, allowlist or guard text rescans everything.
+- Run `npm test` once, on the final tree.
+- Put guard and file-location changes under a "Security-relevant" heading of the `CHANGELOG.md` section.
+- Push from a clone with the hook, not through the GitHub web editor, so the leak guard sees every change.
+
 ## Style
 
 - All text in the repository (code, comments, docs, messages) is English only; CI rejects Cyrillic.
