@@ -148,12 +148,17 @@ const statLocal = (p) => {
   if (!uncFs && uncText(p)) throw new Error('network path');
   return fs.statSync(p);
 };
+// the same for the real path of a step of physicalCanon (every caller keeps the text when it throws, as a failed lookup does)
+const realNative = (p) => {
+  if (!uncFs && uncText(p)) throw new Error('network path');
+  return fs.realpathSync.native(p);
+};
 
 function canonAny(p, cwd) {
   let s = String(p);
   if (WIN) s = s.replace(/^\\\\[?.]\\(?=[A-Za-z]:)/, ''); // \\?\C:\x and \\.\C:\x are C:\x
   const abs = path.resolve(cwd || process.cwd(), s);
-  if (WIN && !uncFs && abs.startsWith('\\\\')) return lower(abs); // never inside a local root: refused as outside the project
+  if (!uncFs && uncText(abs)) return lower(abs); // (the local device forms \\?\C:\ and \\.\C:\ are not network paths, as uncText says) // never inside a local root: refused as outside the project
   if (WIN) {
     const root = path.win32.parse(abs).root;
     const rest = abs.slice(root.length);
@@ -179,7 +184,7 @@ function physicalCanon(p, cwd) {
   let cur = path.parse(s).root;
   const rest = s.slice(cur.length).split(WIN ? /[\\/]+/ : /\/+/);
   try {
-    cur = fs.realpathSync.native(cur);
+    cur = realNative(cur);
   } catch {
     /* keep the text */
   }
@@ -193,7 +198,7 @@ function physicalCanon(p, cwd) {
     if (name === null) return INVALID;
     const next = path.join(cur, name);
     try {
-      cur = fs.realpathSync.native(next);
+      cur = realNative(next);
     } catch {
       cur = next;
     }
@@ -340,9 +345,13 @@ function rootsOf(input, cfg, opts = {}) {
   const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
   const project = envProjectDir() ? path.resolve(envProjectDir()) : projectRoot(cwd);
   const extraDirs = isoOf(cfg).extraDirs;
-  uncFs = [project, cwd, input.transcript_path, ...(Array.isArray(extraDirs) ? extraDirs : [])].some((x) => typeof x === 'string' && uncText(x));
+  // every root as configured, tested as text before any file-system call on it: the project, the working directory, the transcript
+  // directory, the extra directories, the outbox of a profiled worker and the plugin root; the main checkout's root is tested below
+  const given = [project, cwd, input.transcript_path, pluginRoot(), opts.profiled ? process.env.GHORC_OUTBOX : null, ...(Array.isArray(extraDirs) ? extraDirs : [])];
+  uncFs = given.some((x) => typeof x === 'string' && uncText(x));
   const write = [canonAny(project)];
   const main = mainRootOf(input, project);
+  if (main && uncText(main)) uncFs = true;
   if (main) write.push(canonAny(path.join(main, '.claude', 'ghorc-out')));
   if (opts.profiled) {
     const outbox = outboxRoot();
@@ -1873,12 +1882,13 @@ const TRACKED_UNKNOWN = /^isolation\.subagents: the command changes directory wi
 // unquoted #, and <# for a block comment, whose rest of the text counts) has a ', a " or a backtick after it on its line. A comment with
 // none cannot change the quote state and the scan goes on after the line break. Where the scan cannot tell what is quoted (a $' or $"
 // string, a PowerShell here-string, a here-document operator the reader did not take, in a text that holds a #) the line is refused.
-// In PowerShell an unquoted --% that is a word of its own (blanks or the text edge around it) makes the rest of its line plain text, so
-// a quote after it opens nothing for PowerShell and a string for the scan: that line is refused (T_B17), in the same scan, so neither
-// the comment rule nor this one can hide the other.
+// In PowerShell an unquoted --% anywhere (whatever stands before or after it: --%,' and --%; and a--%b count) makes the rest of its
+// line plain text, so a quote after it opens nothing for PowerShell and a string for the scan: that line is refused (T_B17), in the
+// same scan, so neither the comment rule nor this one can hide the other.
 // PowerShell reads U+2013, U+2014 and U+2015 as a hyphen, so any two of the four dashes followed by % is the token.
-const STOP_DASH = /^[-–—―]$/;
-const STOP_TOKEN = /[-–—―]{2}%/;
+const DASHES = `-${String.fromCharCode(0x2013)}-${String.fromCharCode(0x2015)}`;
+const STOP_DASH = new RegExp(`^[${DASHES}]$`);
+const STOP_TOKEN = new RegExp(`[${DASHES}]{2}%`);
 const COMMENT_START = /[\s;&|(){}<>`]/;
 function commentReason(command, powershell) {
   const text = String(command).replace(LINE_BREAKS, '\n');
@@ -1894,7 +1904,7 @@ function commentReason(command, powershell) {
       else if (c === quote) quote = '';
       continue;
     }
-    if (noParse && STOP_DASH.test(c) && STOP_DASH.test(s[i + 1] || '') && s[i + 2] === '%' && (i === 0 || /\s/.test(s[i - 1])) && (i + 3 === s.length || /\s/.test(s[i + 3]))) return T_B17;
+    if (noParse && STOP_DASH.test(c) && STOP_DASH.test(s[i + 1] || '') && s[i + 2] === '%') return T_B17;
     if (c === (powershell ? '`' : '\\')) {
       i++;
       continue;

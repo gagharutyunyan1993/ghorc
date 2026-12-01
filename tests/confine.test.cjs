@@ -498,6 +498,14 @@ test('confine on: a network path is judged as text, with no lookup of its host (
     ['Bash', (h) => `cat //${h}/share/../f.txt`, outside],
     ['Bash', (h) => `git -C //${h}/share status`, outside],
     ['Bash', (h) => `cd //${h}/share && git status`, outside],
+    // k14: a directory word with `..` (physicalCanon walks its real path step by step) of cd and git -C, and of Set-Location
+    ['Bash', (h) => `cd '${unc(h, '..' + B + '..' + B + 'x')}' && git status`, /^isolation\.subagents: /],
+    ['Bash', (h) => `cd //${h}/share/../../x && git status`, /^isolation\.subagents: /],
+    ['Bash', (h) => `git -C '${unc(h, '..' + B + '..' + B + '..' + B + 'x')}' status`, /^isolation\.subagents: /],
+    ['Bash', (h) => `git -C //${h}/share/../../../x status`, /^isolation\.subagents: /],
+    ['PowerShell', (h) => `Set-Location '${unc(h, '..' + B + 'x')}'; git status`, /^isolation\.subagents: /],
+    ['PowerShell', (h) => `Set-Location //${h}/share/../x; git status`, /^isolation\.subagents: /],
+    ['PowerShell', (h) => `git -C '${unc(h, '..' + B + '..' + B + 'x')}' status`, /^isolation\.subagents: /],
   ];
   // every file-system call made while judging, recorded: none may name a network path (the time of a lookup depends on the machine and
   // the cache of the system, so the calls are counted as well as timed)
@@ -549,6 +557,62 @@ test('confine on: a network path is judged as text, with no lookup of its host (
     assert.equal(info('Read', { file_path: `${share}${B}README.md` }), null);
     assert.equal(info('Bash', { command: 'cat README.md' }), null);
     dNo(info('Read', { file_path: unc(host(), 'f.txt') }), /is outside the project/);
+  }
+});
+
+// k14: a root that is a network path (the plugin root, the outbox of a profiled worker) keeps the handling of its paths (the file system is
+// asked), a local project does not ask for any other network path. No real share: every call on a network path is recorded and fails.
+test('confine on: a network path as the plugin root or the outbox turns the lookups back on, a local device path is no network path (k14)', () => {
+  const B = String.fromCharCode(92);
+  const p = withConfig({ commands: ['cat', 'echo'] });
+  const host = () => `ghorc-nohost-${Math.floor(Math.random() * 1e9)}`;
+  const record = (fn) => {
+    const seen = [];
+    const names = ['statSync', 'lstatSync', 'readdirSync', 'existsSync', 'realpathSync'];
+    const saved = Object.fromEntries(names.map((n) => [n, fs[n]]));
+    const savedNative = fs.realpathSync.native;
+    const gate = (n, orig, a) => {
+      if (/^[\\/]{2}/.test(String(a[0]))) {
+        seen.push(`${n} ${a[0]}`);
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }
+      return orig;
+    };
+    for (const n of names) {
+      fs[n] = function (...a) {
+        gate(n, null, a);
+        return saved[n].apply(this, a);
+      };
+    }
+    fs.realpathSync.native = function (...a) {
+      gate('realpathSync.native', null, a);
+      return savedNative.apply(this, a);
+    };
+    try {
+      fn();
+    } finally {
+      for (const n of names) fs[n] = saved[n];
+      fs.realpathSync.native = savedNative;
+    }
+    return seen;
+  };
+  const word = (h) => `${B}${B}${h}${B}share${B}f.txt`;
+  // no network root: the word is read as text, no call
+  const h0 = host();
+  assert.deepEqual(record(() => dNo(decide(p, 'Read', { file_path: word(h0) }), /is outside the project/)), []);
+  // the plugin root is a network path: the paths are judged with the file system as before (the calls are made, here they fail)
+  const h1 = host();
+  const calls1 = record(() => dNo(decide(p, 'Read', { file_path: word(h1) }, { CLAUDE_PLUGIN_ROOT: `${B}${B}${h1}${B}plug` }), /is outside the project/));
+  assert.ok(calls1.length > 0, 'plugin root: the lookups are on');
+  // the outbox of a profiled worker is a network path
+  const h2 = host();
+  const calls2 = record(() => decide(p, 'Read', { file_path: word(h2) }, { GHORC_PROFILE: '1', GHORC_ROLE: 'worker', GHORC_OUTBOX: `${B}${B}${h2}${B}out` }));
+  assert.ok(calls2.length > 0, 'outbox: the lookups are on');
+  // a local device path is no network path: the protected places keep their own texts (before k13 and again now)
+  if (WIN) {
+    const fwd = p.split(B).join('/');
+    dNo(decide(p, 'Bash', { command: `echo x > //./${fwd}/.claude/settings.json` }), /is inside a \.claude directory/);
+    dNo(decide(p, 'Bash', { command: `echo x > //./${fwd}/.git/config` }), /is inside a \.git directory/);
   }
 });
 
@@ -3644,7 +3708,11 @@ test('confine on: an unquoted --% word in a PowerShell command is refused, whate
     }
     for (const c of ["ls # --% '", "ls # --% '\nGet-Content ../x"]) assert.match(dPs(p, c) || '', T_COMMENT, c); // a comment holding it: the comment rule
     dOk(dPs(p, 'ls # --% x'));
-    for (const c of ["Write-Output '--%'", 'Write-Output "a --% b"', 'ls a--%b', 'ls a--% b', 'ls --%b']) {
+    // k14: any unquoted token refuses, whatever stands around it (these three were "not T_B17" in k11)
+    for (const c of ['ls a--%b', 'ls a--% b', 'ls --%b', "ls --%,'\nRemove-Item ../x\nls --%,'", "ls --%, '\nRemove-Item ../x\nls --%, '", 'ls --%;', 'ls (--%)', "cat --%,'\nGet-Content ../x\ncat --%,'", 'ls --%)']) {
+      dNo(dPs(p, c), T_STOP, `${JSON.stringify(c)} -> ${dPs(p, c)}`);
+    }
+    for (const c of ["Write-Output '--%'", 'Write-Output "a --% b"']) {
       const r = dPs(p, c);
       assert.ok(r === null || !T_STOP.test(r), `${c} -> ${r}`);
     }
@@ -3659,7 +3727,7 @@ test('confine on: the stop-parsing token written with an en dash, an em dash or 
   const T_STOP = /^isolation\.subagents: the command uses the stop-parsing token --%, after which PowerShell reads the rest of the line as plain text, so the command cannot be judged; write the command without --%\.$/;
   const dflt = cdProject(null);
   const full = cdProject([...PS_CD_LIST, 'Set-Content', 'Write-Output', 'cat']);
-  const dashes = ['-', '–', '—', '―'];
+  const dashes = ['-', ...[0x2013, 0x2014, 0x2015].map((c) => String.fromCharCode(c))];
   let rows = 0;
   for (const p of [dflt, full]) {
     for (const a of dashes) {
@@ -3670,11 +3738,13 @@ test('confine on: the stop-parsing token written with an en dash, an em dash or 
           dNo(dPs(p, c), T_STOP, `${JSON.stringify(c)} -> ${dPs(p, c)}`);
           rows++;
         }
-        for (const c of [`Write-Output '${tok}'`, `Write-Output "a ${tok} b"`, `ls a${tok}b`]) {
+        for (const c of [`Write-Output '${tok}'`, `Write-Output "a ${tok} b"`]) {
           const r = dPs(p, c);
           assert.ok(r === null || !T_STOP.test(r), `${c} -> ${r}`);
           rows++;
         }
+        dNo(dPs(p, `ls a${tok}b`), T_STOP, tok); // k14: was "not T_B17" in k12
+        rows++;
         assert.ok(!T_STOP.test(dBash(p, `ls ${tok} x`) || ''), tok); // Bash is untouched
       }
     }
