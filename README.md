@@ -71,6 +71,7 @@ before it runs.
 | 🧱 | **Isolation (opt-in)** | Subagent confinement, worker profile, pre-start check ([docs](docs/isolation.md)). |
 | | **Worker clones (opt-in)** | A worker edits a clone, not your checkout ([docs](docs/isolation.md#worker-clones)). |
 | 🌙 | **Unattended (opt-in)** | Queue runner, no model lead: worker, check, review ([docs](docs/unattended.md)). |
+| | **[MR review](docs/review.md)** | MR or PR review (opt-in per project; always available without a project file). |
 | | **Comment guard (opt-in)** | Checks the tone of an MR or PR comment before it is posted ([docs](docs/tone.md)). |
 | 🧠 | **Decision methods** | `/ghorc:method`, a red-team critic, a scout ([docs](docs/configuration.md#methods)). |
 | 🪶 | **Light and safe** | Zero dependencies, hooks make no network calls, guards opt-in, fails open on errors. |
@@ -219,6 +220,7 @@ Details: [docs/hooks.md](docs/hooks.md) and [docs/workflow.md](docs/workflow.md)
 | `/ghorc:status` | one block: role, active guards, heavy patterns, watchdog, context, recent denials |
 | `/ghorc:brief` | the brief structure (7 tags) and three templates |
 | `/ghorc:handoff` | hands the lead shift to a fresh session via `STATE.md`; with `hc` or `herdr`, into a new tab |
+| `/ghorc:mr-review` | reviews a merge or pull request; one verdict, drafts only on your go ([docs](docs/review.md)) |
 
 ## 👥 Roles
 
@@ -235,6 +237,7 @@ migration, and changes model only at a handoff.
 | `scout` | sonnet / medium | read-only facts with `file:line`, written to a file |
 | `log-reader` | haiku / medium | failing cases from test output and logs, written to a file |
 | `reviewer-critical` (advanced) | opus / high (fable on Opus work) | adversarial review of `criticalPaths` |
+| `finding-verifier` (advanced) | opus / high | checks one review finding against the code at a head SHA |
 | `media` (advanced) | sonnet / medium | the only subagent role that reads PDFs and images |
 | `consult` (advanced) | sonnet / low | asks external models in a browser (needs a browser MCP) |
 

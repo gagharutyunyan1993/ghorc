@@ -38,7 +38,8 @@ The project config is `<project>/.claude/ghorc.json`. `/ghorc:setup` copies a sh
     "statePath": "STATE.md",
     "handoffPath": "HANDOFF.md"
   },
-  "review": { "maxFixRounds": 2 },
+  "review": { "maxFixRounds": 2, "enabled": false, "level": "" },
+  "project": { "host": "auto", "repo": "" },
   "backend": { "prefer": "hc" },
   "worker": { "permissionArgs": [] },
   "isolation": {
@@ -362,6 +363,26 @@ effort and permission rules it enforces are in skill `ghorc:lead`, section "Tabs
 `maxFixRounds` (2): fix rounds per package before the lead stops resending the implementer. After that comes a cheap
 closure check (closed or not closed with evidence per finding, plus a scan of the fix diff for new P0/P1), not a full
 re-review. P0/P1 still open after the last round: the package is blocked and the lead narrows the task.
+
+`enabled` (false): `/ghorc:mr-review` may run in this project ([review.md](review.md)); without a project file it is
+always available. `level` (`""`): the review
+depth, one of `low`, `medium`, `high`, `xhigh`, `max`; empty falls through to the next source. The depth is an
+argument to the finders and never a tab's `--effort`. Precedence, first match wins: the `[level]` argument of the
+command; `review.level`; the user key `repos.<origin>`; the plugin option `reviewLevel`; then `high`. The review skill
+reads all of them with one call of `scripts/review-settings.cjs`. An unknown word at any layer is ignored with one
+warning. A wrong `enabled` or `level` is reported by `check-config.cjs` but is not
+fatal; a wrong `maxFixRounds` still is. `/ghorc:status` shows `review: <enabled|disabled> (level <word|none>, <source>)`
+with the source `project`, `user` or `default`. Status cannot read plugin options, so its line leaves out the
+`userConfig` layer (a depth set only there shows as `default`); it never shows `argument`. The review skill reads it.
+
+### project
+`host` (`auto`): `auto`, `gitlab` or `github`; `auto` reads the `origin` remote. `repo` (`""`): the repository path
+when `origin` does not identify it. A wrong value is reported but is not fatal.
+
+The user key `repos.<origin>` in `~/.ghorc/user.json` gives a depth to a repository without a project file.
+`<origin>` is the `origin` URL lower-cased, without scheme, credentials and `.git`, in the form `host/path`.
+The review skill writes it when it asks for the depth and you answer. A secret-shaped origin is refused and never
+echoed.
 
 ### criticalPaths
 Critical areas of the project (money, contracts, policy, hooks). Edits there go to `ghorc:reviewer-critical`.

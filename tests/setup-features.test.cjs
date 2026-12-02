@@ -63,11 +63,12 @@ test('the screen lists the shipped boxes (methods pre-checked, the guard uncheck
       boxes: [
         { id: 'methods', label: 'decision methods and red-team critic', key: 'methods.enabled', checked: true },
         { id: 'commentTone', label: 'comment-tone guard', key: 'commentTone.enabled', checked: false, mode: '' },
+        { id: 'review', label: 'MR review (/ghorc:mr-review)', key: 'review.enabled', checked: false, level: '' },
       ],
     });
     const f = item(home, proj, 'features');
     assert.equal(f.ok, false, 'an opted-in project with the key unset is listed');
-    assert.equal(f.current, 'methods not chosen (on); comment-tone guard not chosen (off)');
+    assert.equal(f.current, 'methods not chosen (on); comment-tone guard not chosen (off); MR review not chosen (off)');
     assert.deepEqual(readCfg(proj), { thresholds: { ctxPrepare: 120000, ctxHandoff: 150000 } }, 'the screen and check write nothing');
     const out = setup(home, proj, ['--check']).out;
     assert.match(out, /^WARN +features \[project\]/m);
@@ -89,12 +90,12 @@ test('answers: unchecked writes false, checked writes true; a re-run shows the c
     assert.equal(readCfg(proj).checks.fast, 'npm run lint', 'other keys stay');
     assert.equal(screen(home, proj).boxes[0].checked, false, 'a re-run shows the current state');
     assert.equal(item(home, proj, 'features').ok, true);
-    assert.equal(item(home, proj, 'features').current, 'decision methods off; comment-tone guard off');
+    assert.equal(item(home, proj, 'features').current, 'decision methods off; comment-tone guard off; MR review off');
     const on = setup(home, proj, ['--interview', 'features', '--answers-stdin'], '{"checked": ["methods"]}');
     assert.equal(on.code, 0, on.out + on.err);
     assert.equal(readCfg(proj).methods.enabled, true, 'a yes is written, so the choice is on record');
     assert.equal(screen(home, proj).boxes[0].checked, true);
-    assert.equal(item(home, proj, 'features').current, 'decision methods on; comment-tone guard off');
+    assert.equal(item(home, proj, 'features').current, 'decision methods on; comment-tone guard off; MR review off');
   } finally {
     rm(home, proj);
   }

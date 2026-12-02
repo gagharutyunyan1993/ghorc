@@ -14,7 +14,7 @@ const { safeId } = require('./hook-io.cjs');
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Names
-const AGENT_KINDS = ['implementer', 'reviewer', 'reviewer-critical', 'scout', 'integrator', 'release', 'consult', 'media', 'log-reader'];
+const AGENT_KINDS = ['implementer', 'reviewer', 'reviewer-critical', 'scout', 'integrator', 'release', 'consult', 'media', 'log-reader', 'finding-verifier'];
 const LONG_KINDS = ['full', 'runner', 'train'];
 const MAX_NAME = 32; // herdr's agent-name rule: [a-z][a-z0-9_-]{0,31}; the policy is the stricter [a-z][a-z0-9-]{0,31}
 const MODELS = ['opus', 'sonnet', 'haiku', 'fable'];
@@ -1290,6 +1290,7 @@ const ROLE_ROW = {
   consult: ['sonnet', 'low'],
   media: ['sonnet', 'medium'],
   'log-reader': ['haiku', 'medium'],
+  'finding-verifier': ['opus', 'high'],
 };
 function roleRow(name, leadPrefix) {
   const p = name ? parseName(String(name).toLowerCase(), leadPrefix) : null;

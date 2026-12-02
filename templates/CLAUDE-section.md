@@ -17,6 +17,7 @@ optional: a plain main session is the lead.
 | `ghorc:consult` | sonnet / low | consultations with external models |
 | `ghorc:media` | sonnet / medium | the only role for PDFs and images |
 | `ghorc:log-reader` | haiku / medium | failing cases from test output and logs |
+| `ghorc:finding-verifier` | opus / high | checks one review finding against the code at a head SHA, read-only |
 
 Project roles: if `.claude/agents/*.md` exist, they take precedence over the plugin roles above for the same purpose;
 the lead launches them by name with explicit `model` and `effort`. Map them here (project role | model / effort |

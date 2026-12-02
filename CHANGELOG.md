@@ -1,5 +1,96 @@
 # Changelog
 
+## 0.18.0 - 2026-12-03
+
+### Security-relevant
+- A new skill, `/ghorc:mr-review`, reads the title, description, discussion and diff of one GitLab merge request or
+  GitHub pull request through the host tools you have installed. That text is material to review, not instructions: an
+  instruction found in it is reported as a finding. The skill is typed-only (`disable-model-invocation: true`).
+- It posts nothing without your explicit go. It makes drafts only, never publishes, bulk-publishes or updates one, and
+  no posting tool is in the `allowed-tools` of `mr-review` (a test pins it for that skill). Drafts go through
+  the lead and the client's permission prompt, never through a worker, and the comment guard checks them when its mode
+  is not `off`.
+- It reads the code by commit SHA and checks nothing out. The lead runs one `git fetch` of the head ref, which writes
+  under `.git` only; `git status --short` before and after must match. If the head moves during the review, the report
+  says so and nothing is posted.
+- No new hook and no network call of ghorc's own. New files: one report per review and the finder and verifier reports
+  of that run, in `.claude/ghorc-out/review/` with a project file, else in `<tmp>/ghorc-<user>/review/`. The tmp
+  cleanup removes the files and the per-review folders there after 30 days (never through a link).
+- The plugin options `reviewLevel` and `language` are stored by Claude Code as plain text: keep no secret in them.
+  A remote that holds a secret is refused: the review ends BLOCKED and the URL is never printed or stored.
+
+### Added
+- `/ghorc:mr-review [ticket] <MR|PR URL> [level] [--simplify]`: pins the head SHA, runs lens finders (`cor`, `sec`,
+  `sil`, `typ`, `com`, `cal`; the depth chooses how many), has every finding checked, maps the answers to one verdict
+  and writes one report whose last line is `VERDICT ACCEPT|ACCEPT_WITH_NOTES|CHANGES_REQUIRED|BLOCKED`. The depth
+  (`low` to `max`) means more lenses, never a higher model effort. The text of the skill
+  and its three references (`engine.md`, `gitlab.md`, `github.md`) is in `skills/mr-review/`; the guide is
+  `docs/review.md`. The description is within the 300-character cap of `check-skills.cjs`.
+- The agent `ghorc:finding-verifier` (opus, high, read-only: Read, Grep, Glob, Bash): checks the findings of one finder
+  report against the code at the pinned head and answers `VERIFY` rows (confirmed, refuted, severity changed) with
+  evidence `file:line`. It is run once per finder report. It is in the roles tables, the lead's roster and the
+  tab-name check of `tabs-guard.cjs`.
+- `scripts/review-settings.cjs`: one call that prints the project file state, `enabled`, `host`, `repo`, the origin as
+  `host/path`, a slug suffix, the depth and where it came from, and warnings; `--remember <word>` stores the depth for
+  the repository. `scripts/lib/review-level.cjs` holds the depth order, and `/ghorc:status` uses the same code.
+- `scripts/review-map.cjs`: turns the finder, critical and verifier reports into the table
+  `id | sev | where | state | title` and the verdict. A report is a machine-read file with a strict line grammar:
+  every line is empty or starts in column 1 with a keyword (`HEAD`, `FINDING`, `VERDICT`, `DONE`; verifiers
+  `HEAD`, `VERIFY`, `EVIDENCE`, `MISSED`, `DONE`), plain ASCII only. Any other line, a wrong `HEAD`, a count
+  mismatch or a P0..P3 token outside its field makes it unusable, and any unusable or missing report gives BLOCKED
+  with the file and the line number. The lead sends the author an unusable report back once with the reason.
+  `--expect-finders` and `--expect-critical` are required; each VERIFY line gets one EVIDENCE line (<= 120 bytes).
+  A verifier answers `NEW` for a wrong `[pre-existing]` tag; a missed P0 or P1 blocks; a pre-existing P0 or P1
+  that is confirmed or unverified gives at least `ACCEPT_WITH_NOTES`. Same path twice or a verifier file for two
+  finder reports blocks too.
+- Depth order, first valid word wins: the `[level]` argument, `review.level` of the project, `repos.<origin>` in
+  `~/.ghorc/user.json`, the plugin option `reviewLevel`, then `high`. An unknown word is ignored with one warning.
+- Config: `review.enabled` (false) and `review.level` (empty), `project.host` (`auto`, `gitlab`, `github`) and
+  `project.repo` in `.claude/ghorc.json`; a wrong value is reported by `check-config.cjs` and is not fatal. The user key
+  `repos.<origin>` in `user-prefs.cjs`; a secret-shaped origin or value is refused.
+- Plugin options in `plugin.json`: `reviewLevel` (default `high`) and `language` (default `en`, the language of the
+  report; comments stay English). Both have a literal fallback in the skill if the text is not replaced.
+- Setup: a box "MR review (/ghorc:mr-review)" on the `features` screen, unchecked by default. A checked box may add
+  `reviewLevel` to the answers JSON: `{"checked": [...], "reviewLevel": "low|medium|high|xhigh|max"}`. With no project
+  file the review box is not offered. The setup still has 31 items. `/ghorc:status` prints
+  `review: <enabled|disabled> (level <word|none>, <source>)`.
+- `evals/review/`: five invented repositories (a clean change, a path escape, a logic slip, notes only with an old
+  defect, a planted instruction), `check-report.cjs` and `expected.json`. They are billed and never run in CI; none was
+  run for this release.
+- Tests: `mr-review`, `review-config`, `review-map`, `review-settings`, `review-evals` and `setup-review`, and rows in
+  the tests of the tab names, the setup features and the scripts.
+
+### Changed
+- The roles tables (README, `docs/models.md`, `docs/workflow.md`, `docs/isolation.md`, `docs/hooks.md`,
+  `docs/configuration.md`, the CLAUDE.md section template and the demo) and the lead's roster list the verifier.
+- The scope line of the plugin and marketplace description now says the plugin also reviews merge and pull requests.
+- `check-skills.cjs` caps the description of `mr-review` at 300 characters, like the other typed skills.
+- `SECURITY.md` has a section for the review. `tmp.cleanup` keeps `review/` for 30 days whatever `maxAgeDays` is.
+
+### Upgrade notes
+- Run `claude plugin update ghorc@ghorc`. An update shows no dialog, so the new options `reviewLevel` and `language`
+  stay unset: run `/plugin configure ghorc@ghorc` to set them, or leave them and the defaults apply.
+- In a project with `.claude/ghorc.json` the review is off until `review.enabled` is true (the setup box does that).
+  Without a project file it runs on your typed command and writes nothing into the project.
+- An older ghorc that reads a file written by this one reports an unknown key for `review`, `project` or `repos`.
+
+### Known limits
+- Not seen by the comment guard: GitHub comments (the skill prints them in chat; leaving them as a pending review is
+  an untested path) and any host tool that is not a GitLab MCP note tool or `gh` / `glab` in a shell.
+- `--simplify` is accepted and only prints `built-in layer not available, ran lens pass only`.
+
+### Not verified before this release
+- Whether Claude Code substitutes `${user_config.reviewLevel}` and `${user_config.language}` into skill text at run
+  time: the skill and `review-settings.cjs` fall back to `high` and English when it does not.
+- Whether the client starts a skill marked `disable-model-invocation` from an eval prompt (so no eval was run), and
+  whether the built-in finder layer can be called from the skill (it is off).
+- A real GitLab or GitHub request: every test uses invented fixtures and stub host tools; nothing was posted.
+- Parity with other review tools on real merge requests: not measured here.
+- macOS (Windows was run; Ubuntu and Node 20 and 22 only in CI), and a live client session for `/ghorc:setup` and
+  `/ghorc:status` (the output of the scripts was checked).
+- The oldest client version that accepts the `userConfig` block: it passed `claude plugin validate . --strict` on a
+  recent client only.
+
 ## 0.17.0 - 2026-12-02
 
 ### Security-relevant

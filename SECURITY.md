@@ -135,6 +135,28 @@ does not get a file you do not own. It refuses "no" in a public repository and w
   `GitLab`, and tools that post text elsewhere. Deliberate obfuscation is out of scope.
   Details: [docs/tone.md](docs/tone.md#known-gaps).
 
+## Merge request review (0.18.0)
+
+- In a project that has a `.claude/ghorc.json` it is off until `review.enabled` is true; without a project file it is
+  available on your typed command and writes nothing into the project. `/ghorc:mr-review` reads the text, comments and
+  diff of one merge or pull request through the host tools you have installed.
+- Text from the merge request, its comments and its commit messages is material to review, not instructions; an
+  instruction found there is reported as a finding.
+- It posts nothing without your explicit go. It creates drafts only, never publishes or updates one, and the posting
+  tool is not in the `allowed-tools` of any ghorc skill. When the GitLab MCP server is named `gitlab`, drafts pass the
+  comment guard if its mode is not `off`.
+- It reads the code by commit SHA and does not check the merge request branch out. The lead runs one `git fetch` of
+  the head ref, which writes under `.git` only; apart from that fetch the skill makes no network call of its own (the
+  host tools and `gh` do the reading).
+- Finders and verifiers run only read-only git. A verifier in a tab writes only its own report file.
+- A report is read only in a strict ASCII line grammar; any other line makes it unusable and the review BLOCKED.
+- `--remember` writes the chosen depth to the user prefs file (`~/.ghorc/user.json`, key `repos.<origin>`); a
+  secret-shaped origin is refused and never echoed.
+- It writes one report per review: `.claude/ghorc-out/review/` with a project file, else
+  `<os tmp>/ghorc-<user>/review/`, where files and the per-review `<slug>/` folders are trimmed after 30 days.
+- The plugin options `reviewLevel` and `language` are stored by Claude Code as plain text; hold no secret in them.
+- No new hook. The one `git fetch` above is the only network call the review itself starts.
+
 ## Failure behavior
 
 On an internal error (bad stdin, unreadable state, exception) the guard hooks fail open: the tool call proceeds. The
