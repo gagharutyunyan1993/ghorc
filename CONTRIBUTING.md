@@ -33,6 +33,13 @@ tests on Windows and Linux, so avoid platform-specific assumptions or guard them
 - Put guard and file-location changes under a "Security-relevant" heading of the `CHANGELOG.md` section.
 - Push from a clone with the hook, not through the GitHub web editor, so the leak guard sees every change.
 
+### Security-relevant
+
+- What a guard denies by default and whether it fails open or closed change only in a minor version, never in a
+  patch. A guard that acts without a project file (the report check, the comment guard) says so in the docs, in
+  `SECURITY.md` and in the `CHANGELOG.md` entry; the comment guard stays off until the user picks a mode.
+- A test or a fixture that holds comment text is invented; it never quotes a real comment, name or address.
+
 ## Style
 
 - All text in the repository (code, comments, docs, messages) is English only; CI rejects Cyrillic.

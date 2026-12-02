@@ -121,6 +121,10 @@
   "methods": {
     "enabled": true
   },
+  "commentTone": {
+    "enabled": false,
+    "mode": ""
+  },
   "isolation": {
     "subagents": "off",
     "extraDirs": [],

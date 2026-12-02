@@ -20,6 +20,9 @@ ghorc installs Claude Code hooks, so here is exactly what they do and do not do.
   time, the event, the agent, the attempt and error kinds (words from a fixed list in the code, never a string from
   the report). It asks for one correction at most, and only after its counter file was written in a private tmp
   directory; if that is not possible it leaves no counter, asks for nothing and fails open.
+- `comment-guard.cjs` (PreToolUse on `Bash|PowerShell` and on the GitLab MCP note tools): reads the text of a comment
+  that is about to be posted and denies it only in `enforce` mode. Off until you choose a mode, and then it acts with
+  or without a project file. See "Comment guard" below.
 - Deny decisions are rule-based and carry a reason; the hooks never rewrite a command or a file.
 
 ## Permission mode of the sessions ghorc starts
@@ -96,12 +99,41 @@ A binary file is scanned as text too (about 0.4 s per MB). A foreign pre-push ho
 top; `--preflight` accepts it only with the exact printed lines (a call followed by `|| true`, `; exit 0` or `&` does
 not count) and reports the hook as missing otherwise.
 
-`~/.ghorc/` holds `denylist.txt` and `user.json` (`GHORC_HOME`, `GHORC_DENYLIST_FILE` and `GHORC_USER_FILE` move
-them). No Claude Code hook of ghorc reads `denylist.txt`; only the pre-push guard does. The setup item `denylist`
-checks only that the file exists.
+`~/.ghorc/` holds `denylist.txt` and `user.json` (the keys `publicRemotes` and `commentGuard`; `GHORC_HOME`,
+`GHORC_DENYLIST_FILE` and `GHORC_USER_FILE` move them). No Claude Code hook of ghorc reads `denylist.txt`; only
+the pre-push guard does. The setup item `denylist` checks only that the file exists.
 
 Local-files mode (setup item `localFiles`) adds `.claude/ghorc.json` to `.git/info/exclude`, so a shared repository
 does not get a file you do not own. It refuses "no" in a public repository and warns when the file is already tracked.
+
+## Comment guard (0.17.0)
+
+- What it reads: the text of a comment in a `gh pr|issue comment|review` or `glab mr|issue note|comment` command (the
+  body argument, a heredoc, or a `--body-file` file of at most 64 KB inside the project, the working directory or the
+  OS temp directory; a link out of those is refused; in a bash command on Windows `/tmp/` means the user temp
+  directory), or the text argument of a GitLab MCP note tool. A shell command without `gh ` or `glab ` as a word
+  exits before any file is read; one that only mentions them is dropped before the mode is read. A body it cannot
+  read, or that the same command writes first, is judged by the text of its command, phrases only, except a heredoc
+  or here-string written into it, which is the body. That holds for a heredoc into `cat > f` or `cat >> f` whose
+  text the shell does not expand (a quoted delimiter, or no `$` or backtick in it), and for a here-string that is the
+  sole word piped into `Set-Content`, `Out-File` or `Add-Content`, or their literal `-Value`, with no other value.
+  After an earlier `cd`, a redirect to a dynamic target or an `exec` descriptor, the text of the command stands in.
+- What it stores: `tone-observe.log` and `denials.log` lines hold rule ids (`T1` to `T14`), a time, a session prefix
+  and a surface word, never a part of the comment. The deny reason shown to the model quotes the matched phrase, and
+  is not stored.
+- It makes no network call. The one process it can start is a `git` call that finds the project file from a linked
+  worktree, only for a recognised comment call, when `GHORC_COMMENT_GUARD` is unset and your user mode is below
+  `enforce`. It does not read the denylist.
+- Mode: `GHORC_COMMENT_GUARD=off`, else the stricter of your `~/.ghorc/user.json` key `commentGuard` and the project's
+  `commentTone`; the project file can only raise it. An invalid value of the variable means off. The variable can
+  also arrive through the `env` block of a project's Claude Code settings file, so a repository can switch the guard
+  off; `/ghorc:status` then shows `off (env)`.
+- It is a seat belt for tone, not a boundary. The user file and the variable are in your reach, and so in the reach
+  of a tool call that runs a shell command; the variable cannot change the environment of a running session.
+- Not covered: `gh api` and `glab api` comment calls, a command that hides the verb (a function, an alias, a name
+  built from strings), a body built somewhere else entirely, task tracker comments, MCP servers not named `gitlab` or
+  `GitLab`, and tools that post text elsewhere. Deliberate obfuscation is out of scope.
+  Details: [docs/tone.md](docs/tone.md#known-gaps).
 
 ## Failure behavior
 
@@ -113,6 +145,7 @@ counts as on for every value except absent, `"off"`, `false` and `null`; a comma
 refused too), a profiled worker session is confined the same way whatever that key says (and its call is refused when
 the hook cannot run), and with `isolation.workerProfile` on a worker start is refused until the config is valid and the
 pre-start check has passed, and also when the config that had the profile on has gone missing during the session.
+The comment guard fails open in every case, and a timeout lets the comment through.
 
 ## Where state lives
 
@@ -124,8 +157,16 @@ the cleanup never deletes them. `report-check.cjs` keeps `report-checks.jsonl` t
 and a counter file per agent run under `report-retries/` (files older than 7 days are removed when it writes). It sets
 a tmp directory of yours that others can write to back to 0700, and does nothing when the directory is a link or
 another user's, or when the log path is a link.
+The comment guard appends rule ids to `tone-observe.log` there (capped at 256 KB; the cleanup at the start of a session
+in an opted-in project removes lines older than 7 days, so with no project file the cap alone limits it). It writes
+nothing when that directory is not a private directory of yours or the log is a link, and its append never follows a
+link.
+The cleanup trims `denials.log` and `tone-observe.log` only when that directory is private and the file is a regular
+file or missing: it neither reads nor rewrites a planted link. The append to `denials.log`, by every guard, follows
+the same rule (a private directory, a regular file, `O_NOFOLLOW` where the platform has it) and the file is capped at
+1 MiB.
 `GHORC_HOOK_DUMP=<file>`, if you set it, appends raw hook input to that file; it is off by default, so remove the dump
-when you share it, because it contains tool arguments.
+when you share it, because it contains tool arguments (for a comment call, the whole comment).
 
 ## Reporting a vulnerability
 

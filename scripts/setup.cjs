@@ -17,6 +17,7 @@ const LOCAL_FILE_LINES = ['.claude/ghorc.json'];
 const cg = require('./lib/ctxguard.cjs');
 const { load } = require('./lib/config.cjs');
 const userPrefs = require('./user-prefs.cjs');
+const { effectiveMode, projectTone } = require('./lib/tone-mode.cjs'); // the one place of the comment-guard precedence
 const { secretShape } = userPrefs; // free text of --answers-stdin never holds a secret (shared with user-prefs.cjs set)
 
 // Autocompact must fire ABOVE ctxHandoff, or a compaction drops the counter before the context guard reacts.
@@ -124,7 +125,14 @@ const SWITCH = ['on', 'off'];
 
 // The checkbox screen of /ghorc:setup (item `features`, --interview features): one box per shipped feature, each with the
 // project key it writes (true when checked, false when not). Only shipped boxes are listed; a re-run shows the current state.
-const FEATURE_BOXES = [{ id: 'methods', key: 'methods.enabled', label: 'decision methods and red-team critic' }];
+// commentTone is unchecked until chosen (`unchecked`: the default is off) and asks its mode (observe or enforce) when checked.
+const FEATURE_BOXES = [
+  { id: 'methods', key: 'methods.enabled', label: 'decision methods and red-team critic' },
+  { id: 'commentTone', key: 'commentTone.enabled', label: 'comment-tone guard', unchecked: true },
+];
+const TONE_BOX = FEATURE_BOXES.find((b) => b.id === 'commentTone');
+const TONE_MODES = ['observe', 'enforce']; // what a checked box asks (the answer commentToneMode); the user file also takes off
+const COMMENT_GUARD_QUESTION = 'Comment guard mode for every project of this user (off, observe or enforce)';
 
 // Item `dupMethods`: another plugin that ships the decision methods skill (the standalone methodology-toolkit, or the copy that
 // ghorc 0.14.2 and older pulled in as a dependency) next to ghorc lists the skill twice and runs a second report check on
@@ -390,24 +398,47 @@ function featuresScreen(cwd) {
   const file = path.join(root, '.claude', 'ghorc.json');
   const project = fs.existsSync(file);
   const cfg = project ? readJson(file) || {} : {};
-  const boxes = project ? FEATURE_BOXES.map((b) => ({ id: b.id, label: b.label, key: b.key, checked: getPath(cfg, b.key) !== false })) : [];
+  const checkedOf = (b) => (b.unchecked ? getPath(cfg, b.key) === true : getPath(cfg, b.key) !== false);
+  const boxes = project ? FEATURE_BOXES.map((b) => ({ id: b.id, label: b.label, key: b.key, checked: checkedOf(b) })) : [];
+  if (project) {
+    const m = getPath(cfg, 'commentTone.mode');
+    boxes.find((b) => b.id === TONE_BOX.id).mode = TONE_MODES.includes(m) ? m : '';
+  } else {
+    // no project file: only the guard box, answered at user level (commentGuard in the per-user file)
+    const u = userPrefs.read();
+    const m = u.state === 'ok' && typeof u.data.commentGuard === 'string' ? u.data.commentGuard : '';
+    boxes.push({ id: TONE_BOX.id, label: TONE_BOX.label, key: 'commentGuard', checked: TONE_MODES.includes(m), level: 'user', mode: m });
+  }
   return { screen: 'features', project, boxes };
 }
 
-// --interview features --answers-stdin: `answers` is { checked: [box ids] }. Every listed box is written true, every other
-// box false, so the file records the choice (the item turns ok). Nothing is written when an answer is wrong.
+// --interview features --answers-stdin: `answers` is { checked: [box ids], commentToneMode?: "observe"|"enforce" }. Every listed box is
+// written true, every other box false, so the file records the choice (the item turns ok). A checked commentTone box needs
+// commentToneMode (the owner's choice, never defaulted); it is written as commentTone.mode, and "" when the box is unchecked.
+// With no project file only the commentTone box exists: the answer goes to the per-user file as commentGuard (off when unchecked,
+// and then commentToneMode may be "off" too). Nothing is written when an answer is wrong.
 function applyFeatures(cwd, answers) {
   const screen = featuresScreen(cwd);
-  if (!screen.project) throw new Error('no .claude/ghorc.json in this project: opt it in first (setup.cjs --apply config)');
   if (!isObject(answers) || !Array.isArray(answers.checked) || answers.checked.some((x) => typeof x !== 'string')) {
-    throw new Error('answers must be JSON like {"checked": ["methods"]}: the ids of the checked boxes ([] unchecks all)');
+    throw new Error('answers must be JSON like {"checked": ["methods"]}: the ids of the checked boxes ([] unchecks all; a checked "commentTone" needs "commentToneMode": "observe" or "enforce")');
   }
   const unknown = answers.checked.filter((id) => !FEATURE_BOXES.some((b) => b.id === id));
   if (unknown.length) throw new Error(`unknown box(es): ${unknown.join(', ')} (known: ${FEATURE_BOXES.map((b) => b.id).join(', ')})`);
+  const toneOn = answers.checked.includes(TONE_BOX.id);
+  const modeGiven = Object.hasOwn(answers, 'commentToneMode');
+  const mode = answers.commentToneMode;
+  if (!screen.project && answers.checked.some((id) => id !== TONE_BOX.id)) throw new Error('no .claude/ghorc.json in this project: opt it in first (setup.cjs --apply config)');
+  if (toneOn && !TONE_MODES.includes(mode)) throw new Error(`the comment-tone box needs "commentToneMode": "${TONE_MODES.join('" or "')}" (the owner's choice)`);
+  if (!toneOn && modeGiven && !(mode === 'off' && !screen.project)) throw new Error('commentToneMode belongs to a checked comment-tone box');
+  if (!screen.project) {
+    const r = userPrefs.set('commentGuard', toneOn ? mode : 'off');
+    return { dst: r.file, diff: [`+ ${r.file}: commentGuard: ${r.value}`] };
+  }
   const dst = editProjectConfig(findRoot(cwd), (o) => {
     for (const b of FEATURE_BOXES) setPath(o, b.key, answers.checked.includes(b.id));
+    setPath(o, 'commentTone.mode', toneOn ? mode : '');
   });
-  return { dst, diff: FEATURE_BOXES.map((b) => `+ ${dst}: ${b.key} = ${answers.checked.includes(b.id)}`) };
+  return { dst, diff: [...FEATURE_BOXES.map((b) => `+ ${dst}: ${b.key} = ${answers.checked.includes(b.id)}`), `+ ${dst}: commentTone.mode = ${JSON.stringify(toneOn ? mode : '')}`] };
 }
 
 const { normRemote } = userPrefs; // one comparable form of a remote URL or a publicRemotes entry (defined in user-prefs.cjs)
@@ -502,21 +533,32 @@ function applyLocalFiles(cwd, answers) {
 function userPrefsScreen() {
   const p = userPrefs.read();
   const v = p.state === 'ok' && Array.isArray(p.data.publicRemotes) ? p.data.publicRemotes : null;
-  // the stored entries are counted, never printed
-  return { screen: 'userPrefs', file: userPrefs.userFile(), invalid: p.state === 'invalid', keys: [{ key: 'publicRemotes', question: PUBLIC_REMOTES_QUESTION, set: v !== null, count: v === null ? 0 : v.length }] };
+  const g = p.state === 'ok' && ['off', 'observe', 'enforce'].includes(p.data.commentGuard) ? p.data.commentGuard : null;
+  // the stored remotes are counted, never printed; the guard mode is one of three words, so it is shown
+  return {
+    screen: 'userPrefs',
+    file: userPrefs.userFile(),
+    invalid: p.state === 'invalid',
+    keys: [
+      { key: 'publicRemotes', question: PUBLIC_REMOTES_QUESTION, set: v !== null, count: v === null ? 0 : v.length },
+      { key: 'commentGuard', question: COMMENT_GUARD_QUESTION, set: g !== null, value: g },
+    ],
+  };
 }
 
-// --interview userPrefs --answers-stdin: `answers` is { publicRemotes: [strings] } ([] is an answer: no remote counts as public).
+// --interview userPrefs --answers-stdin: `answers` is { publicRemotes: [strings] } ([] is an answer: no remote counts as public)
+// and/or { commentGuard: "off"|"observe"|"enforce" }; every answer is checked before any is written.
 function applyUserPrefs(answers) {
-  if (!isObject(answers) || !Object.hasOwn(answers, 'publicRemotes') || Object.keys(answers).some((k) => !userPrefs.KEYS.includes(k))) {
-    throw new Error('answers must be JSON like {"publicRemotes": ["example.test/org"]} ([] is an answer)');
+  const keys = isObject(answers) ? Object.keys(answers) : [];
+  if (!keys.length || keys.some((k) => !userPrefs.KEYS.includes(k))) {
+    throw new Error('answers must be JSON like {"publicRemotes": ["example.test/org"]} ([] is an answer) or {"commentGuard": "observe"}');
   }
-  const r = userPrefs.set('publicRemotes', answers.publicRemotes);
-  return { diff: [`+ ${r.file}: publicRemotes: ${userPrefs.countOf(r.value)}`] };
+  for (const k of keys) userPrefs.validate(k, answers[k]);
+  return { diff: keys.map((k) => { const r = userPrefs.set(k, answers[k]); return `+ ${r.file}: ${k}: ${Array.isArray(r.value) ? userPrefs.countOf(r.value) : r.value}`; }) };
 }
 
 const INTERVIEWS = ['features', 'localFiles', 'userPrefs'];
-const ANSWER_EXAMPLE = { features: '{"checked": ["methods"]}', localFiles: '{"shared": true}', userPrefs: '{"publicRemotes": ["example.test/org"]}' };
+const ANSWER_EXAMPLE = { features: '{"checked": ["methods"]} (a checked "commentTone" adds "commentToneMode": "observe"|"enforce")', localFiles: '{"shared": true}', userPrefs: '{"publicRemotes": ["example.test/org"]}' };
 
 // Builds the item list: { id, scope, what, current, recommended, why, ok, owner, warn }.
 // opts.project: the autocompact item targets <root>/.claude/settings.local.json instead of the global user settings.
@@ -864,21 +906,24 @@ function check(cwd, opts = {}) {
   // No project file: nothing to ask yet. Never part of "all"; answered through --interview features, not through --apply.
   const methodsVal = sub('methods').enabled;
   const methodsChosen = typeof methodsVal === 'boolean';
+  const toneChosen = typeof sub('commentTone').enabled === 'boolean';
   const hasProject = fs.existsSync(cfgFile);
   add({
     id: 'features',
     scope: 'project',
     warn: true,
     applicable: false,
-    what: `${cfgFile}: methods.enabled`,
-    current: !hasProject ? 'no project file' : methodsChosen ? (methodsVal ? 'decision methods on' : 'decision methods off') : 'not chosen (on)',
+    what: `${cfgFile}: methods.enabled, commentTone.enabled`,
+    current: !hasProject
+      ? 'no project file'
+      : `${methodsChosen ? (methodsVal ? 'decision methods on' : 'decision methods off') : 'methods not chosen (on)'}; ${toneChosen ? (sub('commentTone').enabled ? 'comment-tone guard on' : 'comment-tone guard off') : 'comment-tone guard not chosen (off)'}`,
     recommended: !hasProject
       ? 'opt the project in first (--apply config)'
-      : methodsChosen
+      : methodsChosen && toneChosen
         ? 'as chosen'
         : 'show the checkbox screen: --interview features; then pass the answers: --interview features --answers-stdin',
-    why: 'decision methods and red-team critic (skill, /ghorc:method, the two agents and their report check); unchecked, the skill stops at its preamble and the report check stays off in this project',
-    ok: !hasProject || methodsChosen,
+    why: 'decision methods and red-team critic (skill, /ghorc:method, the two agents and their report check); unchecked, the skill stops at its preamble and the report check stays off in this project. The comment-tone guard checks the text of an MR, PR or issue comment before it is posted; checked, it asks observe or enforce',
+    ok: !hasProject || (methodsChosen && toneChosen),
     boxes: featuresScreen(cwd).boxes,
   });
   // A second copy of the decision methods (the standalone methodology-toolkit, or the dependency copy of ghorc 0.14.2 and older)
@@ -927,15 +972,16 @@ function check(cwd, opts = {}) {
   const ownerEnv = process.env.GHORC_OWNER === '1';
   const up = userPrefs.read();
   const remotes = up.state === 'ok' && Array.isArray(up.data.publicRemotes) ? up.data.publicRemotes : null;
+  const guard = up.state === 'ok' && ['off', 'observe', 'enforce'].includes(up.data.commentGuard) ? up.data.commentGuard : null;
   add({
     id: 'userPrefs',
     scope: 'user',
     warn: true,
     applicable: false,
-    what: `${userPrefs.userFile()}: publicRemotes`,
-    current: up.state === 'invalid' ? 'not a JSON object' : remotes ? userPrefs.countOf(remotes) : 'not set',
-    recommended: up.state === 'invalid' ? 'fix or remove the file by hand' : remotes ? 'as set' : `ask "${PUBLIC_REMOTES_QUESTION}" ([] is an answer), then pass it: --interview userPrefs --answers-stdin`,
-    why: 'tells setup and the leak guard which remotes are public: there the ghorc files stay local; asked of the owner (GHORC_OWNER=1) or when you name it',
+    what: `${userPrefs.userFile()}: publicRemotes, commentGuard`,
+    current: up.state === 'invalid' ? 'not a JSON object' : `${remotes ? userPrefs.countOf(remotes) : 'not set'}; commentGuard ${guard ? guard : 'not set'}`,
+    recommended: up.state === 'invalid' ? 'fix or remove the file by hand' : remotes && guard ? 'as set' : `${remotes ? '' : `ask "${PUBLIC_REMOTES_QUESTION}" ([] is an answer)${guard ? '' : ' and '}`}${guard ? '' : `ask "${COMMENT_GUARD_QUESTION}"`}, then pass it: --interview userPrefs --answers-stdin`,
+    why: 'tells setup and the leak guard which remotes are public: there the ghorc files stay local; commentGuard is the user-level mode of the comment guard (no project file needed); asked of the owner (GHORC_OWNER=1) or when you name it',
     ok: up.state !== 'invalid' && (!ownerEnv || remotes !== null),
   });
   // Owner-only: the denylist of the leak guard sits outside every repository. Only its existence is checked, the file is never opened.
@@ -954,6 +1000,20 @@ function check(cwd, opts = {}) {
       : 'owner only: set GHORC_OWNER=1 to have it checked',
     why: 'the leak guard blocks a push to a public remote while the denylist is missing, empty or unparsable; this item only checks that the file exists',
     ok: !ownerEnv || denylistThere,
+  });
+  // Owner-only: the comment guard should enforce. The mode is the one the guard computes (env, user file, project), see tone-mode.cjs.
+  const tone = effectiveMode({ env: process.env.GHORC_COMMENT_GUARD, user: up.state === 'ok' ? up.data.commentGuard : undefined, project: projectTone(cwd) }); // the lookup the guard uses
+  add({
+    id: 'ownGuard',
+    scope: 'user',
+    warn: true,
+    applicable: false,
+    ownerOnly: true,
+    what: 'the effective mode of the comment guard (GHORC_COMMENT_GUARD, commentGuard in the user file, commentTone in the project file)',
+    current: !ownerEnv ? 'not checked (GHORC_OWNER is not 1)' : `${tone.mode} (${tone.source})${tone.warning ? `; ${tone.warning}` : ''}`,
+    recommended: ownerEnv ? (tone.mode === 'enforce' ? 'as it is' : 'run /ghorc:setup and choose enforce for the comment-tone guard (user level)') : 'owner only: set GHORC_OWNER=1 to have it checked',
+    why: 'a comment that reads as a verdict is denied only in enforce; below it the guard allows the call (observe logs rule ids, off does nothing)',
+    ok: !ownerEnv || tone.mode === 'enforce',
   });
   const permArgs = sub('handoff').candidatePermissionArgs;
   const permSet = Array.isArray(permArgs) && permArgs.length > 0;
@@ -976,6 +1036,7 @@ function apply(cwd, ids, opts = {}) {
   if (ids.includes('features')) throw new Error('features is answered with the checkbox screen: setup.cjs --interview features, then --interview features --answers-stdin');
   if (ids.includes('dupMethods')) throw new Error(`dupMethods has no apply: run the removal command that --check shows (for example ${removalCommand(DEPENDENCY_COPY)}; a copy listed at project or local scope needs --scope project or --scope local)`);
   if (ids.includes('localFiles') || ids.includes('userPrefs')) throw new Error('localFiles and userPrefs are answered with their own screen: setup.cjs --interview localFiles | userPrefs, then the same with --answers-stdin');
+  if (ids.includes('ownGuard')) throw new Error('ownGuard has no apply: answer the comment-tone box of the features screen (setup.cjs --interview features), or set commentGuard with scripts/user-prefs.cjs');
   if (ids.includes('denylist')) throw new Error('denylist has no apply: the owner creates the file by hand, outside every repository (setup never writes or reads it)');
   const permMode = ids.includes('permissions') ? opts.mode : undefined;
   if (ids.includes('permissions') && !Object.hasOwn(PERMISSION_MODES, String(permMode))) {
@@ -1207,8 +1268,12 @@ function featureLines(cwd, cfg) {
   const lines = [file ? 'status: opted in: yes' : 'status: opted in: no (run /ghorc:setup)'];
   for (const b of FEATURE_BOXES) {
     const set = typeof getPath(project, b.key) === 'boolean';
-    lines.push(`status: feature ${b.id}: ${getPath(cfg, b.key) === false ? 'off' : 'on'} (${set ? 'project' : 'default'})`);
+    lines.push(`status: feature ${b.id}: ${b.unchecked ? (getPath(cfg, b.key) === true ? 'on' : 'off') : getPath(cfg, b.key) === false ? 'off' : 'on'} (${set ? 'project' : 'default'})`);
   }
+  const up = userPrefs.read();
+  const tone = effectiveMode({ env: process.env.GHORC_COMMENT_GUARD, user: up.state === 'ok' ? up.data.commentGuard : undefined, project: projectTone(cwd) }); // the lookup the guard uses (a linked worktree reads the main checkout)
+  lines.push(`status: comment guard: ${tone.mode} (${tone.source})`);
+  if (tone.warning) lines.push(`status: comment guard warning: ${tone.warning}`);
   return lines;
 }
 
@@ -1253,7 +1318,7 @@ if (require.main === module) {
   if (args.includes('--help') || (!args.includes('--check') && !args.includes('--apply') && !args.includes('--restore') && !args.includes('--interview'))) {
     console.log(
       'setup.cjs --check [--project] [--cwd <dir>]: report each setup item (scope, current -> recommended, why) as human lines plus a final JSON line. ' +
-        'Items marked WARN (heavy, watchdog, explore, permissions, leadTabClose, confine, workerProfile, clone, bypassPrompt, effortGlobal, features, dupMethods, localFiles, userPrefs, denylist, and the opt-in guards capacity, heavySlots, pushGuard, stickyOnCompact, gitGuard, ciRetry) never make the setup unclean and are applied only when named (not by "all"); ' +
+        'Items marked WARN (heavy, watchdog, explore, permissions, leadTabClose, confine, workerProfile, clone, bypassPrompt, effortGlobal, features, dupMethods, localFiles, userPrefs, denylist, ownGuard, and the opt-in guards capacity, heavySlots, pushGuard, stickyOnCompact, gitGuard, ciRetry) never make the setup unclean and are applied only when named (not by "all"); ' +
         'heavy prints a proposed regex list from the package.json scripts (root and app/). --status adds the role, guards, watchdog and recent denials.\n' +
         'setup.cjs --apply <all|statusLine,statusLineStale,pct,idle,model,effort,effortGlobal,permissions,leadTabClose,confine,workerProfile,clone,bypassPrompt,config,claudemd,exclude,heavy,watchdog,explore,capacity,heavySlots,pushGuard,stickyOnCompact,gitGuard,ciRetry> [--mode <bypass|acceptEdits|prompts>] [--closer <lead|owner>] [--confine <on|off>] [--profile <on|off>] [--clone <on|off>] [--project] [--cwd <dir>]: apply the chosen items; ' +
         'backs up ~/.claude/settings.json first, touches only the listed keys and prints a diff. ' +
@@ -1268,7 +1333,8 @@ if (require.main === module) {
         '(true when listed, false when not; today the box methods writes methods.enabled), prints the diff and then the new screen. features and dupMethods have no --apply: dupMethods only lists a second copy of ' +
         'the decision methods at user, project or local scope (found[] in the JSON) with the removal command, for example claude plugin uninstall methodology-toolkit@ghorc (a copy at project or local scope gets --scope project or --scope local). ' +
         'setup.cjs --interview <localFiles|userPrefs> [--answers-stdin] [--cwd <dir>]: the same two-step screen for the items localFiles and userPrefs. localFiles takes {"shared": true|false} (true adds .claude/ghorc.json to the git exclude file; false changes nothing and is refused in a public repository: the url or pushurl of any remote matches publicRemotes, or the root holds the ghorc manifest; the file also counts as local when git check-ignore says it is ignored). ' +
-        'userPrefs takes {"publicRemotes": ["host/owner", "host/owner/repo", ...]} ([] is an answer; an entry matches the https and the ssh form of a remote url, upper or lower case) and writes <home>/.ghorc/user.json through scripts/user-prefs.cjs (GHORC_USER_FILE overrides the path); the screen and --check print how many entries are stored, never the entries. ' +
+        'userPrefs takes {"commentGuard": "off|observe|enforce"} and/or {"publicRemotes": ["host/owner", "host/owner/repo", ...]} ([] is an answer; an entry matches the https and the ssh form of a remote url, upper or lower case) and writes <home>/.ghorc/user.json through scripts/user-prefs.cjs (GHORC_USER_FILE overrides the path); the screen and --check print how many entries are stored, never the entries. ' +
+        'The item ownGuard (owner only: GHORC_OWNER=1) warns while the effective comment-guard mode (GHORC_COMMENT_GUARD, commentGuard in the user file, commentTone in the project file) is below enforce; it has no apply: the features screen (--interview features, box commentTone, answer commentToneMode observe|enforce; with no project file it writes commentGuard in the user file) answers it. ' +
         'The item denylist (owner only: GHORC_OWNER=1) checks that <home>/.ghorc/denylist.txt exists (GHORC_DENYLIST_FILE overrides the path) and never opens it; it has no interview and no apply. ' +
         'Free text arrives only through --answers-stdin, never on the command line, and is refused when it holds a secret shape (credentials in a URL, a Bearer token, a PEM header, TOKEN/SECRET/PASSWORD/KEY=value, a known token prefix, an e-mail address).',
     );

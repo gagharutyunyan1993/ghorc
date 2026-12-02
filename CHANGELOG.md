@@ -1,5 +1,147 @@
 # Changelog
 
+## 0.17.0 - 2026-12-02
+
+### Security-relevant
+- A comment guard, `scripts/comment-guard.cjs`, the twelfth hook script. It is a PreToolUse hook on two kinds of call: a
+  Bash or PowerShell command that really starts `gh pr|issue comment|review` or `glab mr|issue note|comment`, and the
+  create and update note tools of a GitLab MCP server (draft note, merge request note, discussion note, thread, issue
+  note, note; the tool name may carry a plugin prefix). A verb that only appears in an `echo`, a quoted string, a commit
+  message or the heredoc of another command is not a comment and is not checked. The repo flag may stand between the
+  group and the verb, and `glab mr note list|view|get|show` only read, so they are not checked. It reads the body of
+  the comment (the value of `--body`, `-b`, `--message` or `-m`, also a combined short flag such as `-rb x`, a
+  heredoc, a PowerShell here-string, a `--body-file` or `-F` file of at most 64 KB under the project, the working
+  directory or the OS temp directory, and for `glab ... note` with no body flag its stdin), not the whole command. The
+  rules look at the first 64 KB of a text.
+- Three modes: `off` (nothing at all), `observe` (allow the call and log the rule ids) and `enforce` (deny with the
+  rules found and the way out). The mode is the first of: the environment variable `GHORC_COMMENT_GUARD=off` (beats
+  everything; any other non-empty value is invalid and means off, and `/ghorc:status` warns); the stricter of the user
+  key `commentGuard` in `~/.ghorc/user.json` and the project's `commentTone`. A project can only raise the mode of the
+  user: `commentTone.mode` counts only while `commentTone.enabled` is `true`, and `off` is not a valid project value.
+  A user value in another case (`ENFORCE`) or with spaces around it is unknown and `/ghorc:status` warns. The rule is
+  one function, `scripts/lib/tone-mode.cjs`, which the guard, setup and status all call; all three find the project
+  file the same way, also from a linked worktree.
+- It is off until you choose a mode. Unlike the other guards it does not wait for `.claude/ghorc.json`: the mode you set
+  for yourself applies in every project, with or without a project file. It is the second hook that acts without one,
+  after the report check. A command without `gh ` or `glab ` as a word exits at once, before any file is read; one that
+  only mentions them is dropped before the mode is read.
+- It checks 14 rules, T1 to T14: `please` with a verb, a bare `please`, `in fairness`, `this is` wrong or broken,
+  `this never` or `this always`, `you should` or `you must`, `obviously`, `clearly` wrong, two phrases of investigation
+  narration, a numbered checklist, over 1200 characters, over 6 sentences, and over 160 characters with no hedge word.
+  Fenced code and inline code are cut out first. Every id and its pattern: `docs/tone.md`.
+- Logs hold rule ids only. `<tmp>/ghorc-<user>/tone-observe.log` gets `<iso time> <session8> <surface> would-deny <ids>`
+  (capped at 256 KB: the oldest half is dropped; lines older than 7 days are removed by the tmp cleanup), and a deny
+  adds a line to `denials.log` with the hook `comment-guard` and the ids. Neither file holds any part of a comment. The
+  deny reason that the model sees quotes the matched phrase (at most 80 characters), and is not stored. The observe
+  log is not written when the tmp directory is not private or the log is a link, and its append never follows a link.
+  The tmp cleanup trims either log only in a private directory and only when the file is regular or missing, so a
+  planted link is neither read nor rewritten. The denial log append of every guard follows the same rule
+  (`O_NOFOLLOW` where available) and the file is capped at 1 MiB, the oldest half dropped.
+- Body files written in the same command: a body file named `/tmp/x.md` is read from the user temp directory in a
+  bash command on Windows, not in a PowerShell one. Any earlier part of the command whose words name the body file
+  counts as its writer (`cp`, `mv`, `sed -i`, `Copy-Item`, `[IO.File]::Write*`, and redirects); a reader (`cat`, `head`,
+  `grep`, `wc`, `nl`, `jq`, `stat`, `Get-Content`, `Test-Path`, `Get-Item` and the like) does not. A redirect to a
+  variable or substitution target, and an `exec N>` redirect with the statements that write through `>&N`, make the
+  writers unknown, so their text stands in. A script string of an interpreter (`python -c`) is a known gap.
+- The cd rule comes first: after an earlier `cd`, `pushd`, `chdir`, `Set-Location`, `Push-Location` or `sl` a relative
+  body path is never resolved, to a file or to a heredoc, and the text of the command stands in.
+- A heredoc or here-string that is the only writer is the body itself and gets every rule, T1 to T14, in exact forms
+  only: a heredoc into `cat > f` or `cat >> f` whose text the shell does not expand (a quoted delimiter, or no `$` or
+  backtick in it), also as stdin of the post (`-F - <<EOF`); a here-string that is the sole word piped into
+  `Set-Content`, `Out-File` or `Add-Content` (two stages), or the literal `-Value` argument of one of them with no other
+  value. Anything else stands in.
+- `glab mr note -R o/r list 7` only reads and is not checked. `gh` followed by a line continuation is recognised. A
+  user value of `commentGuard` with spaces around a known mode is not read and gets a warning that says so.
+- The tmp cleanup sets a group-writable tmp directory of yours to 0700 before it trims the logs, as the append does; a
+  directory that is a link or belongs to another user gets no logs.
+- It makes no network call. The only process it can start is one `git` call that finds the project file from a linked
+  worktree, only for a recognised comment call, when `GHORC_COMMENT_GUARD` is unset and the user mode is below
+  `enforce`. Any internal error allows the call and writes one stderr line without comment text; the hook has a 10 s
+  timeout, and a timeout allows the call. The escape for one deliberate exception is `GHORC_COMMENT_GUARD=off` (a
+  client restart is needed, since a hook cannot change the environment of a running session).
+
+### Added
+- The skill `ghorc:comment-tone`: how to write a comment on a merge request, pull request, issue or task tracker item
+  (a plain `file:line` fact, a hedged reading of it, two to four sentences, one point, an open question at the end,
+  no instruction to the author, no investigation story, a finding that is not confirmed is not posted), the table of
+  the rule ids, four invented examples, what the guard does not catch and the escape. Its description is 207
+  characters.
+- Setup: a box "comment-tone guard" on the `features` screen (unchecked by default). A checked box asks for the mode,
+  `observe` or `enforce`, which is never defaulted, and writes `commentTone.enabled` and `commentTone.mode`; the
+  answers JSON is `{"checked": [...], "commentToneMode": "observe|enforce"}`, and a checked box without a mode is
+  refused. With no project file the screen offers only this box, at user level, and writes `commentGuard` to
+  `~/.ghorc/user.json` through `user-prefs.cjs` (`off` when unchecked). A new owner-only warning item `ownGuard`
+  (`GHORC_OWNER=1`) warns while the effective mode is below `enforce`; it has no apply. The setup now has 31 items;
+  `--apply all` answers none of them.
+- `/ghorc:status` prints `comment guard: <mode> (<source>)` with the source `env`, `user`, `project` or `default`, a
+  warning line when `GHORC_COMMENT_GUARD` holds an invalid value, and `commentTone` in the feature block.
+- Config: `commentTone.enabled` (false) and `commentTone.mode` (`""`) in `.claude/ghorc.json`; a wrong value is reported
+  by `check-config.cjs` and is not fatal. The user key `commentGuard` in `user-prefs.cjs` (a JSON string `off`,
+  `observe` or `enforce`). The environment variable `GHORC_COMMENT_GUARD`.
+- `docs/tone.md` (surfaces, modes and precedence, rules, logs, gaps) and notes in the README, `SECURITY.md`,
+  `CONTRIBUTING.md` (a "Security-relevant" heading), `docs/hooks.md`, `docs/configuration.md` and the bug report
+  template.
+
+### Changed
+- `check-skills.cjs` has a per-skill cap of 300 characters for the description, for `comment-tone` and the six older
+  skills whose description already fits (`brief`, `handoff`, `lead`, `method`, `orc`, `status`). The skills that were
+  longer (`setup`, `methodology-driven-thinking`) are not listed, and their text is unchanged.
+- CI has a step "Leak guard, secret pass" that runs `check-public.cjs --ci` with the denylist from the repository
+  secret `GHORC_DENYLIST` on Ubuntu. With no secret (a pull request from a fork) it prints that it was skipped and
+  passes. The pattern pass is unchanged.
+- `hook-io.cjs` `deny(reason, { log })`: an optional second argument makes the denial log hold the given text instead of
+  the reason, so a guard whose reason quotes text can log ids only. A call with one argument logs as before.
+
+### Upgrade notes
+- Nothing to do. The guard is off until you answer in `/ghorc:setup` (the box at project level, or the user-level
+  question), so an update changes no behaviour by itself. Run `/ghorc:setup`, choose a mode, and read `/ghorc:status`
+  for `comment guard: <mode> (<source>)`. Start with `observe` to see what would be denied.
+- To switch the guard off for a session set `GHORC_COMMENT_GUARD=off` and restart the client.
+- Another hook that checks comments may deny the same call; the hooks work independently.
+
+### Known limits
+- Not seen: `gh api` and `glab api` comment calls, replies to artifact threads, `publish_draft_note` and
+  `bulk_publish_draft_notes` (they carry no text), the GitLab MCP tools that create or update merge requests, issues
+  and wikis (descriptions, not notes), task tracker comments, and MCP servers not named `gitlab` or `GitLab`.
+- An opaque body (from a pipe, a variable, a substitution other than `cat <<`, a file out of reach or missing, an
+  unclosed quote, a heredoc piped in) cannot be read exactly: the guard then checks the text of the command that
+  carries it, with the phrase rules T1 to T11 only (T12 to T14 would measure the command line), and says so in the
+  deny. A body written to a file and posted in one call is covered through the commands that write the file, also when
+  an old file of that name exists (it is not read then). A body that is built somewhere else entirely is not seen.
+- Not recognised: a shell function or alias, a program name held in a variable, a command assembled from strings,
+  `eval`, `source`, `-EncodedCommand`. Deliberate obfuscation is out of scope. `$(cat file)` and `xargs` are
+  recognised, but the body is opaque: it is judged by the text of the command, phrases only.
+- The hedge rule T14 uses an English word list: a comment of more than 160 characters in another language has no hedge
+  match and is denied under `enforce`; the escape is the way past it.
+- `GHORC_HOOK_DUMP` writes the whole hook input, so for a comment call the comment text; remove the dump before you
+  share it.
+- The rules check phrases and counts. A `file:line` that is missing, a hedge on the wrong sentence, two points in one
+  comment and the language are left to the skill.
+- 60 invented comments are pinned in a test; 2 of them are decided on the body alone by design.
+- The environment variable can also arrive through the `env` block of a project's Claude Code settings file, so a
+  repository's settings can switch the guard off; `/ghorc:status` then shows `off (env)`. "A project can only raise"
+  holds for the ghorc project file, `.claude/ghorc.json`.
+
+### Not in this release
+- A leak-only mode, which would check the title and body of `gh pr create` and similar commands against the denylist
+  whatever the tone mode is. The leak guard of ghorc stays the pre-push hook.
+
+### Not verified before this release
+- The matcher of the GitLab MCP tools against a server that a plugin provides: it was checked on sample tool names only,
+  not on a real call.
+- A real code host: every test uses stub input (hook payloads with a command or a note body), and no comment was posted.
+- macOS (Windows with Git for Windows was run; Ubuntu and Node 20 and 22 only in CI).
+- The CI step "Leak guard, secret pass" was run locally with a planted term and without a secret, not yet in CI; its
+  YAML was checked by eye and not parsed.
+- A live client session: the deny as the client shows it, the `env` block case, and the client's own hook timeout.
+- Node 20 locally (Node 24 on Windows and Node 22 on Linux in a container were run), and Windows PowerShell 5.1.
+- The guard is assumed to receive absolute `cwd` and project paths from Claude Code; relative ones resolve against the
+  process directory.
+- A body file behind a link that points out of the project is refused; the test of that case is skipped on a machine
+  that does not allow links.
+- That `/ghorc:status` and `/ghorc:setup` show the new lines in a live session was not looked at: the output of the
+  scripts was checked.
+
 ## 0.16.0 - 2026-12-01
 
 ### Security-relevant

@@ -95,7 +95,8 @@ The project config is `<project>/.claude/ghorc.json`. `/ghorc:setup` copies a sh
   },
   "git": { "guard": false, "protectedBranches": ["main", "master"] },
   "ciRetry": { "enabled": false, "freeRetries": 1, "hardCap": 3, "windowHours": 24 },
-  "methods": { "enabled": true }
+  "methods": { "enabled": true },
+  "commentTone": { "enabled": false, "mode": "" }
 }
 ```
 
@@ -434,6 +435,23 @@ asks the question once and writes the key (`setup.cjs --interview features`); `-
 `methods` is reported by `check-config.cjs` but is not fatal. In a linked worktree without its own
 `.claude/ghorc.json` the hook uses the main checkout's file, while the skill reads the file of the directory it runs in.
 
+### commentTone
+The comment guard (`scripts/comment-guard.cjs`, [hooks.md](hooks.md#comment-guardcjs), [tone.md](tone.md)). Off by
+default; the box "comment-tone guard" of the `/ghorc:setup` item `features` writes both keys. `enabled` (false):
+this project asks for the guard. `mode` (`""`): `observe` (allow and log the rule ids) or `enforce` (deny a comment
+that breaks a rule); nothing else is valid, and `off` is not (a project cannot switch the guard off, it can only
+raise). `mode` counts only while `enabled` is `true`; `enabled: true` with an empty mode contributes nothing. A
+project can only raise the mode of the user: the guard acts on the stricter of the project mode and the user key
+`commentGuard`, in the order `off` < `observe` < `enforce`. "Only raise" is true of the ghorc project file: the
+environment variable can also come from the `env` block of a project's Claude Code settings file, which can switch the
+guard off (`/ghorc:status` then shows `off (env)`). A wrong value under `commentTone` is reported by
+`check-config.cjs` but is not fatal.
+
+The user key `commentGuard` lives in `~/.ghorc/user.json` (`off`, `observe` or `enforce`, a JSON string; unset counts
+as `off`; a value in another case, or with spaces around it, is unknown and status warns):
+`echo '"enforce"' | node scripts/user-prefs.cjs set commentGuard -`. It applies in every project, with or without a
+`.claude/ghorc.json`. The environment variable `GHORC_COMMENT_GUARD=off` beats both.
+
 ## Environment variables
 - `GHORC_ROLE`: optional. Empty on a main session means `lead` for most hooks; the sticky handoff block treats a roleless session as a lead only when its terminal proves it (see `stickyOnCompact`). `worker` marks a terminal worker (no lead reminder, heavy
   commands denied, reminder-only context guard). For a herdr tab set it with `herdr tab create --env GHORC_ROLE=worker`,
@@ -441,7 +459,8 @@ asks the question once and writes the key (`setup.cjs --interview features`); `-
   in front of the program. `lead` switches on the strict mode (`leadNoMedia`, `heavyGuard.requireLeadEnv`) and is the sure way to make a session a lead for
   `handoff.stickyOnCompact`. The value is trimmed and lowercased (`Worker` is `worker`).
 - `GHORC_TMP`: overrides the state directory `<tmp>/ghorc-<user>`. With the worker profile its path (and the plugin's)
-  must have no space or quote.
+  must have no space or quote. A group-writable directory of yours is set to 0700; one that is a link or belongs to
+  another user gets no logs.
 - `GHORC_CLONE_GIT_TIMEOUT_MS` (default 600000): the time limit of every git call of `clone.cjs`, in milliseconds
   ([isolation.md](isolation.md#worker-clones)). Worker clones live in `<tmp>/ghorc-<user>/clones-<hash>/`, so
   `GHORC_TMP` moves them too; on Linux set it to a persistent directory when `/tmp` is emptied at boot.
@@ -453,8 +472,11 @@ asks the question once and writes the key (`setup.cjs --interview features`); `-
 - `GHORC_NO_AUTOSTART=1`: SessionStart never starts the watchdog.
 - `GHORC_OWNER=1`: marks the owner of the machine; only then does the setup item `denylist` ask for `~/.ghorc/denylist.txt`
   and `userPrefs` warn about a missing `publicRemotes` ([features.md](features.md#governance-0160)).
+- `GHORC_COMMENT_GUARD=off`: switches the comment guard off, whatever the user file and the project file say (any
+  case). Any other non-empty value is invalid: the guard is off and `/ghorc:status` warns. It is read when the client
+  starts ([tone.md](tone.md#modes)).
 - `GHORC_DENYLIST_FILE=<path>`: replaces `~/.ghorc/denylist.txt` for `check-public.cjs` and the setup item `denylist`.
-- `GHORC_USER_FILE=<path>`: replaces `~/.ghorc/user.json` for `user-prefs.cjs` and the setup items.
+- `GHORC_USER_FILE=<path>`: replaces `~/.ghorc/user.json` for `user-prefs.cjs`, the setup items and the comment guard.
 - `GHORC_CHECK_VERBOSE=1`: the pre-push hook of `check-public.cjs` prints how many commits a push held (default: silent).
 - `GHORC_DENYLIST=<text>`: the denylist as text, for CI only. `check-public.cjs --ci` uses it when it is set (it then
   also scans the tracked files for the terms); the workflow does not set it yet.
@@ -467,5 +489,6 @@ asks the question once and writes the key (`setup.cjs --interview features`); `-
   `GHORC_TEST_FREE_RAM_GB`: for tests of the slots.
 
 ## Denial log
-Every deny from the read, heavy-check, tabs, git and CI retry guards appends `<iso time> <session8> <hook> <reason>` to
+Every deny from the read, heavy-check, tabs, git, CI retry and comment guards appends
+`<iso time> <session8> <hook> <reason>` to
 `<tmp>/ghorc-<user>/denials.log` (7 days are kept). `/ghorc:status` shows the last 5 lines and the counts per hook.

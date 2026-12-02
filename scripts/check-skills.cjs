@@ -13,6 +13,10 @@ const CAPS = {
   skillLines: 500,
   skillsTotal: 4000, // listing text of all skills that the model may invoke
 };
+// Skills whose description stays short (<= DESCRIPTION_CAP chars): each one costs context in every session. The skills
+// that were longer when the cap came in are not listed, so their text is unchanged.
+const DESCRIPTION_CAP = 300;
+const CAPPED_SKILLS = ['comment-tone', 'brief', 'handoff', 'lead', 'method', 'orc', 'status'];
 const METHOD_SKILL = 'methodology-driven-thinking';
 const METHOD_AGENTS = ['red-team-critic', 'evidence-scout'];
 
@@ -55,6 +59,10 @@ function checkSkills(root) {
       const entry = (fm.description || '').length + (fm.when_to_use || '').length;
       if (entry > CAPS.listingEntry) {
         errors.push(`${r(file)}: description + when_to_use = ${entry} chars (> ${CAPS.listingEntry}, truncated in the listing)`);
+      }
+      const descLen = (fm.description || '').length;
+      if (CAPPED_SKILLS.includes(d.name) && descLen > DESCRIPTION_CAP) {
+        errors.push(`${r(file)}: skill "${d.name}" description is ${descLen} chars (> ${DESCRIPTION_CAP})`);
       }
       // a skill the model cannot invoke is not in the listing
       if (fm['disable-model-invocation'] !== 'true') total += entry;
@@ -155,7 +163,7 @@ function checkSkills(root) {
   return { errors, stats };
 }
 
-module.exports = { checkSkills, frontmatter, CAPS };
+module.exports = { checkSkills, frontmatter, CAPS, CAPPED_SKILLS, DESCRIPTION_CAP };
 
 if (require.main === module) {
   const root = path.resolve(process.argv[2] || path.join(__dirname, '..'));

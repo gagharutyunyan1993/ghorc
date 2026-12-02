@@ -2,7 +2,7 @@
 // Shared hook helpers: reading stdin, the deny decision, per-session state in tmpdir.
 const fs = require('node:fs');
 const path = require('node:path');
-const { tmpDir, atomicWrite } = require('./tmp.cjs');
+const { tmpDir, atomicWrite, appendCapped } = require('./tmp.cjs');
 
 function readStdin() {
   try {
@@ -23,22 +23,24 @@ function parseInput(raw) {
 
 // Set by run(fn, hookName): who is denying, for the denial log.
 let denyCtx = null;
+const DENIAL_CAP = 1024 * 1024;
 
 // Appends "<iso time> <session8> <hook> <reason>" to <tmp>/denials.log. Never throws.
 function logDenial(sessionId, hook, reason) {
   try {
-    fs.mkdirSync(tmpDir(), { recursive: true, mode: 0o700 });
     const sid8 = safeId(sessionId).slice(0, 8);
     const text = String(reason).replace(/\s+/g, ' ').slice(0, 300);
-    fs.appendFileSync(path.join(tmpDir(), 'denials.log'), `${new Date().toISOString()} ${sid8} ${hook} ${text}\n`);
+    // only into a private tmp dir, never through a link (appendCapped); the file is kept under 1 MiB
+    appendCapped('denials.log', `${new Date().toISOString()} ${sid8} ${hook} ${text}`, DENIAL_CAP);
   } catch {
     /* the log is optional */
   }
 }
 
 // The only output a hook may write to stdout is the decision JSON.
-function deny(reason) {
-  if (denyCtx) logDenial(denyCtx.sid, denyCtx.hook, reason);
+// opts.log: the text the denial log stores instead of the reason, for a reason that quotes the text it complains about.
+function deny(reason, opts) {
+  if (denyCtx) logDenial(denyCtx.sid, denyCtx.hook, opts && typeof opts.log === 'string' ? opts.log : reason);
   process.stdout.write(
     JSON.stringify({
       hookSpecificOutput: {
