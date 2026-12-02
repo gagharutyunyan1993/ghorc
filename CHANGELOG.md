@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.20.0 - 2026-12-03
+
+### Changed
+- The marketplace records the removed `methodology-toolkit` entry (`renames` set to `null`). After
+  `claude plugin marketplace update ghorc`, Claude Code drops the `methodology-toolkit@ghorc` key from the user,
+  project and local settings. Committed project settings get a one-line diff; commit it.
+- Plugin files left in the cache stay until the named uninstall in the README. Managed settings cannot be rewritten;
+  an administrator removes the key there. No change to the plugin itself.
+- A rollback to the old dependency is no longer planned: the methods live inside ghorc, and a defect is fixed forward.
+
+### Verified
+- On clients 2.1.334 and 2.1.332, `renames: null` dropped only the `enabledPlugins` key, with no error,
+  also for a user who had uninstalled first.
+
 ## 0.19.0 - 2026-12-03
 
 ### Security-relevant

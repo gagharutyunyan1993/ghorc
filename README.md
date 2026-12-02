@@ -107,7 +107,10 @@ The decision methods (the skill `ghorc:methodology-driven-thinking`, the command
 the separate methodology-toolkit plugin. If you installed ghorc before, remove the old dependency copy once:
 `claude plugin uninstall methodology-toolkit@ghorc` (add `--scope project` or `--scope local` when it was installed at
 that scope, and run it inside each project where ghorc was installed at that scope; the command defaults to user
-scope). If you also have the standalone toolkit from its own
+scope). From 0.20.0 the marketplace also records that the old dependency was removed: after
+`claude plugin marketplace update ghorc`, Claude Code drops the `methodology-toolkit@ghorc` key from your user, project
+and local settings (committed project settings show it as a diff to commit), and the cache files stay until the named
+uninstall above. If you also have the standalone toolkit from its own
 marketplace, keep one copy: two copies list the same skill, and both run a report hook. `/ghorc:setup` reports a second
 copy with the exact command for its scope (item `dupMethods`) and can switch the methods off (`methods.enabled`).
 
