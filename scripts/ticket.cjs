@@ -76,17 +76,69 @@ function dirProblem(dir) {
   const parts = dir.split(/[\\/]+/).filter((s) => s && s !== '.');
   if (parts.includes('..')) return 'ticket.dir must not contain ..';
   if (parts.length === 0) return 'ticket.dir must name a directory';
+  if (parts.some((s) => /[. ]$/.test(s) || /~\d/.test(s))) return 'ticket.dir segments must not end in a dot or a space or contain ~ and a digit';
   if (parts[0].toLowerCase() === '.git') return 'ticket.dir must not be under .git';
   const norm = parts.join('/').toLowerCase();
   if (norm === '.claude/ghorc-out' || norm.startsWith('.claude/ghorc-out/')) return 'ticket.dir must not be under .claude/ghorc-out';
   return null;
 }
 
+// No component below the project root may be a symlink or junction, and the resolved path must stay inside the real project root,
+// outside .git and .claude/ghorc-out. Missing components are fine (they are created later, as plain directories).
+function guardChain(ctx, rel) {
+  let cur = ctx.root;
+  let last = ctx.root;
+  for (const part of rel) {
+    cur = path.join(cur, part);
+    let st;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (e) {
+      if (e && e.code === 'ENOENT') break;
+      throw refuse(`cannot inspect ${clean(part).slice(0, 40)}`);
+    }
+    if (st.isSymbolicLink()) throw refuse(`${clean(part).slice(0, 40)} is a symlink or junction; refused`);
+    if (!st.isDirectory()) throw refuse(`${clean(part).slice(0, 40)} is not a directory`);
+    last = cur;
+  }
+  let real;
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync(ctx.root);
+    real = fs.realpathSync(last);
+  } catch {
+    throw refuse('cannot resolve the ticket directory');
+  }
+  const relReal = path.relative(realRoot, real);
+  if (relReal.startsWith('..') || path.isAbsolute(relReal)) throw refuse('the ticket directory resolves outside the project');
+  const norm = relReal.split(path.sep).join('/').toLowerCase();
+  if (norm === '.git' || norm.startsWith('.git/') || norm === '.claude/ghorc-out' || norm.startsWith('.claude/ghorc-out/')) {
+    throw refuse('the ticket directory resolves under .git or .claude/ghorc-out');
+  }
+}
+
+const dirParts = (ctx) => ctx.dir.split(/[\/]+/).filter((s) => s && s !== '.');
+
 function ticketsRoot(ctx) {
   const bad = dirProblem(ctx.dir);
   if (bad) throw refuse(bad);
+  guardChain(ctx, dirParts(ctx));
   return path.join(ctx.root, ctx.dir);
 }
+
+// A file in a ticket directory: a symlink in its place is never read or written through.
+function plainFile(file) {
+  let st;
+  try {
+    st = fs.lstatSync(file);
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return true;
+    return false;
+  }
+  return st.isFile();
+}
+
+const SHA_RE = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
 
 function slugOf(v) {
   if (!v) throw new Usage('a slug is needed');
@@ -96,11 +148,15 @@ function slugOf(v) {
 }
 
 function ticketDir(ctx, slug) {
-  return path.join(ticketsRoot(ctx), slugOf(slug));
+  const name = slugOf(slug);
+  const root = ticketsRoot(ctx);
+  guardChain(ctx, [...dirParts(ctx), name]);
+  return path.join(root, name);
 }
 
 function readStatus(ctx, slug) {
   const file = path.join(ticketDir(ctx, slug), 'status.json');
+  if (!plainFile(file)) throw refuse(`status.json of "${slug}" is not a regular file`);
   let st;
   try {
     st = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -113,7 +169,9 @@ function readStatus(ctx, slug) {
 }
 
 function writeStatus(ctx, slug, st) {
-  atomicWrite(path.join(ticketDir(ctx, slug), 'status.json'), `${JSON.stringify(st, null, 2)}\n`);
+  const file = path.join(ticketDir(ctx, slug), 'status.json');
+  if (!plainFile(file)) throw refuse(`status.json of "${slug}" is not a regular file`);
+  atomicWrite(file, `${JSON.stringify(st, null, 2)}\n`);
 }
 
 function readArtifact(ctx, slug, name) {
@@ -357,6 +415,7 @@ const commands = {
     if (!SIZES.includes(size)) throw new Usage('--size is light or full');
     const root = ticketsRoot(ctx);
     fs.mkdirSync(root, { recursive: true });
+    guardChain(ctx, dirParts(ctx));
     const dir = path.join(root, slug);
     try {
       fs.mkdirSync(dir);
@@ -468,6 +527,7 @@ const commands = {
     if (!pos[0]) throw new Usage('docs-delta <slug>');
     const st = readStatus(ctx, pos[0]);
     if (!st.reviewedSha) throw refuse('reviewedSha is not set');
+    if (typeof st.reviewedSha !== 'string' || !SHA_RE.test(st.reviewedSha)) throw refuse('reviewedSha in status.json is not a full lower-case commit id');
     let text = null;
     try {
       text = fs.readFileSync(path.join(ctx.root, PROFILE), 'utf8');
@@ -477,7 +537,7 @@ const commands = {
     if (text === null) throw refuse(`${PROFILE.replace(/\\/g, '/')} is missing`);
     const docs = profileDocs(text);
     if (docs.length === 0) return { data: { docs: [], commits: [] }, text: 'no docs named in the profile', empty: true };
-    const r = cp.spawnSync('git', ['log', '--name-only', '--format=@@%H', `${st.reviewedSha}..HEAD`, '--', ...docs], {
+    const r = cp.spawnSync('git', ['log', '--name-only', '--format=@@%H', '--end-of-options', `${st.reviewedSha}..HEAD`, '--', ...docs], {
       cwd: ctx.root,
       encoding: 'utf8',
       windowsHide: true,
@@ -500,7 +560,7 @@ const commands = {
   reviewed(ctx, pos) {
     const [slug, sha] = pos;
     if (!slug || !sha) throw new Usage('reviewed <slug> <sha>');
-    if (!/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) throw refuse('the sha must be a full lower-case commit id');
+    if (!SHA_RE.test(sha)) throw refuse('the sha must be a full lower-case commit id');
     const st = readStatus(ctx, slug);
     st.reviewedSha = sha;
     writeStatus(ctx, slug, st);

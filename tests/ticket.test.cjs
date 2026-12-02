@@ -412,3 +412,87 @@ test('ticket.dir under .git and slugs that are device names or end in a dot are 
   }
   for (const s of ['console', 'com10', 'lpt0', 'a.b']) assert.equal(t(p, ['new', s]).code, 0, s);
 });
+
+test('docs-delta refuses a reviewedSha in status.json that is option-shaped or not a full commit id', () => {
+  const p = tmpProject(ON);
+  assert.equal(t(p, ['new', 'o1']).code, 0);
+  fs.writeFileSync(path.join(p, '.claude', 'ghorc-profile.md'), '## Docs\n- `docs/guide.md`\n');
+  const file = path.join(p, '.claude', 'ghorc-tickets', 'o1', 'status.json');
+  for (const bad of ['--output=pwned.txt', '--all', 'HEAD', 'abc', 'A'.repeat(40), 5]) {
+    const st = status(p, 'o1');
+    st.reviewedSha = bad;
+    fs.writeFileSync(file, JSON.stringify(st));
+    const r = t(p, ['docs-delta', 'o1']);
+    assert.equal(r.code, 1, String(bad));
+    assert.match(r.err, /reviewedSha/);
+  }
+  assert.ok(!fs.existsSync(path.join(p, 'pwned.txt')));
+});
+
+// Link creation may be refused by the OS (Windows without privilege): the test is skipped with a reason then.
+function tryLink(target, link) {
+  try {
+    fs.symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test('a tickets root or ticket dir that is a link is refused for new and for reads', (ctx) => {
+  const p = tmpProject(ON);
+  const outside = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'ghorc-out-'));
+  const claude = path.join(p, '.claude');
+  fs.mkdirSync(claude, { recursive: true });
+  if (!tryLink(outside, path.join(claude, 'ghorc-tickets'))) return ctx.skip('the OS refused to create a directory link');
+  const r = t(p, ['new', 'l1']);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /symlink|junction/);
+  assert.deepEqual(fs.readdirSync(outside), []);
+  fs.rmSync(path.join(claude, 'ghorc-tickets'), { recursive: true, force: true });
+  assert.equal(t(p, ['new', 'l2']).code, 0);
+  const real = path.join(claude, 'ghorc-tickets', 'l2');
+  fs.rmSync(real, { recursive: true, force: true });
+  assert.ok(tryLink(outside, real));
+  fs.writeFileSync(path.join(outside, 'status.json'), JSON.stringify({ schema: 'ghorc-ticket/1', slug: 'l2', stage: 'spec', size: 'full', gates: {}, tasks: [] }));
+  const s = t(p, ['status', 'l2']);
+  assert.equal(s.code, 1);
+  assert.match(s.err, /symlink|junction/);
+  assert.equal(t(p, ['reviewed', 'l2', 'a'.repeat(40)]).code, 1);
+  fs.rmSync(outside, { recursive: true, force: true });
+});
+
+test('a ticket dir under a linked parent is refused (components checked from the project root down)', (ctx) => {
+  const p = tmpProject({ ticket: { enabled: true, dir: 'work/tickets' } });
+  const outside = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'ghorc-out-'));
+  if (!tryLink(outside, path.join(p, 'work'))) return ctx.skip('the OS refused to create a directory link');
+  const r = t(p, ['new', 'l3']);
+  assert.equal(r.code, 1);
+  assert.deepEqual(fs.readdirSync(outside), []);
+  fs.rmSync(outside, { recursive: true, force: true });
+});
+
+test('a status.json or an artifact that is a symlink is refused', (ctx) => {
+  const p = tmpProject(ON);
+  assert.equal(t(p, ['new', 'f1']).code, 0);
+  const dir = path.join(p, '.claude', 'ghorc-tickets', 'f1');
+  const secret = path.join(p, 'secret.txt');
+  fs.writeFileSync(secret, 'x\n');
+  fs.rmSync(path.join(dir, 'status.json'));
+  try {
+    fs.symlinkSync(secret, path.join(dir, 'status.json'), 'file');
+  } catch {
+    return ctx.skip('the OS refused to create a file symlink');
+  }
+  const r = t(p, ['status', 'f1']);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /regular file/);
+  assert.equal(fs.readFileSync(secret, 'utf8'), 'x\n');
+});
+
+test('ticket.dir segments ending in a dot or space or holding ~digit are refused', () => {
+  for (const d of ['a.', 'a /t', 'tick~1', 'x/PROGRA~1/t', '...', '.claude/ghorc-out./t', 'a\b ']) assert.ok(dirProblem(d), d);
+  assert.equal(dirProblem('a.b/t~x'), null);
+  const p = tmpProject({ ticket: { enabled: true, dir: 'tick~1' } });
+  assert.equal(t(p, ['new', 'z1']).code, 1);
+});

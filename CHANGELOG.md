@@ -6,6 +6,7 @@
 - Nothing is pushed or posted without the owner's approval wording, recorded by `ticket.cjs authority record` and
   cited by the lead before any push. Ticket artifacts stay local (`.claude/ghorc-tickets/`, excluded from git), and
   only the lead writes them. No new hook and no network call of ghorc's own.
+- `ticket.cjs` refuses links in the ticket path, option-shaped shas and aliased ticket dirs (dot, space, `~1`).
 
 ### Added
 - `/ghorc:ticket`, a pipeline of eight stages (Spec, Plan, Tasks, Analyze, Implement, Review, Update, Deliver) with

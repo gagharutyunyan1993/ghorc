@@ -95,7 +95,12 @@ function checkTicket(c, problems) {
     problems.push('ticket.dir: must be a relative path inside the project without ".."');
     return;
   }
-  const norm = c.dir.split(/[\\/]+/).filter((p) => p !== '' && p !== '.').join('/').toLowerCase();
+  const segs = c.dir.split(/[\\/]+/).filter((p) => p !== '' && p !== '.');
+  if (segs.some((p) => /[. ]$/.test(p) || /~\d/.test(p))) {
+    problems.push('ticket.dir: a segment must not end in a dot or a space or contain "~" and a digit');
+    return;
+  }
+  const norm = segs.join('/').toLowerCase();
   if (norm === '.git' || norm.startsWith('.git/')) {
     problems.push('ticket.dir: must not be under .git');
     return;

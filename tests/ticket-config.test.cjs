@@ -44,7 +44,7 @@ test('ticket.dir: relative, no "..", not under .claude/ghorc-out; every problem 
   for (const dir of ['.claude/ghorc-tickets', 'tickets', './tickets', 'a/b/c', '.claude/ghorc-outer']) {
     assert.deepEqual(check({ ticket: { dir } }).problems, [], dir);
   }
-  for (const dir of ['../x', 'a/../../x', '..\\x', '/abs', 'C:\\abs', 'C:/abs', '', '.', './', '.claude/ghorc-out', '.claude/ghorc-out/t', './.claude//ghorc-out/t', '.CLAUDE\\GHORC-OUT\\t', '.git', '.git/tickets', './.GIT\\t']) {
+  for (const dir of ['../x', 'a/../../x', '..\\x', '/abs', 'C:\\abs', 'C:/abs', '', '.', './', '.claude/ghorc-out', '.claude/ghorc-out/t', './.claude//ghorc-out/t', '.CLAUDE\\GHORC-OUT\\t', '.git', '.git/tickets', './.GIT\\t', 'a.', 'a /t', 'tick~1', 'x/PROGRA~2/t', 'x./y']) {
     const r = check({ ticket: { dir } });
     assert.equal(r.problems.length, 1, JSON.stringify(dir));
     assert.match(r.problems[0], /^ticket\.dir: /, dir);
