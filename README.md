@@ -72,6 +72,7 @@ before it runs.
 | | **Worker clones (opt-in)** | A worker edits a clone, not your checkout ([docs](docs/isolation.md#worker-clones)). |
 | 🌙 | **Unattended (opt-in)** | Queue runner, no model lead: worker, check, review ([docs](docs/unattended.md)). |
 | | **[MR review](docs/review.md)** | MR or PR review (opt-in per project; always available without a project file). |
+| | **Ticket pipeline (opt-in)** | `/ghorc:ticket`: eight stages, two owner gates ([docs](docs/ticket.md)). |
 | | **Comment guard (opt-in)** | Checks the tone of an MR or PR comment before it is posted ([docs](docs/tone.md)). |
 | 🧠 | **Decision methods** | `/ghorc:method`, a red-team critic, a scout ([docs](docs/configuration.md#methods)). |
 | 🪶 | **Light and safe** | Zero dependencies, hooks make no network calls, guards opt-in, fails open on errors. |
@@ -115,6 +116,9 @@ deny), `acceptEdits` or `prompts` (the default until you choose; an unattended t
 answer goes to `worker.permissionArgs` and `handoff.candidatePermissionArgs`
 ([configuration](docs/configuration.md#worker)). It also asks who closes the old lead's tab after a handoff, the new
 lead or you (the default); the answer goes to `handoff.allowSendKeysExit`.
+
+The ticket pipeline (`/ghorc:ticket`, [docs](docs/ticket.md)) is off until `ticket.enabled` is true; the features
+screen of `/ghorc:setup` offers it as an unchecked box.
 
 ghorc installs for all projects. Its guards do nothing in a project until it has `.claude/ghorc.json`: no guard denies
 or reminds there, and the status line writes no files into it. There are two exceptions. The report check of the two
@@ -221,6 +225,7 @@ Details: [docs/hooks.md](docs/hooks.md) and [docs/workflow.md](docs/workflow.md)
 | `/ghorc:brief` | the brief structure (7 tags) and three templates |
 | `/ghorc:handoff` | hands the lead shift to a fresh session via `STATE.md`; with `hc` or `herdr`, into a new tab |
 | `/ghorc:mr-review` | reviews a merge or pull request; one verdict, drafts only on your go ([docs](docs/review.md)) |
+| `/ghorc:ticket` | runs a ticket through spec, plan, tasks, analysis, code, review; opt-in ([docs](docs/ticket.md)) |
 
 ## 👥 Roles
 

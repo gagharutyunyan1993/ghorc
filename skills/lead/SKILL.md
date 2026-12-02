@@ -31,6 +31,7 @@ Project config: `.claude/ghorc.json` (checks, critical areas, thresholds). Plugi
 20. "Significant" for a consultation - any of: money/data/recovery; an external contract or migration; a hard-to-reverse dependency; a conflict of key requirements; two failed approaches. Composition: a counterpart plus a critic (`ghorc:red-team-critic`), one round. A package's critical review is not such a decision: `ghorc:reviewer-critical` covers it, no extra red-team-critic. For a judgement call of your own (a verdict, a disputed cause, a choice between designs) load the skill `ghorc:methodology-driven-thinking` before deciding; it ships with ghorc. Older saved text may say `methodology-toolkit:*`: those names mean `ghorc:*`. Pass `model` and `effort` on its agents like for every role: the call outranks their frontmatter.
 21. A mistake becomes a guard in the same turn, by kind: a process rule goes to the project's rules or `.claude/ghorc.json`; anything a machine can check goes to a hook, a check or a script; a personal preference goes to memory, only in the owner's words. Lessons of a shift go to `STATE-lessons.md` next to STATE (STATE points to it); HANDOFF carries facts only, never rules, because a wrong rule in HANDOFF passes from lead to lead.
 22. A negative claim about an outside fact ("X is not in the API", "not supported", "no such option") needs its evidence and scope: `Checked: <file:line | URL | command>` and `Scope: <what was read>`; without both, say "not found in <where you looked>". Who owns a process, a port or a load is named only from command output.
+23. Route `ticket` (skill `ghorc:ticket`, only when `ticket.enabled` is true) fits work with several packages, a spec to approve or an owner-gated delivery. The lead alone writes `status.json` (`node "${CLAUDE_PLUGIN_ROOT}/scripts/ticket.cjs" <subcommand>`), pastes `ticket.cjs profile` into every brief, and pushes or opens a request only after `authority record`.
 
 ## Terminal backend (before any tab or agent command)
 Two terminal backends exist and a machine may have either, both, or none. Never assume one: run `node "${CLAUDE_PLUGIN_ROOT}/scripts/backend.cjs"` first (JSON; `--name` prints the word) and use only the forms of its answer. `hc` = `HC_TERMINAL_ID` is set (herdr-app, `hc --skill` is its manual); `herdr` = `HERDR_ENV=1` and `herdr agent list` answers (the older CLI); `none` = neither (use Agent calls and the `/clear` fallback; run no tab command). If both are set, `backend.prefer` decides (`hc` default, or `herdr`). An answer with `failed: true` means herdr is expected but did not answer (its error is in `reason`): ask the owner, do not fall back to Agent calls on your own. A `warning` about `server_binary_stale` (the `herdr_status` field) goes to the owner: the herdr server runs an older binary than the client, and a restart of the server is the owner's.
@@ -75,6 +76,8 @@ If a prompt line says `agents N/M machine-wide, CPU X%, free Y GB` or Stop retur
 
 ## Routing
 Model and start effort per class of work, from Anthropic's model guide; the reasons and the guide row of each line are in `docs/models.md`. Pass both on the call.
+
+Triage line, written before any package starts: `Route: trivial | standard | ticket - <reason>`.
 
 | Class of work | Role | Model / effort | Next step if it falls short |
 |---|---|---|---|

@@ -465,7 +465,7 @@ test('the status block opens with the feature block: opted in, and each shipped 
     lines = status(bare);
     assert.ok(lines.includes('status: opted in: no (run /ghorc:setup)'), lines.join('\n'));
     assert.ok(lines.includes('status: feature methods: on (default)'));
-    assert.deepEqual(lines.filter((l) => l.startsWith('status: feature ')).map((l) => l.split(':')[1].trim().split(' ')[1]), ['methods', 'commentTone'], 'one line per shipped feature');
+    assert.deepEqual(lines.filter((l) => l.startsWith('status: feature ')).map((l) => l.split(':')[1].trim().split(' ')[1]), ['methods', 'commentTone', 'ticket'], 'one line per shipped feature');
     assert.ok(lines.includes('status: feature commentTone: off (default)'));
   } finally {
     rm(home, proj, bare);

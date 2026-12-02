@@ -57,7 +57,15 @@
   },
   "project": {
     "host": "auto",
-    "repo": ""
+    "repo": "",
+    "baseBranch": "",
+    "mrTemplate": "",
+    "branchPattern": "{author}/{id}-{slug}",
+    "commitLanguage": "en"
+  },
+  "ticket": {
+    "enabled": false,
+    "dir": ".claude/ghorc-tickets"
   },
   "backend": {
     "prefer": "hc"

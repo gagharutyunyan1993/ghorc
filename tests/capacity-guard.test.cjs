@@ -418,7 +418,7 @@ test('setup exclude: only .claude/ghorc-out/ is needed now; old ctx lines are ke
     if (git('init', '-q').status !== 0) return; // git not available
     const exFile = path.join(repo, '.git', 'info', 'exclude');
     fs.mkdirSync(path.dirname(exFile), { recursive: true });
-    fs.writeFileSync(exFile, '.claude/ctx-*.json\n.claude/ghorc-out/\n');
+    fs.writeFileSync(exFile, '.claude/ctx-*.json\n.claude/ghorc-out/\n.claude/ghorc-profile.md\n.claude/ghorc-tickets/\n');
     const env = { GHORC_HOME: home, CLAUDE_PROJECT_DIR: '' };
     const check = runScript('setup.cjs', '', { args: ['--check', '--cwd', repo], env });
     assert.equal(check.code, 0, check.out + check.err);
@@ -427,7 +427,7 @@ test('setup exclude: only .claude/ghorc-out/ is needed now; old ctx lines are ke
     const ap = runScript('setup.cjs', '', { args: ['--apply', 'exclude', '--cwd', repo], env });
     assert.equal(ap.code, 0, ap.out + ap.err);
     const lines = fs.readFileSync(exFile, 'utf8').split('\n');
-    for (const l of ['.claude/ctx-*.json', '.claude/ghorc-out/']) assert.equal(lines.filter((x) => x === l).length, 1, l);
+    for (const l of ['.claude/ctx-*.json', '.claude/ghorc-out/', '.claude/ghorc-profile.md', '.claude/ghorc-tickets/']) assert.equal(lines.filter((x) => x === l).length, 1, l);
     assert.equal(lines.filter((x) => x === '.claude/ctx-*.tmp').length, 0, 'not added any more');
     const gi = fs.readFileSync(path.join(__dirname, '..', '.gitignore'), 'utf8').split('\n');
     assert.ok(gi.includes('.claude/ctx-*.tmp'));

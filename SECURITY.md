@@ -157,6 +157,14 @@ does not get a file you do not own. It refuses "no" in a public repository and w
 - The plugin options `reviewLevel` and `language` are stored by Claude Code as plain text; hold no secret in them.
 - No new hook. The one `git fetch` above is the only network call the review itself starts.
 
+## Ticket pipeline (0.19.0)
+
+`/ghorc:ticket` keeps its artifacts (`spec.md`, `plan.md`, `tasks.md`, `analysis.md`, `review.md`, `status.json`) as
+local files under `ticket.dir`, and `scripts/ticket.cjs` is a command the lead runs, not a hook. Only the lead pushes a
+branch and opens a request, and only after the owner's approval wording is recorded with `authority record`; nothing
+is posted anywhere without that approval. There is no new hook and no network call of its own. Details:
+[docs/ticket.md](docs/ticket.md).
+
 ## Failure behavior
 
 On an internal error (bad stdin, unreadable state, exception) the guard hooks fail open: the tool call proceeds. The

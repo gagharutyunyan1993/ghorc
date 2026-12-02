@@ -22,6 +22,9 @@ claude plugin validate .
 Both must pass. Tests use temporary directories and `GHORC_TMP`, and never touch your real `~/.claude`. CI runs the
 tests on Windows and Linux, so avoid platform-specific assumptions or guard them with `process.platform`.
 
+The ticket pipeline has its own tests: `tests/ticket.test.cjs` (the CLI), `tests/ticket-skill.test.cjs` (the skill and
+its stage docs) and `tests/ticket-config.test.cjs` (config keys). Run them with `node --test tests/ticket*.test.cjs`.
+
 ## Release checklist
 
 - Run `node scripts/check-public.cjs --preflight`: the hook is installed and the denylist is present.

@@ -151,6 +151,18 @@ drafts only, after your explicit go. See [review.md](review.md).
     hard-to-reverse dependency, a conflict of key requirements, two failed approaches. Format: an answer plus a
     critic, one round.
 
+## When a package is a ticket
+
+Triage ends with `Route: trivial | standard | ticket - <reason>`. Route `ticket` (skill `ghorc:ticket`, on when
+`ticket.enabled` is true) runs eight stages with two owner gates and records its state in
+`<ticket.dir>/<slug>/status.json`; only the lead writes it, through `scripts/ticket.cjs`. The package id of a ticket
+is short (`t07`) because tab names are capped at 32 characters; the slug stays a directory name.
+
+With `isolation.clone` a clone holds only `.claude/ghorc.json`: paste the output of `ticket.cjs profile` into each
+brief, and have the worker report its files so that the lead commits them on the ticket branch after each wave.
+STATE carries a `Ticket:` line for the active ticket. Nothing is pushed or posted before `authority record` holds
+the owner's approval wording.
+
 ## Routing and effort
 
 The model and start effort of every class of work, the next step when it falls short, and the reason for each line

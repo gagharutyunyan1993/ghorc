@@ -10,7 +10,7 @@ exception: show its report in full.
 
 1. `node "${CLAUDE_PLUGIN_ROOT}/scripts/setup.cjs" --check --status` (add `--cwd <project>` if the session is not in the project).
    It prints the role, the guards, the heavy patterns, the watchdog state, the feature block (`status: opted in: yes|no`, then one
-   `status: feature <id>: on|off (project|default)` line per shipped feature: `methods`, `commentTone`; then
+   `status: feature <id>: on|off (project|default)` line per shipped feature: `methods`, `commentTone`, `ticket`; then
    `status: comment guard: <mode> (<source>)` with the source `env`, `user`, `project` or `default`, and a
    `status: comment guard warning: ...` line when `GHORC_COMMENT_GUARD` or the user value `commentGuard` is invalid;
    then one line `status: review: <enabled|disabled> (level <word|none>, <project|user|default>)`: without a project
@@ -24,7 +24,8 @@ exception: show its report in full.
 
 Report: role (`lead` unless `GHORC_ROLE` says otherwise), guards active (read guard, heavy guard), heavy patterns
 (count, or "none: the heavy guard denies nothing"), watchdog (on/off, running or not), features (opted in yes/no, then each
-shipped feature with its value and source on one line, for example `opted in; methods on (default)`; "not opted in: run
+shipped feature with its value and source on one line, for example `opted in; methods on (default)`, and the ticket
+pipeline as `ticket: on`; "not opted in: run
 `/ghorc:setup`"), comment guard (`comment guard: enforce (user)`, and the warning when a value is invalid),
 review (`review: enabled (level high, default)`, and the warning when a value was ignored),
 context (tokens against

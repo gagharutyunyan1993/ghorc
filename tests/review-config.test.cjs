@@ -32,7 +32,9 @@ test('defaults: the new keys are there and the defaults validate', () => {
   assert.equal(defaults.review.enabled, false);
   assert.equal(defaults.review.level, '');
   assert.equal(defaults.review.maxFixRounds, 2, 'untouched');
-  assert.deepEqual(defaults.project, { host: 'auto', repo: '' });
+  assert.deepEqual(Object.keys(defaults.project).sort(), ['baseBranch', 'branchPattern', 'commitLanguage', 'host', 'mrTemplate', 'repo']);
+  assert.equal(defaults.project.host, 'auto');
+  assert.equal(defaults.project.repo, '');
   assert.deepEqual(check(defaults).problems, []);
   assert.deepEqual(check({ review: { enabled: true, level: 'xhigh' }, project: { host: 'gitlab', repo: 'team/project' } }).problems, []);
 });

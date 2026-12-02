@@ -39,7 +39,15 @@ The project config is `<project>/.claude/ghorc.json`. `/ghorc:setup` copies a sh
     "handoffPath": "HANDOFF.md"
   },
   "review": { "maxFixRounds": 2, "enabled": false, "level": "" },
-  "project": { "host": "auto", "repo": "" },
+  "project": {
+    "host": "auto",
+    "repo": "",
+    "baseBranch": "",
+    "mrTemplate": "",
+    "branchPattern": "{author}/{id}-{slug}",
+    "commitLanguage": "en"
+  },
+  "ticket": { "enabled": false, "dir": ".claude/ghorc-tickets" },
   "backend": { "prefer": "hc" },
   "worker": { "permissionArgs": [] },
   "isolation": {
@@ -377,12 +385,31 @@ with the source `project`, `user` or `default`. Status cannot read plugin option
 
 ### project
 `host` (`auto`): `auto`, `gitlab` or `github`; `auto` reads the `origin` remote. `repo` (`""`): the repository path
-when `origin` does not identify it. A wrong value is reported but is not fatal.
+when `origin` does not identify it. A wrong `host` or `repo`, or a `project` that is not an object, is reported
+but is not fatal. The keys below belong to the ticket pipeline ([ticket.md](ticket.md)); a wrong value of any
+of them is fatal, like a wrong `ticket` key.
+- `baseBranch` (`""`): the branch a ticket branch starts from and its request targets. Empty means the default branch
+  of the repository is detected.
+- `mrTemplate` (`""`): a path, relative to the project, of the description template for the request. Empty means none.
+- `branchPattern` (`{author}/{id}-{slug}`): the branch name of a ticket. It must contain `{slug}`. An empty token
+  drops its separator, so with no `author` the name is `<id>-<slug>`. The name must pass
+  `git check-ref-format --branch`.
+- `commitLanguage` (`en`): two letters, the language of commit messages.
+
+The per-user prefix for `{author}` is the key `authorPrefix` in `~/.ghorc/user.json`. It is never read from the project
+file, so a shared repository does not carry one person's name.
 
 The user key `repos.<origin>` in `~/.ghorc/user.json` gives a depth to a repository without a project file.
 `<origin>` is the `origin` URL lower-cased, without scheme, credentials and `.git`, in the form `host/path`.
 The review skill writes it when it asks for the depth and you answer. A secret-shaped origin is refused and never
 echoed.
+
+### ticket
+The ticket pipeline `/ghorc:ticket` ([ticket.md](ticket.md)). `enabled` (false): the skill and `scripts/ticket.cjs`
+work in this project only when it is true; the features screen of `/ghorc:setup` offers the box, unchecked. `dir`
+(`.claude/ghorc-tickets`): where each ticket keeps `spec.md`, `plan.md`, `tasks.md`, `analysis.md`, `review.md` and
+`status.json`. It must be relative, contain no `..` and not lie under `.claude/ghorc-out`. A wrong `enabled` or `dir`
+is fatal. Setup adds `dir` and `.claude/ghorc-profile.md` to `.git/info/exclude`.
 
 ### criticalPaths
 Critical areas of the project (money, contracts, policy, hooks). Edits there go to `ghorc:reviewer-critical`.

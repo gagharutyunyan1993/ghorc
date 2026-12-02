@@ -71,6 +71,43 @@ function checkProject(c, problems) {
   if (typeof c.host === 'string' && !PROJECT_HOSTS.includes(c.host)) {
     problems.push(`project.host: must be "auto", "gitlab" or "github", got ${JSON.stringify(c.host)}`);
   }
+  if (typeof c.branchPattern === 'string' && !c.branchPattern.includes('{slug}')) {
+    problems.push(`project.branchPattern: must contain {slug}, got ${JSON.stringify(c.branchPattern)}`);
+  }
+  if (typeof c.commitLanguage === 'string' && !/^[A-Za-z]{2}$/.test(c.commitLanguage)) {
+    problems.push(`project.commitLanguage: must be two letters, got ${JSON.stringify(c.commitLanguage)}`);
+  }
+  if (typeof c.mrTemplate === 'string' && c.mrTemplate !== '' && !insideProject(c.mrTemplate)) {
+    problems.push('project.mrTemplate: must be a path inside the project (relative, without "..")');
+  }
+}
+
+// A relative path inside the project: not empty, no NUL, no drive letter or leading slash, no ".." component.
+function insideProject(v) {
+  if (!v.trim() || v.includes('\0') || path.isAbsolute(v) || /^(?:[A-Za-z]:|[\\/])/.test(v)) return false;
+  return !v.split(/[\\/]+/).includes('..');
+}
+
+// ticket.dir: relative, no "..", not under .claude/ghorc-out (the lead's output area). Types are reported by the generic check.
+function checkTicket(c, problems) {
+  if (typeof c.dir !== 'string') return;
+  if (!insideProject(c.dir) || c.dir.split(/[\\/]+/).every((p) => p === '' || p === '.')) {
+    problems.push('ticket.dir: must be a relative path inside the project without ".."');
+    return;
+  }
+  const segs = c.dir.split(/[\\/]+/).filter((p) => p !== '' && p !== '.');
+  if (segs.some((p) => /[. ]$/.test(p) || /~\d/.test(p))) {
+    problems.push('ticket.dir: a segment must not end in a dot or a space or contain "~" and a digit');
+    return;
+  }
+  const norm = segs.join('/').toLowerCase();
+  if (norm === '.git' || norm.startsWith('.git/')) {
+    problems.push('ticket.dir: must not be under .git');
+    return;
+  }
+  if (norm === '.claude/ghorc-out' || norm.startsWith('.claude/ghorc-out/')) {
+    problems.push('ticket.dir: must not be under .claude/ghorc-out');
+  }
 }
 
 function checkGit(c, problems) {
@@ -269,9 +306,10 @@ function checkUnattended(c, problems, data, tpl) {
 // (a bad element of tabs.devCommands is reported but does not make the config unusable: the guard drops that one pattern;
 // a problem under methods is reported but not fatal either: the key only switches the decision methods, no guard reads it;
 // a problem under commentTone, the section itself included, is reported but not fatal: a typo must not make a guard deny everything;
-// the same holds for project (the section included) and for review.enabled and review.level only: review.maxFixRounds and the type of the
-// review section stay fatal)
-const isFatal = (p) => !p.startsWith('unknown key') && !/^tabs\.devCommands\[\d+\]:/.test(p) && !/^(?:methods|commentTone|project)[.:]/.test(p) && !/^review\.(?:enabled|level)[.:]/.test(p);
+// the same holds for review.enabled and review.level only: review.maxFixRounds and the type of the review section stay fatal;
+// project.host, project.repo and the type of the project section stay reported only (0.18.0 users must not lose their guards);
+// the other project keys and every ticket problem are fatal since 0.19.0: the ticket CLI builds paths and branch names from them)
+const isFatal = (p) => !p.startsWith('unknown key') && !/^tabs\.devCommands\[\d+\]:/.test(p) && !/^(?:methods|commentTone)[.:]/.test(p) &&!/^review\.(?:enabled|level)[.:]/.test(p) && !/^project(?:\.host|\.repo)?:/.test(p);
 function result(path, problems) {
   return { path, problems, fatal: problems.filter(isFatal) };
 }
@@ -324,6 +362,7 @@ function checkFile(file) {
   if (isObj(data.commentTone)) checkCommentTone(data.commentTone, problems);
   if (isObj(data.review)) checkReview(data.review, problems);
   if (isObj(data.project)) checkProject(data.project, problems);
+  if (isObj(data.ticket)) checkTicket(data.ticket, problems);
   if (isObj(data.capacity)) checkCapacity(data.capacity, problems);
   if (isObj(data.tabs)) checkTabs(data.tabs, problems);
   if (isObj(data.git)) checkGit(data.git, problems);

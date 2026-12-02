@@ -20,6 +20,8 @@ Filled in once in the project config, only read here:
 - First determine the backend: `node "${CLAUDE_PLUGIN_ROOT}/scripts/backend.cjs" --name` prints `hc`, `herdr` or `none` (`hc` when `HC_TERMINAL_ID` is set; `herdr` when `HERDR_ENV=1` and `herdr agent list` answers; with both, `backend.prefer` decides, `hc` by default). On `none` run no tab or agent command and do not fail: print the fallback below to the owner and stop. Otherwise use only the command forms of that backend (sections below); never claim that only one backend works.
 - Zero background agents and background commands of the lead (otherwise a notification will wake the old lead after STOP). Workers are listed in HANDOFF (pane id on `herdr`, terminal address on `hc`).
 - New owner messages received during the handoff are written to STATE before the candidate is launched.
+- With an active ticket, STATE keeps its `Ticket:` line (slug and `status.json` path); the candidate reads the
+  file, not a copy.
 
 ## Triggers
 - Context >= `thresholds.ctxWarn`: prepare the handoff, take no new package; with no agents in flight start the handoff at once. Context >= `thresholds.ctxHandoff`: hand over. `ctxHandoff` + 35K should stay at or below the autocompact point (5K overshoot, 25K handoff, 5K spare). Context comes from `node "${CLAUDE_PLUGIN_ROOT}/scripts/ctx.cjs" --session <id>` (id from the SessionStart line or the `#id` status segment).
