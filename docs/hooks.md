@@ -389,8 +389,9 @@ that binds every session (lead, subagent, worker) is the dev-command rule below.
 `Corrected form:` of the command.
 - Names: a lowercase letter first, then `[a-z0-9-]`, at most 32 characters in all (herdr's agent-name rule is `[a-z][a-z0-9_-]{0,31}`; the policy is the stricter one). A lead is `capacity.leadNamePrefix` (default `lead-`) plus at least one
   character. A worker is `<pkg>-<kind>`: kind `implementer`, `reviewer`, `reviewer-critical`, `scout`, `integrator`,
-  `release`, `consult`, `media`, `log-reader` (agent kinds) or `full`, `runner`, `train` (long-lived); `pkg` is
-  `[a-z0-9][a-z0-9-]*`; the longest kind suffix wins (`a1-reviewer-critical` is pkg `a1`).
+  `release`, `consult`, `media`, `log-reader`, `finding-verifier` (agent kinds)
+  or `full`, `runner`, `train` (long-lived); `pkg` is `[a-z0-9][a-z0-9-]*`; the longest kind suffix wins
+  (`a1-reviewer-critical` is pkg `a1`).
 - `herdr tab create`: `--workspace` equal to the own workspace and `--no-focus` (see "Workspace" below); `--label` present and valid; `--env GHORC_ROLE=worker` for an agent-kind worker label, `=lead` for a lead label (a long-lived `full`, `runner`, `train` tab runs a command, not a Claude session, and needs no role);
   the label is not the name of a live agent (this session's own tab is never a duplicate or a worker: a lead named `lead-next` may start `lead-next` again, and no hint closes it; names compare case-insensitively); an agent-kind worker label is refused when `tabs.maxWorkers` agent-kind workers of
   the project are already live (tabs created earlier in the same command count).
@@ -766,7 +767,9 @@ starts the watchdog.
 ## comment-guard.cjs
 
 **When it fires.** PreToolUse with a 10 s timeout, registered twice: on `Bash|PowerShell`, and on the create and
-update note tools of a GitLab MCP server (the matcher is in `hooks/hooks.json`). Off by default. The setup box
+update note tools of a GitLab MCP server
+named `gitlab`
+(the matcher is in `hooks/hooks.json`). Off by default. The setup box
 "comment-tone guard" or the user key `commentGuard` turns it on; `GHORC_COMMENT_GUARD=off` turns it off again. Unlike
 the guards above it does not wait for `.claude/ghorc.json`: the mode of the user file applies in every project, and the
 project file can only raise it. The second hook that acts without a project file, after `report-check.cjs`.
@@ -782,6 +785,10 @@ whose text the shell does not expand (a quoted delimiter, or no `$` or backtick 
 sole word piped into `Set-Content`, `Out-File` or `Add-Content`, or the literal `-Value` of one of them with no other
 value. After an earlier `cd`, a redirect to a dynamic target or an `exec` descriptor, the command text stands in.
 Every rule, the modes, the order of the sources and the gaps: [tone.md](tone.md).
+
+When the GitLab MCP server is named `gitlab`, a draft note that `/ghorc:mr-review` creates passes through this guard
+like any other comment, when the mode is not `off` ([review.md](review.md)). A server under another name, and `gh`,
+are not matched; the skill then checks the tone itself.
 
 **What it stores.** The observe log `<tmp>/ghorc-<user>/tone-observe.log` and, on a deny, a line in `denials.log`.
 Both hold rule ids, a time, a session prefix and a surface word only, never a part of the comment. The observe log is

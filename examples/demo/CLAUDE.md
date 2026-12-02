@@ -17,6 +17,7 @@ optional: a plain main session is the lead.
 | `ghorc:consult` | sonnet / low | consultations with external models |
 | `ghorc:media` | sonnet / low | the only role for PDFs and images |
 | `ghorc:log-reader` | haiku / medium | failing cases from test output and logs |
+| `ghorc:finding-verifier` | opus / high | checks one review finding against the code at a head SHA, read-only |
 
 ### Project checks
 - fast: `<command>` (run by agents and the lead)

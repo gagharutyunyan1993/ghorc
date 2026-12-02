@@ -17,6 +17,7 @@ const LOCAL_FILE_LINES = ['.claude/ghorc.json'];
 const cg = require('./lib/ctxguard.cjs');
 const { load } = require('./lib/config.cjs');
 const userPrefs = require('./user-prefs.cjs');
+const reviewLevel = require('./lib/review-level.cjs'); // the one place of the review depth precedence and of the status line text
 const { effectiveMode, projectTone } = require('./lib/tone-mode.cjs'); // the one place of the comment-guard precedence
 const { secretShape } = userPrefs; // free text of --answers-stdin never holds a secret (shared with user-prefs.cjs set)
 
@@ -129,7 +130,10 @@ const SWITCH = ['on', 'off'];
 const FEATURE_BOXES = [
   { id: 'methods', key: 'methods.enabled', label: 'decision methods and red-team critic' },
   { id: 'commentTone', key: 'commentTone.enabled', label: 'comment-tone guard', unchecked: true },
+  { id: 'review', key: 'review.enabled', label: 'MR review (/ghorc:mr-review)', unchecked: true },
 ];
+const REVIEW_BOX = FEATURE_BOXES.find((b) => b.id === 'review');
+const REVIEW_LEVELS = reviewLevel.LEVELS; // what a checked review box may ask (the answer reviewLevel; optional)
 const TONE_BOX = FEATURE_BOXES.find((b) => b.id === 'commentTone');
 const TONE_MODES = ['observe', 'enforce']; // what a checked box asks (the answer commentToneMode); the user file also takes off
 const COMMENT_GUARD_QUESTION = 'Comment guard mode for every project of this user (off, observe or enforce)';
@@ -403,6 +407,8 @@ function featuresScreen(cwd) {
   if (project) {
     const m = getPath(cfg, 'commentTone.mode');
     boxes.find((b) => b.id === TONE_BOX.id).mode = TONE_MODES.includes(m) ? m : '';
+    const lv = getPath(cfg, 'review.level');
+    boxes.find((b) => b.id === REVIEW_BOX.id).level = REVIEW_LEVELS.includes(lv) ? lv : '';
   } else {
     // no project file: only the guard box, answered at user level (commentGuard in the per-user file)
     const u = userPrefs.read();
@@ -420,11 +426,16 @@ function featuresScreen(cwd) {
 function applyFeatures(cwd, answers) {
   const screen = featuresScreen(cwd);
   if (!isObject(answers) || !Array.isArray(answers.checked) || answers.checked.some((x) => typeof x !== 'string')) {
-    throw new Error('answers must be JSON like {"checked": ["methods"]}: the ids of the checked boxes ([] unchecks all; a checked "commentTone" needs "commentToneMode": "observe" or "enforce")');
+    throw new Error(`answers must be JSON like {"checked": ["methods"]}: the ids of the checked boxes ([] unchecks all; a checked "commentTone" needs "commentToneMode": "observe" or "enforce"; a checked "review" may add "reviewLevel": one of ${REVIEW_LEVELS.join(', ')})`);
   }
   const unknown = answers.checked.filter((id) => !FEATURE_BOXES.some((b) => b.id === id));
   if (unknown.length) throw new Error(`unknown box(es): ${unknown.join(', ')} (known: ${FEATURE_BOXES.map((b) => b.id).join(', ')})`);
   const toneOn = answers.checked.includes(TONE_BOX.id);
+  const reviewOn = answers.checked.includes(REVIEW_BOX.id);
+  const levelGiven = Object.hasOwn(answers, 'reviewLevel') && answers.reviewLevel !== undefined;
+  const level = answers.reviewLevel;
+  if (levelGiven && !REVIEW_LEVELS.includes(level)) throw new Error(`reviewLevel must be one of ${REVIEW_LEVELS.join(', ')} (or left out); got ${typeof level === 'string' ? JSON.stringify(level.slice(0, 20)) : typeof level}`);
+  if (levelGiven && !reviewOn) throw new Error('reviewLevel belongs to a checked review box');
   const modeGiven = Object.hasOwn(answers, 'commentToneMode');
   const mode = answers.commentToneMode;
   if (!screen.project && answers.checked.some((id) => id !== TONE_BOX.id)) throw new Error('no .claude/ghorc.json in this project: opt it in first (setup.cjs --apply config)');
@@ -437,8 +448,11 @@ function applyFeatures(cwd, answers) {
   const dst = editProjectConfig(findRoot(cwd), (o) => {
     for (const b of FEATURE_BOXES) setPath(o, b.key, answers.checked.includes(b.id));
     setPath(o, 'commentTone.mode', toneOn ? mode : '');
+    if (levelGiven) setPath(o, 'review.level', level);
   });
-  return { dst, diff: [...FEATURE_BOXES.map((b) => `+ ${dst}: ${b.key} = ${answers.checked.includes(b.id)}`), `+ ${dst}: commentTone.mode = ${JSON.stringify(toneOn ? mode : '')}`] };
+  const diff = [...FEATURE_BOXES.map((b) => `+ ${dst}: ${b.key} = ${answers.checked.includes(b.id)}`), `+ ${dst}: commentTone.mode = ${JSON.stringify(toneOn ? mode : '')}`];
+  if (levelGiven) diff.push(`+ ${dst}: review.level = ${JSON.stringify(level)}`);
+  return { dst, diff };
 }
 
 const { normRemote } = userPrefs; // one comparable form of a remote URL or a publicRemotes entry (defined in user-prefs.cjs)
@@ -558,7 +572,7 @@ function applyUserPrefs(answers) {
 }
 
 const INTERVIEWS = ['features', 'localFiles', 'userPrefs'];
-const ANSWER_EXAMPLE = { features: '{"checked": ["methods"]} (a checked "commentTone" adds "commentToneMode": "observe"|"enforce")', localFiles: '{"shared": true}', userPrefs: '{"publicRemotes": ["example.test/org"]}' };
+const ANSWER_EXAMPLE = { features: '{"checked": ["methods"]} (a checked "commentTone" adds "commentToneMode": "observe"|"enforce"; a checked "review" may add "reviewLevel": "low"|"medium"|"high"|"xhigh"|"max")', localFiles: '{"shared": true}', userPrefs: '{"publicRemotes": ["example.test/org"]}' };
 
 // Builds the item list: { id, scope, what, current, recommended, why, ok, owner, warn }.
 // opts.project: the autocompact item targets <root>/.claude/settings.local.json instead of the global user settings.
@@ -907,23 +921,24 @@ function check(cwd, opts = {}) {
   const methodsVal = sub('methods').enabled;
   const methodsChosen = typeof methodsVal === 'boolean';
   const toneChosen = typeof sub('commentTone').enabled === 'boolean';
+  const reviewChosen = typeof sub('review').enabled === 'boolean';
   const hasProject = fs.existsSync(cfgFile);
   add({
     id: 'features',
     scope: 'project',
     warn: true,
     applicable: false,
-    what: `${cfgFile}: methods.enabled, commentTone.enabled`,
+    what: `${cfgFile}: methods.enabled, commentTone.enabled, review.enabled`,
     current: !hasProject
       ? 'no project file'
-      : `${methodsChosen ? (methodsVal ? 'decision methods on' : 'decision methods off') : 'methods not chosen (on)'}; ${toneChosen ? (sub('commentTone').enabled ? 'comment-tone guard on' : 'comment-tone guard off') : 'comment-tone guard not chosen (off)'}`,
+      : `${methodsChosen ? (methodsVal ? 'decision methods on' : 'decision methods off') : 'methods not chosen (on)'}; ${toneChosen ? (sub('commentTone').enabled ? 'comment-tone guard on' : 'comment-tone guard off') : 'comment-tone guard not chosen (off)'}; ${reviewChosen ? (sub('review').enabled ? 'MR review on' : 'MR review off') : 'MR review not chosen (off)'}`,
     recommended: !hasProject
       ? 'opt the project in first (--apply config)'
-      : methodsChosen && toneChosen
+      : methodsChosen && toneChosen && reviewChosen
         ? 'as chosen'
         : 'show the checkbox screen: --interview features; then pass the answers: --interview features --answers-stdin',
-    why: 'decision methods and red-team critic (skill, /ghorc:method, the two agents and their report check); unchecked, the skill stops at its preamble and the report check stays off in this project. The comment-tone guard checks the text of an MR, PR or issue comment before it is posted; checked, it asks observe or enforce',
-    ok: !hasProject || (methodsChosen && toneChosen),
+    why: 'decision methods and red-team critic (skill, /ghorc:method, the two agents and their report check); unchecked, the skill stops at its preamble and the report check stays off in this project. The comment-tone guard checks the text of an MR, PR or issue comment before it is posted; checked, it asks observe or enforce. MR review (/ghorc:mr-review) is off until checked; checked, it may ask the default depth',
+    ok: !hasProject || (methodsChosen && toneChosen && reviewChosen),
     boxes: featuresScreen(cwd).boxes,
   });
   // A second copy of the decision methods (the standalone methodology-toolkit, or the dependency copy of ghorc 0.14.2 and older)
@@ -1260,6 +1275,17 @@ function apply(cwd, ids, opts = {}) {
   return { applied: todo.map((i) => i.id), diff };
 }
 
+// The one review line of /ghorc:status (contract C-11), built from scripts/review-settings.cjs (the function the review skill calls
+// too, so status and skill agree) and review-level.cjs: the depth is the project's review.level, else the depth stored for this
+// origin in the user file, else the default. The argument and the plugin setting are the skill's own layers, not read here.
+// Resolver warnings follow as status lines; none is fatal.
+function reviewLines(cwd, file, project, up) {
+  const r = require('./review-settings.cjs').settings(cwd, { file, project, up });
+  const lines = [`status: ${reviewLevel.statusLine({ enabled: r.enabled, level: r.level, source: r.source })}`];
+  for (const w of r.warnings) lines.push(`status: review warning: ${w}`);
+  return lines;
+}
+
 // Feature block of /ghorc:status: opted in yes or no, then one line per shipped feature box with its effective value and where
 // the value comes from (project: the key is in the project file; default: it is not, so the shipped default applies).
 function featureLines(cwd, cfg) {
@@ -1267,6 +1293,7 @@ function featureLines(cwd, cfg) {
   const project = file ? readJson(file) : null;
   const lines = [file ? 'status: opted in: yes' : 'status: opted in: no (run /ghorc:setup)'];
   for (const b of FEATURE_BOXES) {
+    if (b.id === REVIEW_BOX.id) continue; // the review box has its own line below (contract C-11)
     const set = typeof getPath(project, b.key) === 'boolean';
     lines.push(`status: feature ${b.id}: ${b.unchecked ? (getPath(cfg, b.key) === true ? 'on' : 'off') : getPath(cfg, b.key) === false ? 'off' : 'on'} (${set ? 'project' : 'default'})`);
   }
@@ -1274,6 +1301,7 @@ function featureLines(cwd, cfg) {
   const tone = effectiveMode({ env: process.env.GHORC_COMMENT_GUARD, user: up.state === 'ok' ? up.data.commentGuard : undefined, project: projectTone(cwd) }); // the lookup the guard uses (a linked worktree reads the main checkout)
   lines.push(`status: comment guard: ${tone.mode} (${tone.source})`);
   if (tone.warning) lines.push(`status: comment guard warning: ${tone.warning}`);
+  lines.push(...reviewLines(cwd, file, project, up));
   return lines;
 }
 

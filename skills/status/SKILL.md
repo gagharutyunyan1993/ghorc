@@ -13,6 +13,11 @@ exception: show its report in full.
    `status: feature <id>: on|off (project|default)` line per shipped feature: `methods`, `commentTone`; then
    `status: comment guard: <mode> (<source>)` with the source `env`, `user`, `project` or `default`, and a
    `status: comment guard warning: ...` line when `GHORC_COMMENT_GUARD` or the user value `commentGuard` is invalid;
+   then one line `status: review: <enabled|disabled> (level <word|none>, <project|user|default>)`: without a project
+   file it prints `enabled` (the review is always available there); the depth is the
+   project's `review.level`, else the depth stored for this repository's origin in the user file, else `high`
+   (the install setting `reviewLevel` is not read by the script; the review skill applies it before the default);
+   a `status: review warning: ...` line follows when a value is not one of the five words and was ignored;
    the project file is found from a linked worktree too) and the denial log (last 5 lines, counts per hook).
 2. `node "${CLAUDE_PLUGIN_ROOT}/scripts/ctx.cjs" --session <id>`, where `<id>` is the `session=` value of the SessionStart
    line or the `#id` status line segment. It prints the context numbers and unread watchdog alerts.
@@ -21,6 +26,7 @@ Report: role (`lead` unless `GHORC_ROLE` says otherwise), guards active (read gu
 (count, or "none: the heavy guard denies nothing"), watchdog (on/off, running or not), features (opted in yes/no, then each
 shipped feature with its value and source on one line, for example `opted in; methods on (default)`; "not opted in: run
 `/ghorc:setup`"), comment guard (`comment guard: enforce (user)`, and the warning when a value is invalid),
+review (`review: enabled (level high, default)`, and the warning when a value was ignored),
 context (tokens against
 `thresholds.ctxPrepare`, `ctxWarn` and `ctxHandoff`; handoff mode is on when `<tmp>/ghorc-<user>/handoff-<session_id>.json` exists), denials (last 5, counts per hook). Name what is missing and the fix
 (`/ghorc:setup`). Change nothing, except `--verdict` (see Ledger), which appends one ledger line.

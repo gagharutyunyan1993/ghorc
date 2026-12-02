@@ -60,6 +60,7 @@ Tool sets: **edit** = Read, Edit, Write, Grep, Glob, Bash; **review** = Read, Gr
 | `ghorc:reviewer` | sonnet / medium | 100 | review | ordinary diff review; writes only the review file |
 | `ghorc:scout` | sonnet / medium | 40 | review | read-only facts with `file:line`, into a file |
 | `ghorc:reviewer-critical` | opus / high (fable / medium on Opus work) | 100 | review | adversarial review: money, contracts, migrations, hooks, policy |
+| `ghorc:finding-verifier` | opus / high | 40 | Read, Grep, Glob, Bash | checks one review finding at a head SHA |
 | `ghorc:integrator` | sonnet / medium | 100 | edit | merge conflicts, red checks on an accepted branch |
 | `ghorc:release` | sonnet / medium | 100 | edit | version, changelog, tag; only on the owner's word |
 | `ghorc:consult` | sonnet / low | 60 | Read, Write, Bash, browser MCP | asks external models in a browser |
@@ -87,6 +88,18 @@ agents are namespaced by Claude Code, so they cannot collide with your own.
 | `/ghorc:status` | role, guards, heavy patterns, watchdog, context numbers and recent denials in one block |
 | `/ghorc:handoff` | writes STATE.md and hands the shift over; with hc or herdr, into a new tab ([handoff.md](handoff.md)) |
 | `/ghorc:setup` | runs `setup.cjs --check`, shows the table, applies confirmed items |
+| `/ghorc:mr-review` | reviews a merge or pull request and writes one report with a verdict ([review.md](review.md)) |
+
+### Where a merge request review sits
+
+`/ghorc:mr-review` is a separate entry point, not a step of the five above, and not the unattended reviewer. It is
+off in a project that has a `.claude/ghorc.json` until `review.enabled` is true, and always available without one. The
+lead fetches the head once and pins its SHA; finder tabs (`ghorc:reviewer`, and
+`ghorc:reviewer-critical` on `criticalPaths`) read by SHA without a checkout, in batches of at most `tabs.maxWorkers`.
+`ghorc:finding-verifier` then checks the findings, once per finder report, and `scripts/review-map.cjs` turns the
+reports into the verdict.
+The depth (`review.level`) sets the number of lenses and how strict the filter is, never a tab's `--effort`. Posting is
+drafts only, after your explicit go. See [review.md](review.md).
 
 ## Rules on one page
 

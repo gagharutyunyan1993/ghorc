@@ -236,6 +236,9 @@ keeps nothing and is not affected. (A profiled worker does not need this: it is 
 - `ghorc:scout`, `ghorc:reviewer`, `ghorc:reviewer-critical`, `ghorc:log-reader`: Read, Grep and Glob inside the project,
   the read commands of the default list, and the report Write into `.claude/ghorc-out/` (a writable place). A log
   outside the project needs the lead to copy it in, or an `isolation.extraDirs` entry.
+- `ghorc:finding-verifier` (opus / high, read-only): Read, Grep and Glob inside the project and the read commands of the
+  default list (`git show <sha>:<path>`); it writes no file except its own tab report (one `cat >` call), and as an
+  Agent call it writes nothing and returns its answer as text. Not a clone role.
 - `ghorc:implementer`, `ghorc:integrator`, `ghorc:release`: Edit and Write inside the project, `git add`, `git commit`,
   `git restore`, `git mv` and `git rm` (default list), and tests through `checks.fast`. A build or install command runs
   only if the owner adds it to `isolation.commands`.

@@ -3,6 +3,9 @@
 // The file never sits in a repository. GHORC_USER_FILE overrides the path; GHORC_HOME overrides the home directory (tests).
 // Keys: publicRemotes, an array of strings (URL fragments of remotes the user counts as public; [] is an answer), and commentGuard,
 // one of off, observe, enforce (the user's mode of the comment guard, see scripts/lib/tone-mode.cjs).
+// A third kind of key, `repos.<origin>`, holds the review depth of one repository (one of the five depth words): <origin> is the remote
+// in the normRemote form (host/path), the value is stored under `repos` in the file. It is not in KEYS (KEYS lists the fixed keys the
+// setup screens ask); isKey() accepts both.
 // No npm dependencies.
 const fs = require('node:fs');
 const os = require('node:os');
@@ -10,6 +13,8 @@ const path = require('node:path');
 
 const KEYS = ['publicRemotes', 'commentGuard'];
 const GUARD_MODES = ['off', 'observe', 'enforce'];
+const REPO_PREFIX = 'repos.';
+const DEPTHS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const MAX_ENTRIES = 100;
 const MAX_ENTRY_LENGTH = 256;
 
@@ -125,11 +130,43 @@ function normRemote(s) {
   return t.replace(/\/+$/, '').replace(/\.git$/, '');
 }
 
+const isRepoKey = (key) => typeof key === 'string' && key.startsWith(REPO_PREFIX);
+const isKey = (key) => KEYS.includes(key) || isRepoKey(key);
+
+// The normalised origin of a `repos.<origin>` key (host/path; a host without a dot is an ssh host alias, as in publicRemotes, so
+// `alias:owner/repo` and `alias/owner/repo` are fine), or throws with the reason. A secret shape in the key as written is
+// refused before anything is normalised; nothing written before an @ is ever stored.
+function repoOrigin(key) {
+  if (!isRepoKey(key)) throw new Error(`"${key}" is not a repos.<origin> key`);
+  const raw = key.slice(REPO_PREFIX.length);
+  const secret = secretShape(raw);
+  if (secret) throw new Error(refusal(secret));
+  const origin = normRemote(raw);
+  if (!origin || origin.length > MAX_ENTRY_LENGTH || /[\s\x00-\x1f]/.test(origin) || !/^[^/:]+\/[^/]+/.test(origin)) {
+    throw new Error('repos.<origin>: the origin must be a remote written host/path (an ssh host alias is alias/owner/repo), for example repos.example.com/team/project');
+  }
+  return origin;
+}
+
+// The depth stored for a remote in the data of the file, or null: any spelling of the remote is normalised first; only an own key
+// of `repos` holding one of the five depth words counts.
+function repoDepth(data, remote) {
+  const repos = data && typeof data === 'object' && data.repos && typeof data.repos === 'object' && !Array.isArray(data.repos) ? data.repos : null;
+  const origin = normRemote(remote);
+  if (!repos || !origin || !Object.hasOwn(repos, origin)) return null;
+  return DEPTHS.includes(repos[origin]) ? repos[origin] : null;
+}
+
 // The checked value of a key, or throws with the reason.
 // The entries come back normalised (normRemote: no scheme, no user part, no port), so nothing that was written before an @ is ever
 // stored; the secret shapes are checked on the text as given, before that.
 function validate(key, value) {
-  if (!KEYS.includes(key)) throw new Error(`unknown key "${key}" (known: ${KEYS.join(', ')})`);
+  if (!isKey(key)) throw new Error(`unknown key "${key}" (known: ${KEYS.join(', ')}, repos.<origin>)`);
+  if (isRepoKey(key)) {
+    repoOrigin(key);
+    if (typeof value !== 'string' || !DEPTHS.includes(value)) throw new Error(`${REPO_PREFIX}<origin> must be one of ${DEPTHS.join(', ')} (a JSON string, for example "high")`);
+    return value;
+  }
   if (key === 'commentGuard') {
     if (typeof value !== 'string' || !GUARD_MODES.includes(value)) throw new Error(`commentGuard must be one of ${GUARD_MODES.join(', ')} (a JSON string, for example "observe")`);
     return value;
@@ -156,19 +193,22 @@ function set(key, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.tmp`;
   try {
-    fs.writeFileSync(tmp, JSON.stringify({ ...cur.data, [key]: checked }, null, 2) + '\n', { mode: 0o600 });
+    const next = isRepoKey(key)
+      ? { ...cur.data, repos: { ...(cur.data.repos && typeof cur.data.repos === 'object' && !Array.isArray(cur.data.repos) ? cur.data.repos : {}), [repoOrigin(key)]: checked } }
+      : { ...cur.data, [key]: checked };
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
     fs.renameSync(tmp, file);
   } catch (e) {
     fs.rmSync(tmp, { force: true });
     throw e;
   }
-  return { file, value: checked };
+  return { file, value: checked, key: isRepoKey(key) ? REPO_PREFIX + repoOrigin(key) : key };
 }
 
 // "3 entries" (a stored value is never echoed back by set, only counted)
 const countOf = (list) => `${list.length} ${list.length === 1 ? 'entry' : 'entries'}`;
 
-module.exports = { userFile, read, set, validate, secretShape, refusal, countOf, normRemote, KEYS };
+module.exports = { userFile, read, set, validate, secretShape, refusal, countOf, normRemote, repoOrigin, repoDepth, isKey, KEYS, DEPTHS };
 
 if (require.main === module) {
   const args = process.argv.slice(2);
@@ -181,6 +221,7 @@ if (require.main === module) {
         'publicRemotes: a JSON array of the remotes you count as public, each written host/owner or host/owner/repo, for example ["example.test/org"]; an ssh host alias is written alias/owner; ' +
         'it is stored in its normalised form (no scheme, no user part, no port); ' +
         'it matches the https and the ssh form of the URL, with or without a port, upper or lower case; a bare word without a dot is refused; [] is an answer). ' +
+        'repos.<origin>: the review depth of one repository without a project file, one of low, medium, high, xhigh, max (a JSON string); <origin> is the remote written host/path, in any spelling, for example repos.example.com/team/project; ' +
         'An unknown key, bad JSON, a wrong shape or a secret shape (credentials in a URL, a token, an e-mail address) is refused with exit 1; ' +
         'set prints how many entries it stored, never the entries; a file that is not a JSON object is never overwritten.',
     );
@@ -197,13 +238,16 @@ if (require.main === module) {
         throw new Error('the value is not valid JSON');
       }
       const r = set(key, value);
-      console.log(`+ ${r.file}: ${key}: ${Array.isArray(r.value) ? countOf(r.value) : r.value}`);
+      console.log(`+ ${r.file}: ${r.key}: ${Array.isArray(r.value) ? countOf(r.value) : r.value}`);
     } else if (cmd === 'get') {
       if (!key) throw new Error('usage: user-prefs.cjs get <key>');
-      if (!KEYS.includes(key)) throw new Error(`unknown key "${key}" (known: ${KEYS.join(', ')})`);
+      if (!isKey(key)) throw new Error(`unknown key "${key}" (known: ${KEYS.join(', ')}, repos.<origin>)`);
       const cur = read();
       if (cur.state === 'invalid') throw new Error(`${userFile()} is not a JSON object`);
-      if (Object.hasOwn(cur.data, key)) console.log(JSON.stringify(cur.data[key]));
+      if (isRepoKey(key)) {
+        const d = repoDepth(cur.data, repoOrigin(key));
+        if (d !== null) console.log(JSON.stringify(d));
+      } else if (Object.hasOwn(cur.data, key)) console.log(JSON.stringify(cur.data[key]));
     } else {
       throw new Error('usage: user-prefs.cjs set <key> <json> | get <key> | --help');
     }

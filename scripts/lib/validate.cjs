@@ -58,6 +58,21 @@ function checkCommentTone(c, problems) {
   }
 }
 
+// review.level: "" (fall through to the next layer) or one of the five depth words; project.host: auto, gitlab or github.
+// Types are reported by the generic check; only a string with a wrong value is added here.
+const REVIEW_LEVELS = ['', 'low', 'medium', 'high', 'xhigh', 'max'];
+const PROJECT_HOSTS = ['auto', 'gitlab', 'github'];
+function checkReview(c, problems) {
+  if (typeof c.level === 'string' && !REVIEW_LEVELS.includes(c.level)) {
+    problems.push(`review.level: must be "", "low", "medium", "high", "xhigh" or "max", got ${JSON.stringify(c.level)}`);
+  }
+}
+function checkProject(c, problems) {
+  if (typeof c.host === 'string' && !PROJECT_HOSTS.includes(c.host)) {
+    problems.push(`project.host: must be "auto", "gitlab" or "github", got ${JSON.stringify(c.host)}`);
+  }
+}
+
 function checkGit(c, problems) {
   if (!Array.isArray(c.protectedBranches)) return;
   c.protectedBranches.forEach((b, i) => {
@@ -253,8 +268,10 @@ function checkUnattended(c, problems, data, tpl) {
 // fatal = the problems that make the config unusable (everything except unknown keys).
 // (a bad element of tabs.devCommands is reported but does not make the config unusable: the guard drops that one pattern;
 // a problem under methods is reported but not fatal either: the key only switches the decision methods, no guard reads it;
-// a problem under commentTone, the section itself included, is reported but not fatal: a typo must not make a guard deny everything)
-const isFatal = (p) => !p.startsWith('unknown key') && !/^tabs\.devCommands\[\d+\]:/.test(p) && !/^(?:methods|commentTone)[.:]/.test(p);
+// a problem under commentTone, the section itself included, is reported but not fatal: a typo must not make a guard deny everything;
+// the same holds for project (the section included) and for review.enabled and review.level only: review.maxFixRounds and the type of the
+// review section stay fatal)
+const isFatal = (p) => !p.startsWith('unknown key') && !/^tabs\.devCommands\[\d+\]:/.test(p) && !/^(?:methods|commentTone|project)[.:]/.test(p) && !/^review\.(?:enabled|level)[.:]/.test(p);
 function result(path, problems) {
   return { path, problems, fatal: problems.filter(isFatal) };
 }
@@ -305,6 +322,8 @@ function checkFile(file) {
     });
   }
   if (isObj(data.commentTone)) checkCommentTone(data.commentTone, problems);
+  if (isObj(data.review)) checkReview(data.review, problems);
+  if (isObj(data.project)) checkProject(data.project, problems);
   if (isObj(data.capacity)) checkCapacity(data.capacity, problems);
   if (isObj(data.tabs)) checkTabs(data.tabs, problems);
   if (isObj(data.git)) checkGit(data.git, problems);

@@ -18,6 +18,8 @@ test('naming policy: valid and invalid names', () => {
     ['a1-reviewer', true, 'worker', 'a1', 'reviewer'],
     ['a1-critical-reviewer', true, 'worker', 'a1-critical', 'reviewer'],
     ['x-log-reader', true, 'worker', 'x', 'log-reader'],
+    ['mr123-finding-verifier', true, 'worker', 'mr123', 'finding-verifier'], // a review's tab package is mr<iid>
+    ['mr123-reviewer-critical', true, 'worker', 'mr123', 'reviewer-critical'],
     ['pkg-9-scout', true, 'worker', 'pkg-9', 'scout'],
     ['m1-integrator', true, 'worker', 'm1', 'integrator'],
     ['r-release', true, 'worker', 'r', 'release'],
@@ -1313,6 +1315,8 @@ test('corrected form: model and effort come from the role in the name, never a b
   assert.match(fix('a-reviewer'), /Corrected form: .*--model sonnet .*--effort medium/);
   assert.match(fix('a-reviewer-critical'), /--model opus .*--effort high/);
   assert.match(fix('a-log-reader'), /--model haiku .*--effort medium/);
+  assert.match(fix('mr123-finding-verifier'), /--model opus .*--effort high/);
+  assert.equal(tabs.parseName('mr123-verifier', 'lead-').ok, false); // only the kind finding-verifier exists
   assert.match(fix('a-consult'), /--model sonnet .*--effort low/);
   assert.match(fix('lead-next'), /--model opus .*--effort medium/);
 });

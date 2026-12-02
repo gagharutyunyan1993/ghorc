@@ -266,6 +266,9 @@ function appendCapped(name, line, maxBytes = OBSERVE_CAP) {
   }
 }
 
+// the review reports directory of the tmp dir and how long its files are kept (the general sweep keeps it out)
+const REVIEW_DIR = 'review';
+const REVIEW_KEEP_DAYS = 30;
 // Deletes every legacy ctx-*.json (and stray temp files) under <root>/.claude whatever its age (the status line no longer
 // writes there), ctx files older than maxAgeDays under <tmp>/ctx/<any root>, leftover capacity ledger temp files under
 // <root>/.claude/ghorc-out, plus session state dirs, alert offsets and handoff flags (handoff-*.json) in the tmp dir,
@@ -359,11 +362,46 @@ function cleanup(root, maxAgeDays = 7, now = Date.now()) {
     const dir = tmpDir();
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       const p = path.join(dir, e.name);
-      if (e.isDirectory() && !/^clones-/.test(e.name) && old(p)) rm(p); // worker clones (isolation.clone) go only with `clone.cjs drop`
+      if (e.isDirectory() && !/^clones-/.test(e.name) && e.name !== REVIEW_DIR && old(p)) rm(p); // worker clones (isolation.clone) go only with `clone.cjs drop`; review reports are trimmed below
       else if (e.isFile() && (/\.offset$/.test(e.name) || /\.tmp$/.test(e.name) || /^handoff-.*\.json$/.test(e.name)) && old(p)) rm(p);
     }
   } catch {
     /* no directory */
+  }
+  try {
+    // review reports (<tmp>/review) live REVIEW_KEEP_DAYS days whatever maxAgeDays is: plain files directly inside, and the
+    // <slug>/ folders of one review (real directories) whose newest plain file is that old (an empty folder goes by its own
+    // time). A link is never followed or removed; the files inside a folder that is kept are not touched.
+    const dir = path.join(tmpDir(), REVIEW_DIR);
+    const keep = REVIEW_KEEP_DAYS * DAY_MS;
+    const ageOf = (p) => {
+      try {
+        return now - fs.lstatSync(p).mtimeMs;
+      } catch {
+        return null;
+      }
+    };
+    if (fs.lstatSync(dir).isDirectory()) {
+      for (const f of fs.readdirSync(dir, { withFileTypes: true })) {
+        const p = path.join(dir, f.name);
+        if (f.isSymbolicLink()) continue;
+        if (f.isFile()) {
+          const age = ageOf(p);
+          if (age !== null && age > keep) rm(p);
+        } else if (f.isDirectory()) {
+          let newest = null;
+          for (const g of fs.readdirSync(p, { withFileTypes: true })) {
+            if (!g.isFile() || g.isSymbolicLink()) continue; // only plain files say how fresh a review is
+            const a = ageOf(path.join(p, g.name));
+            if (a !== null && (newest === null || a < newest)) newest = a;
+          }
+          const age = newest === null ? ageOf(p) : newest;
+          if (age !== null && age > keep) rm(p);
+        }
+      }
+    }
+  } catch {
+    /* no review directory */
   }
   return n;
 }

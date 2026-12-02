@@ -51,7 +51,13 @@
     "handoffPath": "HANDOFF.md"
   },
   "review": {
-    "maxFixRounds": 2
+    "maxFixRounds": 2,
+    "enabled": false,
+    "level": ""
+  },
+  "project": {
+    "host": "auto",
+    "repo": ""
   },
   "backend": {
     "prefer": "hc"

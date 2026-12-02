@@ -1,10 +1,14 @@
 {
   "name": "ghorc",
-  "version": "0.17.0",
-  "description": "Claude Code plugin: multi-agent orchestration, with built-in decision methods and a red-team critic. An Opus lead plans, Sonnet subagents work, hooks block repeated reads and worker test-suite runs.",
+  "version": "0.18.0",
+  "description": "Claude Code plugin: multi-agent orchestration, with built-in decision methods and a red-team critic. An Opus lead plans, Sonnet subagents work, hooks block repeated reads and worker test-suite runs. It also reviews merge and pull requests.",
   "author": { "name": "Gagik Harutyunyan" },
   "license": "MIT",
   "repository": "https://github.com/gagharutyunyan1993/ghorc",
   "homepage": "https://github.com/gagharutyunyan1993/ghorc#readme",
+  "userConfig": {
+    "reviewLevel": { "type": "string", "title": "Default review depth", "description": "low, medium, high, xhigh or max", "default": "high" },
+    "language": { "type": "string", "title": "Report language", "description": "Language code for review reports and ticket artifacts", "default": "en" }
+  },
   "keywords": ["orchestration", "subagents", "delegation", "hooks", "handoff", "herdr", "decision-methods", "red-team"]
 }

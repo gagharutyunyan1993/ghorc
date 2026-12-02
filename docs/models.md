@@ -48,6 +48,7 @@ run the gap between Fable and Opus comes down to uncached input and output, beca
 | Critical review of Fable work | `reviewer-critical` | opus / high | a disputed P0 goes to the arbiter | ghorc's rule (another model); Opus at high is the strongest other model |
 | Scouting: facts about code and git | `scout` | sonnet / medium | high | "Subagents that search files, read logs, or summarize": Haiku or Sonnet at the model's default; ghorc keeps Sonnet because scout facts become briefs, and a wrong fact costs a whole package |
 | Logs and test output: which cases failed, first error line | `log-reader` | haiku / medium | `scout` on sonnet | "Subagents that read logs": Haiku; a mistake is cheap to spot against the log |
+| One review finding checked against code | `finding-verifier` | opus / high | none | Read-only; not `max` |
 | Mechanical work with a machine check | ad hoc (brief Template 3) | haiku / medium | sonnet / low | "Classification, routing, extraction": Haiku at its default |
 | Attachments: PDFs, images | `media` | sonnet / medium | high; opus / medium for a long vision-heavy loop | "Everyday documents": Sonnet; "Computer use and vision-heavy workflows": Opus |
 | Consultation in a browser | `consult` | sonnet / low | medium | Paste, wait, save: a wrong answer file is cheap to spot |
