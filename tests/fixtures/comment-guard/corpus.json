@@ -1,0 +1,429 @@
+[
+  {
+    "id": "c01",
+    "text": "I think the guard at src/queue.js:42 may skip the retry path. Please verify the fallback before merging.",
+    "expect": "deny",
+    "rules": [
+      "T1"
+    ]
+  },
+  {
+    "id": "c02",
+    "text": "src/cache.js:10 reads the stale flag. Please make sure the reset runs first.",
+    "expect": "deny",
+    "rules": [
+      "T1"
+    ]
+  },
+  {
+    "id": "c03",
+    "text": "Small thing in src/render.js:7, the label is unused, so please drop it.",
+    "expect": "deny",
+    "rules": [
+      "T2"
+    ]
+  },
+  {
+    "id": "c04",
+    "text": "Thanks for the cleanup. Could you please rename tmpVal in src/parse.js:12?",
+    "expect": "deny",
+    "rules": [
+      "T2"
+    ]
+  },
+  {
+    "id": "c05",
+    "text": "In fairness, src/queue.js:88 matches the old behaviour.",
+    "expect": "deny",
+    "rules": [
+      "T3"
+    ]
+  },
+  {
+    "id": "c06",
+    "text": "This is wrong: src/flush.js:30 drops the last item.",
+    "expect": "deny",
+    "rules": [
+      "T4"
+    ]
+  },
+  {
+    "id": "c07",
+    "text": "src/flush.js:30 drops the last item, this is a bug.",
+    "expect": "deny",
+    "rules": [
+      "T4"
+    ]
+  },
+  {
+    "id": "c08",
+    "text": "This never runs, src/hook.js:61 returns early.",
+    "expect": "deny",
+    "rules": [
+      "T5"
+    ]
+  },
+  {
+    "id": "c09",
+    "text": "This always returns the cached value at src/store.js:19.",
+    "expect": "deny",
+    "rules": [
+      "T5"
+    ]
+  },
+  {
+    "id": "c10",
+    "text": "You should rename the helper in src/util.js:3.",
+    "expect": "deny",
+    "rules": [
+      "T6"
+    ]
+  },
+  {
+    "id": "c11",
+    "text": "src/util.js:3 needs to be fixed before release.",
+    "expect": "deny",
+    "rules": [
+      "T6"
+    ]
+  },
+  {
+    "id": "c12",
+    "text": "I think you need to split src/util.js:40 in two.",
+    "expect": "deny",
+    "rules": [
+      "T6"
+    ]
+  },
+  {
+    "id": "c13",
+    "text": "Obviously src/net.js:14 should not retry on 404.",
+    "expect": "deny",
+    "rules": [
+      "T7"
+    ]
+  },
+  {
+    "id": "c14",
+    "text": "The timeout at src/net.js:14 is obviously too short.",
+    "expect": "deny",
+    "rules": [
+      "T7"
+    ]
+  },
+  {
+    "id": "c15",
+    "text": "The branch at src/net.js:20 is clearly wrong.",
+    "expect": "deny",
+    "rules": [
+      "T8"
+    ]
+  },
+  {
+    "id": "c16",
+    "text": "Clearly broken: src/net.js:20 never closes the socket.",
+    "expect": "deny",
+    "rules": [
+      "T8"
+    ]
+  },
+  {
+    "id": "c17",
+    "text": "I verified src/store.js:44 against the spec and the offset is off by one.",
+    "expect": "deny",
+    "rules": [
+      "T9"
+    ]
+  },
+  {
+    "id": "c18",
+    "text": "I checked all callers of loadPlan and none pass the flag.",
+    "expect": "deny",
+    "rules": [
+      "T9"
+    ]
+  },
+  {
+    "id": "c19",
+    "text": "I grepped for retryBudget and only src/q.js:9 sets it.",
+    "expect": "deny",
+    "rules": [
+      "T9"
+    ]
+  },
+  {
+    "id": "c20",
+    "text": "After tracing the call into src/plan.js:77 the value is never read.",
+    "expect": "deny",
+    "rules": [
+      "T10"
+    ]
+  },
+  {
+    "id": "c21",
+    "text": "After checking src/plan.js:77 I could not find a reader.",
+    "expect": "deny",
+    "rules": [
+      "T10"
+    ]
+  },
+  {
+    "id": "c22",
+    "text": "Notes on src/plan.js:\n1. The name is unclear\n2. The guard is missing\nI think both are minor.",
+    "expect": "deny",
+    "rules": [
+      "T11"
+    ]
+  },
+  {
+    "id": "c23",
+    "text": "Two points:\n1) the loop at src/a.js:4\n2) the exit at src/a.js:9",
+    "expect": "deny",
+    "rules": [
+      "T11"
+    ]
+  },
+  {
+    "id": "c24",
+    "text": "I think src/big.js:1 mixes two concerns and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch?",
+    "expect": "deny",
+    "rules": [
+      "T12"
+    ]
+  },
+  {
+    "id": "c25",
+    "text": "I think part 1 of src/big.js:1 is doing too much and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch. I think part 2 of src/big.js:2 is doing too much and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch. I think part 3 of src/big.js:3 is doing too much and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch.",
+    "expect": "deny",
+    "rules": [
+      "T12"
+    ]
+  },
+  {
+    "id": "c26",
+    "text": "I think the loop is fine. It reads the file. It parses the data. It builds the tree. It sorts the nodes. It writes the log. It closes the handle.",
+    "expect": "deny",
+    "rules": [
+      "T13"
+    ]
+  },
+  {
+    "id": "c27",
+    "text": "The function at src/sync.js:55 copies the buffer before the flag is set, and the second branch at src/sync.js:61 copies it again after the flag is reset, which duplicates the payload on every retry of the sender.",
+    "expect": "deny",
+    "rules": [
+      "T14"
+    ]
+  },
+  {
+    "id": "c28",
+    "text": "The loader in src/load.js:12 reads the whole manifest before it filters the entries, and the filter in src/load.js:40 then drops most of them, so the first pass parses data that the second pass never uses at all.",
+    "expect": "deny",
+    "rules": [
+      "T14"
+    ]
+  },
+  {
+    "id": "c29",
+    "text": "Please fix this. This is wrong and obviously a bug, you should revert it.",
+    "expect": "deny",
+    "rules": [
+      "T1",
+      "T4",
+      "T6",
+      "T7"
+    ]
+  },
+  {
+    "id": "c30",
+    "text": "The helper at src/sync.js:55 copies the buffer twice and the second copy in src/sync.js:61 is dropped before the sender reads it from the queue head.",
+    "expect": "deny",
+    "rules": [],
+    "bodyOnly": true,
+    "why": "pinned as deny, but the check judges the body alone: its 150 characters stay under the 160-character hedge limit"
+  },
+  {
+    "id": "c31",
+    "text": "I think src/queue.js:42 may skip the retry path. Deliberate?",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c32",
+    "text": "The pleased-path test at src/a.js:3 looks flaky to me.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c33",
+    "text": "I think the message `this is wrong` at src/a.js:8 may confuse users.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c34",
+    "text": "Two lines at src/a.js:10.\n```\nplease verify this\nthis is a bug\n```\nI think they may be dead code.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c35",
+    "text": "This is the third caller of loadPlan at src/b.js:10.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c36",
+    "text": "I think this seldom runs, since src/b.js:11 returns early.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c37",
+    "text": "I may be missing context, but you might have a reason for src/c.js:2. Deliberate?",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c38",
+    "text": "src/c.js:5 needs a test, I think.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c39",
+    "text": "The intent is clearly documented at src/d.js:1.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c40",
+    "text": "I checked src/d.js:9 and it looks like it calls close twice.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c41",
+    "text": "It looks like the retry runs after the check at src/e.js:7.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c42",
+    "text": "Two notes.\n1. rename the helper in src/e.js:2\nI think the second one is fine.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c43",
+    "text": "I think the 3) branch at src/e.js:9 may be unreachable.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c44",
+    "text": "I think the loop is fine. It reads the file. It parses the data. It builds the tree. It sorts the nodes. It writes the log.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c45",
+    "text": "I think src/mid.js:1 may mix two concerns and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch and the queue worker keeps a private copy of the plan and refreshes it after each batch?",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c46",
+    "text": "Fine by me.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c47",
+    "text": "Typo in the log line at src/f.js:3: 'recieve' should be 'receive'.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c48",
+    "text": "I think the buffer at src/sync.js:55 may be copied twice: once before the flag is set and once after it is reset, which would duplicate the payload on retry.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c49",
+    "text": "Use of `obviously` as an identifier at src/g.js:2 looks fine to me.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c50",
+    "text": "Checked output below.\n~~~\nplease check this\n~~~\nI think it matches the spec.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c51",
+    "text": "The fairness test at src/h.js:6 might be too strict.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c52",
+    "text": "I think src/h.js:9 handles it, although a second entry point might bypass it. Was the extra check meant to stay?",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c53",
+    "text": "This could be a regression at src/i.js:4, I think.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c54",
+    "text": "Looks right to me.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c55",
+    "text": "After the loop ends the handle is freed at src/i.js:30, I think.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c56",
+    "text": "I searched src/j.js:3 for the flag and it seems to be unused.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c57",
+    "text": "I'd rename the helper at src/k.js:5.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c58",
+    "text": "1. only one item at src/k.js:8, I think it is fine.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c59",
+    "text": "The guard must run first per the docs, I think, at src/l.js:3.",
+    "expect": "allow",
+    "rules": []
+  },
+  {
+    "id": "c60",
+    "text": "1. rename the helper in src/m.js:3\n2. drop the flag in src/m.js:9",
+    "expect": "allow",
+    "rules": [
+      "T11"
+    ],
+    "bodyOnly": true,
+    "why": "pinned as allow, but the check judges the body alone, where the two numbered lines are a list"
+  }
+]

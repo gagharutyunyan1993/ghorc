@@ -69,7 +69,10 @@ test('an unknown key, bad JSON and a wrong shape are refused with exit 1 and wri
   try {
     const env = { GHORC_HOME: home };
     const cases = [
-      [['set', 'commentGuard', '"on"'], /unknown key/],
+      [['set', 'commentGuard', '"on"'], /commentGuard must be one of/],
+      [['set', 'commentGuard', '["observe"]'], /commentGuard must be one of/],
+      [['set', 'commentGuard', '3'], /commentGuard must be one of/],
+      [['set', 'frobnicate', '"observe"'], /unknown key/],
       [['set', 'publicRemotes', 'not json'], /not valid JSON/],
       [['set', 'publicRemotes', '"example.test"'], /array of strings/],
       [['set', 'publicRemotes', '[1]'], /array of strings/],
@@ -83,7 +86,7 @@ test('an unknown key, bad JSON and a wrong shape are refused with exit 1 and wri
       [['set', 'publicRemotes', JSON.stringify(['x'.repeat(300)])], /longer than/],
       [['set', 'publicRemotes', JSON.stringify(Array.from({ length: 101 }, (_, i) => `h${i}.test`))], /at most/],
       [['set', 'publicRemotes'], /usage/],
-      [['get', 'commentGuard'], /unknown key/],
+      [['get', 'frobnicate'], /unknown key/],
       [['get'], /usage/],
       [['frobnicate'], /usage/],
     ];
@@ -125,7 +128,7 @@ test('--help prints the usage and exits 0; the module exposes the path and the c
   assert.match(r.out, /user-prefs\.cjs set <key> <json\|->/);
   assert.match(r.out, /publicRemotes/);
   const lib = require('../scripts/user-prefs.cjs');
-  assert.deepEqual(lib.KEYS, ['publicRemotes']);
+  assert.deepEqual(lib.KEYS, ['publicRemotes', 'commentGuard']);
   assert.throws(() => lib.validate('publicRemotes', 'x'), /array of strings/);
 });
 

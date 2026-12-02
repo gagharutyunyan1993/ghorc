@@ -78,6 +78,25 @@ function privateDir(d) {
   if (typeof process.getuid === 'function' && (st.uid !== process.getuid() || (st.mode & 0o022) !== 0)) return false;
   return true;
 }
+// A real directory this user owns and others cannot write to (the check of the watchdog and ctx files), made when missing.
+// One that is ours but group- or world-writable (a mkdir under umask 002 makes 0775) is repaired to 0700 first; a link, a
+// file or another user's directory stays refused.
+function privateReady(dir) {
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  } catch {
+    return false;
+  }
+  return repairPrivateDir(dir);
+}
+// A path that is a regular file, or does not exist yet: a link or anything else in its place is never written through.
+function plainOrMissing(file) {
+  try {
+    return fs.lstatSync(file).isFile();
+  } catch (e) {
+    return e.code === 'ENOENT';
+  }
+}
 const pidFile = (root) => path.join(tmpDir(), `watchdog-${rootHash(root)}.pid`);
 const heartbeatFile = (root) => path.join(tmpDir(), `watchdog-${rootHash(root)}.beat`);
 const logFile = (root) => path.join(tmpDir(), `watchdog-${rootHash(root)}.log`);
@@ -211,6 +230,42 @@ function denials(n = 5) {
   return out;
 }
 
+// The observe log of the comment guard: lines of rule ids only, never comment text.
+const OBSERVE_LOG = 'tone-observe.log';
+const OBSERVE_CAP = 256 * 1024;
+
+// Appends one line to <tmp>/<name>. When the file is over maxBytes it first keeps its newest half, cut at a line start. Nothing is
+// written unless the tmp directory is private (a real directory of this user that others cannot write to, repaired when only the
+// mode is off, as report-check does) and the file is a regular file or absent; the append never follows a link. Such a refusal is
+// silent: no line, no error. Never throws.
+function appendCapped(name, line, maxBytes = OBSERVE_CAP) {
+  try {
+    const dir = tmpDir();
+    const file = path.join(dir, name);
+    if (!privateReady(dir) || !plainOrMissing(file)) return;
+    try {
+      if (fs.lstatSync(file).size > maxBytes) {
+        const buf = fs.readFileSync(file);
+        let cut = buf.length - Math.floor(maxBytes / 2);
+        const nl = buf.indexOf(10, cut);
+        cut = nl < 0 ? buf.length : nl + 1;
+        atomicWrite(file, buf.subarray(cut));
+      }
+    } catch {
+      /* no file yet, or it cannot be trimmed: the append below goes on */
+    }
+    const flags = fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0);
+    const fd = fs.openSync(file, flags, 0o644);
+    try {
+      fs.writeSync(fd, `${line}\n`);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    /* the log is optional */
+  }
+}
+
 // Deletes every legacy ctx-*.json (and stray temp files) under <root>/.claude whatever its age (the status line no longer
 // writes there), ctx files older than maxAgeDays under <tmp>/ctx/<any root>, leftover capacity ledger temp files under
 // <root>/.claude/ghorc-out, plus session state dirs, alert offsets and handoff flags (handoff-*.json) in the tmp dir,
@@ -279,20 +334,26 @@ function cleanup(root, maxAgeDays = 7, now = Date.now()) {
   } catch {
     /* no directory */
   }
-  try {
-    // denials.log keeps maxAgeDays: lines start with an ISO time
-    const f = path.join(tmpDir(), 'denials.log');
-    const lines = fs.readFileSync(f, 'utf8').split(/\r?\n/).filter(Boolean);
-    const keep = lines.filter((l) => {
-      const t = Date.parse(l.split(' ')[0]);
-      return !Number.isFinite(t) || now - t <= limit;
-    });
-    if (keep.length !== lines.length) {
-      atomicWrite(f, keep.length ? `${keep.join('\n')}\n` : '');
-      n += lines.length - keep.length;
+  for (const name of ['denials.log', OBSERVE_LOG]) {
+    try {
+      // both logs keep maxAgeDays: lines start with an ISO time
+      // only in a private tmp dir (ours, repaired to 0700 as the append does) and only a regular file: a planted link is never
+      // read through or rewritten
+      if (!repairPrivateDir(tmpDir())) continue;
+      const f = path.join(tmpDir(), name);
+      if (!plainOrMissing(f)) continue;
+      const lines = fs.readFileSync(f, 'utf8').split(/\r?\n/).filter(Boolean);
+      const keep = lines.filter((l) => {
+        const t = Date.parse(l.split(' ')[0]);
+        return !Number.isFinite(t) || now - t <= limit;
+      });
+      if (keep.length !== lines.length) {
+        atomicWrite(f, keep.length ? `${keep.join('\n')}\n` : '');
+        n += lines.length - keep.length;
+      }
+    } catch {
+      /* no log */
     }
-  } catch {
-    /* no log */
   }
   try {
     const dir = tmpDir();
@@ -316,6 +377,8 @@ module.exports = {
   ensureCtxDir,
   privateDir,
   repairPrivateDir,
+  privateReady,
+  plainOrMissing,
   pidFile,
   heartbeatFile,
   logFile,
@@ -330,5 +393,8 @@ module.exports = {
   unreadAlerts,
   markAlertsRead,
   denials,
+  OBSERVE_LOG,
+  OBSERVE_CAP,
+  appendCapped,
   cleanup,
 };

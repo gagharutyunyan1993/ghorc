@@ -29,6 +29,18 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: node scripts/check-public.cjs --ci
+      - name: Leak guard, secret pass
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        env:
+          GHORC_DENYLIST: ${{ secrets.GHORC_DENYLIST }}
+        run: |
+          # an empty secret (a fork's pull request) skips the pass, it does not fail it
+          if [ -z "$GHORC_DENYLIST" ]; then
+            echo "GHORC_DENYLIST is not set: secret pass skipped"
+            exit 0
+          fi
+          node scripts/check-public.cjs --ci
       - name: No Cyrillic in tracked files (copied trigger phrases excepted)
         if: matrix.os == 'ubuntu-latest'
         shell: bash

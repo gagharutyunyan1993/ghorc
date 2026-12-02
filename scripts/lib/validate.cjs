@@ -50,6 +50,14 @@ function checkTabs(c, problems) {
 }
 
 // git.protectedBranches: non-empty strings ([] = no branch is protected). Wrong types are reported by the generic check.
+// commentTone: mode is "", "observe" or "enforce" (a project can only raise the user's mode, so it never writes off). Types are
+// reported by the generic check; only a string with a wrong value is added here.
+function checkCommentTone(c, problems) {
+  if (typeof c.mode === 'string' && !['', 'observe', 'enforce'].includes(c.mode)) {
+    problems.push(`commentTone.mode: must be "", "observe" or "enforce", got ${JSON.stringify(c.mode)}`);
+  }
+}
+
 function checkGit(c, problems) {
   if (!Array.isArray(c.protectedBranches)) return;
   c.protectedBranches.forEach((b, i) => {
@@ -244,8 +252,9 @@ function checkUnattended(c, problems, data, tpl) {
 // Returns { path, problems: string[], fatal: string[] }. path=null means there is no file (not an error).
 // fatal = the problems that make the config unusable (everything except unknown keys).
 // (a bad element of tabs.devCommands is reported but does not make the config unusable: the guard drops that one pattern;
-// a problem under methods is reported but not fatal either: the key only switches the decision methods, no guard reads it)
-const isFatal = (p) => !p.startsWith('unknown key') && !/^tabs\.devCommands\[\d+\]:/.test(p) && !/^methods[.:]/.test(p);
+// a problem under methods is reported but not fatal either: the key only switches the decision methods, no guard reads it;
+// a problem under commentTone, the section itself included, is reported but not fatal: a typo must not make a guard deny everything)
+const isFatal = (p) => !p.startsWith('unknown key') && !/^tabs\.devCommands\[\d+\]:/.test(p) && !/^(?:methods|commentTone)[.:]/.test(p);
 function result(path, problems) {
   return { path, problems, fatal: problems.filter(isFatal) };
 }
@@ -295,6 +304,7 @@ function checkFile(file) {
       if (typeof a !== 'string') problems.push(`worker.permissionArgs[${i}]: not a string`);
     });
   }
+  if (isObj(data.commentTone)) checkCommentTone(data.commentTone, problems);
   if (isObj(data.capacity)) checkCapacity(data.capacity, problems);
   if (isObj(data.tabs)) checkTabs(data.tabs, problems);
   if (isObj(data.git)) checkGit(data.git, problems);

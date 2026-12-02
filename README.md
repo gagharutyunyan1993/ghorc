@@ -71,6 +71,7 @@ before it runs.
 | 🧱 | **Isolation (opt-in)** | Subagent confinement, worker profile, pre-start check ([docs](docs/isolation.md)). |
 | | **Worker clones (opt-in)** | A worker edits a clone, not your checkout ([docs](docs/isolation.md#worker-clones)). |
 | 🌙 | **Unattended (opt-in)** | Queue runner, no model lead: worker, check, review ([docs](docs/unattended.md)). |
+| | **Comment guard (opt-in)** | Checks the tone of an MR or PR comment before it is posted ([docs](docs/tone.md)). |
 | 🧠 | **Decision methods** | `/ghorc:method`, a red-team critic, a scout ([docs](docs/configuration.md#methods)). |
 | 🪶 | **Light and safe** | Zero dependencies, hooks make no network calls, guards opt-in, fails open on errors. |
 
@@ -115,8 +116,10 @@ answer goes to `worker.permissionArgs` and `handoff.candidatePermissionArgs`
 lead or you (the default); the answer goes to `handoff.allowSendKeysExit`.
 
 ghorc installs for all projects. Its guards do nothing in a project until it has `.claude/ghorc.json`: no guard denies
-or reminds there, and the status line writes no files into it. The one exception is the report check of the two method
-agents, which acts in every project (see [hooks](docs/hooks.md#report-checkcjs)).
+or reminds there, and the status line writes no files into it. There are two exceptions. The report check of the two
+method agents acts in every project (see [hooks](docs/hooks.md#report-checkcjs)). The comment guard acts wherever your
+own mode in `~/.ghorc/user.json` is not `off`, with or without a project file; it is `off` until you choose a mode
+(see [tone](docs/tone.md)).
 
 `/ghorc:setup` creates `.claude/ghorc.json`. It checks the status
 line, the autocompact threshold, `.claude/ghorc.json`, the `CLAUDE.md` section and the git exclude, proposes
@@ -315,7 +318,9 @@ lead when the context fills up.
 
 Hardly. ghorc's guards do nothing in a project until `/ghorc:setup` creates `.claude/ghorc.json` there. What is on in
 every project: the decision-methods skill and the two method agents are listed, and a report check runs when one of
-those agents stops (`methods.enabled: false` in the project file switches the methods off).
+those agents stops (`methods.enabled: false` in the project file switches the methods off). The comment-tone skill is
+listed too. The comment guard acts only if you chose a mode for yourself (it is `off` until you do), and then in every
+project; `GHORC_COMMENT_GUARD=off` switches it off.
 </details>
 
 <details>
@@ -377,6 +382,7 @@ claude plugin marketplace remove ghorc
 | [with-herdr.md](docs/with-herdr.md) | optional terminal integration (`hc` and `herdr` backends) |
 | [troubleshooting.md](docs/troubleshooting.md) | denials, status line, watchdog, updating |
 | [features.md](docs/features.md) | each feature: what it does, its key, the default, how to turn it off |
+| [tone.md](docs/tone.md) | the comment-tone skill and the comment guard: modes, rules, logs, gaps |
 | [leak-response.md](docs/leak-response.md) | what to do when something private reached a public remote |
 | [evidence.md](docs/evidence.md) | what to measure and how |
 

@@ -35,12 +35,12 @@ function settings(dir, name, enabledPlugins) {
   fs.writeFileSync(path.join(dir, '.claude', name), JSON.stringify({ enabledPlugins }));
 }
 
-test('the setup lists 30 items; features and dupMethods are warn items, so the setup stays clean without them', () => {
+test('the setup lists 31 items; features and dupMethods are warn items, so the setup stays clean without them', () => {
   const home = mk('ghorc-sf-home-');
   const proj = tmpProject();
   try {
     const all = items(home, proj);
-    assert.equal(all.length, 30, all.map((i) => i.id).join(','));
+    assert.equal(all.length, 31, all.map((i) => i.id).join(','));
     for (const id of ['features', 'dupMethods']) assert.equal(all.find((i) => i.id === id).warn, true, id);
     const clean = (c) => lastJson(c.out).clean;
     const before = clean(setup(home, proj, ['--check']));
@@ -52,7 +52,7 @@ test('the setup lists 30 items; features and dupMethods are warn items, so the s
   }
 });
 
-test('the screen lists only the shipped box, pre-checked; it asks while the key is unset and stops asking once it is chosen', () => {
+test('the screen lists the shipped boxes (methods pre-checked, the guard unchecked); it asks while the key is unset and stops asking once it is chosen', () => {
   const home = mk('ghorc-sf-home-');
   const proj = tmpProject();
   try {
@@ -60,11 +60,14 @@ test('the screen lists only the shipped box, pre-checked; it asks while the key 
     assert.deepEqual(s, {
       screen: 'features',
       project: true,
-      boxes: [{ id: 'methods', label: 'decision methods and red-team critic', key: 'methods.enabled', checked: true }],
+      boxes: [
+        { id: 'methods', label: 'decision methods and red-team critic', key: 'methods.enabled', checked: true },
+        { id: 'commentTone', label: 'comment-tone guard', key: 'commentTone.enabled', checked: false, mode: '' },
+      ],
     });
     const f = item(home, proj, 'features');
     assert.equal(f.ok, false, 'an opted-in project with the key unset is listed');
-    assert.equal(f.current, 'not chosen (on)');
+    assert.equal(f.current, 'methods not chosen (on); comment-tone guard not chosen (off)');
     assert.deepEqual(readCfg(proj), { thresholds: { ctxPrepare: 120000, ctxHandoff: 150000 } }, 'the screen and check write nothing');
     const out = setup(home, proj, ['--check']).out;
     assert.match(out, /^WARN +features \[project\]/m);
@@ -81,15 +84,17 @@ test('answers: unchecked writes false, checked writes true; a re-run shows the c
     assert.equal(off.code, 0, off.out + off.err);
     assert.match(off.out, /methods\.enabled = false/);
     assert.equal(readCfg(proj).methods.enabled, false);
+    assert.deepEqual(readCfg(proj).commentTone, { enabled: false, mode: '' }, 'setup writes both keys');
+    assert.ok(off.out.includes('commentTone.enabled = false') && off.out.includes('commentTone.mode = ""'));
     assert.equal(readCfg(proj).checks.fast, 'npm run lint', 'other keys stay');
     assert.equal(screen(home, proj).boxes[0].checked, false, 'a re-run shows the current state');
     assert.equal(item(home, proj, 'features').ok, true);
-    assert.equal(item(home, proj, 'features').current, 'decision methods off');
+    assert.equal(item(home, proj, 'features').current, 'decision methods off; comment-tone guard off');
     const on = setup(home, proj, ['--interview', 'features', '--answers-stdin'], '{"checked": ["methods"]}');
     assert.equal(on.code, 0, on.out + on.err);
     assert.equal(readCfg(proj).methods.enabled, true, 'a yes is written, so the choice is on record');
     assert.equal(screen(home, proj).boxes[0].checked, true);
-    assert.equal(item(home, proj, 'features').current, 'decision methods on');
+    assert.equal(item(home, proj, 'features').current, 'decision methods on; comment-tone guard off');
   } finally {
     rm(home, proj);
   }
@@ -113,7 +118,11 @@ test('wrong answers write nothing and exit 1; no project file: no box, answers r
     }
     assert.equal(fs.readFileSync(path.join(proj, '.claude', 'ghorc.json'), 'utf8'), before);
     assert.equal(setup(home, proj, ['--interview', 'tickets']).code, 1, 'only the features screen exists');
-    assert.deepEqual(screen(home, bare), { screen: 'features', project: false, boxes: [] });
+    assert.deepEqual(screen(home, bare), {
+      screen: 'features',
+      project: false,
+      boxes: [{ id: 'commentTone', label: 'comment-tone guard', key: 'commentGuard', checked: false, level: 'user', mode: '' }],
+    });
     const r = setup(home, bare, ['--interview', 'features', '--answers-stdin'], '{"checked": ["methods"]}');
     assert.equal(r.code, 1);
     assert.match(r.out, /opt it in first/);

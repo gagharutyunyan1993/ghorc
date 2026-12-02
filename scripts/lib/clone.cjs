@@ -528,7 +528,7 @@ function copySeed(srcRoot, dstRoot, rel, stats) {
 }
 
 function ensureMeta(root) {
-  fs.mkdirSync(tmpDir(), { recursive: true });
+  fs.mkdirSync(tmpDir(), { recursive: true, mode: 0o700 });
   const raw = path.join(tmpDir(), `clones-${rootHash(root)}`);
   try {
     fs.mkdirSync(raw, { mode: 0o700 });

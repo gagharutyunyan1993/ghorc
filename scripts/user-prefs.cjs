@@ -1,13 +1,15 @@
 'use strict';
 // ghorc per-user answers: `user-prefs.cjs set <key> <json>` and `user-prefs.cjs get <key>` on <home>/.ghorc/user.json.
 // The file never sits in a repository. GHORC_USER_FILE overrides the path; GHORC_HOME overrides the home directory (tests).
-// The only key is publicRemotes: an array of strings (URL fragments of remotes the user counts as public); [] is an answer.
+// Keys: publicRemotes, an array of strings (URL fragments of remotes the user counts as public; [] is an answer), and commentGuard,
+// one of off, observe, enforce (the user's mode of the comment guard, see scripts/lib/tone-mode.cjs).
 // No npm dependencies.
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const KEYS = ['publicRemotes'];
+const KEYS = ['publicRemotes', 'commentGuard'];
+const GUARD_MODES = ['off', 'observe', 'enforce'];
 const MAX_ENTRIES = 100;
 const MAX_ENTRY_LENGTH = 256;
 
@@ -128,6 +130,10 @@ function normRemote(s) {
 // stored; the secret shapes are checked on the text as given, before that.
 function validate(key, value) {
   if (!KEYS.includes(key)) throw new Error(`unknown key "${key}" (known: ${KEYS.join(', ')})`);
+  if (key === 'commentGuard') {
+    if (typeof value !== 'string' || !GUARD_MODES.includes(value)) throw new Error(`commentGuard must be one of ${GUARD_MODES.join(', ')} (a JSON string, for example "observe")`);
+    return value;
+  }
   if (!Array.isArray(value) || value.some((x) => typeof x !== 'string')) throw new Error(`${key} must be a JSON array of strings ([] is an answer)`);
   if (value.length > MAX_ENTRIES) throw new Error(`${key} holds at most ${MAX_ENTRIES} entries`);
   const secret = secretShape(value);
@@ -171,7 +177,8 @@ if (require.main === module) {
       'user-prefs.cjs set <key> <json|->: writes one answer to the per-user file (<home>/.ghorc/user.json; GHORC_USER_FILE overrides the path, GHORC_HOME the home). ' +
         'With - as the value the JSON is read from stdin (echo \'["example.test/org"]\' | node user-prefs.cjs set publicRemotes -); free text belongs there, not on the command line. ' +
         `user-prefs.cjs get <key>: prints the answer as JSON, nothing when it is not set. Known keys: ${KEYS.join(', ')} ` +
-        '(publicRemotes: a JSON array of the remotes you count as public, each written host/owner or host/owner/repo, for example ["example.test/org"]; an ssh host alias is written alias/owner; ' +
+        '(commentGuard: "off", "observe" or "enforce", a JSON string, for example "observe": the comment guard mode for every project of this user; a project can only raise it; ' +
+        'publicRemotes: a JSON array of the remotes you count as public, each written host/owner or host/owner/repo, for example ["example.test/org"]; an ssh host alias is written alias/owner; ' +
         'it is stored in its normalised form (no scheme, no user part, no port); ' +
         'it matches the https and the ssh form of the URL, with or without a port, upper or lower case; a bare word without a dot is refused; [] is an answer). ' +
         'An unknown key, bad JSON, a wrong shape or a secret shape (credentials in a URL, a token, an e-mail address) is refused with exit 1; ' +
@@ -190,7 +197,7 @@ if (require.main === module) {
         throw new Error('the value is not valid JSON');
       }
       const r = set(key, value);
-      console.log(`+ ${r.file}: ${key}: ${countOf(r.value)}`);
+      console.log(`+ ${r.file}: ${key}: ${Array.isArray(r.value) ? countOf(r.value) : r.value}`);
     } else if (cmd === 'get') {
       if (!key) throw new Error('usage: user-prefs.cjs get <key>');
       if (!KEYS.includes(key)) throw new Error(`unknown key "${key}" (known: ${KEYS.join(', ')})`);

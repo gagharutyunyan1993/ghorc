@@ -1,11 +1,13 @@
 # Hooks, status line, watchdog and scripts
 
-ghorc registers eleven hook scripts (the call ledger has three entries; the git and CI retry guards are opt-in) in `hooks/hooks.json`. They are plain Node.js, make no network calls and never
+ghorc registers twelve hook scripts (the call ledger has three entries and the comment guard two; the git, CI retry
+and comment guards are opt-in) in `hooks/hooks.json`. They are plain Node.js, make no network calls and never
 rewrite a command or a file: a PreToolUse hook either stays silent (the call proceeds) or prints a deny decision with a
 reason. Every deny is also appended to the denial log (below), except the one of `report-check.cjs`: its reason would
 copy a string of the report into a shared log.
 
-**Only in projects that opted in** (one exception, `report-check.cjs`, see its section). ghorc is installed at user
+**Only in projects that opted in** (two exceptions, `report-check.cjs` and `comment-guard.cjs`, see their sections).
+ghorc is installed at user
 scope, so its hooks run in every project. They act only
 where `.claude/ghorc.json` exists (found from the cwd, its ancestors or the main repository root of a linked worktree;
 an unreadable file still counts). Without one every hook is silent: nothing is denied, blocked, reminded or written
@@ -707,8 +709,8 @@ up to 300 MB, so the report keeps the session after Claude Code deletes old tran
 
 **When it fires.** SubagentStop (`report-check.cjs stop`) and PreToolUse on `SubagentHandback`, both with a 10 s timeout. The
 SubagentStop matcher is `^ghorc:(red-team-critic|evidence-scout)$`: only those two agents are checked, by exact type.
-It acts in every project, with or without `.claude/ghorc.json`; this is the one hook that does. A project switches it
-off with `methods.enabled: false` in its project file.
+It acts in every project, with or without `.claude/ghorc.json`; `comment-guard.cjs` is the other hook that does. A
+project switches it off with `methods.enabled: false` in its project file.
 
 **What it does.** Reads the final message of the agent (`last_assistant_message`) and checks that it is one JSON report
 of the shape the agent is told to return (fields, enums, types). A report that fails is sent back once with the list of
@@ -761,11 +763,43 @@ with `clone.cjs drop` ([isolation.md](isolation.md#worker-clones)).
 **How to disable.** `lead.remind: false` drops the reminder for a plain main session; `GHORC_NO_AUTOSTART=1` never
 starts the watchdog.
 
+## comment-guard.cjs
+
+**When it fires.** PreToolUse with a 10 s timeout, registered twice: on `Bash|PowerShell`, and on the create and
+update note tools of a GitLab MCP server (the matcher is in `hooks/hooks.json`). Off by default. The setup box
+"comment-tone guard" or the user key `commentGuard` turns it on; `GHORC_COMMENT_GUARD=off` turns it off again. Unlike
+the guards above it does not wait for `.claude/ghorc.json`: the mode of the user file applies in every project, and the
+project file can only raise it. The second hook that acts without a project file, after `report-check.cjs`.
+
+**What it does.** For a call that posts a comment (`gh pr|issue comment|review`, `glab mr|issue note|comment`, or a
+note tool) it reads the text of the comment and checks it against 14 phrase and length rules (T1 to T14). In
+`observe` mode it allows the call and logs the ids; in `enforce` mode it denies with the rules found and the way out.
+A command without `gh ` or `glab ` as a word exits at once. A command that only mentions them is dropped before the
+mode is read. A body file in the project, the working directory or the temp directory is read; a body it cannot read,
+or that the same command writes first, is judged by the text of the command, phrases only (T1 to T11). The exception
+is a heredoc or here-string written into the body file, which is the body: a heredoc into `cat > f` or `cat >> f`
+whose text the shell does not expand (a quoted delimiter, or no `$` or backtick in it), a here-string that is the
+sole word piped into `Set-Content`, `Out-File` or `Add-Content`, or the literal `-Value` of one of them with no other
+value. After an earlier `cd`, a redirect to a dynamic target or an `exec` descriptor, the command text stands in.
+Every rule, the modes, the order of the sources and the gaps: [tone.md](tone.md).
+
+**What it stores.** The observe log `<tmp>/ghorc-<user>/tone-observe.log` and, on a deny, a line in `denials.log`.
+Both hold rule ids, a time, a session prefix and a surface word only, never a part of the comment. The observe log is
+not written when the tmp directory is not private or the log is a link, and the cleanup leaves both logs alone then.
+
+**Failure behavior.** Any internal error or unreadable input allows the call; an unreadable user or project file
+contributes nothing. At Claude Code's 10 s timeout the call goes through. An internal error also writes one stderr line
+without any comment text. No network call. The one child process it can start is a `git` call that finds the project
+file from a linked worktree, and only for a recognised comment call when `GHORC_COMMENT_GUARD` is unset and the user
+mode is below `enforce`.
+
 ## Denial log
 
-Every deny of the read, heavy-check, tabs, git and CI retry guards appends `<iso time> <session8> <hook> <reason>` to
-`<tmp>/ghorc-<user>/denials.log`; cleanup keeps 7 days. `/ghorc:status` (through `setup.cjs --check --status`) shows
-the counts per hook and the last lines:
+Every deny of the read, heavy-check, tabs, git, CI retry and comment guards appends
+`<iso time> <session8> <hook> <reason>` to
+`<tmp>/ghorc-<user>/denials.log`; cleanup keeps 7 days. The append goes only into a private tmp directory and a regular
+file, never through a link, and the file is capped at 1 MiB (the oldest half is dropped). `/ghorc:status` (through
+`setup.cjs --check --status`) shows the counts per hook and the last lines:
 
 ```
 status: role=lead (GHORC_ROLE not set)
@@ -849,7 +883,7 @@ its next poll. It also exits when its project root no longer exists.
 ## The leak-guard git hook
 
 `scripts/check-public.cjs --install-hook` writes `.git/hooks/pre-push`. It is a git hook, not a Claude Code hook: it is
-not in `hooks/hooks.json` and the count of eleven above does not change. It runs when you push from that clone, checks
+not in `hooks/hooks.json` and the count of twelve above does not change. It runs when you push from that clone, checks
 the pushed range against the denylist in `~/.ghorc/` and exits 1 on a finding or 2 when it cannot run. A worker clone and
 the unattended runner run git with an empty hooks directory, so they never trigger it ([features.md](features.md#leak-guard)).
 
@@ -875,6 +909,7 @@ the unattended runner run git with an empty hooks directory, so they never trigg
 - `report-check.cjs --file <path> --kind <red-team-critic|evidence-scout>`: checks a saved agent report by hand.
 - `check-public.cjs [--range <a..b>] [--preflight] [--install-hook] [--ci] [--show]` and `user-prefs.cjs set|get <key>`:
   the leak guard and the per-user answers ([features.md](features.md#governance-0160)).
+- `comment-guard.cjs` (stdin): the comment guard; `--help` describes it ([tone.md](tone.md)).
 - `check-skills.cjs [root]`: the size caps of skill listings, agent descriptions and SKILL.md files, and the checks
   of the methods package (CI runs it).
 

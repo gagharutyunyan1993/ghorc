@@ -18,7 +18,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { run, safeId, block } = require('./lib/hook-io.cjs');
-const { tmpDir, privateDir, repairPrivateDir } = require('./lib/tmp.cjs');
+const { tmpDir, privateDir, privateReady, plainOrMissing } = require('./lib/tmp.cjs');
 
 // The plugin-prefixed agent types the hook acts for, as the client reports them in `agent_type`. This is the only place in
 // the code that names them; the matcher of the SubagentStop group in hooks/hooks.json is the other.
@@ -254,25 +254,6 @@ function handle(payload, mode) {
 const LOG_MAX_BYTES = 1024 * 1024; // report-checks.jsonl is renamed to report-checks.jsonl.1 once it passes this
 const STATE_MAX_AGE_MS = 7 * 24 * 3600 * 1000; // a counter or marker file older than this is removed when report-check writes
 
-// A real directory this user owns and others cannot write to (the check of the watchdog and ctx files), made when missing.
-// One that is ours but group- or world-writable (a mkdir under umask 002 makes 0775) is repaired to 0700 first; a link, a
-// file or another user's directory stays refused.
-function privateReady(dir) {
-  try {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  } catch {
-    return false;
-  }
-  return repairPrivateDir(dir);
-}
-// A path that is a regular file, or does not exist yet: a link or anything else in its place is never written through.
-function plainOrMissing(file) {
-  try {
-    return fs.lstatSync(file).isFile();
-  } catch (e) {
-    return e.code === 'ENOENT';
-  }
-}
 function sweepState(dir, now = Date.now()) {
   if (!privateDir(dir)) return; // a directory that is a link, or not ours, is left alone
   try {

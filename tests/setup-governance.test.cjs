@@ -44,8 +44,8 @@ test('the three items exist, are warn items, never owner decisions, and only den
   const proj = tmpProject();
   try {
     const all = lastJson(setup(home, proj, ['--check']).out).items;
-    assert.equal(all.length, 30);
-    assert.equal(all.filter((i) => i.warn).length, 21, 'warn items: 18 before plus the three');
+    assert.equal(all.length, 31);
+    assert.equal(all.filter((i) => i.warn).length, 22, 'warn items: 18 before plus the three, plus ownGuard');
     for (const id of ['localFiles', 'userPrefs', 'denylist']) {
       const i = all.find((x) => x.id === id);
       assert.ok(i, id);
@@ -55,7 +55,7 @@ test('the three items exist, are warn items, never owner decisions, and only den
       assert.equal(i.ok, true, `${id}: nothing to do without a project file, GHORC_OWNER or a git repository`);
     }
     assert.equal(all.find((i) => i.id === 'denylist').ownerOnly, true);
-    assert.equal(all.filter((i) => i.ownerOnly).length, 1);
+    assert.deepEqual(all.filter((i) => i.ownerOnly).map((i) => i.id), ['denylist', 'ownGuard']);
   } finally {
     rm(home, proj);
   }
@@ -250,8 +250,8 @@ test('userPrefs: unset is ok off-owner and a warning for the owner; the intervie
   try {
     const off = item(home, proj, 'userPrefs');
     assert.equal(off.ok, true, 'not the owner, not named: nothing to ask');
-    assert.equal(off.current, 'not set');
-    assert.equal(off.what, `${userFileOf(home)}: publicRemotes`);
+    assert.equal(off.current, 'not set; commentGuard not set');
+    assert.equal(off.what, `${userFileOf(home)}: publicRemotes, commentGuard`);
     const owner = { GHORC_OWNER: '1' };
     assert.equal(item(home, proj, 'userPrefs', owner).ok, false, 'owner and unset');
     assert.match(setup(home, proj, ['--check'], '', owner).out, /^WARN +userPrefs \[global\]/m);
@@ -260,7 +260,10 @@ test('userPrefs: unset is ok off-owner and a warning for the owner; the intervie
       screen: 'userPrefs',
       file: userFileOf(home),
       invalid: false,
-      keys: [{ key: 'publicRemotes', question: 'Remotes you consider public (comma list, each as host/owner or host/owner/repo)', set: false, count: 0 }],
+      keys: [
+        { key: 'publicRemotes', question: 'Remotes you consider public (comma list, each as host/owner or host/owner/repo)', set: false, count: 0 },
+        { key: 'commentGuard', question: 'Comment guard mode for every project of this user (off, observe or enforce)', set: false, value: null },
+      ],
     });
     const r = answer(home, proj, 'userPrefs', { publicRemotes: ['example.test/acme'] });
     assert.equal(r.code, 0, r.out);
@@ -268,13 +271,13 @@ test('userPrefs: unset is ok off-owner and a warning for the owner; the intervie
     assert.ok(!r.out.includes('example.test/acme'), 'the stored entry is counted, not printed');
     assert.deepEqual(JSON.parse(fs.readFileSync(userFileOf(home), 'utf8')), { publicRemotes: ['example.test/acme'] });
     assert.equal(item(home, proj, 'userPrefs', owner).ok, true);
-    assert.equal(item(home, proj, 'userPrefs', owner).current, '1 entry');
+    assert.equal(item(home, proj, 'userPrefs', owner).current, '1 entry; commentGuard not set');
     assert.ok(!setup(home, proj, ['--check'], '', owner).out.includes('example.test/acme'), 'setup --check never echoes the entries');
     assert.ok(!JSON.stringify(screen(home, proj, 'userPrefs')).includes('example.test/acme'), 'nor does the screen');
     assert.equal(screen(home, proj, 'userPrefs').keys[0].set, true);
     assert.equal(answer(home, proj, 'userPrefs', { publicRemotes: [] }).code, 0);
     assert.equal(item(home, proj, 'userPrefs', owner).ok, true, '[] counts as an answer');
-    assert.equal(item(home, proj, 'userPrefs', owner).current, '0 entries');
+    assert.equal(item(home, proj, 'userPrefs', owner).current, '0 entries; commentGuard not set');
     assert.equal(runScript('user-prefs.cjs', '', { args: ['get', 'publicRemotes'], env: { ...BLANK, GHORC_HOME: home } }).out, '[]\n', 'the same file the prefs script reads');
   } finally {
     rm(home, proj);
@@ -462,7 +465,8 @@ test('the status block opens with the feature block: opted in, and each shipped 
     lines = status(bare);
     assert.ok(lines.includes('status: opted in: no (run /ghorc:setup)'), lines.join('\n'));
     assert.ok(lines.includes('status: feature methods: on (default)'));
-    assert.equal(lines.filter((l) => l.startsWith('status: feature ')).length, 1, 'one line per shipped feature: only methods');
+    assert.deepEqual(lines.filter((l) => l.startsWith('status: feature ')).map((l) => l.split(':')[1].trim().split(' ')[1]), ['methods', 'commentTone'], 'one line per shipped feature');
+    assert.ok(lines.includes('status: feature commentTone: off (default)'));
   } finally {
     rm(home, proj, bare);
   }

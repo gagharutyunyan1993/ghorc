@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { checkSkills, frontmatter, CAPS } = require('../scripts/check-skills.cjs');
+const { checkSkills, frontmatter, CAPS, CAPPED_SKILLS } = require('../scripts/check-skills.cjs');
 
 const SCRIPT = path.join(__dirname, '..', 'scripts', 'check-skills.cjs');
 const SKILL = 'methodology-driven-thinking';
@@ -69,6 +69,27 @@ test('a clean package passes, exit 0', () => {
 
 test('the caps are the agreed numbers', () => {
   assert.deepEqual(CAPS, { listingEntry: 1536, agentDescription: 350, skillLines: 500, skillsTotal: 4000 });
+});
+
+test('per-skill cap: a capped skill at 300 passes, at 301 fails; an uncapped long one passes', () => {
+  assert.equal(CAPPED_SKILLS[0], 'comment-tone');
+  const put1 = (root, name, n) => put(root, `skills/${name}/SKILL.md`, `${fm({ name, description: 'x'.repeat(n) })}
+B
+`);
+  withFixture({}, (root) => {
+    put1(root, 'comment-tone', 300);
+    assert.deepEqual(checkSkills(root).errors, []);
+  });
+  withFixture({}, (root) => {
+    put1(root, 'comment-tone', 301);
+    const r = run(root);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /comment-tone.* 301 chars \(> 300\)/);
+  });
+  withFixture({}, (root) => {
+    put1(root, 'long-uncapped', 900);
+    assert.deepEqual(checkSkills(root).errors, []);
+  });
 });
 
 test('cap: a listing entry over 1,536 characters fails, 1,536 passes', () => {
