@@ -3,6 +3,7 @@ Updated: <date, time>   Session: <session_id>   seq: <N, +1 on every write>   ha
 
 ## Package, stage, next step
 - Package: <ID>   Stage: <stage>
+- Ticket: <slug> (<ticket.dir>/<slug>/status.json)
 - Next step: <one action>
 
 ## Branch, worktree, SHA

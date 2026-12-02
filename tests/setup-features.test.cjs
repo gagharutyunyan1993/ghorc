@@ -1,5 +1,5 @@
 'use strict';
-// Setup screen of 0.15.0: the item `features` (one box, decision methods and red-team critic, pre-checked), the item
+// Setup screen of 0.15.0 (the ticket box and its group of 0.19.0 are covered at the end): the item `features` (one box, decision methods and red-team critic, pre-checked), the item
 // `dupMethods` (a second copy of the methods at user, project or local scope), `check-config --get`, and what methods.enabled
 // false switches off (the skill preamble and report-check).
 const test = require('node:test');
@@ -64,6 +64,13 @@ test('the screen lists the shipped boxes (methods pre-checked, the guard uncheck
         { id: 'methods', label: 'decision methods and red-team critic', key: 'methods.enabled', checked: true },
         { id: 'commentTone', label: 'comment-tone guard', key: 'commentTone.enabled', checked: false, mode: '' },
         { id: 'review', label: 'MR review (/ghorc:mr-review)', key: 'review.enabled', checked: false, level: '' },
+        {
+          id: 'ticket',
+          label: 'ticket pipeline (/ghorc:ticket)',
+          key: 'ticket.enabled',
+          checked: false,
+          values: { baseBranch: '', branchPattern: '{author}/{id}-{slug}', commitLanguage: 'en', authorPrefix: '' },
+        },
       ],
     });
     const f = item(home, proj, 'features');
@@ -410,4 +417,109 @@ test('the setup skill and --help name both items and the screen command', () => 
   const help = runScript('setup.cjs', '', { args: ['--help'] }).out;
   assert.match(help, /--interview features/);
   assert.match(help, /features, dupMethods/);
+});
+
+const userFile = (home) => path.join(home, '.ghorc', 'user.json');
+const answer = (home, proj, body) => setup(home, proj, ['--interview', 'features', '--answers-stdin'], typeof body === 'string' ? body : JSON.stringify(body));
+
+test('ticket box: unchecked by default, writes ticket.enabled true or false, adds no setup item and no required choice', () => {
+  const home = mk('ghorc-sf-home-');
+  const proj = tmpProject();
+  try {
+    assert.equal(items(home, proj).length, 31, 'the item count is unchanged');
+    const box = () => screen(home, proj).boxes.find((b) => b.id === 'ticket');
+    assert.equal(box().checked, false);
+    assert.equal(box().key, 'ticket.enabled');
+    const on = answer(home, proj, { checked: ['ticket'] });
+    assert.equal(on.code, 0, on.out + on.err);
+    assert.match(on.out, /ticket\.enabled = true/);
+    assert.equal(readCfg(proj).ticket.enabled, true);
+    assert.equal(box().checked, true);
+    assert.equal(answer(home, proj, { checked: ['methods'] }).code, 0);
+    assert.equal(readCfg(proj).ticket.enabled, false, 'an unchecked box is written false');
+    assert.equal(get(proj, 'ticket.enabled').out, 'false\n');
+    assert.equal(get(proj, 'ticket.dir').out, '".claude/ghorc-tickets"\n');
+  } finally {
+    rm(home, proj);
+  }
+});
+
+test('ticket group: the project keys go to the project file, authorPrefix only to the per-user file', () => {
+  const home = mk('ghorc-sf-home-');
+  const proj = tmpProject();
+  try {
+    const r = answer(home, proj, {
+      checked: ['methods', 'ticket'],
+      ticket: { baseBranch: 'develop', branchPattern: '{author}/{slug}', commitLanguage: 'de', authorPrefix: 'alice' },
+    });
+    assert.equal(r.code, 0, r.out + r.err);
+    const cfg = readCfg(proj);
+    assert.deepEqual(cfg.project, { baseBranch: 'develop', branchPattern: '{author}/{slug}', commitLanguage: 'de' });
+    assert.ok(!JSON.stringify(cfg).includes('alice'), 'authorPrefix never reaches the project file');
+    assert.equal(JSON.parse(fs.readFileSync(userFile(home), 'utf8')).authorPrefix, 'alice');
+    const box = screen(home, proj).boxes.find((b) => b.id === 'ticket');
+    assert.deepEqual(box.values, { baseBranch: 'develop', branchPattern: '{author}/{slug}', commitLanguage: 'de', authorPrefix: 'alice' });
+    // a partial group touches only what it names
+    assert.equal(answer(home, proj, { checked: ['ticket'], ticket: { commitLanguage: 'en' } }).code, 0);
+    assert.equal(readCfg(proj).project.baseBranch, 'develop');
+    assert.equal(readCfg(proj).project.commitLanguage, 'en');
+    // the key is also reachable through user-prefs
+    const get1 = runScript('user-prefs.cjs', '', { args: ['get', 'authorPrefix'], env: { GHORC_HOME: home, GHORC_USER_FILE: '' } });
+    assert.equal(get1.out, '"alice"\n');
+  } finally {
+    rm(home, proj);
+  }
+});
+
+test('ticket group: a wrong answer exits 1 and writes nothing (project file and user file)', () => {
+  const home = mk('ghorc-sf-home-');
+  const proj = tmpProject();
+  try {
+    const before = fs.readFileSync(path.join(proj, '.claude', 'ghorc.json'), 'utf8');
+    const bad = [
+      [{ checked: ['methods'], ticket: { baseBranch: 'main' } }, /belongs to a checked ticket box/],
+      [{ checked: ['ticket'], ticket: 'main' }, /ticket must be an object/],
+      [{ checked: ['ticket'], ticket: { nope: 'x' } }, /unknown key\(s\) nope/],
+      [{ checked: ['ticket'], ticket: { baseBranch: 7 } }, /ticket\.baseBranch must be a string/],
+      [{ checked: ['ticket'], ticket: { baseBranch: 'a b' } }, /ticket\.baseBranch must be a branch name/],
+      [{ checked: ['ticket'], ticket: { branchPattern: '{author}/{id}' } }, /must contain \{slug\}/],
+      [{ checked: ['ticket'], ticket: { commitLanguage: 'eng' } }, /two letters/],
+      [{ checked: ['ticket'], ticket: { baseBranch: 'main', authorPrefix: 'a b' } }, /authorPrefix must be/],
+      [{ checked: ['ticket'], ticket: { authorPrefix: '../x' } }, /authorPrefix must be/],
+    ];
+    for (const [body, re] of bad) {
+      const r = answer(home, proj, body);
+      assert.equal(r.code, 1, JSON.stringify(body));
+      assert.match(r.out + r.err, re, JSON.stringify(body));
+    }
+    assert.equal(fs.readFileSync(path.join(proj, '.claude', 'ghorc.json'), 'utf8'), before);
+    assert.ok(!fs.existsSync(userFile(home)), 'no user file was created');
+  } finally {
+    rm(home, proj);
+  }
+});
+
+test('ticket box without a project file is refused; the exclude item lists the profile and the ticket dir', () => {
+  const home = mk('ghorc-sf-home-');
+  const bare = bareProject();
+  try {
+    const r = answer(home, bare, { checked: ['ticket'] });
+    assert.equal(r.code, 1);
+    assert.match(r.out, /opt it in first/);
+    assert.ok(!screen(home, bare).boxes.some((b) => b.id === 'ticket'), 'no box without a project file');
+    const ex = item(home, bare, 'exclude');
+    assert.match(ex.what, /\.claude\/ghorc-out\/, \.claude\/ghorc-profile\.md, \.claude\/ghorc-tickets\//);
+  } finally {
+    rm(home, bare);
+  }
+});
+
+test('the setup and status skills name the ticket box and the group; status stays within its block cap', () => {
+  const setupSkill = fs.readFileSync(path.join(ROOT, 'skills', 'setup', 'SKILL.md'), 'utf8');
+  for (const word of ['ticket.enabled', 'authorPrefix', 'branchPattern', 'baseBranch', 'commitLanguage', '.claude/ghorc-profile.md']) {
+    assert.ok(setupSkill.includes(word), `skills/setup/SKILL.md names ${word}`);
+  }
+  const status = fs.readFileSync(path.join(ROOT, 'skills', 'status', 'SKILL.md'), 'utf8');
+  assert.match(status, /one block of at most 12 lines/);
+  assert.ok(status.includes('ticket: on'));
 });

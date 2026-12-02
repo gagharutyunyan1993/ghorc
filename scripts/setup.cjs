@@ -10,7 +10,8 @@ const { slotConfig } = require('./lib/slots.cjs');
 
 const PLUGIN_ROOT = path.join(__dirname, '..');
 const MARKER = '<!-- ghorc -->';
-const EXCLUDE_LINES = ['.claude/ghorc-out/']; // the ctx files live in the tmp dir since 0.11
+// the ctx files live in the tmp dir since 0.11; the profile and the default ticket dir are local working files (0.19.0)
+const EXCLUDE_LINES = ['.claude/ghorc-out/', '.claude/ghorc-profile.md', '.claude/ghorc-tickets/'];
 // Item `localFiles` ("yes", a shared repository): the project file stays out of git. Apart from EXCLUDE_LINES, because the item
 // `exclude` is part of "--apply all" and this one is the user's answer.
 const LOCAL_FILE_LINES = ['.claude/ghorc.json'];
@@ -131,7 +132,30 @@ const FEATURE_BOXES = [
   { id: 'methods', key: 'methods.enabled', label: 'decision methods and red-team critic' },
   { id: 'commentTone', key: 'commentTone.enabled', label: 'comment-tone guard', unchecked: true },
   { id: 'review', key: 'review.enabled', label: 'MR review (/ghorc:mr-review)', unchecked: true },
+  { id: 'ticket', key: 'ticket.enabled', label: 'ticket pipeline (/ghorc:ticket)', unchecked: true },
 ];
+const TICKET_BOX = FEATURE_BOXES.find((b) => b.id === 'ticket');
+// The ticket group of the features answer: { "ticket": { baseBranch, branchPattern, commitLanguage, authorPrefix } }, only with the
+// ticket box checked. The first three go to the project keys project.<name>; authorPrefix goes to the per-user file, never the project.
+const TICKET_GROUP = ['baseBranch', 'branchPattern', 'commitLanguage', 'authorPrefix'];
+const TICKET_DEFAULTS = { baseBranch: '', branchPattern: '{author}/{id}-{slug}', commitLanguage: 'en' };
+function ticketGroupProblem(g) {
+  if (!isObject(g)) return 'ticket must be an object like {"baseBranch": "main", "branchPattern": "{author}/{id}-{slug}", "commitLanguage": "en", "authorPrefix": "alice"}';
+  const bad = Object.keys(g).filter((k) => !TICKET_GROUP.includes(k));
+  if (bad.length) return `ticket: unknown key(s) ${bad.join(', ')} (known: ${TICKET_GROUP.join(', ')})`;
+  for (const k of Object.keys(g)) if (typeof g[k] !== 'string') return `ticket.${k} must be a string`;
+  if (Object.hasOwn(g, 'baseBranch') && (/[\s\x00-\x1f~^:?*[\\]/.test(g.baseBranch) || g.baseBranch.startsWith('-') || g.baseBranch.length > 200)) return 'ticket.baseBranch must be a branch name ("" detects the default branch)';
+  if (Object.hasOwn(g, 'branchPattern') && (!g.branchPattern.includes('{slug}') || g.branchPattern.length > 200 || /\s/.test(g.branchPattern))) return 'ticket.branchPattern must contain {slug} and no blank, for example {author}/{id}-{slug}';
+  if (Object.hasOwn(g, 'commitLanguage') && !/^[A-Za-z]{2}$/.test(g.commitLanguage)) return 'ticket.commitLanguage must be two letters, for example en';
+  if (Object.hasOwn(g, 'authorPrefix')) {
+    try {
+      userPrefs.validate('authorPrefix', g.authorPrefix);
+    } catch (e) {
+      return e.message;
+    }
+  }
+  return null;
+}
 const REVIEW_BOX = FEATURE_BOXES.find((b) => b.id === 'review');
 const REVIEW_LEVELS = reviewLevel.LEVELS; // what a checked review box may ask (the answer reviewLevel; optional)
 const TONE_BOX = FEATURE_BOXES.find((b) => b.id === 'commentTone');
@@ -409,6 +433,15 @@ function featuresScreen(cwd) {
     boxes.find((b) => b.id === TONE_BOX.id).mode = TONE_MODES.includes(m) ? m : '';
     const lv = getPath(cfg, 'review.level');
     boxes.find((b) => b.id === REVIEW_BOX.id).level = REVIEW_LEVELS.includes(lv) ? lv : '';
+    // the current values of the ticket group (the keys it writes; authorPrefix comes from the per-user file)
+    const u = userPrefs.read();
+    const values = {};
+    for (const k of ['baseBranch', 'branchPattern', 'commitLanguage']) {
+      const v = getPath(cfg, `project.${k}`);
+      values[k] = typeof v === 'string' ? v : TICKET_DEFAULTS[k];
+    }
+    values.authorPrefix = u.state === 'ok' && typeof u.data.authorPrefix === 'string' ? u.data.authorPrefix : '';
+    boxes.find((b) => b.id === TICKET_BOX.id).values = values;
   } else {
     // no project file: only the guard box, answered at user level (commentGuard in the per-user file)
     const u = userPrefs.read();
@@ -426,7 +459,7 @@ function featuresScreen(cwd) {
 function applyFeatures(cwd, answers) {
   const screen = featuresScreen(cwd);
   if (!isObject(answers) || !Array.isArray(answers.checked) || answers.checked.some((x) => typeof x !== 'string')) {
-    throw new Error(`answers must be JSON like {"checked": ["methods"]}: the ids of the checked boxes ([] unchecks all; a checked "commentTone" needs "commentToneMode": "observe" or "enforce"; a checked "review" may add "reviewLevel": one of ${REVIEW_LEVELS.join(', ')})`);
+    throw new Error(`answers must be JSON like {"checked": ["methods"]}: the ids of the checked boxes ([] unchecks all; a checked "commentTone" needs "commentToneMode": "observe" or "enforce"; a checked "review" may add "reviewLevel": one of ${REVIEW_LEVELS.join(', ')}; a checked "ticket" may add "ticket": {${TICKET_GROUP.join(', ')}})`);
   }
   const unknown = answers.checked.filter((id) => !FEATURE_BOXES.some((b) => b.id === id));
   if (unknown.length) throw new Error(`unknown box(es): ${unknown.join(', ')} (known: ${FEATURE_BOXES.map((b) => b.id).join(', ')})`);
@@ -436,6 +469,14 @@ function applyFeatures(cwd, answers) {
   const level = answers.reviewLevel;
   if (levelGiven && !REVIEW_LEVELS.includes(level)) throw new Error(`reviewLevel must be one of ${REVIEW_LEVELS.join(', ')} (or left out); got ${typeof level === 'string' ? JSON.stringify(level.slice(0, 20)) : typeof level}`);
   if (levelGiven && !reviewOn) throw new Error('reviewLevel belongs to a checked review box');
+  const ticketOn = answers.checked.includes(TICKET_BOX.id);
+  const groupGiven = Object.hasOwn(answers, 'ticket') && answers.ticket !== undefined;
+  const group = groupGiven ? answers.ticket : {};
+  if (groupGiven) {
+    const why = ticketGroupProblem(group);
+    if (why) throw new Error(why);
+    if (!ticketOn) throw new Error('the ticket group belongs to a checked ticket box');
+  }
   const modeGiven = Object.hasOwn(answers, 'commentToneMode');
   const mode = answers.commentToneMode;
   if (!screen.project && answers.checked.some((id) => id !== TONE_BOX.id)) throw new Error('no .claude/ghorc.json in this project: opt it in first (setup.cjs --apply config)');
@@ -449,9 +490,15 @@ function applyFeatures(cwd, answers) {
     for (const b of FEATURE_BOXES) setPath(o, b.key, answers.checked.includes(b.id));
     setPath(o, 'commentTone.mode', toneOn ? mode : '');
     if (levelGiven) setPath(o, 'review.level', level);
+    for (const k of ['baseBranch', 'branchPattern', 'commitLanguage']) if (Object.hasOwn(group, k)) setPath(o, `project.${k}`, group[k]);
   });
   const diff = [...FEATURE_BOXES.map((b) => `+ ${dst}: ${b.key} = ${answers.checked.includes(b.id)}`), `+ ${dst}: commentTone.mode = ${JSON.stringify(toneOn ? mode : '')}`];
   if (levelGiven) diff.push(`+ ${dst}: review.level = ${JSON.stringify(level)}`);
+  for (const k of ['baseBranch', 'branchPattern', 'commitLanguage']) if (Object.hasOwn(group, k)) diff.push(`+ ${dst}: project.${k} = ${JSON.stringify(group[k])}`);
+  if (Object.hasOwn(group, 'authorPrefix')) {
+    const r = userPrefs.set('authorPrefix', group.authorPrefix); // checked above; the per-user file, never the project file
+    diff.push(`+ ${r.file}: authorPrefix: ${JSON.stringify(r.value)}`);
+  }
   return { dst, diff };
 }
 
@@ -572,7 +619,7 @@ function applyUserPrefs(answers) {
 }
 
 const INTERVIEWS = ['features', 'localFiles', 'userPrefs'];
-const ANSWER_EXAMPLE = { features: '{"checked": ["methods"]} (a checked "commentTone" adds "commentToneMode": "observe"|"enforce"; a checked "review" may add "reviewLevel": "low"|"medium"|"high"|"xhigh"|"max")', localFiles: '{"shared": true}', userPrefs: '{"publicRemotes": ["example.test/org"]}' };
+const ANSWER_EXAMPLE = { features: '{"checked": ["methods"]} (a checked "commentTone" adds "commentToneMode": "observe"|"enforce"; a checked "review" may add "reviewLevel": "low"|"medium"|"high"|"xhigh"|"max"; a checked "ticket" may add "ticket": {"baseBranch": "main", "branchPattern": "{author}/{id}-{slug}", "commitLanguage": "en", "authorPrefix": "alice"})', localFiles: '{"shared": true}', userPrefs: '{"publicRemotes": ["example.test/org"]}' };
 
 // Builds the item list: { id, scope, what, current, recommended, why, ok, owner, warn }.
 // opts.project: the autocompact item targets <root>/.claude/settings.local.json instead of the global user settings.
@@ -937,7 +984,7 @@ function check(cwd, opts = {}) {
       : methodsChosen && toneChosen && reviewChosen
         ? 'as chosen'
         : 'show the checkbox screen: --interview features; then pass the answers: --interview features --answers-stdin',
-    why: 'decision methods and red-team critic (skill, /ghorc:method, the two agents and their report check); unchecked, the skill stops at its preamble and the report check stays off in this project. The comment-tone guard checks the text of an MR, PR or issue comment before it is posted; checked, it asks observe or enforce. MR review (/ghorc:mr-review) is off until checked; checked, it may ask the default depth',
+    why: 'decision methods and red-team critic (skill, /ghorc:method, the two agents and their report check); unchecked, the skill stops at its preamble and the report check stays off in this project. The comment-tone guard checks the text of an MR, PR or issue comment before it is posted; checked, it asks observe or enforce. MR review (/ghorc:mr-review) is off until checked; checked, it may ask the default depth. The ticket pipeline (/ghorc:ticket) is off until checked; checked, it may ask the base branch, the branch pattern, the commit language and your author prefix',
     ok: !hasProject || (methodsChosen && toneChosen && reviewChosen),
     boxes: featuresScreen(cwd).boxes,
   });

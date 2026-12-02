@@ -6,12 +6,16 @@
 // A third kind of key, `repos.<origin>`, holds the review depth of one repository (one of the five depth words): <origin> is the remote
 // in the normRemote form (host/path), the value is stored under `repos` in the file. It is not in KEYS (KEYS lists the fixed keys the
 // setup screens ask); isKey() accepts both.
+// A fourth key, authorPrefix (a short name used in the {author} token of project.branchPattern, 0.19.0), is a user answer too: it
+// never sits in the project file. It is asked through the ticket group of the features screen, so it is not in KEYS either.
 // No npm dependencies.
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
 const KEYS = ['publicRemotes', 'commentGuard'];
+const OPTIONAL_KEYS = ['authorPrefix'];
+const AUTHOR_PREFIX = /^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,31})?$/;
 const GUARD_MODES = ['off', 'observe', 'enforce'];
 const REPO_PREFIX = 'repos.';
 const DEPTHS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -131,7 +135,7 @@ function normRemote(s) {
 }
 
 const isRepoKey = (key) => typeof key === 'string' && key.startsWith(REPO_PREFIX);
-const isKey = (key) => KEYS.includes(key) || isRepoKey(key);
+const isKey = (key) => KEYS.includes(key) || OPTIONAL_KEYS.includes(key) || isRepoKey(key);
 
 // The normalised origin of a `repos.<origin>` key (host/path; a host without a dot is an ssh host alias, as in publicRemotes, so
 // `alias:owner/repo` and `alias/owner/repo` are fine), or throws with the reason. A secret shape in the key as written is
@@ -161,7 +165,13 @@ function repoDepth(data, remote) {
 // The entries come back normalised (normRemote: no scheme, no user part, no port), so nothing that was written before an @ is ever
 // stored; the secret shapes are checked on the text as given, before that.
 function validate(key, value) {
-  if (!isKey(key)) throw new Error(`unknown key "${key}" (known: ${KEYS.join(', ')}, repos.<origin>)`);
+  if (!isKey(key)) throw new Error(`unknown key "${key}" (known: ${[...KEYS, ...OPTIONAL_KEYS].join(', ')}, repos.<origin>)`);
+  if (key === 'authorPrefix') {
+    if (typeof value !== 'string' || !AUTHOR_PREFIX.test(value)) throw new Error('authorPrefix must be a JSON string of letters, digits, dot, underscore or dash (at most 32, starting with a letter or digit; "" is an answer)');
+    const secret = secretShape(value);
+    if (secret) throw new Error(refusal(secret));
+    return value;
+  }
   if (isRepoKey(key)) {
     repoOrigin(key);
     if (typeof value !== 'string' || !DEPTHS.includes(value)) throw new Error(`${REPO_PREFIX}<origin> must be one of ${DEPTHS.join(', ')} (a JSON string, for example "high")`);
@@ -221,6 +231,7 @@ if (require.main === module) {
         'publicRemotes: a JSON array of the remotes you count as public, each written host/owner or host/owner/repo, for example ["example.test/org"]; an ssh host alias is written alias/owner; ' +
         'it is stored in its normalised form (no scheme, no user part, no port); ' +
         'it matches the https and the ssh form of the URL, with or without a port, upper or lower case; a bare word without a dot is refused; [] is an answer). ' +
+        'authorPrefix: the short name used by the {author} token of project.branchPattern (a JSON string, for example "alice"; "" is an answer). ' +
         'repos.<origin>: the review depth of one repository without a project file, one of low, medium, high, xhigh, max (a JSON string); <origin> is the remote written host/path, in any spelling, for example repos.example.com/team/project; ' +
         'An unknown key, bad JSON, a wrong shape or a secret shape (credentials in a URL, a token, an e-mail address) is refused with exit 1; ' +
         'set prints how many entries it stored, never the entries; a file that is not a JSON object is never overwritten.',
@@ -241,7 +252,7 @@ if (require.main === module) {
       console.log(`+ ${r.file}: ${r.key}: ${Array.isArray(r.value) ? countOf(r.value) : r.value}`);
     } else if (cmd === 'get') {
       if (!key) throw new Error('usage: user-prefs.cjs get <key>');
-      if (!isKey(key)) throw new Error(`unknown key "${key}" (known: ${KEYS.join(', ')}, repos.<origin>)`);
+      if (!isKey(key)) throw new Error(`unknown key "${key}" (known: ${[...KEYS, ...OPTIONAL_KEYS].join(', ')}, repos.<origin>)`);
       const cur = read();
       if (cur.state === 'invalid') throw new Error(`${userFile()} is not a JSON object`);
       if (isRepoKey(key)) {

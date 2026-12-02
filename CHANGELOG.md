@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.19.0 - 2026-12-03
+
+### Security-relevant
+- Nothing is pushed or posted without the owner's approval wording, recorded by `ticket.cjs authority record` and
+  cited by the lead before any push. Ticket artifacts stay local (`.claude/ghorc-tickets/`, excluded from git), and
+  only the lead writes them. No new hook and no network call of ghorc's own.
+
+### Added
+- `/ghorc:ticket`, a pipeline of eight stages (Spec, Plan, Tasks, Analyze, Implement, Review, Update, Deliver) with
+  two owner gates (after Spec and after Analyze), a Deliver approval, and a light or full size.
+- `scripts/ticket.cjs`: `new`, `status`, `list`, `stage`, `gate`, `check-plan`, `profile`, `branch`,
+  `authority record`, `docs-delta`, `reviewed` (sets `reviewedSha`), `block`. State is `status.json`, schema
+  `ghorc-ticket/1`.
+- Config sections `ticket` (`enabled`, `dir`) and `project` (`baseBranch`, `mrTemplate`, `branchPattern`,
+  `commitLanguage`); the per-user key `authorPrefix` in `~/.ghorc/user.json`.
+- A project profile, `.claude/ghorc-profile.md`, pasted into briefs; a `ticket` box on the features screen
+  (default off), an interview group, and two exclude lines (the profile and the ticket directory).
+- A lead triage route `Route: trivial | standard | ticket - <reason>`; `docs/ticket.md`; trigger evals in
+  `evals/ticket/`.
+
+### Changed
+- Problems under `ticket` and under `project.baseBranch`, `mrTemplate`, `branchPattern` and `commitLanguage` are
+  fatal. `project.host`, `project.repo` and the `project` type stay reported only; an unknown key stays non-fatal.
+- `ticket.cjs` refuses when `ticket.enabled` is not true (except `help`, `list`), on an invalid project file, and
+  for `stage deliver` while `unattended.enabled` is true. Slugs that are device names are refused.
+- The setup box and exclude lines add no setup item; the item count is unchanged.
+
 ## 0.18.0 - 2026-12-03
 
 ### Security-relevant
