@@ -346,3 +346,18 @@ test('P2-5: cleanup removes handoff-*.json flags older than maxAgeDays and keeps
   assert.equal(fs.existsSync(newF), true, 'fresh flag kept');
   fs.rmSync(newF, { force: true });
 });
+
+test('F6: a subagent or a worker may not Write/Edit/MultiEdit/NotebookEdit into <tmp>/workers/; the lead and other paths are untouched', () => {
+  const { cwd, s } = project(1000);
+  const inside = path.join(tmpLib.tmpDir(), 'workers', '00000000-0000-4000-8000-000000000001.json');
+  const outside = path.join(cwd, 'notes.md');
+  for (const [tool, key] of [['Write', 'file_path'], ['Edit', 'file_path'], ['MultiEdit', 'file_path'], ['NotebookEdit', 'notebook_path']]) {
+    const sub = call(pre(cwd, s, tool, { [key]: inside }, { agent_id: 'a1' }));
+    assert.ok(isDeny(sub), `${tool} by a subagent`);
+    assert.match(sub.out, /workers/);
+    const wk = call(pre(cwd, s, tool, { [key]: inside }), { GHORC_ROLE: 'worker' });
+    assert.ok(isDeny(wk), `${tool} by a worker`);
+    assert.ok(!isDeny(call(pre(cwd, s, tool, { [key]: outside }, { agent_id: 'a1' }))), `${tool} elsewhere`);
+  }
+  assert.ok(!isDeny(call(pre(cwd, s, 'Write', { file_path: inside }))), 'the lead is not a worker');
+});

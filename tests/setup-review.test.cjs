@@ -26,12 +26,12 @@ const addOrigin = (proj, url) => {
   spawnSync('git', ['remote', 'add', 'origin', url], { cwd: proj });
 };
 
-test('the review box is on the screen, unchecked, with an empty level; the setup keeps 31 items', () => {
+test('the review box is on the screen, unchecked, with an empty level; the setup keeps 32 items', () => {
   const home = mk('ghorc-sr-home-');
   const proj = tmpProject();
   try {
     assert.deepEqual(reviewBox(home, proj), { id: 'review', label: 'MR review (/ghorc:mr-review)', key: 'review.enabled', checked: false, level: '' });
-    assert.equal(lastJson(setup(home, proj, ['--check']).out).items.length, 31);
+    assert.equal(lastJson(setup(home, proj, ['--check']).out).items.length, 32);
     assert.deepEqual(readCfg(proj), { thresholds: { ctxPrepare: 120000, ctxHandoff: 150000 } }, 'the screen writes nothing');
   } finally {
     rm(home, proj);

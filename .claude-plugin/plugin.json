@@ -1,6 +1,6 @@
 {
   "name": "ghorc",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "description": "Claude Code plugin: multi-agent orchestration, with built-in decision methods and a red-team critic. An Opus lead plans, Sonnet subagents work, hooks block repeated reads and worker test-suite runs. It also reviews merge and pull requests.",
   "author": { "name": "Gagik Harutyunyan" },
   "license": "MIT",

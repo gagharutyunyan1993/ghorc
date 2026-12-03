@@ -1,5 +1,5 @@
 {
-  "description": "ghorc: read guard (Read, MCP captures; reset on Edit/Write), heavy check guard, agent guard (PreToolUse Agent|Task: model on every call, no built-in Explore/Plan/general-purpose from the lead), context guard (SessionStart compact, UserPromptSubmit, PreToolUse, Stop), capacity guard (off by default; Stop, UserPromptSubmit, SubagentStart, SubagentStop), git guard (off by default; PreToolUse Bash|PowerShell), CI retry guard (off by default; PreToolUse Bash|PowerShell and MCP retry tools), comment guard (PreToolUse on the GitLab MCP note tools and Bash|PowerShell; acts where the effective mode is not off), session reminder, call ledger (PostToolUse Agent, SubagentStop; main sessions: SessionStart, SessionEnd), report check (SubagentStop of ghorc:red-team-critic and ghorc:evidence-scout, PreToolUse SubagentHandback; acts in every project unless methods.enabled is false)",
+  "description": "ghorc: read guard (Read, MCP captures; reset on Edit/Write), heavy check guard, agent guard (PreToolUse Agent|Task: model on every call, no built-in Explore/Plan/general-purpose from the lead), context guard (SessionStart compact, UserPromptSubmit, PreToolUse, Stop), capacity guard (off by default; Stop, UserPromptSubmit, SubagentStart, SubagentStop), git guard (off by default; PreToolUse Bash|PowerShell), CI retry guard (off by default; PreToolUse Bash|PowerShell and MCP retry tools), comment guard (PreToolUse on the GitLab MCP note tools and Bash|PowerShell; acts where the effective mode is not off), worker status (PermissionRequest, Notification, StopFailure, PreCompact; acts only in a registered worker session), session reminder, call ledger (PostToolUse Agent, SubagentStop; main sessions: SessionStart, SessionEnd), report check (SubagentStop of ghorc:red-team-critic and ghorc:evidence-scout, PreToolUse SubagentHandback; acts in every project unless methods.enabled is false)",
 
   "hooks": {
     "SessionStart": [
@@ -110,6 +110,34 @@
       {
         "hooks": [
           { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/ledger.cjs\" end", "timeout": 30 }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/worker-status.cjs\"", "timeout": 5 }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/worker-status.cjs\"", "timeout": 5 }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/worker-status.cjs\"", "timeout": 5 }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/worker-status.cjs\"", "timeout": 5 }
         ]
       }
     ],

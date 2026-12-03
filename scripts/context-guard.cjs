@@ -43,7 +43,7 @@ const { sessionRoot, canonPath } = require('./lib/root.cjs');
 const tmp = require('./lib/tmp.cjs');
 const cg = require('./lib/ctxguard.cjs');
 const { isWorker, provenLead } = require('./lib/role.cjs');
-const { matches, AGENT_START } = require('./lib/cmd.cjs');
+const { matches, AGENT_START, inWorkersDir } = require('./lib/cmd.cjs');
 const { unpushed, pending, originDefaultBranch } = require('./lib/unpushed.cjs');
 const confine = require('./lib/confine.cjs');
 
@@ -152,8 +152,32 @@ const refusing = (fn) => {
   };
 };
 
+// The status step of a registered worker (0.21.0, design 6b). It is the first statement of the callback so that no early return
+// below (subagent, confinement, worker, opt-in) skips it, it has its own try/catch and loads lib/workers.cjs lazily, so a broken
+// or missing module never breaks this hook. The only answer it can give is the deny of a cancelled worker's tool call.
+function workerStatus(input) {
+  try {
+    return require('./worker-status.cjs').step(input);
+  } catch {
+    return null;
+  }
+}
+
+const WORKERS_WRITE_TOOLS = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'];
+
 run(refusing((input) => {
+  const status = workerStatus(input);
+  if (status && status.deny) return deny(status.deny); // the one JSON of this call
   if (process.env.GHORC_TEST_GUARD_THROW === '1') throw new Error('GHORC_TEST_GUARD_THROW is set'); // test seam
+  // F6: a subagent or a worker never writes into <tmp>/workers/ (status, registration, stop files are the lead's and the hooks').
+  // The path is tested first, so the role lookup is paid only by a write that already points there.
+  if (input.hook_event_name === 'PreToolUse' && WORKERS_WRITE_TOOLS.includes(input.tool_name)) {
+    const ti = input.tool_input || {};
+    const target = ti.file_path || ti.notebook_path;
+    if (typeof target === 'string' && inWorkersDir(target) && (input.agent_id || isWorker({ sessionId: input.session_id }))) {
+      return deny('ghorc: the worker status directory (<tmp>/workers/) is written by the hooks and by worker.cjs only. Write your report to the report path from the brief instead.');
+    }
+  }
   if (input.agent_id) {
     // guardWatched: a confined call is judged in a worker thread and refused when the decision is not ready 3 s after this process
     // started (T-B9); a call that is not confined (no key, no record) costs no worker

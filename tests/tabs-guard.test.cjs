@@ -1351,3 +1351,144 @@ test('the read deadline: set, a read with no time left is not started; not set, 
   assert.equal(r.state.profSeen, 123);
   assert.equal(tabs.evaluate(live, { workers: {} }, Date.now(), { root: dir, s: tabs.settings({}), workspace: '', session: 's' }).state.profSeen, undefined);
 });
+
+// ---- 0.21.0: the registered workers, worker.cjs spawn and the raw spawn forms of the other hosts ----
+const workersLib = require('../scripts/lib/workers.cjs');
+const cmdLib = require('../scripts/lib/cmd.cjs');
+let regSeq = 0;
+// a registration (and optionally a status) of a worker of this lead, written under the shared test tmp (the hook child reads the same dir)
+function regWorker(p, name, { state, host = 'tmux', ago: ageMin = 30, status = {}, reportLine } = {}) {
+  const uuid = `00000000-0000-4000-8000-${String(++regSeq + 1000).padStart(12, '0')}`;
+  const report = path.join(p.cwd, 'reports', `${name}.md`);
+  const now = Date.now();
+  const reg = { v: 1, uuid, name, role: 'implementer', lead_session: p.sid, lead_pid: null, root: p.cwd, cwd: p.cwd, report, brief: path.join(p.cwd, 'brief.md'), host, claude_argv: ['claude'], spawned_at: now - ageMin * 60000, last_send_at: 0, start_s: 60, fileModeEnd: 'stay', profile: false, clone: null };
+  assert.ok(workersLib.writeRegistration(reg));
+  if (state) {
+    const st = { v: 1, uuid, name, state, ts: now - 60000, event: 'Stop', detail: '', waiting_for: state === 'blocked' ? 'permission' : '', claude_pid: null, session_id: 'x', transcript: '', prompt_count: 1, last_prompt_hash: '', report_line: '', last_message: '', stop_hook_active: false, warnings: [], ...status };
+    assert.ok(workersLib.writeJson(workersLib.paths(uuid).status, st));
+  }
+  if (reportLine) {
+    fs.mkdirSync(path.dirname(report), { recursive: true });
+    fs.writeFileSync(report, `# report\n\n${reportLine}\n`);
+  }
+  return { uuid, reg, report };
+}
+
+test('tabs-guard: worker-spawn: a subagent or worker cannot start a terminal, a tab or a worker (X14)', () => {
+  const deny = (c, o) => cmdLib.matches(c, cmdLib.BUILTIN_SUBAGENT_DENY, o || {});
+  for (const c of [
+    'tmux new-window claude',
+    'tmux send-keys -t w1 "go" Enter',
+    'tmux split-window -h',
+    'wezterm cli spawn -- claude',
+    'wezterm cli send-text --pane-id 3 go',
+    'wtcli new-tab claude',
+    'wt.exe new-tab claude',
+    'wt -w 0 new-tab claude',
+    'start warp://action/new_tab?path=x',
+    'node scripts/worker.cjs spawn --name a1-implementer',
+    'node scripts/worker.cjs send a1-implementer "hi"',
+    'node scripts/worker.cjs close a1-implementer',
+    'herdr tab create --label a1-implementer --cwd .',
+    'echo x > /tmp/ghorc-u/workers/00000000-0000-4000-8000-000000000001.json',
+  ]) assert.ok(deny(c), c);
+  for (const c of ['tmux ls', 'wezterm --version', 'node scripts/worker.cjs status', 'node scripts/worker.cjs read a1-implementer', 'cat src/workers/a.js', 'echo x > src/workers/a.js']) assert.ok(!deny(c), c);
+  assert.ok(deny('Set-Content -Path $env:TEMP\\ghorc-u\\workers\\a.json -Value 1', { powershell: true }));
+});
+
+test('tabs-guard: worker-spawn: worker.cjs spawn arguments are checked, a raw spawn form of a host is denied with the worker.cjs form', () => {
+  const p = project();
+  const sp = (args) => `node scripts/worker.cjs spawn ${args}`;
+  allowed(pre(p, sp('--name a1-implementer --model opus --effort medium --role worker --brief b.md')), 'a valid spawn');
+  const bad = pre(p, sp('--name a1-implementer --model gpt9 --effort medium'));
+  assert.ok(denied(bad));
+  assert.match(reasonOf(bad), /--model/);
+  assert.match(reasonOf(pre(p, sp('--name Bad_Name --model opus --effort medium'))), /--name/);
+  assert.ok(denied(pre(p, sp('--name a1-implementer --model opus --effort turbo'))));
+  for (const c of ['tmux new-window -n a1-implementer claude --model opus', 'wezterm cli spawn -- claude --model opus', 'wtcli new-tab claude --model opus', 'wt.exe new-tab claude --model opus', 'start warp://action/new_tab?path=x']) {
+    const r = pre(p, c);
+    assert.ok(denied(r), c);
+    assert.match(reasonOf(r), /worker\.cjs\\?" spawn/, c);
+  }
+  // a host command that starts no claude is not a spawn
+  allowed(pre(p, 'tmux ls'), 'tmux ls');
+  allowed(pre(p, 'wt.exe --version'), 'wt version');
+});
+
+test('tabs-guard: gone-flag: a registered worker that never started or is dead is flagged once, on every host (G-d)', () => {
+  const p = project();
+  const w = regWorker(p, 'a1-implementer', { ago: 30 }); // no status file, past start_s: never_started
+  const r = mon(p, 'UserPromptSubmit', {});
+  assert.match(ctx(r), /tabs GONE: a1-implementer never reached a hook/);
+  assert.ok(ctx(r).includes(w.report), 'the report path is the registration one');
+  // the same death is said once
+  assert.equal(mon(p, 'UserPromptSubmit', {}).out.trim(), '');
+  // a fresh result line from the worker: no GONE
+  const q = project();
+  regWorker(q, 'a1-implementer', { ago: 30, reportLine: 'DONE a1-implementer' });
+  assert.doesNotMatch(mon(q, 'UserPromptSubmit', {}).out, /GONE/);
+});
+
+test('tabs-guard: blocked-deny: a registered worker waiting on a dialog is flagged and blocks Stop once; no host list is needed (file mode)', () => {
+  const p = project();
+  regWorker(p, 'a1-implementer', { state: 'blocked' });
+  const r = mon(p, 'Stop', {});
+  assert.ok(blocks(r));
+  const why = JSON.parse(r.out).reason;
+  assert.match(why, /tabs: 1 live \(a1-implementer blocked/);
+  assert.match(why, /tabs BLOCKED: a1-implementer waits on a dialog \(permission\)/);
+  assert.match(why, /worker\.cjs read a1-implementer/);
+  assert.equal(mon(p, 'Stop', {}).out.trim(), '', 'once per occurrence');
+});
+
+test('tabs-guard: finished-flag: a registered worker with a fresh result line is FINISHED and says worker.cjs close', () => {
+  const p = project();
+  regWorker(p, 'a1-implementer', { state: 'idle', reportLine: 'DONE a1-implementer' });
+  const t = ctx(mon(p, 'UserPromptSubmit', {}));
+  assert.match(t, /tabs FINISHED: a1-implementer wrote "DONE a1-implementer"/);
+  assert.match(t, /worker\.cjs close a1-implementer/);
+  // idle with no result line after a prompt: NORESULT names the registration report
+  const q = project();
+  const w = regWorker(q, 'a1-implementer', { state: 'idle' });
+  const n = ctx(mon(q, 'UserPromptSubmit', {}));
+  assert.match(n, /tabs NORESULT: a1-implementer is idle and has no fresh result line/);
+  assert.ok(n.includes(w.report));
+});
+
+test('tabs-guard: burst: registered live workers hold names and slots of tabs.maxWorkers (B-13)', () => {
+  const p = project({ maxWorkers: 2 });
+  regWorker(p, 'a1-implementer', { state: 'working' });
+  regWorker(p, 'a2-implementer', { state: 'working' });
+  const s = tabs.settings({ tabs: { maxWorkers: 2 } });
+  const registered = tabs.readRegistered({ root: p.cwd, session: p.sid });
+  assert.deepEqual(tabs.registeredLiveNames(registered).sort(), ['a1-implementer', 'a2-implementer']);
+  const check = (name) => tabs.checkCommand(TAB(name, 'worker') + ` ${ARGS}`, { s, list: () => [], root: p.cwd, cwd: p.cwd, self: '', session: p.sid, workspace: 'w1', registered });
+  assert.match(check('a3-implementer') || '', /2 agent workers are already live \(tabs\.maxWorkers is 2: (?:a1-implementer, a2-implementer|a2-implementer, a1-implementer)\)/);
+  assert.match(check('a1-implementer') || '', /already used by a live tab/);
+  // one slot free: the third is allowed
+  assert.doesNotMatch(tabs.checkCommand(`${TAB('a3-implementer', 'worker')} ${ARGS}`, { s: tabs.settings({ tabs: { maxWorkers: 3 } }), list: () => [], root: p.cwd, cwd: p.cwd, self: '', session: p.sid, workspace: 'w1', registered }) || '', /already live/);
+});
+
+test('N2: with no host list (the read failed) the raw workers seen before are kept, not reported GONE against an empty list', () => {
+  const dir = fs.mkdtempSync(path.join(TEST_TMP, 'n2-'));
+  const prev = { workers: { 'a1-implementer': { firstSeen: Date.now() - 600000, status: 'working', statusSince: Date.now() - 600000, notified: false, sb: [] } } };
+  const r = tabs.evaluate(null, prev, Date.now(), { root: dir, s: tabs.settings({}), workspace: '', session: 's' });
+  assert.deepEqual(r.lines.filter((l) => /GONE/.test(l)), []);
+  assert.ok(r.state.workers['a1-implementer'], 'the earlier sighting is carried over');
+});
+
+test('N1: readRegistered takes the configured lead prefix for the long-lived rule', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'lib', 'tabs.cjs'), 'utf8');
+  assert.doesNotMatch(src, /parseName\(reg\.name, 'lead-'\)/);
+  assert.deepEqual(tabs.readRegistered({ root: path.join(TEST_TMP, 'none'), session: 's', leadPrefix: 'boss-' }), []);
+});
+
+test('F6: quoted and braced spellings of a write into <tmp>/workers/ are denied for subagents', () => {
+  const cmd = require('../scripts/lib/cmd.cjs');
+  const L = String.raw;
+  for (const c of [L`Out-File "$env:GHORC_TMP\workers\x.json"`, 'echo x > "${GHORC_TMP}/workers/a.json"', 'echo x > ${GHORC_TMP}/workers/a.json', L`Set-Content -Path "$env:TEMP\ghorc-someone\workers\u.json" -Value x`]) {
+    assert.equal(cmd.matches(c, cmd.BUILTIN_SUBAGENT_DENY), true, c);
+  }
+  assert.equal(cmd.matches('echo x > "${GHORC_TMP}/other/a.json"', cmd.BUILTIN_SUBAGENT_DENY), false);
+  assert.equal(cmd.matches('cat ${GHORC_TMP}/workers/a.json', cmd.BUILTIN_SUBAGENT_DENY), false, 'reading is fine');
+});

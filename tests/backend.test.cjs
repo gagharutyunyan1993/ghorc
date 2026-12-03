@@ -93,6 +93,78 @@ test('detect: HERDR_ENV=1 needs a herdr server that answers', () => {
   assert.deepEqual([slow.backend, slow.failed], ['none', true]);
 });
 
+// ---- X1: a herdr pane inside an hc terminal carries both markers; only herdr proves the session ------------------------
+const agentOf = (name, session, pane) => ({ name, agent_status: 'working', agent_session: { value: session }, pane_id: pane });
+const listOf = (...agents) => JSON.stringify({ result: { agents } });
+const BOTH = { HC_TERMINAL_ID: 't9', HERDR_ENV: '1' };
+const noCfg = () => fs.mkdtempSync(path.join(TEST_TMP, 'x1cfg-'));
+
+test('backend: both-markers: herdr wins when its agent list holds this session, or this pane', () => {
+  const cwd = noCfg();
+  const mine = listOf(agentOf('lead', 's-mine', 'w1:p1'), agentOf('w', 's-other', 'w1:p2'));
+  const bySession = backend.detect({ env: BOTH, exec: () => mine, session: 's-mine', cwd });
+  assert.equal(bySession.backend, 'herdr');
+  assert.equal(bySession.raw, mine);
+  const byPane = backend.detect({ env: { ...BOTH, HERDR_PANE_ID: 'w1:p2' }, exec: () => mine, session: 's-unknown', cwd });
+  assert.equal(byPane.backend, 'herdr', 'the pane is the fallback proof');
+  const paneOnly = backend.detect({ env: { ...BOTH, HERDR_PANE_ID: 'w1:p1' }, exec: () => mine, cwd });
+  assert.equal(paneOnly.backend, 'herdr', 'a pane id alone is enough to try the proof');
+});
+
+test('backend: both-markers: a herdr that does not hold the session leaves hc, whatever answers', () => {
+  const cwd = noCfg();
+  const other = listOf(agentOf('w', 's-other', 'w9:p9'));
+  const d = backend.detect({ env: { ...BOTH, HERDR_PANE_ID: 'w1:p1' }, exec: () => other, session: 's-mine', cwd });
+  assert.deepEqual([d.backend, d.terminal], ['hc', 't9']);
+  for (const junk of ['', 'nope', '{}', '{"result":{}}']) {
+    assert.equal(backend.detect({ env: BOTH, exec: () => junk, session: 's-mine', cwd }).backend, 'hc', JSON.stringify(junk));
+  }
+  assert.equal(backend.herdrHoldsSession(other, '', ''), false);
+  assert.equal(backend.herdrHoldsSession(other, 's-other', ''), true);
+});
+
+test('backend: both-markers: no session and no pane: hc, and herdr is not asked (hc-only-unchanged for the old callers)', () => {
+  const calls = [];
+  const d = backend.detect({ env: BOTH, exec: (...a) => (calls.push(a), HERDR_LIST(1)), cwd: noCfg() });
+  assert.equal(d.backend, 'hc');
+  assert.equal(calls.length, 0);
+  const only = backend.detect({ env: { HC_TERMINAL_ID: 't9' }, exec: (...a) => calls.push(a), session: 's-mine' });
+  assert.deepEqual([only.backend, calls.length], ['hc', 0], 'hc alone is never probed');
+});
+
+test('backend: both-markers: an explicit prefer beats the proof; host.prefer hc or herdr in the config does too', () => {
+  const mine = listOf(agentOf('lead', 's-mine', 'w1:p1'));
+  const calls = [];
+  const exec = (...a) => (calls.push(a), mine);
+  assert.equal(backend.detect({ env: BOTH, exec, session: 's-mine', prefer: 'hc' }).backend, 'hc');
+  assert.equal(calls.length, 0, 'prefer hc: herdr is not asked');
+  assert.equal(backend.detect({ env: BOTH, exec, session: 's-other', prefer: 'herdr' }).backend, 'herdr', 'prefer herdr: the server answering is enough');
+  const hostHc = tmpProject({ host: { prefer: 'hc' } });
+  assert.equal(backend.detect({ env: BOTH, exec, session: 's-mine', cwd: hostHc }).backend, 'hc');
+  const hostHerdr = tmpProject({ host: { prefer: 'herdr' } });
+  assert.equal(backend.detect({ env: BOTH, exec, session: 's-other', cwd: hostHerdr }).backend, 'herdr');
+  const tmuxProject = tmpProject({ host: { prefer: 'tmux' } });
+  assert.equal(backend.detect({ env: BOTH, exec, session: 's-other', cwd: tmuxProject }).backend, 'hc', 'another host in host.prefer does not move the hc/herdr answer');
+});
+
+test('backend: both-markers: backend.prefer herdr is the tie-break: no proof needed, the server must answer', () => {
+  const herdrTie = tmpProject({ backend: { prefer: 'herdr' } });
+  const other = listOf(agentOf('w', 's-other', 'w9:p9'));
+  assert.equal(backend.detect({ env: BOTH, exec: () => other, session: 's-mine', cwd: herdrTie }).backend, 'herdr');
+  const down = () => {
+    throw Object.assign(new Error('boom'), { status: 1, stdout: '', stderr: SERVER_DOWN });
+  };
+  assert.equal(backend.detect({ env: BOTH, exec: down, session: 's-mine', cwd: herdrTie }).backend, 'hc');
+});
+
+test('scripts/backend.cjs --session: the CLI proves herdr by the session it is given', () => {
+  const run = (extra, args) => spawnSync(process.execPath, [path.join(__dirname, '..', 'scripts', 'backend.cjs'), ...args], { encoding: 'utf8', cwd: noCfg(), env: toEnv(clean({ HC_TERMINAL_ID: 't9', HERDR_ENV: '1', HERDR_PANE_ID: '', ...extra })) });
+  const dir = fakeDir({ 'agent_list.out': listOf(agentOf('lead', 's-mine', 'w1:p1')) });
+  assert.equal(run({ FAKE_DIR: dir }, ['--name', '--session', 's-mine']).stdout.trim(), 'herdr');
+  assert.equal(run({ FAKE_DIR: dir }, ['--name', '--session', 's-other']).stdout.trim(), 'hc');
+  assert.equal(run({ FAKE_DIR: dir }, ['--name']).stdout.trim(), 'hc', 'no session: nothing to prove, hc stays');
+});
+
 test('scripts/backend.cjs prints the backend as JSON and as a word', () => {
   const run = (extra, args = []) => spawnSync(process.execPath, [path.join(__dirname, '..', 'scripts', 'backend.cjs'), ...args], { encoding: 'utf8', env: toEnv(clean(extra)) });
   const hc = run({ HC_TERMINAL_ID: 't3' });

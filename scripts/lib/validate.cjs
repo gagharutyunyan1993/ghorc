@@ -67,6 +67,33 @@ function checkReview(c, problems) {
     problems.push(`review.level: must be "", "low", "medium", "high", "xhigh" or "max", got ${JSON.stringify(c.level)}`);
   }
 }
+// host.* and the new worker.* keys (0.21.0): wrong values are reported only; readers fall back to the contract defaults.
+const HOSTS = require('./hosts/contract.cjs');
+function checkHost(c, problems) {
+  if (typeof c.prefer === 'string' && !HOSTS.CONFIG['host.prefer'].enum.includes(c.prefer)) {
+    problems.push(`host.prefer: must be one of ${HOSTS.CONFIG['host.prefer'].enum.join(', ')}, got ${JSON.stringify(c.prefer)}`);
+  }
+  if (Array.isArray(c.disabled)) {
+    c.disabled.forEach((h, i) => {
+      if (!HOSTS.HOST_IDS.includes(h)) problems.push(`host.disabled[${i}]: must be one of ${HOSTS.HOST_IDS.join(', ')}, got ${JSON.stringify(h)}`);
+    });
+  }
+  if (typeof c.warpChannel === 'string' && !HOSTS.WARP_CHANNELS.includes(c.warpChannel)) {
+    problems.push(`host.warpChannel: must be one of ${HOSTS.WARP_CHANNELS.join(', ')}, got ${JSON.stringify(c.warpChannel)}`);
+  }
+}
+function checkWorker(c, problems) {
+  if (typeof c.fileModeEnd === 'string' && !['stay', 'exit'].includes(c.fileModeEnd)) {
+    problems.push(`worker.fileModeEnd: must be "stay" or "exit", got ${JSON.stringify(c.fileModeEnd)}`);
+  }
+  const k = HOSTS.CONFIG['worker.startTimeoutS'];
+  if (typeof c.startTimeoutS === 'number' && !(Number.isFinite(c.startTimeoutS) && c.startTimeoutS >= k.min && c.startTimeoutS <= k.max)) {
+    problems.push(`worker.startTimeoutS: must be a number from ${k.min} to ${k.max}, got ${JSON.stringify(c.startTimeoutS)}`);
+  }
+  if (typeof c.window === 'string' && (c.window.includes(';') || /[\x00-\x1f]/.test(c.window))) {
+    problems.push('worker.window: must not contain ";" or control characters');
+  }
+}
 function checkProject(c, problems) {
   if (typeof c.host === 'string' && !PROJECT_HOSTS.includes(c.host)) {
     problems.push(`project.host: must be "auto", "gitlab" or "github", got ${JSON.stringify(c.host)}`);
@@ -309,7 +336,7 @@ function checkUnattended(c, problems, data, tpl) {
 // the same holds for review.enabled and review.level only: review.maxFixRounds and the type of the review section stay fatal;
 // project.host, project.repo and the type of the project section stay reported only (0.18.0 users must not lose their guards);
 // the other project keys and every ticket problem are fatal since 0.19.0: the ticket CLI builds paths and branch names from them)
-const isFatal = (p) => !p.startsWith('unknown key') && !/^tabs\.devCommands\[\d+\]:/.test(p) && !/^(?:methods|commentTone)[.:]/.test(p) &&!/^review\.(?:enabled|level)[.:]/.test(p) && !/^project(?:\.host|\.repo)?:/.test(p);
+const isFatal = (p) => !p.startsWith('unknown key') && !/^tabs\.devCommands\[\d+\]:/.test(p) && !/^(?:methods|commentTone)[.:]/.test(p) &&!/^review\.(?:enabled|level)[.:]/.test(p) && !/^project(?:\.host|\.repo)?:/.test(p) && !/^host[.:]/.test(p) && !/^worker\.(?:fileModeEnd|startTimeoutS|window)[.:]/.test(p);
 function result(path, problems) {
   return { path, problems, fatal: problems.filter(isFatal) };
 }
@@ -361,6 +388,8 @@ function checkFile(file) {
   }
   if (isObj(data.commentTone)) checkCommentTone(data.commentTone, problems);
   if (isObj(data.review)) checkReview(data.review, problems);
+  if (isObj(data.host)) checkHost(data.host, problems);
+  if (isObj(data.worker)) checkWorker(data.worker, problems);
   if (isObj(data.project)) checkProject(data.project, problems);
   if (isObj(data.ticket)) checkTicket(data.ticket, problems);
   if (isObj(data.capacity)) checkCapacity(data.capacity, problems);

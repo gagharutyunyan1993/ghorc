@@ -303,7 +303,7 @@ test('texts: agent name, not tab label, and GHORC_ROLE=lead for a lead started b
 });
 
 test('texts: wait-output for the shell prompt uses a single-quoted regex that also matches the zsh % (X11)', () => {
-  for (const f of ['skills/lead/SKILL.md', 'skills/handoff/SKILL.md', 'docs/with-herdr.md']) {
+  for (const f of ['skills/handoff/SKILL.md', 'docs/with-herdr.md']) { // lead skill: raw forms moved to with-herdr
     assert.ok(read(f).includes("herdr pane wait-output <pane_id> --regex '[>$#%] ?$' --timeout 15000"), f);
     assert.doesNotMatch(read(f), /--regex "\[/, f);
   }
@@ -314,9 +314,8 @@ test('texts: tested herdr version, UNVERIFIED hc forms and the not_found answer 
   assert.match(h, /Tested versions: the live checks quoted on this page ran on herdr 0\.9\.5/);
   assert.match(h, /UNVERIFIED/);
   const lead = read('skills/lead/SKILL.md');
-  assert.match(lead, /The `hc` forms are UNVERIFIED/);
   assert.match(lead, /`not_found` on `herdr agent wait <n>` means the tab was closed/);
-  assert.match(lead, /\| `herdr tab close <tab_id>` \(`tab_id` of its `herdr agent list` row/);
+  assert.match(h, /\| `herdr tab close <tab_id>` \(from `herdr agent list`\)/);
 });
 
 test('lead-tab-close: empty-tab: after the old lead\'s pane close the handoff closes an empty old tab (X16)', () => {
@@ -692,4 +691,20 @@ test('tabs-guard: --cwd review cases: only the one-line shape passes, .. is norm
   assert.equal(verdict(deep(5000), false), 'deny');
   assert.equal(verdict(deep(5), false), 'allow');
   assert.equal(tabs.checkCommand('echo "' + '$(echo "'.repeat(5000) + '"', { powershell: false, s, list: () => [], root, cwd: root, self: '', session: 'x', workspace: 'w1', envWorkspace: 'w1' }), null); // no hc/herdr word: not judged
+});
+
+// ---- 0.21.0: X14, a worker or subagent cannot open tabs or start hosts, and the lead-only verbs of worker.cjs are the lead's ----
+test('tabs-guard: worker-spawn: heavy-check-guard denies a subagent and a worker herdr tab create, the other hosts and the worker.cjs lead verbs (X14)', () => {
+  const cwd = fs.realpathSync.native(tmpProject({}));
+  const run = (command, extra = {}) =>
+    runScript('heavy-check-guard.cjs', { hook_event_name: 'PreToolUse', session_id: 's-x14', cwd, tool_name: 'Bash', tool_input: { command }, ...extra }, { cwd, env: { CLAUDE_PROJECT_DIR: cwd, ...(extra.env || {}) } });
+  const asSub = (command) => run(command, { agent_id: 'sub1' });
+  const asWorker = (command) => runScript('heavy-check-guard.cjs', { hook_event_name: 'PreToolUse', session_id: 's-x14', cwd, tool_name: 'Bash', tool_input: { command } }, { cwd, env: { CLAUDE_PROJECT_DIR: cwd, GHORC_ROLE: 'worker' } });
+  for (const c of ['herdr tab create --label a1-implementer --cwd .', 'tmux new-window claude', 'wezterm cli spawn -- claude', 'wtcli new-tab claude', 'node scripts/worker.cjs spawn --name a1-implementer', 'node scripts/worker.cjs send a1-implementer hi']) {
+    assert.ok(isDeny(asSub(c)), `subagent: ${c}`);
+    assert.ok(isDeny(asWorker(c)), `worker: ${c}`);
+  }
+  // reads stay allowed, and the lead (no agent_id, no worker role) is not judged by this hook
+  for (const c of ['herdr agent list', 'tmux ls', 'node scripts/worker.cjs status']) assert.ok(!isDeny(asSub(c)), `subagent read: ${c}`);
+  assert.ok(!isDeny(run('herdr tab create --label a1-implementer --cwd .')));
 });

@@ -197,6 +197,11 @@ const END_MAX_BYTES = 300 * 1024 * 1024;
 function modeEnd() {
   try {
     const input = obj(parseInput(readStdin()));
+    try {
+      if (input) require('./worker-status.cjs').step({ ...input, hook_event_name: 'SessionEnd' }); // a registered worker is `exited`
+    } catch {
+      /* the status is optional */
+    }
     const sid = input && strOrNull(input.session_id);
     const file = input && strOrNull(input.transcript_path);
     if (sid && file && !input.agent_id && optedIn(input.cwd || process.cwd()) && fs.statSync(file).size <= END_MAX_BYTES) {

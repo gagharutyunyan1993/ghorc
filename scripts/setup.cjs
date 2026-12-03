@@ -1077,11 +1077,36 @@ function check(cwd, opts = {}) {
     why: 'a comment that reads as a verdict is denied only in enforce; below it the guard allows the call (observe logs rule ids, off does nothing)',
     ok: !ownerEnv || tone.mode === 'enforce',
   });
+  // The terminal host the workers would start in (0.21.0). Report only: detection reads env markers and runs the cheap
+  // verify calls of the adapters, it never spawns a worker; never part of "all" and never written.
+  const hostNow = hostLine(cwd);
+  add({
+    id: 'host',
+    scope: 'project',
+    warn: true,
+    applicable: false,
+    what: 'the terminal host for worker tabs (host.prefer, host.disabled, host.warpChannel; worker.fileModeEnd, worker.startTimeoutS, worker.window)',
+    current: hostNow.text,
+    recommended: hostNow.ok ? 'as detected' : 'run ghorc inside a supported terminal (herdr, hc, tmux, WezTerm, Windows Terminal, Warp), or name one with host.prefer in .claude/ghorc.json',
+    why: 'workers start through scripts/worker.cjs in the detected host; "weak" means the host is only suggested by environment markers, "none" means no worker tabs. host has no apply: it only reports, and it starts nothing',
+    ok: hostNow.ok,
+  });
   const permArgs = sub('handoff').candidatePermissionArgs;
   const permSet = Array.isArray(permArgs) && permArgs.length > 0;
   const real = items.filter((i) => !i.warn);
   const slState = !sl ? 'none' : items[0].ok ? (fs.existsSync(statusLineBackup(settingsFile)) ? 'ghorc (previous saved)' : 'ghorc') : 'other';
   return { items, candidatePermissionArgsSet: permSet, settingsFile, settingsError, settingsWarning, statusLineState: slState, root, clean: real.every((i) => i.ok) && !settingsError };
+}
+
+// "<id> (<mode>, verified|weak)" from hosts/index.cjs detect; a detection failure reads as none, never throws.
+function hostLine(cwd) {
+  try {
+    const cfg = require('./lib/config.cjs').load(cwd, { cli: true });
+    const a = require('./lib/hosts/index.cjs').detect({ cwd, cfg, env: process.env, session: process.env.GHORC_SESSION_ID || undefined });
+    return { text: `${a.host} (${a.mode}, ${a.verified ? 'verified' : 'weak'})`, ok: a.host !== 'none' && a.verified === true };
+  } catch {
+    return { text: 'none (none, verified)', ok: false };
+  }
 }
 
 function stamp() {
@@ -1099,6 +1124,7 @@ function apply(cwd, ids, opts = {}) {
   if (ids.includes('dupMethods')) throw new Error(`dupMethods has no apply: run the removal command that --check shows (for example ${removalCommand(DEPENDENCY_COPY)}; a copy listed at project or local scope needs --scope project or --scope local)`);
   if (ids.includes('localFiles') || ids.includes('userPrefs')) throw new Error('localFiles and userPrefs are answered with their own screen: setup.cjs --interview localFiles | userPrefs, then the same with --answers-stdin');
   if (ids.includes('ownGuard')) throw new Error('ownGuard has no apply: answer the comment-tone box of the features screen (setup.cjs --interview features), or set commentGuard with scripts/user-prefs.cjs');
+  if (ids.includes('host')) throw new Error('host has no apply: it reports the detected terminal host and starts nothing; pick one with host.prefer in .claude/ghorc.json');
   if (ids.includes('denylist')) throw new Error('denylist has no apply: the owner creates the file by hand, outside every repository (setup never writes or reads it)');
   const permMode = ids.includes('permissions') ? opts.mode : undefined;
   if (ids.includes('permissions') && !Object.hasOwn(PERMISSION_MODES, String(permMode))) {
@@ -1349,6 +1375,7 @@ function featureLines(cwd, cfg) {
   lines.push(`status: comment guard: ${tone.mode} (${tone.source})`);
   if (tone.warning) lines.push(`status: comment guard warning: ${tone.warning}`);
   lines.push(...reviewLines(cwd, file, project, up));
+  lines.push(`status: host: ${hostLine(cwd).text}`);
   return lines;
 }
 
@@ -1393,7 +1420,7 @@ if (require.main === module) {
   if (args.includes('--help') || (!args.includes('--check') && !args.includes('--apply') && !args.includes('--restore') && !args.includes('--interview'))) {
     console.log(
       'setup.cjs --check [--project] [--cwd <dir>]: report each setup item (scope, current -> recommended, why) as human lines plus a final JSON line. ' +
-        'Items marked WARN (heavy, watchdog, explore, permissions, leadTabClose, confine, workerProfile, clone, bypassPrompt, effortGlobal, features, dupMethods, localFiles, userPrefs, denylist, ownGuard, and the opt-in guards capacity, heavySlots, pushGuard, stickyOnCompact, gitGuard, ciRetry) never make the setup unclean and are applied only when named (not by "all"); ' +
+        'Items marked WARN (heavy, watchdog, explore, permissions, leadTabClose, confine, workerProfile, clone, bypassPrompt, effortGlobal, features, dupMethods, localFiles, userPrefs, denylist, ownGuard, host, and the opt-in guards capacity, heavySlots, pushGuard, stickyOnCompact, gitGuard, ciRetry) never make the setup unclean and are applied only when named (not by "all"); ' +
         'heavy prints a proposed regex list from the package.json scripts (root and app/). --status adds the role, guards, watchdog and recent denials.\n' +
         'setup.cjs --apply <all|statusLine,statusLineStale,pct,idle,model,effort,effortGlobal,permissions,leadTabClose,confine,workerProfile,clone,bypassPrompt,config,claudemd,exclude,heavy,watchdog,explore,capacity,heavySlots,pushGuard,stickyOnCompact,gitGuard,ciRetry> [--mode <bypass|acceptEdits|prompts>] [--closer <lead|owner>] [--confine <on|off>] [--profile <on|off>] [--clone <on|off>] [--project] [--cwd <dir>]: apply the chosen items; ' +
         'backs up ~/.claude/settings.json first, touches only the listed keys and prints a diff. ' +
@@ -1410,7 +1437,7 @@ if (require.main === module) {
         'setup.cjs --interview <localFiles|userPrefs> [--answers-stdin] [--cwd <dir>]: the same two-step screen for the items localFiles and userPrefs. localFiles takes {"shared": true|false} (true adds .claude/ghorc.json to the git exclude file; false changes nothing and is refused in a public repository: the url or pushurl of any remote matches publicRemotes, or the root holds the ghorc manifest; the file also counts as local when git check-ignore says it is ignored). ' +
         'userPrefs takes {"commentGuard": "off|observe|enforce"} and/or {"publicRemotes": ["host/owner", "host/owner/repo", ...]} ([] is an answer; an entry matches the https and the ssh form of a remote url, upper or lower case) and writes <home>/.ghorc/user.json through scripts/user-prefs.cjs (GHORC_USER_FILE overrides the path); the screen and --check print how many entries are stored, never the entries. ' +
         'The item ownGuard (owner only: GHORC_OWNER=1) warns while the effective comment-guard mode (GHORC_COMMENT_GUARD, commentGuard in the user file, commentTone in the project file) is below enforce; it has no apply: the features screen (--interview features, box commentTone, answer commentToneMode observe|enforce; with no project file it writes commentGuard in the user file) answers it. ' +
-        'The item denylist (owner only: GHORC_OWNER=1) checks that <home>/.ghorc/denylist.txt exists (GHORC_DENYLIST_FILE overrides the path) and never opens it; it has no interview and no apply. ' +
+        'The item host reports the detected terminal host as "<id> (<mode>, verified|weak)"; it is never part of "all", has no apply and starts nothing. The item denylist (owner only: GHORC_OWNER=1) checks that <home>/.ghorc/denylist.txt exists (GHORC_DENYLIST_FILE overrides the path) and never opens it; it has no interview and no apply. ' +
         'Free text arrives only through --answers-stdin, never on the command line, and is refused when it holds a secret shape (credentials in a URL, a Bearer token, a PEM header, TOKEN/SECRET/PASSWORD/KEY=value, a known token prefix, an e-mail address).',
     );
     process.exit(0);

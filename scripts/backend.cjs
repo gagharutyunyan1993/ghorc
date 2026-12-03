@@ -3,6 +3,8 @@
 // (lead, handoff) run it BEFORE any tab or agent command and use the command forms of the answer.
 //   node scripts/backend.cjs            one JSON line: {"backend":"hc|herdr|none","reason":"...", ...}
 //   node scripts/backend.cjs --name     only the word hc, herdr or none
+//   node scripts/backend.cjs --session <id>   the lead's session id: with both an hc and a herdr marker set, herdr is chosen
+//                                       when its agent list holds this session (X1)
 // Exit code is 0 for every answer (none is an answer, not an error).
 const { detect, herdrStatus, isYes } = require('./lib/backend.cjs');
 
@@ -14,12 +16,16 @@ if (process.argv.includes('--help')) {
       'failed:true means herdr was expected but did not answer (the reason carries its error): ask the owner. ' +
       'On herdr the answer also carries `herdr status` (client and server versions) and a warning when server_binary_stale is yes. ' +
       'When herdr is not on PATH, HERDR_BIN_PATH (set by herdr in its panes) is tried. ' +
+      'With both markers set (a herdr pane inside an hc terminal) herdr wins when `herdr agent list` holds the session given by ' +
+      '--session (or this pane, HERDR_PANE_ID); otherwise host.prefer (hc or herdr) or backend.prefer decides. ' +
+      'Other hosts (tmux, WezTerm, Windows Terminal, Warp) are answered by scripts/worker.cjs host, not here. ' +
       '--name prints only the word. Test seams: GHORC_HC_BIN, GHORC_HERDR_BIN (a path or a JSON array [program, ...args]).',
   );
   process.exit(0);
 }
 
-const d = detect();
+const si = process.argv.indexOf('--session');
+const d = detect({ session: si > 0 ? process.argv[si + 1] : undefined });
 if (process.argv.includes('--name')) console.log(d.backend);
 else {
   const { raw, ...rest } = d; // the herdr agent list text is for the hooks, not for the answer

@@ -1,10 +1,16 @@
 # With and without a terminal backend (hc, herdr)
 
-ghorc supports two terminal backends, either or both installed separately, and works without both:
+Since 0.21.0 the lead starts, feeds, watches and closes workers with `node scripts/worker.cjs` on every host, herdr and
+`hc` included ([hosts.md](hosts.md)). This page holds the raw `herdr` and `hc` forms: they stay allowed and guarded
+(the tabs guard checks them as before), for a form typed by hand, a lead started by hand, a long-lived tab on `hc`
+and the handoff forms. The `hc`-or-`herdr` question is answered by `worker.cjs host`, which `backend.prefer` still
+decides when both verify.
+
+ghorc supports two of these terminal backends, either or both installed separately, and works without both:
 `hc` (herdr-app, `HC_TERMINAL_ID` set in its terminals) and the older `herdr` CLI (`HERDR_ENV=1`). Before any tab or agent
 command run `node scripts/backend.cjs`: it prints `hc`, `herdr` or `none` (with both set, `backend.prefer` decides, `hc` by default; `herdr` counts only
 while `herdr agent list` answers). The hooks and the skills use the same detection. The rest of this page describes the
-`herdr` forms; the `hc` forms are in skills/lead/SKILL.md ("Terminal backend") and skills/handoff/SKILL.md.
+`herdr` forms; the `hc` forms are in the table below and in skills/handoff/SKILL.md.
 
 Tested versions: the live checks quoted on this page ran on herdr 0.9.5. The fixes of ghorc 0.11.4 were checked with fake
 `herdr` and `hc` programs in the tests only, not against a live herdr or hc. The `hc` forms (`hc kill`, `hc rm`,
@@ -16,7 +22,9 @@ close the lead checks that the name is gone from `hc ls`, and the tabs guard rep
 | | `hc` | `herdr` |
 |---|---|---|
 | worker with a role | `hc run --bg --name n --cwd d "<path>\env.exe" GHORC_ROLE=worker claude.exe -n n --model <alias> --effort <e> <permissionArgs> "<task>"` | `herdr tab create --workspace "$HERDR_WORKSPACE_ID" --no-focus --label n --cwd d --env GHORC_ROLE=worker` + `herdr agent start` |
+| list / state | `hc ls`, `hc get n` | `herdr agent list`, `herdr agent get n` |
 | wait / read / send / close | `hc wait n` / `hc read n` / `hc send n "..."` / `hc kill n; hc rm n` | `herdr agent wait --until idle --until done --until blocked --timeout <ms>` / `read` / `herdr pane run`, then the delivery check / close tab |
+| close | `hc kill n; hc rm n`, check `hc ls` | `herdr tab close <tab_id>` (from `herdr agent list`) |
 
 **Without herdr** everything except the handoff tab works through the Agent tool: roles, hooks, status line,
 watchdog, `/ghorc:lead`, `/ghorc:brief`, `/ghorc:status`, `/ghorc:setup`. `/ghorc:handoff` writes STATE.md and prints
@@ -35,6 +43,9 @@ herdr tab create --workspace "$HERDR_WORKSPACE_ID" --no-focus --label <name> --c
 herdr pane wait-output <pane_id> --regex '[>$#%] ?$' --timeout 15000    # the shell prompt (single quotes in bash and PowerShell); on a timeout go on
 herdr agent start <name> --kind claude --pane <pane_id> -- -n <name> --model sonnet --effort medium <worker.permissionArgs>
 ```
+
+After `agent start` returns without `agent_not_ready`, read the screen once with `herdr pane read <pane_id> --source
+recent --lines 40`: a dialog goes to the owner, a ready, empty input prompt gets the task.
 
 The tabs guard (`docs/hooks.md`) denies a start that misses the name rule, `-n <name>`, the model alias, the effort or
 the permission arguments, and a `herdr tab create` without `--cwd` inside the project, and shows the corrected form.

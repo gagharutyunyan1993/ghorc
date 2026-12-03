@@ -49,7 +49,10 @@ The project config is `<project>/.claude/ghorc.json`. `/ghorc:setup` copies a sh
   },
   "ticket": { "enabled": false, "dir": ".claude/ghorc-tickets" },
   "backend": { "prefer": "hc" },
-  "worker": { "permissionArgs": [] },
+  "host": { "prefer": "auto", "disabled": [], "warpChannel": "auto" },
+  "worker": {
+    "permissionArgs": [], "fileModeEnd": "exit", "startTimeoutS": 90, "window": ""
+  },
   "isolation": {
     "subagents": "off",
     "extraDirs": [],
@@ -212,10 +215,21 @@ apply, and critical-path removals and `AskUserQuestion` still stop the session. 
 warning. `setup.cjs --check` prints an information line saying whether the project sets the key.
 
 ### backend
+Kept for good: it acts only as the tie-break of `host.prefer = auto` (see `host` below).
 `prefer` (`"hc"`): which terminal backend wins when both are present in a session (`HC_TERMINAL_ID` set and `HERDR_ENV=1`
 with a herdr server that answers). `"hc"` is the 0.9.0 behaviour; `"herdr"` makes the `herdr` CLI win. With only one
 backend present that one is used whatever the key says, and with `"herdr"` a herdr server that does not answer leaves
 `hc`. Any other value fails `check-config.cjs`. `node scripts/backend.cjs` prints the answer.
+
+### host
+Which terminal host `worker.cjs` uses ([hosts.md](hosts.md)); none of these keys is fatal: an invalid value falls back
+to its default.
+- `prefer` (`"auto"`): `auto`, or one of `herdr`, `hc`, `tmux`, `wezterm`, `wtcli`, `wt`, `warp`, `none`. `auto` picks
+  only a host whose live check ran (herdr, hc), by the proof that the lead runs inside it; a named host is used even
+  when "not run against a live host", and an unusable one is reported, not replaced. `backend.prefer` is read only
+  to break a tie between hc and herdr when both verify and this key is `auto`.
+- `disabled` (`[]`): host ids that detection never picks.
+- `warpChannel` (`"auto"`): `auto`, `stable` (`warp://`) or `preview` (`warppreview://`).
 
 ### worker
 `permissionArgs` (`[]`): permission arguments for terminal workers the lead starts; `[]` for default
@@ -224,6 +238,11 @@ prompts; an array of strings, validated by `check-config.cjs`. Same notes as `ha
 `setup.cjs --apply permissions --mode <m>` writes it (both keys, the owner's answer). The tabs guard checks that every
 worker start carries it. With `isolation.workerProfile` on it must be `[]` (the profile sets the permission mode and
 the start carries the profile words instead; [isolation.md](isolation.md#worker-profile)).
+
+- `fileModeEnd` (`"exit"`): what a worker on a file-mode host (`wt`, Warp) does after it finished: `exit` ends its
+  session and the tab closes; `stay` leaves the tab open and `worker.cjs close` tells you to close it.
+- `startTimeoutS` (`90`, 30 to 600): seconds after which a worker that sent no hook is `never_started` (Warp adds 60).
+- `window` (`""`): the Windows Terminal window name for `wt`; empty means `ghorc-<hash>`; a `;` is refused.
 
 ### isolation
 Opt-in limits for subagents and tab workers; every key is optional and the shipped behaviour is that of 0.11.5. Full
@@ -506,6 +525,12 @@ as `off`; a value in another case, or with spaces around it, is unknown and stat
   not before `herdr agent start` (it would not reach the session); with `hc run` (no `--env`) put `env GHORC_ROLE=worker`
   in front of the program. `lead` switches on the strict mode (`leadNoMedia`, `heavyGuard.requireLeadEnv`) and is the sure way to make a session a lead for
   `handoff.stickyOnCompact`. The value is trimmed and lowercased (`Worker` is `worker`).
+- `GHORC_ROLE`, `GHORC_WORKER_UUID`, `GHORC_TMP`: `worker.cjs spawn` sets them for the worker (role, its
+  registration, the lead's tmp directory so its hooks write into the same `<tmp>/workers/`); not set by hand.
+- `GHORC_HERDR_BIN`, `GHORC_HC_BIN`, `GHORC_TMUX_BIN`, `GHORC_WEZTERM_BIN`, `GHORC_WTCLI_BIN`, `GHORC_WT_BIN`,
+  `GHORC_WARP_OPEN_BIN`: a program, or a JSON array `[program, args...]`, used instead of the host CLI (tests use
+  fakes).
+  `GHORC_TOOL_TIMEOUT_MS` replaces every host-call timeout.
 - `GHORC_TMP`: overrides the state directory `<tmp>/ghorc-<user>`. With the worker profile its path (and the plugin's)
   must have no space or quote. A group-writable directory of yours is set to 0700; one that is a link or belongs to
   another user gets no logs.
