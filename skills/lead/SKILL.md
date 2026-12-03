@@ -1,6 +1,6 @@
 ---
 name: lead
-description: Lead skill (was ghorc:orc) - how the Opus lead delegates to Sonnet subagents, routes by model and effort, keeps its context small and hands the shift over. Load at the start of a lead session, when delegating, or when choosing model or effort.
+description: Lead skill - how the Opus lead delegates to Sonnet subagents, routes by model and effort, keeps its context small and hands the shift over. Load at the start of a lead session, when delegating, or when choosing model or effort.
 user-invocable: true
 ---
 # Orchestrating lead

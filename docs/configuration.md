@@ -4,6 +4,8 @@ The project config is `<project>/.claude/ghorc.json`. `/ghorc:setup` copies a sh
 (`templates/ghorc.json`) there. Every key is optional: a missing key keeps the default listed below
 (`scripts/lib/defaults.json`). Objects merge key by key; arrays and scalars replace the default. Keys that start with
 `_comment` are ignored. `node scripts/check-config.cjs` validates the file (types, unknown keys, regex syntax).
+Since 1.0.0 every key below is part of the stable surface ([stability.md](stability.md)), except the ones marked
+**experimental**: their names stay, their behaviour may be refined in a minor release.
 
 ## Full annotated config
 
@@ -222,27 +224,27 @@ backend present that one is used whatever the key says, and with `"herdr"` a her
 `hc`. Any other value fails `check-config.cjs`. `node scripts/backend.cjs` prints the answer.
 
 ### host
-Which terminal host `worker.cjs` uses ([hosts.md](hosts.md)); none of these keys is fatal: an invalid value falls back
+Experimental (every key of `host`). Which terminal host `worker.cjs` uses ([hosts.md](hosts.md)); none of these keys is fatal: an invalid value falls back
 to its default.
 - `prefer` (`"auto"`): `auto`, or one of `herdr`, `hc`, `tmux`, `wezterm`, `wtcli`, `wt`, `warp`, `none`. `auto` picks
   only a host whose live check ran (herdr, hc), by the proof that the lead runs inside it; a named host is used even
   when "not run against a live host", and an unusable one is reported, not replaced. `backend.prefer` is read only
   to break a tie between hc and herdr when both verify and this key is `auto`.
-- `disabled` (`[]`): host ids that detection never picks.
-- `warpChannel` (`"auto"`): `auto`, `stable` (`warp://`) or `preview` (`warppreview://`).
+- `disabled` (`[]`, experimental): host ids that detection never picks.
+- `warpChannel` (`"auto"`, experimental): `auto`, `stable` (`warp://`) or `preview` (`warppreview://`).
 
 ### worker
-`permissionArgs` (`[]`): permission arguments for terminal workers the lead starts; `[]` for default
+`permissionArgs` (`[]`, stable; the other keys of `worker` are experimental): permission arguments for terminal workers the lead starts; `[]` for default
 permissions, `["--permission-mode", "acceptEdits"]` for edits only, `["--permission-mode", "bypassPermissions"]` for no
 prompts; an array of strings, validated by `check-config.cjs`. Same notes as `handoff.candidatePermissionArgs`; only
 `setup.cjs --apply permissions --mode <m>` writes it (both keys, the owner's answer). The tabs guard checks that every
 worker start carries it. With `isolation.workerProfile` on it must be `[]` (the profile sets the permission mode and
 the start carries the profile words instead; [isolation.md](isolation.md#worker-profile)).
 
-- `fileModeEnd` (`"exit"`): what a worker on a file-mode host (`wt`, Warp) does after it finished: `exit` ends its
+- `fileModeEnd` (`"exit"`, experimental): what a worker on a file-mode host (`wt`, Warp) does after it finished: `exit` ends its
   session and the tab closes; `stay` leaves the tab open and `worker.cjs close` tells you to close it.
-- `startTimeoutS` (`90`, 30 to 600): seconds after which a worker that sent no hook is `never_started` (Warp adds 60).
-- `window` (`""`): the Windows Terminal window name for `wt`; empty means `ghorc-<hash>`; a `;` is refused.
+- `startTimeoutS` (`90`, 30 to 600, experimental): seconds after which a worker that sent no hook is `never_started` (Warp adds 60).
+- `window` (`""`, experimental): the Windows Terminal window name for `wt`; empty means `ghorc-<hash>`; a `;` is refused.
 
 ### isolation
 Opt-in limits for subagents and tab workers; every key is optional and the shipped behaviour is that of 0.11.5. Full
@@ -387,6 +389,7 @@ acts only in a project that has `.claude/ghorc.json`. The naming, model,
 effort and permission rules it enforces are in skill `ghorc:lead`, section "Tabs".
 
 ### review
+Experimental until `/ghorc:mr-review` has run against a real code host.
 `maxFixRounds` (2): fix rounds per package before the lead stops resending the implementer. After that comes a cheap
 closure check (closed or not closed with evidence per finding, plus a scan of the fix diff for new P0/P1), not a full
 re-review. P0/P1 still open after the last round: the package is blocked and the lead narrows the task.
@@ -403,7 +406,7 @@ with the source `project`, `user` or `default`. Status cannot read plugin option
 `userConfig` layer (a depth set only there shows as `default`); it never shows `argument`. The review skill reads it.
 
 ### project
-`host` (`auto`): `auto`, `gitlab` or `github`; `auto` reads the `origin` remote. `repo` (`""`): the repository path
+Experimental (every key of `project`). `host` (`auto`): `auto`, `gitlab` or `github`; `auto` reads the `origin` remote. `repo` (`""`): the repository path
 when `origin` does not identify it. A wrong `host` or `repo`, or a `project` that is not an object, is reported
 but is not fatal. The keys below belong to the ticket pipeline ([ticket.md](ticket.md)); a wrong value of any
 of them is fatal, like a wrong `ticket` key.
@@ -424,6 +427,7 @@ The review skill writes it when it asks for the depth and you answer. A secret-s
 echoed.
 
 ### ticket
+Experimental until it has run against a real tracker.
 The ticket pipeline `/ghorc:ticket` ([ticket.md](ticket.md)). `enabled` (false): the skill and `scripts/ticket.cjs`
 work in this project only when it is true; the features screen of `/ghorc:setup` offers the box, unchecked. `dir`
 (`.claude/ghorc-tickets`): where each ticket keeps `spec.md`, `plan.md`, `tasks.md`, `analysis.md`, `review.md` and

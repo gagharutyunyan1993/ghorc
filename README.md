@@ -77,6 +77,9 @@ before it runs.
 | 🧠 | **Decision methods** | `/ghorc:method`, a red-team critic, a scout ([docs](docs/configuration.md#methods)). |
 | 🪶 | **Light and safe** | Zero dependencies, hooks make no network calls, guards opt-in, fails open on errors. |
 
+**1.0: stable surface, see [docs/stability.md](docs/stability.md).** Config keys, command and skill names and the
+worker and report protocols follow semver; surfaces not yet run live are labelled experimental there.
+
 ## 🚀 Quick start (60 seconds)
 
 Requirements: Claude Code with plugin support, Node.js 20+ on `PATH`, git.
@@ -223,7 +226,7 @@ Details: [docs/hooks.md](docs/hooks.md) and [docs/workflow.md](docs/workflow.md)
 | Command | What it does |
 |---|---|
 | `/ghorc:setup` | checks the recommended setup, shows a table, applies only confirmed items |
-| `/ghorc:lead` | loads the lead rules: routing, effort, thresholds, acceptance (`/ghorc:orc` is a 0.5 alias) |
+| `/ghorc:lead` | loads the lead rules: routing, effort, thresholds, acceptance |
 | `/ghorc:status` | one block: role, active guards, heavy patterns, watchdog, context, recent denials |
 | `/ghorc:brief` | the brief structure (7 tags) and three templates |
 | `/ghorc:handoff` | hands the lead shift to a fresh session via `STATE.md`; with `hc` or `herdr`, into a new tab |
@@ -391,6 +394,7 @@ claude plugin marketplace remove ghorc
 | [models.md](docs/models.md) | which model and effort each role and class of work gets, and why |
 | [hooks.md](docs/hooks.md) | each hook, the status line, the watchdog and the scripts |
 | [configuration.md](docs/configuration.md) | every key of `.claude/ghorc.json` |
+| [stability.md](docs/stability.md) | the stable public surface, what is experimental, the semver promise |
 | [isolation.md](docs/isolation.md) | opt-in subagent confinement, worker profile and pre-start check |
 | [handoff.md](docs/handoff.md) | handing the lead shift to a fresh session |
 | [hosts.md](docs/hosts.md) | terminal hosts, modes, the worker protocol and its files |

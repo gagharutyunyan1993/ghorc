@@ -48,6 +48,19 @@ test; use `GHORC_CLAUDE_BIN` with `tests/fake-claude.cjs`.
   `SECURITY.md` and in the `CHANGELOG.md` entry; the comment guard stays off until the user picks a mode.
 - A test or a fixture that holds comment text is invented; it never quotes a real comment, name or address.
 
+## Versioning of the public surface
+
+The surface is listed in [docs/stability.md](docs/stability.md); semver applies to it from 1.0.0.
+
+- A break is a major version (2.0.0): removing or renaming a key, command, skill, agent or state, or changing a
+  documented exit code or the meaning of a key.
+- A new key, command or state is a minor.
+- A guard's default deny set and whether it fails open or closed change only in a minor, never in a patch.
+- Deprecation: announce it in a minor and keep reading the old name at least until the next major.
+- Protocol changes are backward compatible only: new optional fields, unknown states tolerated, `v` unchanged.
+- `tests/surface-1.0.test.cjs` pins the surface; a change that fails it is a break, not a test to update.
+- A surface that has not run against a live host is marked experimental in the docs until it has.
+
 ## Style
 
 - All text in the repository (code, comments, docs, messages) is English only; CI rejects Cyrillic.

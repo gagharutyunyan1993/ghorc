@@ -16,7 +16,7 @@ const CAPS = {
 // Skills whose description stays short (<= DESCRIPTION_CAP chars): each one costs context in every session. The skills
 // that were longer when the cap came in are not listed, so their text is unchanged.
 const DESCRIPTION_CAP = 300;
-const CAPPED_SKILLS = ['comment-tone', 'brief', 'handoff', 'lead', 'method', 'mr-review', 'orc', 'status', 'ticket'];
+const CAPPED_SKILLS = ['comment-tone', 'brief', 'handoff', 'lead', 'method', 'mr-review', 'status', 'ticket'];
 const METHOD_SKILL = 'methodology-driven-thinking';
 const METHOD_AGENTS = ['red-team-critic', 'evidence-scout'];
 

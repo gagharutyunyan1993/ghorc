@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.0.0 - 2026-12-03
+
+### Added
+- The public surface is declared stable and versions follow semantic versioning from here on: a break means 2.0.0, a
+  new key, command or state is a minor, a fix is a patch. What is stable, what is not frozen and what is experimental
+  is in `docs/stability.md`.
+- `tests/surface-1.0.test.cjs` with `tests/fixtures/surface-1.0.json` pins the key tree of `defaults.json`, the skill,
+  agent and command names, the setup item ids, the protocol constants and the user-file keys. Removing or renaming
+  one fails CI; adding one is allowed.
+
+### Changed
+- `SECURITY.md` lists the supported versions (the latest 1.x), and `CONTRIBUTING.md` has the rules of the versioning.
+- `docs/configuration.md` marks every experimental key. Key names are frozen, also for experimental keys; the
+  behaviour of an experimental key may be refined in a minor release.
+
+### Removed
+- The `/ghorc:orc` alias skill, kept since 0.5 as an alias of `/ghorc:lead`.
+
+### Upgrading from 0.x
+- Use `/ghorc:lead` where you used `/ghorc:orc`. Nothing else is removed and no config key changed; `backend.prefer`
+  stays as an alias.
+- Experimental, outside the promise: the terminal hosts other than `herdr` and `none` (`hc`, `tmux`, `wezterm`,
+  `wtcli`, `wt`, `warp`) with the keys `host.*`, `worker.fileModeEnd`, `worker.startTimeoutS` and `worker.window`;
+  the report check (`report-check.cjs`); `/ghorc:mr-review` and `/ghorc:ticket` with the keys `review.*`,
+  `project.*` and `ticket.*`.
+
 ## 0.21.0 - 2026-12-03
 
 ### Security-relevant
