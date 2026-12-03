@@ -31,7 +31,7 @@ const rep = (...lines) => file(`${H}\n${lines.join('\n')}\n`);
 const map = (o) => {
   const x = { head: HEAD, now: HEAD, ...o };
   if (!('finders' in o)) x.finders = [finder()];
-  if (x.expectFinders === undefined) x.expectFinders = x.finders.length;
+  if (x.expectFinders === undefined) x.expectFinders = x.finders.length + (x.simplify || []).length;
   if (x.expectCritical === undefined) x.expectCritical = (x.critical || []).length;
   return mapReview(x);
 };
@@ -777,21 +777,41 @@ test('1.1.0: a file the review changed (--changed) is BLOCKED with its path', ()
   assert.match(cli.out, /VERDICT BLOCKED\s*$/);
 });
 
-test('1.1.0: a simplify finding is capped at P2 and never gives CHANGES_REQUIRED', () => {
+test('1.1.0: a finding of the --simplify report is capped at P2 and never gives CHANGES_REQUIRED', () => {
   for (const sev of ['P0', 'P1']) {
-    const r = map({ finders: [finder(F('sim1', sev))], verifier: verifier('VERIFY sim1 CONFIRMED') });
+    const r = map({ finders: [], simplify: [finder(F('sim1', sev))], verifier: verifier('VERIFY sim1 CONFIRMED') });
     assert.equal(r.verdict, 'ACCEPT_WITH_NOTES', sev);
     assert.equal(r.rows[0].final, 'P2');
     assert.match(reasons(r), new RegExp(`sim1 is a simplify finding given as ${sev}: counted at P2`));
   }
-  const up = map({ finders: [finder(F('sim1', 'P2'))], verifier: verifier('VERIFY sim1 SEVERITY P2->P0') });
+  // the cap follows the file, not the id
+  const named = map({ finders: [], simplify: [finder(F('x1', 'P0'))], verifier: verifier('VERIFY x1 CONFIRMED') });
+  assert.equal(named.verdict, 'ACCEPT_WITH_NOTES');
+  const up = map({ finders: [], simplify: [finder(F('sim1', 'P2'))], verifier: verifier('VERIFY sim1 SEVERITY P2->P0') });
   assert.equal(up.verdict, 'ACCEPT_WITH_NOTES');
   assert.equal(up.rows[0].final, 'P2');
-  const sev = map({ finders: [finder(F('sim1', 'P1'))], verifier: verifier('VERIFY sim1 SEVERITY P1->P3') });
+  const sev = map({ finders: [], simplify: [finder(F('sim1', 'P1'))], verifier: verifier('VERIFY sim1 SEVERITY P1->P3') });
   assert.equal(sev.rows[0].final, 'P3');
-  // an unverified sim P1 counts as a P2 left unverified, not as a blocking P1
-  const unv = map({ finders: [finder(F('sim1', 'P1'))], verifier: verifier('VERIFY sim1 UNVERIFIED') });
+  // an unverified simplify P1 counts as a P2 left unverified, not as a blocking P1
+  const unv = map({ finders: [], simplify: [finder(F('sim1', 'P1'))], verifier: verifier('VERIFY sim1 UNVERIFIED') });
   assert.equal(unv.verdict, 'ACCEPT_WITH_NOTES');
-  // a code-review P1 still counts in full
-  assert.equal(map({ finders: [finder(F('cr1', 'P1'))], verifier: verifier('VERIFY cr1 CONFIRMED') }).verdict, 'CHANGES_REQUIRED');
+  // a code-review P1 next to it still counts in full
+  const both = map({ finders: [finder(F('cr1', 'P1'))], simplify: [finder()], verifier: [verifier('VERIFY cr1 CONFIRMED')] });
+  assert.equal(both.verdict, 'CHANGES_REQUIRED');
+  // the CLI flag counts as a finder file
+  const cli = runScript('review-map.cjs', '', { args: ['--head', HEAD, '--now', HEAD, ...EXP, '--simplify', finder(F('sim1', 'P0')),
+    '--verifier', verifier('VERIFY sim1 CONFIRMED')] });
+  assert.match(cli.out, /VERDICT ACCEPT_WITH_NOTES\s*$/);
+});
+
+test('1.1.0: a sim id in any report but --simplify is BLOCKED, so a finder cannot buy the cap by its id', () => {
+  for (const id of ['sim1', 'SIM2']) {
+    const r = map({ finders: [finder(F(id, 'P0'))], verifier: verifier(`VERIFY ${id} CONFIRMED`) });
+    assert.equal(r.verdict, 'BLOCKED', id);
+    assert.match(reasons(r), new RegExp(`the finding id ${id} uses the simplify prefix outside the --simplify report`));
+  }
+  const crit = map({ critical: [critic('CHANGES_REQUIRED', F('sim3', 'P0'))] });
+  assert.equal(crit.verdict, 'BLOCKED');
+  // a plain id that only starts with sim but has no digit is an ordinary finding
+  assert.equal(map({ finders: [finder(F('simple1', 'P1'))], verifier: verifier('VERIFY simple1 CONFIRMED') }).verdict, 'CHANGES_REQUIRED');
 });

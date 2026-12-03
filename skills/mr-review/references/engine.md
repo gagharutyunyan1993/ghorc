@@ -34,9 +34,10 @@ all three in one response. A skill report is a finder report like any other: sam
   `security-review not run: origin/HEAD is not set (git remote set-head origin --auto sets it); ran the sec lens`.
 - Every skill report gets its verifier, `sr` included, also when it is empty (the verifier then answers MISSED lines
   only). The same holds for every lens finder report; only the critical reviewer has none.
-- A `simplify` finding is P3, or P2 when the skill calls it important; never P0 or P1. The map enforces it: a `sim`
-  finding given as P0 or P1, or moved there by a verifier, is counted at P2 with a `reason:` note, so `simplify`
-  alone never makes the verdict `CHANGES_REQUIRED`.
+- A `simplify` finding is P3, or P2 when the skill calls it important; never P0 or P1. The map enforces it by the
+  file: the `simplify` runner's report is given with `--simplify <file>` (not `--finder`), and each of its findings
+  given as P0 or P1, or moved there by a verifier, is counted at P2 with a `reason:` note, so `simplify` alone never
+  makes the verdict `CHANGES_REQUIRED`. An id `sim<n>` in any other report makes the review BLOCKED.
 - `/code-review` keeps the level and `--max-findings` a run passes as the user's later default (known limitation,
   `docs/review.md`); the review passes both every time and does not try to restore the user's choice.
 
@@ -84,9 +85,11 @@ pinned head out once as a detached worktree outside the project and removes it a
 it is: no checkout, no switch, no stash.
 - Add it with one call:
   `node "${CLAUDE_PLUGIN_ROOT}/scripts/review-tree.cjs" add --repo <repo> --head <head> --slug <slug>`. The script
-  first removes trees there older than 24 hours (leftovers of a crashed review; it prints `removed old: <path>`),
-  then runs `git worktree add --detach` with hooks off (`core.hooksPath` set to an empty folder, so no hook of the
-  repository or of the head runs) and LFS smudge skipped, and checks that HEAD of the tree is `<head>`.
+  first checks that the tmp root and the review-trees folder are private directories of this user (a real folder,
+  not a link, not writable by others; else `tree: none` and no git call), removes trees there older than 24 hours
+  (leftovers of a crashed review; it prints `removed old: <path>`), then runs `git worktree add --detach` with hooks
+  off (`core.hooksPath` set to a fresh empty folder made for that call and removed after it, so no hook of the
+  repository, of the head or of anyone else runs) and LFS smudge skipped, and checks that HEAD of the tree is `<head>`.
 - It prints `tree: <path>` and `run: <id>`: `<tree>` is `<tmp>/ghorc-<user>/review-trees/<slug>-<run id>`, so two
   reviews of the same request never share or remove each other's tree. On `tree: none` with `reason: <text>`,
   `<tree>` is `none`: the readers read through git only and the report says `review tree not made: <reason>`.
@@ -338,14 +341,16 @@ The lead re-reads the head from the host just before this step and passes both S
 ```
 node "${CLAUDE_PLUGIN_ROOT}/scripts/review-map.cjs" --head <pinned> --now <re-read> --mode mr
 --expect-finders <n> --expect-critical <0|1> --expect-verifiers <n>
---finder <report>... --critical <critical report> --verifier <verifier file>... [--changed <tree name>:<path>]...
+--finder <report>... --simplify <sim report> --critical <critical report> --verifier <verifier file>...
+[--changed <tree name>:<path>]...
 ```
 
-(one command line, wrapped for reading; each of `--finder`, `--critical`, `--verifier` and `--changed` is given
-once per file).
+(one command line, wrapped for reading; each of `--finder`, `--simplify`, `--critical`, `--verifier` and
+`--changed` is given once per file; the `simplify` runner's report goes with `--simplify`, every other finder
+report with `--finder`).
 `--head` and `--now` are the full SHA, 40 or 64 lower-case hex, compared as whole strings. Both `--expect-*` arguments
 are required: `--expect-finders` = the skill reports that ran plus the lens finders that ran (so `sec` in place of
-`sr` keeps it at 3 at `high`), at least 1, and must equal the number of `--finder` files;
+`sr` keeps it at 3 at `high`), at least 1, and must equal the number of `--finder` plus `--simplify` files;
 `--expect-critical` = 1 when the critical reviewer ran (xhigh, max, or a `criticalPaths` hit), else 0, and must equal
 the number of `--critical` files. `--expect-verifiers` = `--expect-finders` (one verifier per finder report) and
 must equal the number of `--verifier` files. A mismatch or a missing `--expect-finders` or `--expect-critical` is
@@ -360,7 +365,8 @@ exit code is 0 whatever the verdict. Verdict table, checked in this order:
 | Condition | Verdict |
 |---|---|
 | a report of any kind is unusable or missing, a path is given twice, HEAD is wrong, or the head moved | `BLOCKED` |
-| the number of `--finder`, `--critical` or `--verifier` files differs from its `--expect-*` | `BLOCKED` |
+| the `--finder` plus `--simplify`, `--critical` or `--verifier` file count differs from its `--expect-*` | `BLOCKED` |
+| a finding id `sim<n>` in a report that was not given with `--simplify` | `BLOCKED` |
 | a `--changed` path: a skill or runner changed a file (report-only broken) | `BLOCKED` |
 | a verifier reported a missed P0 or P1 (`reason: verifier reported a missed P0/P1 at <loc>`) | `BLOCKED` |
 | a finder report that holds findings has no usable verifier file of its own | `BLOCKED` |

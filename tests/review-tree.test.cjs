@@ -71,6 +71,58 @@ test('no hook runs: a repository hooks path, also one that resolves inside the n
   assert.equal(fs.existsSync(mark), false, 'post-checkout ran');
 });
 
+test('a hook planted in the trees folder never runs, and no hooks folder is left behind', () => {
+  const { dir, head } = repo();
+  const tmp = mk('ghorc-rt-tmp-');
+  const mark = path.join(mk('ghorc-rt-mark-'), 'mark.txt');
+  // what another user could have pre-created under the old fixed name, and under the new prefix
+  for (const d of ['.no-hooks', '.hooks-planted']) {
+    fs.mkdirSync(path.join(tmp, 'review-trees', d), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'review-trees', d, 'post-checkout'), '#!/bin/sh\necho ran > "$GHORC_RT_MARK"\n', { mode: 0o755 });
+  }
+  const r = run(['add', '--repo', dir, '--head', head, '--slug', 's2'], dir, tmp, { GHORC_RT_MARK: mark });
+  assert.equal(r.code, 0, r.err);
+  assert.ok(kv(r.out, 'tree') && kv(r.out, 'tree') !== 'none', r.out);
+  assert.equal(fs.existsSync(mark), false, 'a planted hook ran');
+  const left = fs.readdirSync(path.join(tmp, 'review-trees')).filter((n) => n.startsWith('.hooks-') && n !== '.hooks-planted');
+  assert.deepEqual(left, [], 'the per-call hooks folder is removed');
+});
+
+test('a trees folder or tmp root that is not private is refused before any git call', () => {
+  const { dir, head } = repo();
+  // review-trees is a link to a folder elsewhere (planted on a shared temp folder)
+  const tmp = mk('ghorc-rt-tmp-');
+  const elsewhere = mk('ghorc-rt-else-');
+  fs.symlinkSync(elsewhere, path.join(tmp, 'review-trees'), 'junction');
+  const r = run(['add', '--repo', dir, '--head', head, '--slug', 's3'], dir, tmp);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(kv(r.out, 'tree'), 'none');
+  assert.match(kv(r.out, 'reason'), /^refused: .*review-trees is not a private directory of this user/);
+  assert.deepEqual(fs.readdirSync(elsewhere), [], 'nothing was made through the link');
+  assert.doesNotMatch(g(dir, 'worktree', 'list').stdout, /s3-/);
+  const rm = run(['remove', '--repo', dir, '--tree', path.join(tmp, 'review-trees', 's3-20261203000000-abcdef')], dir, tmp);
+  assert.equal(rm.code, 2);
+  assert.match(rm.err, /refused: .*not a private directory/);
+  // review-trees is a file
+  const tmp2 = mk('ghorc-rt-tmp-');
+  fs.writeFileSync(path.join(tmp2, 'review-trees'), 'x');
+  assert.equal(kv(run(['add', '--repo', dir, '--head', head, '--slug', 's4'], dir, tmp2).out, 'tree'), 'none');
+  // the tmp root itself is a link
+  const real = mk('ghorc-rt-real-');
+  const linked = path.join(mk('ghorc-rt-parent-'), 'tmp-link');
+  fs.symlinkSync(real, linked, 'junction');
+  assert.equal(kv(run(['add', '--repo', dir, '--head', head, '--slug', 's5'], dir, linked).out, 'tree'), 'none');
+  if (typeof process.getuid === 'function') {
+    // POSIX: our own folder that others may write to is made private (0700) before use, never used as it is
+    const tmp3 = mk('ghorc-rt-tmp-');
+    fs.mkdirSync(path.join(tmp3, 'review-trees'));
+    fs.chmodSync(path.join(tmp3, 'review-trees'), 0o777);
+    const ok = run(['add', '--repo', dir, '--head', head, '--slug', 's6'], dir, tmp3);
+    assert.notEqual(kv(ok.out, 'tree'), 'none', ok.out);
+    assert.equal(fs.statSync(path.join(tmp3, 'review-trees')).mode & 0o077, 0);
+  }
+});
+
 test('two runs of the same slug get two trees; a young tree survives the sweep, an old one goes', () => {
   const { dir, head } = repo();
   const tmp = mk('ghorc-rt-tmp-');

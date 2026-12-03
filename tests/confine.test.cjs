@@ -141,6 +141,22 @@ test('confine on: the review trees of mr-review are readable, not writable, for 
   denied(sub(p, 'Write', { file_path: path.join(TEST_TMP, 'review-trees-x', 'f.js'), content: 'y' }), /is outside the project/);
 });
 
+test('confine on: a review-trees folder that is not private (a link planted in the tmp root) is no readable root', () => {
+  const tmp = fs.mkdtempSync(path.join(TEST_TMP, 'rt-'));
+  const elsewhere = outsideDir();
+  fs.writeFileSync(path.join(elsewhere, 'secret.txt'), 's');
+  fs.symlinkSync(elsewhere, path.join(tmp, 'review-trees'), 'junction');
+  const p = withConfig({});
+  const env = { GHORC_TMP: tmp };
+  denied(sub(p, 'Read', { file_path: path.join(tmp, 'review-trees', 'secret.txt') }, {}, env), /is outside the project/);
+  denied(wk(p, 'Read', { file_path: path.join(tmp, 'review-trees', 'secret.txt') }, {}, env), /outside/);
+  // the same folder as a private directory is readable
+  const tmp2 = fs.mkdtempSync(path.join(TEST_TMP, 'rt-'));
+  fs.mkdirSync(path.join(tmp2, 'review-trees'), { mode: 0o700 });
+  fs.writeFileSync(path.join(tmp2, 'review-trees', 'a.txt'), 'a');
+  allowed(sub(p, 'Read', { file_path: path.join(tmp2, 'review-trees', 'a.txt') }, {}, { GHORC_TMP: tmp2 }));
+});
+
 test('confine on: a link inside the project to an outside directory is denied', () => {
   const out = outsideDir();
   const p = withConfig({});

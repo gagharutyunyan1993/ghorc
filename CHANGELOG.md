@@ -35,8 +35,10 @@
 - Every report gets a verifier, also an empty one and also `sr`; `review-map.cjs` takes `--expect-verifiers <n>` and
   is BLOCKED when fewer verifier files arrive. `--expect-finders` counts the skill reports that ran plus the lens
   finders that ran, so `sec` in place of `sr` gives 3 at `high`.
-- `review-map.cjs` caps a `simplify` finding at P2: a `sim` finding given as P0 or P1, or moved there by a
-  verifier, is counted at P2 with a note and never makes the verdict `CHANGES_REQUIRED`.
+- `review-map.cjs` caps a `simplify` finding at P2 by the file it came from: the `simplify` runner's report is
+  given with the new `--simplify <file>`, and each of its findings given as P0 or P1, or moved there by a verifier,
+  is counted at P2 with a note and never makes the verdict `CHANGES_REQUIRED`. A `sim<n>` id in any other report
+  is BLOCKED, so a finder or an injected report cannot get a P0 downgraded by naming it `sim1`.
 - Ticket fix rounds re-run `/code-review` on the fix increment's range, next to the acceptance reviewer, each with a
   verifier.
 - `review.enabled` unset now means on: only an explicit `false` in the project file stops `/ghorc:mr-review`. The
@@ -71,11 +73,16 @@
   file and stays off until you pick a mode. `comment-guard.cjs --help` says so.
 - `/ghorc:mr-review` is on unless `review.enabled` is explicitly `false`.
 - The review materialises the untrusted head on disk as a detached worktree under
-  `<tmp>/ghorc-<user>/review-trees/`, made with hooks off (`core.hooksPath` set to an empty folder, LFS smudge
-  skipped) and removed after the map; trees older than 24 hours are swept by the next review. `review-tree.cjs remove`
-  refuses every path that is not a review tree there.
-- That folder is a read-only root of ghorc's confinement, and the worker profile adds it with `--add-dir` (Claude Code
-  has no read-only form of the flag; the confinement refuses writes there).
+  `<tmp>/ghorc-<user>/review-trees/`, made with hooks off (`core.hooksPath` set to a fresh empty folder per git call,
+  removed after it; LFS smudge skipped) and removed after the map. Before any git call `review-tree.cjs` checks that
+  the tmp root and the trees folder are private directories of this user (a real folder, not a link, not writable by
+  group or others; one of ours that is writable by others is set to 0700 first), else `tree: none` and no git call;
+  `remove` refuses in that case too, so on a shared temp folder another user cannot plant a hook or a link there.
+  Trees older than 24 hours are swept by the next review. `review-tree.cjs remove` refuses every path that is not a
+  review tree there.
+- That folder is a read-only root of ghorc's confinement only while it and the tmp root are private directories, and
+  the worker profile adds it with `--add-dir` (Claude Code has no read-only form of the flag; the confinement refuses
+  writes there).
 - Report-only is checked: `git status --porcelain` of the user's checkout (and the ticket worktree) and of the review
   tree before and after the skill runners; any change makes the review BLOCKED (`review-map.cjs --changed <path>`)
   with the changed files listed. Nothing is reverted automatically.
@@ -89,6 +96,13 @@
   write, not a read elsewhere), and whether a verifier tab under the worker profile may run `git grep` (it is not on
   its allow list; it then reads with `git show`).
 - The `ask` answer of the comment guard on a publish call against a live client.
+
+### Fixed
+- The process identity read of a worker (a PowerShell CIM call on Windows, `ps` elsewhere) waits up to 15 s instead
+  of 5 s; on a loaded machine the shorter limit turned it into "cannot be told". A timeout still means no kill.
+- Two tests that flaked on a slow CI runner are deterministic: the slot-lock retry test gives its retry half a long
+  deadline and checks the number of refused creates, and the worker-cancel tests answer the identity read through
+  the exec seam instead of a live CIM call.
 
 ## 1.0.1 - 2026-12-03
 

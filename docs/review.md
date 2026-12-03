@@ -112,8 +112,9 @@ one the verifier leaves open is listed as UNVERIFIED and never counts as confirm
    with the same n, and `--expect-critical <1 when the critical reviewer ran (xhigh, max, or a `criticalPaths` hit),
    else 0>`; a file count that differs is BLOCKED. After the verifiers the lead runs the `git status --porcelain`
    commands again; each path that changed goes to the map as `--changed`, the review is BLOCKED and the report lists
-   the files. Nothing is reverted for you. A `/simplify` finding is counted at most at P2, so it never makes the
-   verdict `CHANGES_REQUIRED`.
+   the files. Nothing is reverted for you. The `/simplify` report is given to the map as `--simplify <file>`; its
+   findings count at most at P2, so they never make the verdict `CHANGES_REQUIRED`, and a `sim` id in any other
+   report makes the review BLOCKED.
 5. Re-reads the head. If it moved, the verdict is BLOCKED.
 6. Writes the report and offers drafts.
 

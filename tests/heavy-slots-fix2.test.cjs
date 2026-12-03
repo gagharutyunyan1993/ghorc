@@ -75,7 +75,12 @@ test('P1: EPERM or EACCES on the create of the lock is retried until the deadlin
         if (String(p).endsWith('.lock') && flag === 'wx' && n++ < 3) throw eperm(code);
         return real.openSync(p, flag, ...rest);
       };
+      // a generous deadline for this half: three refusals and their retry sleeps must fit even on a slow runner (an 80 ms
+      // deadline flaked on a CI Windows runner); the count shows that it retried and did not just succeed at once
+      process.env.GHORC_SLOT_LOCK_WAIT_MS = '30000';
       assert.equal(slots.tryTake(1, claimOf('A')).ok, true, `${code} three times, then it works`);
+      assert.equal(n, 4, 'three refused creates, then the fourth one made the lock');
+      process.env.GHORC_SLOT_LOCK_WAIT_MS = '80';
       assert.equal(onDisk(w).nonce, 'A-nonce');
       fs.rmSync(w.file(1));
 

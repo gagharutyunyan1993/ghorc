@@ -33,6 +33,24 @@ const W = require('../scripts/lib/workers.cjs');
 const worker = require('../scripts/worker.cjs');
 const realArgv = require('../scripts/lib/claude-argv.cjs');
 
+// The system tool seam (W.processId, W.sameProcess): on Windows each identity read is a PowerShell CIM call, which took more
+// than its timeout on a loaded CI runner. The tests answer it here instead: a live pid has a fixed image and start, a dead
+// pid has no answer, so the identity rules (H6) are checked without timing. Other platforms read /proc or ps as before.
+const fakeExec = (program, args) => {
+  const m = /ProcessId=(\d+)/.exec(String(args[args.length - 1] || ''));
+  if (!m) throw new Error(`unexpected system call in a test: ${program}`);
+  const pid = Number(m[1]);
+  let alive = false;
+  try {
+    process.kill(pid, 0);
+    alive = true;
+  } catch (e) {
+    alive = e.code === 'EPERM';
+  }
+  return alive ? `638000000${String(pid).padStart(9, '0')}|C:\\fake\\node.exe|node.exe\n` : '';
+};
+const EXEC = process.platform === 'win32' ? { exec: fakeExec } : {};
+
 const clock = (start = Date.now()) => {
   const k = { t: start, now: () => k.t, sleep: (ms) => { k.t += ms; } };
   return k;
@@ -77,7 +95,7 @@ function run(args, o) {
   const code = worker.run([...args, '--root', o.root, '--session', 's1'], {
     env: { ...process.env, CLAUDE_CODE_SESSION_ID: 's1', HERDR_PANE_ID: '', TMUX_PANE: '', WEZTERM_PANE: '', HC_TERMINAL_ID: '', ...(o.env || {}) },
     cwd: o.root, now: k.now, sleep: k.sleep, out: (s) => out.push(s), err: (s) => err.push(s), hosts: o.hosts, cfg: {}, leadPid: 4242,
-    claudeArgv: { ...realArgv, resolve: () => ({ argv: ['claude'], via: 'env' }) }, ...(o.deps || {}),
+    claudeArgv: { ...realArgv, resolve: () => ({ argv: ['claude'], via: 'env' }) }, ...EXEC, ...(o.deps || {}),
   });
   return { code, out, err, k };
 }
@@ -179,8 +197,8 @@ function fileWorker(root, pids = {}) {
   W.writeJson(W.paths(reg.uuid).launch, { launcher_pid: launcher, claude_child_pid: claude, started_ms: Date.now() - 50000 });
   setStatus(reg, 'working', { claude_pid: claude });
   const rec = {};
-  if (pids.launcher) rec.launcher = pids.launcher === 'true' ? W.processId(launcher) : { pid: launcher, image: 'not-this-image', start: '0' };
-  if (pids.claude) rec.claude = pids.claude === 'true' ? W.processId(claude) : { pid: claude, image: 'not-this-image', start: '0' };
+  if (pids.launcher) rec.launcher = pids.launcher === 'true' ? W.processId(launcher, EXEC) : { pid: launcher, image: 'not-this-image', start: '0' };
+  if (pids.claude) rec.claude = pids.claude === 'true' ? W.processId(claude, EXEC) : { pid: claude, image: 'not-this-image', start: '0' };
   W.writeLead(reg.uuid, { pids: rec });
   return { reg, launcher, claude };
 }
