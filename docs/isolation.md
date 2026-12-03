@@ -686,10 +686,12 @@ With the profile off it prints `worker profile: off (isolation.workerProfile is 
 are one contiguous run in this order, with forward slashes in paths:
 
 ```
---setting-sources project --settings <S> --plugin-dir <P> --add-dir <O> --strict-mcp-config --tools <T> --permission-mode dontAsk
+--setting-sources project --settings <S> --plugin-dir <P> --add-dir <O> <R> --strict-mcp-config --tools <T> --permission-mode dontAsk
 ```
 
-`<S>` is the settings file, `<P>` the plugin directory, `<O>` the outbox `<ghorc tmp dir>/worker-out-<root hash>` and
+`<S>` is the settings file, `<P>` the plugin directory, `<O>` the outbox `<ghorc tmp dir>/worker-out-<root hash>`,
+`<R>` the review trees of `/ghorc:mr-review` `<ghorc tmp dir>/review-trees` (1.1.0: a verifier tab reads the head
+there; Claude Code has no read-only form of `--add-dir`, so ghorc's hook keeps it read-only, see below) and
 `<T>` the tools of `isolation.workerTools` joined with `,`. They hold this machine's paths and change with each ghorc
 update, which is why they are never stored in `worker.permissionArgs`. The `check:` line is the start state (see
 [Pre-start check](#pre-start-check)): if it is not the `worker starts are allowed` text, the start will be refused.
@@ -989,6 +991,9 @@ its own calls and its subagents' (a worker has no `Agent` tool, but the rule hol
 - The outbox from `GHORC_OUTBOX` is one more writable place when it is an absolute path to a real directory (not a link
   and not a file). Unset, relative, missing or a link: no root, and a write there is refused. A `.claude` directory below
   the outbox is protected like any other.
+- The review trees folder `<ghorc tmp dir>/review-trees` (1.1.0) is a read-only root, for a profiled worker and a
+  confined subagent alike: Read, Grep and Glob there are allowed, a write is refused with the text "... is in a review
+  tree (the head under review, checked out by the lead), which a subagent may read but not change."
 - The texts are the same with one mapping: the prefix `isolation.subagents: ` becomes `worker profile: `, `a subagent`
   becomes `a profiled worker`, and `subagent confinement` becomes `confinement`. So the text about variables reads
   `worker profile: a profiled worker command may not use variables, substitutions or backticks while confinement is on

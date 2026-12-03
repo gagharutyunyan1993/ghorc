@@ -29,6 +29,8 @@
 //      covering all of its findings. A VERIFY row for a critical finding id is ignored with a reason line.
 // Usage: review-map.cjs --head <sha> --now <sha> --expect-finders <n> --expect-critical <0|1> [--mode mr|ticket]
 //        --finder <file>... [--critical <file>] [--verifier <file>]...   (the file counts must equal the two expect values)
+//        [--expect-verifiers <n>] [--changed <path>]...   (1.1.0: a short verifier count, or a file the review changed, is BLOCKED;
+//        a simplify finding, id sim<n>, counts at P2 at most)
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -229,6 +231,11 @@ function mapReview(opts = {}) {
     if (finderFiles.length !== eF) reasons.push(`${finderFiles.length} finder file(s) given, ${eF} expected`);
     if (criticalFiles.length !== eC) reasons.push(`${criticalFiles.length} critical file(s) given, ${eC} expected`);
   }
+  // 1.1.0: every finder report gets a verifier file, also an empty one; when the lead names the count, a short count is BLOCKED
+  const eV = opts.expectVerifiers;
+  if (eV !== undefined && verifierFiles.length !== eV) reasons.push(`${verifierFiles.length} verifier file(s) given, ${eV} expected`);
+  // 1.1.0: report-only is checked, not trusted: a file the review changed (git status before and after) is BLOCKED
+  for (const c of opts.changed || []) reasons.push(`the review changed ${clip(clean(c), 120)}: report-only was broken`);
   const finders = finderFiles.map((f) => parseReport(f, 'finder', opts.head, false));
   const critics = criticalFiles.map((f) => parseReport(f, 'finder', opts.head, true));
   const verifiers = verifierFiles.map((f) => parseReport(f, 'verifier', opts.head, false));
@@ -294,7 +301,12 @@ function mapReview(opts = {}) {
   let confirmedBig = false;
   let confirmedAny = false;
   let preNote = false;
-  for (const f of all.flatMap((x) => x.findings)) {
+  // 1.1.0: a simplify finding (id sim<n>) is a suggestion: it counts at P2 at most, never as P0 or P1
+  const isSim = (id) => /^sim[0-9]/.test(id);
+  const capSim = (id, s) => (isSim(id) && (s === 'P0' || s === 'P1') ? 'P2' : s);
+  for (const f0 of all.flatMap((x) => x.findings)) {
+    const f = isSim(f0.id) && capSim(f0.id, f0.sev) !== f0.sev ? { ...f0, sev: 'P2', given: f0.sev } : f0;
+    if (f.given) reasons.push(`${f.id} is a simplify finding given as ${f.given}: counted at P2`);
     const row = { id: f.id, sev: f.sev, final: f.sev, loc: f.loc, state: '', title: f.title };
     let asPre = f.pre;
     if (f.critical) row.state = 'confirmed (critical reviewer)';
@@ -306,10 +318,10 @@ function mapReview(opts = {}) {
         asPre = false;
       } else if (v.v === 'REFUTED') row.state = `refuted at ${v.where}`;
       else if (v.v === 'SEVERITY') {
-        if (v.from !== f.sev) row.state = `UNVERIFIED (verifier names ${v.from}, finder said ${f.sev})`;
+        if (v.from !== (f.given || f.sev)) row.state = `UNVERIFIED (verifier names ${v.from}, finder said ${f.given || f.sev})`;
         else {
-          row.state = `confirmed at ${v.to}`;
-          row.final = v.to;
+          row.final = capSim(f.id, v.to);
+          row.state = `confirmed at ${row.final}`;
         }
       } else row.state = 'UNVERIFIED';
     }
@@ -394,6 +406,9 @@ const HELP =
   'mapping; both are full 40 or 64 lower-case hex characters and are compared as whole strings (different or short = BLOCKED). ' +
   '--expect-finders <n> (n >= 1) and --expect-critical <0|1> are required: the number of --finder files must equal n and of --critical ' +
   'files the given 0 or 1, else BLOCKED. --finder, --critical and --verifier may repeat; the same path twice = BLOCKED. ' +
+  '--expect-verifiers <n>: the number of --verifier files must equal n, else BLOCKED. --changed <path> (repeatable): a file the review ' +
+  'changed, from git status before and after; any one = BLOCKED. A finding whose id starts with sim and a digit (a simplify suggestion) ' +
+  'counts at P2 at most, with a reason line, so it never gives CHANGES_REQUIRED. ' +
   '-h and --help are accepted only as the single argument. ' +
   'A report is a machine-read file with a strict line grammar. After a BOM and the line ending (LF or CRLF), every line is empty or starts in ' +
   'column 1 with an upper-case keyword and one space (a line of only spaces or tabs is empty; trailing spaces and tabs are trimmed): finder and critical reports use HEAD, FINDING, VERDICT, DONE; verifier reports use HEAD, ' +
@@ -432,7 +447,12 @@ function parseArgs(argv) {
       const v = val();
       if (!/^[0-9]{1,6}$/.test(v) || Number(v) < 1) throw new Error('--expect-finders must be a whole number of at least 1');
       opts.expectFinders = Number(v);
-    } else if (a === '--expect-critical') {
+    } else if (a === '--expect-verifiers') {
+      const v = val();
+      if (!/^[0-9]{1,6}$/.test(v)) throw new Error('--expect-verifiers must be a whole number');
+      opts.expectVerifiers = Number(v);
+    } else if (a === '--changed') (opts.changed = opts.changed || []).push(val());
+    else if (a === '--expect-critical') {
       const v = val();
       if (v !== '0' && v !== '1') throw new Error('--expect-critical must be 0 or 1');
       opts.expectCritical = Number(v);

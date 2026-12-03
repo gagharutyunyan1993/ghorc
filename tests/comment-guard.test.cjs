@@ -617,6 +617,8 @@ test('--help prints and exits 0', () => {
   assert.equal(r.code, 0);
   assert.match(r.out, /comment-guard\.cjs/);
   assert.match(r.out, /GHORC_COMMENT_GUARD/);
+  assert.match(r.out, /publish_draft_note and bulk_publish_draft_notes[^.]*enforce answers ask/);
+  assert.match(r.out, /name contains gitlab \(any case\)/);
 });
 
 // ---- registration -------------------------------------------------------------------------------------------------------------

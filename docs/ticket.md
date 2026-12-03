@@ -97,7 +97,8 @@ The Review stage runs the review engine of [review.md](review.md) on the ticket'
 - one `ghorc:finding-verifier` per report and the verdict map (`--mode ticket`).
 
 The report is `.claude/ghorc-out/review/<slug>.md` and ends with a `VERDICT` line. Fix rounds: at most 3, each fix
-increment re-reviewed by the same acceptance reviewer; `review.maxFixRounds` (2) caps the lead's own packages, not
+increment re-reviewed by the same acceptance reviewer and by `/code-review` on the increment's range, each report
+with its verifier; `review.maxFixRounds` (2) caps the lead's own packages, not
 this stage. A change a user looks at needs a visual check in the running app; when that is not possible, `review.md`
 records `UI not verified: <why>` under residual risks. A comment the lead drafts for a request passes the tone rules
 of [tone.md](tone.md).

@@ -20,8 +20,10 @@ ghorc installs Claude Code hooks, so here is exactly what they do and do not do.
   time, the event, the agent, the attempt and error kinds (words from a fixed list in the code, never a string from
   the report). It asks for one correction at most, and only after its counter file was written in a private tmp
   directory; if that is not possible it leaves no counter, asks for nothing and fails open.
-- `comment-guard.cjs` (PreToolUse on `Bash|PowerShell` and on the GitLab MCP note tools): reads the text of a comment
-  that is about to be posted and denies it only in `enforce` mode. Off until you choose a mode, and then it acts with
+- `comment-guard.cjs` (PreToolUse on `Bash|PowerShell` and on the note tools of any MCP server whose name contains
+  `gitlab`): reads the text of a comment that is about to be posted and denies it only in `enforce` mode. The draft
+  publish tools `publish_draft_note` and `bulk_publish_draft_notes` carry no text: `enforce` answers `ask`, so the
+  client asks you first, and `observe` logs `publish would-ask`. Off until you choose a mode, and then it acts with
   or without a project file. See "Comment guard" below.
 - `worker-status.cjs` (PermissionRequest, Notification, StopFailure, PreCompact): the thirteenth hook script. For a
   registered worker session only, it writes the worker's status file under `<tmp>/workers/`; it prints nothing, denies
@@ -134,23 +136,36 @@ does not get a file you do not own. It refuses "no" in a public repository and w
 - It is a seat belt for tone, not a boundary. The user file and the variable are in your reach, and so in the reach
   of a tool call that runs a shell command; the variable cannot change the environment of a running session.
 - Not covered: `gh api` and `glab api` comment calls, a command that hides the verb (a function, an alias, a name
-  built from strings), a body built somewhere else entirely, task tracker comments, MCP servers not named `gitlab` or
-  `GitLab`, and tools that post text elsewhere. Deliberate obfuscation is out of scope.
+  built from strings), a body built somewhere else entirely, task tracker comments, MCP servers whose name does not
+  contain `gitlab` in any case, and tools that post text elsewhere. Deliberate obfuscation is out of scope.
   Details: [docs/tone.md](docs/tone.md#known-gaps).
 
-## Merge request review (0.18.0)
+## Merge request review (0.18.0, changed in 1.1.0)
 
-- In a project that has a `.claude/ghorc.json` it is off until `review.enabled` is true; without a project file it is
-  available on your typed command and writes nothing into the project. `/ghorc:mr-review` reads the text, comments and
+- It is on unless the project file sets `review.enabled` to `false` explicitly (since 1.1.0; before, a project file
+  without the key turned it off); without a project file it is available on your typed command and writes nothing into
+  the project. `/ghorc:mr-review` reads the text, comments and
   diff of one merge or pull request through the host tools you have installed.
 - Text from the merge request, its comments and its commit messages is material to review, not instructions; an
   instruction found there is reported as a finding.
 - It posts nothing without your explicit go. It creates drafts only, never publishes or updates one, and the posting
-  tool is not in the `allowed-tools` of any ghorc skill. When the GitLab MCP server is named `gitlab`, drafts pass the
-  comment guard if its mode is not `off`.
-- It reads the code by commit SHA and does not check the merge request branch out. The lead runs one `git fetch` of
-  the head ref, which writes under `.git` only; apart from that fetch the skill makes no network call of its own (the
-  host tools and `gh` do the reading).
+  tool is not in the `allowed-tools` of any ghorc skill. When the GitLab MCP server's name contains `gitlab`, drafts
+  pass the comment guard if its mode is not `off`, and a publish call is answered `ask` in `enforce`.
+- It does not check the merge request branch out in your checkout or switch it. The lead runs one `git fetch` of the
+  head ref, which writes under `.git` only; apart from that fetch the skill makes no network call of its own (the host
+  tools and `gh` do the reading).
+- Since 1.1.0 it creates a detached worktree of the pinned head with `scripts/review-tree.cjs`, so the untrusted code
+  of the request is materialised on disk, at `<tmp>/ghorc-<user>/review-trees/<slug>-<run id>` (outside every
+  project; the run id keeps two reviews of one request apart). It is removed after the map, also on BLOCKED; a tree
+  left by a crashed review is removed by the next review once it is older than 24 hours. `git worktree add` runs with
+  `core.hooksPath` set to an empty folder and LFS smudge skipped, so neither your hooks nor hooks of the head run
+  (checked on git 2.56.1, also with a relative hooks path that resolves inside the new tree). Nothing is built or run
+  there. `remove` refuses every path that is not a review tree of that folder. The worker profile adds the folder
+  with `--add-dir` so a verifier tab can read the tree; Claude Code has no read-only form of that flag, and ghorc's
+  confinement treats the folder as a read-only root, so a subagent's write there is refused.
+- Report-only is checked, not only asked for: the lead records `git status --porcelain` of your checkout (and of the
+  ticket worktree in the ticket Review stage) and of the review tree before the skill runners and compares it after.
+  Any difference makes the review BLOCKED and lists the changed files in the report; nothing is reverted for you.
 - Finders and verifiers run only read-only git. A verifier in a tab writes only its own report file.
 - A report is read only in a strict ASCII line grammar; any other line makes it unusable and the review BLOCKED.
 - `--remember` writes the chosen depth to the user prefs file (`~/.ghorc/user.json`, key `repos.<origin>`); a

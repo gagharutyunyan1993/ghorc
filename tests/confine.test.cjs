@@ -126,6 +126,21 @@ test('confine on: plugin root readable, not writable', () => {
   denied(sub(p, 'Write', { file_path: path.join(plugin, 'new.txt'), content: 'x' }, {}, env), /plugin directory/);
 });
 
+test('confine on: the review trees of mr-review are readable, not writable, for a subagent and a profiled worker', () => {
+  const tree = path.join(TEST_TMP, 'review-trees', 'gitlab-7-abcd1234-20261203000000-abcdef');
+  fs.mkdirSync(tree, { recursive: true });
+  fs.writeFileSync(path.join(tree, 'a.js'), 'x');
+  const p = withConfig({});
+  const RO = /is in a review tree \(the head under review, checked out by the lead\), which a subagent may read but not change/;
+  allowed(sub(p, 'Read', { file_path: path.join(tree, 'a.js') }));
+  allowed(sub(p, 'Grep', { pattern: 'x', path: tree }));
+  denied(sub(p, 'Edit', { file_path: path.join(tree, 'a.js'), old_string: 'x', new_string: 'y' }), RO);
+  denied(sub(p, 'Write', { file_path: path.join(tree, 'new.js'), content: 'y' }), RO);
+  allowed(wk(p, 'Read', { file_path: path.join(tree, 'a.js') }));
+  denied(wk(p, 'Write', { file_path: path.join(tree, 'new.js'), content: 'y' }), /is in a review tree/);
+  denied(sub(p, 'Write', { file_path: path.join(TEST_TMP, 'review-trees-x', 'f.js'), content: 'y' }), /is outside the project/);
+});
+
 test('confine on: a link inside the project to an outside directory is denied', () => {
   const out = outsideDir();
   const p = withConfig({});

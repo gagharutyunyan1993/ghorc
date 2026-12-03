@@ -90,7 +90,15 @@ test('1.1.0: Review runs the review engine by default, with acceptance and trigg
   assert.match(review, /ticket\.cjs" reviewed <slug>/);
   assert.doesNotMatch(review, /may instead use the merge request engine/);
   assert.match(review, /Make the review tree of engine\.md/);
-  assert.match(review, /Remove the review tree \(`git worktree remove --force <tree>`, `git worktree prune`\)/);
+  assert.match(review, /Remove each review tree with/);
+  assert.match(review, /scripts\/review-tree\.cjs" remove --repo <repo> --tree <tree>`/);
+  assert.match(review, /scripts\/review-tree\.cjs" add --repo <repo> --head <head> --slug <slug>`/);
+  assert.doesNotMatch(review, /git worktree (add|remove)/);
+  const fr = review.replace(/\s+/g, ' ');
+  assert.match(fr, /`git status --porcelain` of the ticket worktree, of the user's own checkout/);
+  assert.match(fr, /re-run `\/code-review` \(a skill runner, code `cr`\) on the fix increment's range `<last reviewed sha>\.\.\.HEAD`/);
+  assert.match(fr, /one verifier per report \(`acc` and `cr`, also when empty\)/);
+  assert.match(fr, /also for an empty one and for `sr`/);
   assert.match(review, /one `ghorc:finding-verifier` per report \(opus, max\)/);
   const skill = read(path.join(SKILL, 'SKILL.md'));
   assert.match(skill, /Review is the same at both sizes: the full review engine/);

@@ -19,12 +19,15 @@ const { deny, run } = require('./lib/hook-io.cjs');
 
 if (process.argv.includes('--help')) {
   console.log(
-    'comment-guard.cjs: PreToolUse hook for Bash|PowerShell and the GitLab MCP note tools. Checks the text of a comment on its way ' +
+    'comment-guard.cjs: PreToolUse hook for Bash|PowerShell and the note tools of any MCP server whose name contains gitlab ' +
+      '(any case). Checks the text of a comment on its way ' +
       'to a merge request, pull request or issue (gh pr|issue comment|review, glab mr|issue note|comment, the create/update note ' +
-      'tools of a GitLab MCP server) against 14 mechanical tone rules (T1..T14, docs/tone.md). Mode: GHORC_COMMENT_GUARD=off ' +
+      'tools of such a server) against 14 mechanical tone rules (T1..T14, docs/tone.md). Mode: GHORC_COMMENT_GUARD=off ' +
       'switches it off; else the stricter of the user file (~/.ghorc/user.json, commentGuard) and the project file ' +
       '(commentTone.enabled true + commentTone.mode); off = nothing, observe = allow and append the rule ids to ' +
-      '<tmp>/ghorc-<user>/tone-observe.log, enforce = deny with the rules found. Works without .claude/ghorc.json. Reads the ' +
+      '<tmp>/ghorc-<user>/tone-observe.log, enforce = deny with the rules found. The draft publish tools publish_draft_note ' +
+      'and bulk_publish_draft_notes carry no text: enforce answers ask (the client asks the user first), observe logs ' +
+      'publish would-ask, off allows. Works without .claude/ghorc.json. Reads the ' +
       'comment, stores rule ids only, no network. At most one `git` call, only for a recognised comment call, only to find the ' +
       'project file from a linked worktree, only when GHORC_COMMENT_GUARD is unset and the user mode is below enforce; no other ' +
       'process. Any internal error allows the call.',

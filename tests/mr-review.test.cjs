@@ -286,7 +286,7 @@ test('every brief demands HEAD <head> first, plain lines, and the three briefs e
   assert.ok(flat(briefs[1]).includes('column 1') && /id starts with crit/.test(briefs[1]) && /DONE <n>/.test(briefs[1]));
   assert.ok(briefs[1].split(/\s+/).length <= 300 && briefs[0].split(/\s+/).length <= 500);
   assert.match(briefs[0], /ghorc:reviewer-critical covers criticalPaths/);
-  assert.match(flat(engine), /per finder report, never one for several reports/);
+  assert.match(flat(engine), /per finder report, also for an empty one, never one for several reports/);
   assert.match(flat(engine), /each file is passed with its own `--verifier`/);
 });
 
@@ -492,11 +492,19 @@ test('T11/T12: a reviewLevel that is not a depth word is passed as empty; the or
 
 test('D2 D3 D4 D6 D7: the texts state the expected counts, full SHAs, EVIDENCE after VERIFY, ranges and the verifier rules', () => {
   const g = flat(engine);
-  assert.match(g, /--expect-finders <n> --expect-critical <0\|1>/);
-  assert.match(g, /`--expect-finders` = the finder reports of the run: the three skill reports plus the lens finders/);
-  assert.match(g, /that ran \(each lens counts only when it ran\), at least 1/);
+  assert.match(g, /--expect-finders <n> --expect-critical <0\|1> --expect-verifiers <n>/);
+  assert.match(g, /`--expect-finders` = the skill reports that ran plus the lens finders that ran \(so `sec` in place of `sr` keeps it at 3 at `high`\), at least 1/);
+  assert.match(g, /`--expect-verifiers` = `--expect-finders` \(one verifier per finder report\)/);
+  assert.match(g, /\| `sr` \| `security-review` [^|]*\| opus \| always \|/);
+  assert.match(g, /Every skill report gets its verifier, `sr` included, also when it is empty/);
+  assert.doesNotMatch(g, /`sr` gets a verifier when/);
+  const s7 = flat(skill);
+  assert.match(s7, /every report gets one, `sr` included, also when it is empty/);
+  assert.match(s7, /n = the skill reports that ran plus the lens finders that ran \(`sec` in place of `sr` gives 3 at `high`, not 4\)/);
+  assert.match(s7, /`--expect-verifiers <the same n>`/);
+  assert.match(flat(read('docs/review.md')), /the `sec` lens in place of `\/security-review` gives 3 at `high`, not 4/);
   assert.match(g, /`--expect-critical` = 1 when the critical reviewer ran \(xhigh, max, or a `criticalPaths` hit\), else 0/);
-  assert.match(g, /A mismatch or a missing argument is BLOCKED/);
+  assert.match(g, /A mismatch or a missing `--expect-finders` or `--expect-critical` is BLOCKED/);
   assert.match(g, /`-h` and `--help` work only as the single argument/);
   assert.match(g, /the full lower-case SHA \(40 or 64 hex characters\), and equals the pinned head as a whole string/);
   assert.match(g, /`P01`, `xP1` and `p1` are not tokens, `P1_` is/);
@@ -507,10 +515,10 @@ test('D2 D3 D4 D6 D7: the texts state the expected counts, full SHAs, EVIDENCE a
   assert.match(g, /a SEVERITY downgrade of such a finding keeps it/);
   assert.match(g, /A line of only spaces or tabs counts as an empty line; trailing spaces and tabs are trimmed/);
   const sk = flat(skill);
-  assert.match(sk, /--expect-finders <the finder reports: three skill reports plus the lens finders that ran>/);
+  assert.match(sk, /`--expect-finders <n>` with n = the skill reports that ran plus the lens finders that ran/);
   assert.match(sk, /--expect-critical <1 when the critical reviewer ran \(xhigh, max, or a `criticalPaths`/);
   const docs = flat(fs.readFileSync(path.join(ROOT, 'docs', 'review.md'), 'utf8'));
-  assert.match(docs, /--expect-finders <the finder reports: three skill reports plus the lens finders that ran>/);
+  assert.match(docs, /`--expect-finders <n>` with n = the skill reports that ran plus the lens finders that ran/);
   assert.match(docs, /each VERIFY line is followed directly by one EVIDENCE line/);
 });
 
@@ -525,17 +533,32 @@ test('1.1.0 audit: verifier git grep at the head, effort max, and the brief agre
 
 test('1.1.0 audit: a detached review tree outside the project, removed after the map; the lead tree is untouched', () => {
   const e = flat(engine);
-  assert.match(e, /`<tree>` is `<tmp>\/ghorc-<user>\/review-trees\/<slug>`/);
-  assert.match(e, /`git worktree add --detach <tree> <head>`, then `git -C <tree> rev-parse HEAD` must print `<head>`/);
-  assert.match(e, /After the map, also on BLOCKED: `git worktree remove --force <tree>` and `git worktree prune`/);
+  assert.match(e, /`<tree>` is `<tmp>\/ghorc-<user>\/review-trees\/<slug>-<run id>`, so two reviews of the same request never/);
+  assert.match(e, /`node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/review-tree\.cjs" add --repo <repo> --head <head> --slug <slug>`/);
+  assert.match(e, /After the map, also on BLOCKED: `node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/review-tree\.cjs" remove --repo <repo> --tree <tree>`/);
+  assert.match(e, /removed by a later review once it is older than 24 hours/);
+  assert.doesNotMatch(e, /git worktree remove --force <tree>/);
+  assert.match(e, /## Report-only check/);
+  assert.match(e, /`git -C <repo> status --porcelain` of the user's checkout, `git -C <tree> status --porcelain` of the review tree/);
+  assert.match(e, /passed to the map as its own `--changed <tree name>:<path>`/);
+  assert.match(e, /The lead reverts nothing/);
+  assert.match(e, /Start the skill with the review tree as its working directory/);
+  assert.match(e, /Tell the skill in its arguments or first message: report only, apply no fix, change no file/);
   assert.match(e, /No session, tab, hook, script or package command starts inside it/);
   assert.match(e, /Review tree: <tree or none>, the head checked out outside the project/);
   const s = flat(skill);
-  assert.match(s, /`git worktree add --detach <tree> <head>`/);
+  assert.match(s, /scripts\/review-tree\.cjs" add --repo <repo> --head <head> --slug <slug>`/);
+  assert.match(s, /scripts\/review-tree\.cjs" remove --repo <repo> --tree <tree>`/);
+  assert.match(s, /Record `git -C <repo> status --porcelain` and `git -C <tree> status --porcelain`/);
+  assert.match(s, /`--changed checkout:<path>` or `--changed review-tree:<path>`, which makes the review BLOCKED/);
+  assert.doesNotMatch(s, /git worktree (add|remove)/);
   assert.match(s, /After the map, also on BLOCKED, remove the review tree/);
   assert.match(s, /Check out or switch your own working tree/);
   assert.match(flat(runner), /The lead has checked the head out as a detached worktree at `<tree>`, outside the project/);
   assert.match(flat(runner), /Paths in your answer are relative to the repository root/);
+  assert.match(flat(runner), /Your first Bash call is `cd <tree>`/);
+  assert.match(flat(runner), /report only, apply no fix, change no file/);
+  assert.match(flat(runner), /any changed file makes the whole review BLOCKED/);
 });
 
 test('1.1.0 audit: ticket lookup, Ticket compliance, repo resolution, drafts from confirmed findings only', () => {

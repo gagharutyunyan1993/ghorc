@@ -76,14 +76,19 @@ one the verifier leaves open is listed as UNVERIFIED and never counts as confirm
    If the fetch fails, a local ref of the request counts only when its SHA equals the head the host reports;
    otherwise the review is BLOCKED. The lead's own commands are
    the settings call (with `--remember` when you answer the depth question), that fetch and a `git rev-parse`,
-   `git log --format=%B <base>..<head>`, `git status --short` before and after (it must not change), the map
-   script, and the removal of the old report files the review itself names (never a pattern).
+   `git log --format=%B <base>..<head>`, the `git status --porcelain` records before and after (step 3), the map
+   script, `scripts/review-tree.cjs`, and the removal of the old report files the review itself names (never a pattern).
 2. Never checks out or switches your working tree and never runs the change's code. It adds one detached worktree of
-   the head outside the project (`<tmp>/ghorc-<user>/review-trees/<slug>`), which the skill runners, their
-   subagents and the verifiers read by absolute path, and removes it after the map. Nothing starts inside that tree,
-   so a hostile branch cannot change your project settings or hooks. Lens finders read `git show <head>:<path>`
+   the head outside the project with `node "${CLAUDE_PLUGIN_ROOT}/scripts/review-tree.cjs" add --repo <repo> --head
+   <head> --slug <slug>` (`<tmp>/ghorc-<user>/review-trees/<slug>-<run id>`, with hooks off and LFS smudge skipped;
+   trees there older than 24 hours are removed first), which the skill runners, their subagents and the verifiers read
+   by absolute path, and removes it after the map, also on BLOCKED, with `review-tree.cjs remove --repo <repo> --tree
+   <tree>`, which refuses any other path. Nothing starts inside that tree, so a hostile branch cannot change your
+   project settings or hooks. Lens finders read `git show <head>:<path>`
    and `git diff <base>...<head>`; verifiers also search the head with `git grep -n <pattern> <head>`.
-3. Starts the three skill runners in one response (always Agent calls: they need the Skill tool), then runs the lens
+3. Records `git status --porcelain` of your checkout and of the review tree, then starts the three skill runners in
+   one response (always Agent calls: they need the Skill tool; each starts its skill in the review tree and tells it
+   to apply no fix), then runs the lens
    finders, if any, in batches of at most `tabs.maxWorkers`, as tabs under a backend, else as Agent calls. Without a
    project file, or with `isolation.clone` on, they are Agent calls. Finders run only read-only git: no tests, no
    builds, no code of the change. A report is a machine-read file with a strict line grammar: every line is empty or
@@ -92,9 +97,8 @@ one the verifier leaves open is listed as UNVERIFIED and never counts as confirm
    (Agent call) or `DONE <tab name> <n>` (tab), n counting its FINDING lines; a P0..P3 token stands only in the
    severity field; each VERIFY line is followed directly by one EVIDENCE line; the critical reviewer covers
    `criticalPaths`, so the lens finders do not stop for them.
-4. Runs one verifier per finder report (for `/code-review` and `/simplify` also when the report is empty, to look for
-   missed problems; for `/security-review` when it has findings or the change touches request, auth, permission,
-   secret or input handling), in batches of at most `tabs.maxWorkers` like the finders, and maps the answers with
+4. Runs one verifier per finder report, every report including `/security-review`'s, also when it is empty (it then
+   looks for missed problems), in batches of at most `tabs.maxWorkers` like the finders, and maps the answers with
    `scripts/review-map.cjs`. A verifier reads each cited file with `git show <head>:<path>` and, as a tab, writes only
    its report; as an Agent call it writes nothing. The critical reviewer's findings have no verifier. Any other line
    (prose, heading, table, fence, bullet, decoration, lower case, a non-ASCII or zero-width character), a missing
@@ -103,9 +107,13 @@ one the verifier leaves open is listed as UNVERIFIED and never counts as confirm
    P1 finding makes the report unusable, and an unusable or missing report of any kind gives BLOCKED with the file and
    the first offending line number. When the reason is the format, the lead sends that author the report and the
    reason once and asks for the same findings in the grammar; it never edits a report, and a second unusable answer
-   stays BLOCKED. The map command also gets `--expect-finders <the finder reports: three skill reports plus the lens
-   finders that ran>` and `--expect-critical <1 when the critical reviewer ran (xhigh, max, or a `criticalPaths` hit),
-   else 0>`; a file count that differs is BLOCKED.
+   stays BLOCKED. The map command also gets `--expect-finders <n>` with n = the skill reports that ran plus the lens
+   finders that ran (the `sec` lens in place of `/security-review` gives 3 at `high`, not 4), `--expect-verifiers`
+   with the same n, and `--expect-critical <1 when the critical reviewer ran (xhigh, max, or a `criticalPaths` hit),
+   else 0>`; a file count that differs is BLOCKED. After the verifiers the lead runs the `git status --porcelain`
+   commands again; each path that changed goes to the map as `--changed`, the review is BLOCKED and the report lists
+   the files. Nothing is reverted for you. A `/simplify` finding is counted at most at P2, so it never makes the
+   verdict `CHANGES_REQUIRED`.
 5. Re-reads the head. If it moved, the verdict is BLOCKED.
 6. Writes the report and offers drafts.
 
@@ -174,11 +182,16 @@ On GitLab the drafts are draft notes you publish in the web page. On GitHub the 
   the draft calls on GitLab and the GitHub pending-review path (printing is the default for that reason).
 - Not tried yet: whether a typed `/ghorc:mr-review` starts from a worker's prompt, whether
   `isolation.subagents` confinement lets a bundled skill's embedded git commands run, whether the skills' own
-  subagents keep to the review tree when told to, and whether a verifier tab under the worker profile may read the
-  tree or run `git grep` (neither is on its allow list; it then reads with `git show`).
+  subagents keep to the review tree when told to (the report-only check catches a write, not a read elsewhere), and
+  whether a verifier tab under the worker profile may run `git grep` (not on its allow list; it then reads with
+  `git show`). The worker profile adds the review-trees folder with `--add-dir`, so such a tab can read the tree;
+  ghorc's confinement keeps that folder read-only.
+- Known limitation: `/code-review` remembers the level and the `--max-findings` value it was last given. The review
+  passes its own every time, so after a `/ghorc:mr-review` your next manual `/code-review` without a level or
+  `--max-findings` may run at the review's depth with every finding, not at the default you had before.
 - Tried in a scratch repository (1.1.0): a `ghorc:skill-reviewer` started by the lead passes the agent guard, loads
   `code-review` (a forked run inside the runner), `security-review` (its sub-tasks ran as read-only agents) and
   `simplify` (four read-only reviewers), and returns reports that `review-map.cjs` reads.
-- Costs: every review runs the three skills (with their own subagents) and up to three verifiers; `/code-review` at
-  `xhigh` and `max` starts many reviewer subagents, and those depths add lenses with a verifier each.
+- Costs: every review runs the three skills (with their own subagents) and a verifier for each skill report;
+  `/code-review` at `xhigh` and `max` starts many reviewer subagents, and those depths add lenses with a verifier each.
 - The depth for `${user_config.reviewLevel}` falls back to `high` when the plugin setting is not replaced (unreplaced).

@@ -27,9 +27,18 @@
   caller the change itself adds; its brief and its agent file now say the same thing. It runs at effort `max`
   (routing table, tab start rows, docs).
 - The review checks the pinned head out once as a detached worktree outside the project
-  (`<tmp>/ghorc-<user>/review-trees/<slug>`), which the skill runners, their subagents and the verifiers read by
-  absolute path, and removes it after the map, also on BLOCKED. The lead's own working tree is never checked out or
-  switched, and nothing starts inside the review tree.
+  (`<tmp>/ghorc-<user>/review-trees/<slug>-<run id>`) with the new `scripts/review-tree.cjs add`, which the skill
+  runners, their subagents and the verifiers read by absolute path, and removes it with `review-tree.cjs remove` after
+  the map, also on BLOCKED. The lead's own working tree is never checked out or switched, and nothing starts inside the
+  review tree. The skill runners start their skill with the review tree as the working directory and tell it to apply
+  no fix.
+- Every report gets a verifier, also an empty one and also `sr`; `review-map.cjs` takes `--expect-verifiers <n>` and
+  is BLOCKED when fewer verifier files arrive. `--expect-finders` counts the skill reports that ran plus the lens
+  finders that ran, so `sec` in place of `sr` gives 3 at `high`.
+- `review-map.cjs` caps a `simplify` finding at P2: a `sim` finding given as P0 or P1, or moved there by a
+  verifier, is counted at P2 with a note and never makes the verdict `CHANGES_REQUIRED`.
+- Ticket fix rounds re-run `/code-review` on the fix increment's range, next to the acceptance reviewer, each with a
+  verifier.
 - `review.enabled` unset now means on: only an explicit `false` in the project file stops `/ghorc:mr-review`. The
   default in `defaults.json` is `true`, the setup box is pre-checked, and `/ghorc:status` prints `review: enabled`
   for a project file without the key.
@@ -55,10 +64,30 @@
   matches the URL among the session's working directories and their subfolders named like the project, runs git
   there with `git -C`, and passes `--repo <dir>` (a new flag of `review-settings.cjs`) to the settings call.
 
+### Security-relevant
+- Comment guard default set (a guard default-set change, so in a minor): the matcher now covers the note tools of any
+  MCP server whose name contains `gitlab` in any case, and `publish_draft_note` / `bulk_publish_draft_notes` are
+  answered `ask` in `enforce` (logged `publish would-ask` in `observe`). It still acts with or without a project
+  file and stays off until you pick a mode. `comment-guard.cjs --help` says so.
+- `/ghorc:mr-review` is on unless `review.enabled` is explicitly `false`.
+- The review materialises the untrusted head on disk as a detached worktree under
+  `<tmp>/ghorc-<user>/review-trees/`, made with hooks off (`core.hooksPath` set to an empty folder, LFS smudge
+  skipped) and removed after the map; trees older than 24 hours are swept by the next review. `review-tree.cjs remove`
+  refuses every path that is not a review tree there.
+- That folder is a read-only root of ghorc's confinement, and the worker profile adds it with `--add-dir` (Claude Code
+  has no read-only form of the flag; the confinement refuses writes there).
+- Report-only is checked: `git status --porcelain` of the user's checkout (and the ticket worktree) and of the review
+  tree before and after the skill runners; any change makes the review BLOCKED (`review-map.cjs --changed <path>`)
+  with the changed files listed. Nothing is reverted automatically.
+
+### Known limitations
+- `/code-review` remembers the level and `--max-findings` a review passes, so running `/ghorc:mr-review` may change
+  the default of your next manual `/code-review`. No workaround is applied.
+
 ### Not verified before this release
-- Whether the bundled skills' own subagents keep to the review tree when told to, and whether a verifier tab under
-  the worker profile may read the tree or run `git grep` (neither is on its allow list; it then reads with
-  `git show`).
+- Whether the bundled skills' own subagents keep to the review tree when told to (the report-only check catches a
+  write, not a read elsewhere), and whether a verifier tab under the worker profile may run `git grep` (it is not on
+  its allow list; it then reads with `git show`).
 - The `ask` answer of the comment guard on a publish call against a live client.
 
 ## 1.0.1 - 2026-12-03

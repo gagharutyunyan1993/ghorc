@@ -74,10 +74,10 @@ never a model effort: tab and agent efforts come from the routing table of `ghor
 
 ## 4. Pin the head
 Your own share is small (lead rule 7): the settings call (with `--remember` once, if asked), one fetch, one rev-parse,
-one `git rev-parse --verify --quiet refs/remotes/origin/HEAD`, the review tree (add, check, remove), the
-names-only searches of the triggered lenses,
-`git log --format=%B <base>..<head>`, a `git status --short` before and after, the map command and the deletion of
-old report paths; everything else is host tools, finders and verifiers.
+one `git rev-parse --verify --quiet refs/remotes/origin/HEAD`, the review tree (add, remove), the names-only
+searches of the triggered lenses, `git log --format=%B <base>..<head>`, the `git status --porcelain` records
+before and after, the map command and the deletion of old report paths; everything else is host tools, finders and
+verifiers.
 1. Read the request through the host file: title, description, target branch, `base` and `head` SHA, changed files,
    the existing discussion. Pin `<head>`; this is the review's SHA. With no ticket argument, look for a tracker id in
    the source branch name, then the title, then the description (a tracker URL, or an id of the form
@@ -87,16 +87,20 @@ old report paths; everything else is host tools, finders and verifiers.
    Your own working tree is never checked out, switched or read as the head.
 3. If the fetch fails, an existing local ref of the request (the one named in the host file) may stand in only when
    its SHA equals the head SHA the host reports; otherwise the review is BLOCKED.
-4. Run `git status --short` once and keep the text: it is the baseline of step 6. Check
+4. Check
    `refs/remotes/origin/HEAD` once: without it `security-review` cannot load and the `sec` lens takes its place.
 5. If the fetch or the match fails, write the report of step 7 with the single reason line and `VERDICT BLOCKED`.
 6. Make the review tree, the detached worktree of `<head>` outside the project (`engine.md`, "Review tree"):
-   `git worktree add --detach <tree> <head>`. The skill runners and the verifiers read the head there.
+   `node "${CLAUDE_PLUGIN_ROOT}/scripts/review-tree.cjs" add --repo <repo> --head <head> --slug <slug>`; `<tree>` is
+   the path after `tree:`. The skill runners and the verifiers read the head there.
+7. Record `git -C <repo> status --porcelain` and `git -C <tree> status --porcelain` and keep both texts: they are
+   the report-only baseline of step 6 (`engine.md`, "Report-only check").
 
 ## 5. Find
 Follow `engine.md`: delete the old report paths of this slug first. In one response start the three skill runners
 (`ghorc:skill-reviewer`, Agent calls only: `code-review` and `security-review` on opus, `simplify` on sonnet; the
-skill-runner brief of `engine.md`), then choose the lenses of the depth and the triggered ones, brief each finder
+skill-runner brief of `engine.md`: the skill starts with the review tree as its working directory and is told to
+apply no fix), then choose the lenses of the depth and the triggered ones, brief each finder
 with the pinned range (every brief states the report grammar of `engine.md` as the only allowed lines: plain ASCII
 from column 1, `HEAD <head>` first, and, as the last non-empty line, `DONE <n>` as an Agent call or
 `DONE <tab name> <n>` in a tab, n counting the FINDING lines; no prose, heading, table or fence; no P0..P3 token
@@ -108,31 +112,35 @@ report folder, edits no project file, and nothing is posted by a finder or a ver
 
 ## 6. Verify
 When every finder is done, run `ghorc:finding-verifier` once per finder report (opus, max) on the findings of that
-report, with the check of that report (correctness, security, simplification or the lens focus); `cr` and `sim`
-get one also when empty, `sr` as `engine.md` says. Run it in its own tab `mr<n>-<lens>-finding-verifier`
+report, with the check of that report (correctness, security, simplification or the lens focus); every report gets
+one, `sr` included, also when it is empty. Run it in its own tab `mr<n>-<lens>-finding-verifier`
 (`mr<n>-<code>-finding-verifier` for a skill report) or as an Agent call, in batches of at most `tabs.maxWorkers`,
 and keep each answer as its own file (a tab writes only its report, an Agent call writes nothing and you save its
 text; the verifier's last line is `DONE <n>` or `DONE <tab name> <n>`, counting its VERIFY and MISSED lines; each
 VERIFY line is followed directly by one EVIDENCE line; it answers `VERIFY <id> NEW` for a wrong `[pre-existing]` tag).
-Findings of `ghorc:reviewer-critical` count as confirmed and have no verifier. Run `git status --short` again: it must
-equal the baseline of step 4; if not, say so in the report.
+Findings of `ghorc:reviewer-critical` count as confirmed and have no verifier. Run both `git status --porcelain`
+commands of step 4 again: each path whose line differs goes to the map as `--changed checkout:<path>` or
+`--changed review-tree:<path>`, which makes the review BLOCKED with the paths listed. Revert nothing.
 
 ## 7. Map and report
 Re-read the head just before mapping (host file), then run `scripts/review-map.cjs` (command in `engine.md`) with
-`--head <pinned> --now <re-read>` (full 40 or 64 lower-case hex), `--expect-finders <the finder reports: three skill
-reports plus the lens finders that ran>` and `--expect-critical <1 when the critical reviewer ran (xhigh, max, or a
+`--head <pinned> --now <re-read>` (full 40 or 64 lower-case hex), `--expect-finders <n>` with n = the skill reports
+that ran plus the lens finders that ran (`sec` in place of `sr` gives 3 at `high`, not 4),
+`--expect-verifiers <the same n>` and `--expect-critical <1 when the critical reviewer ran (xhigh, max, or a
 `criticalPaths` hit), else 0>`, each report with its own `--finder`, `--critical` or `--verifier` (a count that
-differs from the expected one is BLOCKED). The report is its output plus your own sections (the skill reports and
-lenses that ran; `Ticket compliance` when there is a ticket: each of its requirements covered or not, from the
-confirmed `acc` findings, and what the change does that the ticket does not ask; the `sim` findings as
-simplification suggestions apart from the rest; what was left unverified; the `security-review` line of `engine.md`
+differs from the expected one is BLOCKED), and the `--changed` paths of step 6. The report is its output plus your
+own sections (the skill reports and lenses that ran; `Ticket compliance` when there is a ticket: each of its
+requirements covered or not, from the confirmed `acc` findings, and what the change does that the ticket does not
+ask; the `sim` findings as simplification suggestions apart from the rest; what was left unverified; the
+`security-review` line of `engine.md`
 when it applies), written to:
 - with a project file: `.claude/ghorc-out/review/<slug>.md`;
 - without one: `<tmp>/ghorc-<user>/review/<slug>.md`, where `<tmp>` is `tmpDir()` of `scripts/lib/tmp.cjs`
   (the operating system's temp folder plus `ghorc-<user>`). Finder and verifier files of that run sit beside it in
   `<tmp>/ghorc-<user>/review/<slug>/`.
 
-After the map, also on BLOCKED, remove the review tree (`git worktree remove --force <tree>`, `git worktree prune`).
+After the map, also on BLOCKED, remove the review tree:
+`node "${CLAUDE_PLUGIN_ROOT}/scripts/review-tree.cjs" remove --repo <repo> --tree <tree>`.
 
 A report that is unusable (any kind: finder, critical, verifier) gives BLOCKED, and the map names the file and the
 first offending line number. When the reason is a format reason, send that author its report and the reason once and
