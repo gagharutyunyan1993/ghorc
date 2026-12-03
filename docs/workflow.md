@@ -90,7 +90,6 @@ agents are namespaced by Claude Code, so they cannot collide with your own.
 | Skill | What it does |
 |---|---|
 | `/ghorc:lead` | lead rules: one-page rules, routing, effort, thresholds, SendMessage vs a new agent |
-| `/ghorc:orc` | alias of `/ghorc:lead`, kept for 0.5 only |
 | `/ghorc:brief` | brief structure (7 tags), content by effort, 3 templates, antipatterns, report limits |
 | `/ghorc:status` | role, guards, heavy patterns, watchdog, context numbers and recent denials in one block |
 | `/ghorc:handoff` | writes STATE.md and hands the shift over; with hc or herdr, into a new tab ([handoff.md](handoff.md)) |

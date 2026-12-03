@@ -216,6 +216,13 @@ the same rule (a private directory, a regular file, `O_NOFOLLOW` where the platf
 `GHORC_HOOK_DUMP=<file>`, if you set it, appends raw hook input to that file; it is off by default, so remove the dump
 when you share it, because it contains tool arguments (for a comment call, the whole comment).
 
+## Supported versions
+
+| Version | Supported |
+|---|---|
+| 1.x | yes: security fixes go to the latest 1.x |
+| 0.x | no |
+
 ## Reporting a vulnerability
 
 Please do not open a public issue for a security problem. Use GitHub's private vulnerability reporting on the

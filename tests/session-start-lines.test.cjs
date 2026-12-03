@@ -13,7 +13,7 @@ const MORE = '+more: run ctx';
 // every line the script can print here, with its drop priority (higher goes first)
 const KNOWN = [
   [/^\d+ watchdog alerts pending, run ctx$/, 7],
-  [/^ {2}2026-01-01T00:00:0\dZ x+\d$/, 8],
+  [/^ {2}2026-01-01T00:00:0\dZ x+\d?$/, 8],
   [/^ghorc \S+ (session=\S+ )?role=\S+$/, 0],
   [/^handoff\.stickyOnCompact is on, but GHORC_ROLE is not set: .*otherwise set GHORC_ROLE=lead$/, 3],
   [/^config warning: .*\(node scripts\/check-config\.cjs\)$/, 3],

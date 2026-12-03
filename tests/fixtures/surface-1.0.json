@@ -1,0 +1,698 @@
+{
+  "schema": "ghorc-surface/1",
+  "note": "Frozen public surface of ghorc 1.0.0: stable is promised, experimental is not.",
+  "surface": {
+    "skills": {
+      "stable": [
+        "brief",
+        "comment-tone",
+        "handoff",
+        "lead",
+        "method",
+        "methodology-driven-thinking",
+        "setup",
+        "status"
+      ],
+      "experimental": [
+        "mr-review",
+        "ticket"
+      ]
+    },
+    "commands": {
+      "stable": [
+        "/ghorc:brief",
+        "/ghorc:handoff",
+        "/ghorc:lead",
+        "/ghorc:method",
+        "/ghorc:methodology-driven-thinking",
+        "/ghorc:setup",
+        "/ghorc:status"
+      ],
+      "experimental": [
+        "/ghorc:mr-review",
+        "/ghorc:ticket"
+      ]
+    },
+    "agents": {
+      "stable": [
+        "ghorc:consult",
+        "ghorc:evidence-scout",
+        "ghorc:finding-verifier",
+        "ghorc:implementer",
+        "ghorc:integrator",
+        "ghorc:log-reader",
+        "ghorc:media",
+        "ghorc:red-team-critic",
+        "ghorc:release",
+        "ghorc:reviewer",
+        "ghorc:reviewer-critical",
+        "ghorc:scout"
+      ],
+      "experimental": []
+    },
+    "userConfig": {
+      "stable": [
+        "language",
+        "reviewLevel"
+      ],
+      "experimental": []
+    },
+    "config": {
+      "stable": {
+        "checks.fast": "string",
+        "checks.full": "string",
+        "heavyCommands": "array",
+        "readGuard.maxRepeat": "number",
+        "readGuard.maxImageBytes": "number",
+        "readGuard.leadNoMedia": "boolean",
+        "readGuard.mediaRoles": "array",
+        "readGuard.pdfPageBudget": "number",
+        "readGuard.mediaByteBudget": "number",
+        "readGuard.maxScreenshots": "number",
+        "heavyGuard.requireLeadEnv": "boolean",
+        "heavyGuard.agentsWhenFree": "boolean",
+        "heavySlots.slots": "number",
+        "heavySlots.minFreeRamGb": "number",
+        "thresholds.ctxPrepare": "number",
+        "thresholds.ctxHandoff": "number",
+        "thresholds.ctxWarn": "number",
+        "lead.model": "string",
+        "lead.effort": "string",
+        "lead.remind": "boolean",
+        "watchdog.autostart": "boolean",
+        "watchdog.intervalSec": "number",
+        "watchdog.rateMiBPerMin": "number",
+        "watchdog.warnMiB": "number",
+        "watchdog.stopMiB": "number",
+        "handoff.allowSendKeysExit": "boolean",
+        "handoff.pushGuard": "boolean",
+        "handoff.stickyOnCompact": "boolean",
+        "handoff.candidatePermissionArgs": "array",
+        "handoff.readyTimeoutMin": "number",
+        "handoff.statePath": "string",
+        "handoff.handoffPath": "string",
+        "backend.prefer": "string",
+        "worker.permissionArgs": "array",
+        "criticalPaths": "array",
+        "tabs.enabled": "boolean",
+        "tabs.maxWorkers": "number",
+        "tabs.idleMin": "number",
+        "tabs.overtimeMin": "number",
+        "tabs.stopBlock": "boolean",
+        "tabs.notify": "boolean",
+        "tabs.devCommands": "array",
+        "capacity.enabled": "boolean",
+        "capacity.agents": "number",
+        "capacity.cpuStartPct": "number",
+        "capacity.minFreeRamGb": "number",
+        "capacity.weeklyCapPct": "number",
+        "capacity.agentsOverPace": "number",
+        "capacity.weeklyAgentsStepPct": "number",
+        "capacity.weeklyNoNewPct": "number",
+        "capacity.idleMarker": "string",
+        "capacity.leadNamePrefix": "string",
+        "git.guard": "boolean",
+        "git.protectedBranches": "array",
+        "ciRetry.enabled": "boolean",
+        "ciRetry.freeRetries": "number",
+        "ciRetry.hardCap": "number",
+        "ciRetry.windowHours": "number",
+        "agentGuard.enabled": "boolean",
+        "methods.enabled": "boolean",
+        "commentTone.enabled": "boolean",
+        "commentTone.mode": "string",
+        "isolation.subagents": "string",
+        "isolation.extraDirs": "array",
+        "isolation.allowTools": "array",
+        "isolation.commands": "array",
+        "isolation.workerProfile": "boolean",
+        "isolation.workerTools": "array",
+        "isolation.envScrub": "boolean",
+        "isolation.dropEnv": "array",
+        "isolation.sandbox": "string",
+        "isolation.allowedDomains": "array",
+        "isolation.denyRead": "array",
+        "isolation.clone": "boolean",
+        "isolation.cloneRoles": "array",
+        "isolation.cloneSeed": "array",
+        "isolation.cloneSensitive": "array",
+        "isolation.cloneMaxFileMb": "number",
+        "isolation.cloneMaxTotalMb": "number",
+        "isolation.cloneMaxFiles": "number",
+        "unattended.enabled": "boolean",
+        "unattended.base": "string",
+        "unattended.implementerModel": "string",
+        "unattended.reviewerModel": "string",
+        "unattended.maxTasksPerRun": "number",
+        "unattended.maxRunMinutes": "number",
+        "unattended.sessionMinutes": "number",
+        "unattended.reviewMinutes": "number",
+        "unattended.checkMinutes": "number",
+        "unattended.maxTurns": "number",
+        "unattended.reviewMaxTurns": "number",
+        "unattended.taskBudgetUsd": "number",
+        "unattended.runBudgetUsd": "number",
+        "unattended.fixRounds": "number",
+        "unattended.reviewMaxDiffLines": "number",
+        "unattended.pauseMinutes": "number",
+        "unattended.autoMerge": "boolean",
+        "unattended.mergeInto": "string"
+      },
+      "experimental": {
+        "review.maxFixRounds": "number",
+        "review.enabled": "boolean",
+        "review.level": "string",
+        "project.host": "string",
+        "project.repo": "string",
+        "project.baseBranch": "string",
+        "project.mrTemplate": "string",
+        "project.branchPattern": "string",
+        "project.commitLanguage": "string",
+        "ticket.enabled": "boolean",
+        "ticket.dir": "string",
+        "host.prefer": "string",
+        "host.disabled": "array",
+        "host.warpChannel": "string",
+        "worker.fileModeEnd": "string",
+        "worker.startTimeoutS": "number",
+        "worker.window": "string"
+      }
+    },
+    "userFile": {
+      "stable": {
+        "keys": [
+          "authorPrefix",
+          "commentGuard",
+          "publicRemotes"
+        ],
+        "prefixes": [
+          "repos."
+        ],
+        "depths": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "experimental": {}
+    },
+    "setupItems": {
+      "stable": [
+        "capacity",
+        "heavySlots",
+        "pushGuard",
+        "stickyOnCompact",
+        "gitGuard",
+        "ciRetry",
+        "statusLine",
+        "statusLineStale",
+        "pct",
+        "idle",
+        "model",
+        "effort",
+        "effortGlobal",
+        "permissions",
+        "leadTabClose",
+        "bypassPrompt",
+        "config",
+        "claudemd",
+        "exclude",
+        "heavy",
+        "watchdog",
+        "explore",
+        "confine",
+        "workerProfile",
+        "clone",
+        "features",
+        "dupMethods",
+        "localFiles",
+        "userPrefs",
+        "denylist",
+        "ownGuard"
+      ],
+      "experimental": [
+        "host"
+      ]
+    },
+    "interviews": {
+      "stable": {
+        "features": [
+          "checked",
+          "commentToneMode"
+        ],
+        "localFiles": [
+          "shared"
+        ],
+        "userPrefs": [
+          "publicRemotes"
+        ]
+      },
+      "experimental": {}
+    },
+    "reportLastLine": {
+      "stable": [
+        "DONE w1",
+        "BLOCKED w1: reason",
+        "HANDOFF w1",
+        "VERDICT ACCEPT",
+        "VERDICT ACCEPT_WITH_NOTES",
+        "VERDICT CHANGES_REQUIRED",
+        "VERDICT BLOCKED"
+      ],
+      "experimental": [
+        "live payload parsing of the report check"
+      ]
+    },
+    "worker": {
+      "stable": {
+        "v": 1,
+        "states": [
+          "spawned",
+          "launched",
+          "starting",
+          "working",
+          "blocked",
+          "idle-bg",
+          "idle",
+          "done",
+          "failed",
+          "exited",
+          "cancelled",
+          "closed",
+          "dead",
+          "never_started",
+          "gone",
+          "host-gone"
+        ],
+        "hookStates": [
+          "starting",
+          "working",
+          "blocked",
+          "idle-bg",
+          "idle",
+          "done",
+          "failed",
+          "exited"
+        ],
+        "leadStates": [
+          "cancelled",
+          "closed"
+        ],
+        "derivedStates": [
+          "spawned",
+          "launched",
+          "dead",
+          "never_started",
+          "gone",
+          "host-gone"
+        ],
+        "roles": [
+          "worker",
+          "lead"
+        ],
+        "nameRule": "^[a-z][a-z0-9-]{0,31}$",
+        "regFields": [
+          "v",
+          "uuid",
+          "name",
+          "role",
+          "lead_session",
+          "lead_pid",
+          "root",
+          "cwd",
+          "report",
+          "brief",
+          "host",
+          "claude_argv",
+          "spawned_at",
+          "last_send_at",
+          "start_s",
+          "fileModeEnd",
+          "profile",
+          "clone"
+        ],
+        "statusFields": [
+          "v",
+          "uuid",
+          "name",
+          "state",
+          "ts",
+          "event",
+          "detail",
+          "waiting_for",
+          "claude_pid",
+          "session_id",
+          "transcript",
+          "prompt_count",
+          "last_prompt_hash",
+          "report_line",
+          "last_message",
+          "stop_hook_active",
+          "warnings"
+        ],
+        "files": {
+          "reg": "<U>.reg.json",
+          "lead": "<U>.lead.json",
+          "status": "<U>.json",
+          "launch": "<U>.launch.json",
+          "ended": "<U>.ended.json",
+          "stop": "<U>.stop",
+          "sendlock": "<U>.sendlock",
+          "pidmap": "pid-<PID>.json",
+          "launcher": "l-<u8>.cjs",
+          "spawnlock": "spawn-<rh>.lock"
+        },
+        "exit": {
+          "OK": 0,
+          "FAIL": 1,
+          "REFUSED": 2,
+          "TIMEOUT": 3
+        },
+        "launchExit": {
+          "DONE": 0,
+          "NO_REGISTRATION": 2
+        },
+        "errorCodes": [
+          "unsupported",
+          "host-unresponsive",
+          "host-missing",
+          "host-error",
+          "submit-not-observed",
+          "bad-args",
+          "bad-name",
+          "bad-path",
+          "not-found",
+          "name-taken",
+          "not-mine",
+          "capacity",
+          "start-failures",
+          "claude-not-found",
+          "profile-required",
+          "profile-off",
+          "profile-refused",
+          "remote",
+          "blocked",
+          "not-idle",
+          "too-long",
+          "busy",
+          "live-pid",
+          "owner-prompt",
+          "own-pane",
+          "io"
+        ],
+        "verbs": [
+          "host",
+          "spawn",
+          "wait",
+          "status",
+          "send",
+          "read",
+          "close",
+          "cancel",
+          "resume",
+          "adopt",
+          "list"
+        ],
+        "leadOnlyVerbs": [
+          "spawn",
+          "send",
+          "cancel",
+          "close",
+          "resume",
+          "adopt"
+        ],
+        "cli": {
+          "host": {
+            "val": [],
+            "bool": []
+          },
+          "spawn": {
+            "val": [
+              "name",
+              "model",
+              "effort",
+              "cwd",
+              "clone",
+              "brief",
+              "role",
+              "host"
+            ],
+            "bool": [
+              "profile"
+            ]
+          },
+          "wait": {
+            "val": [
+              "until",
+              "after",
+              "timeout"
+            ],
+            "bool": [
+              "mine"
+            ]
+          },
+          "status": {
+            "val": [],
+            "bool": [
+              "all"
+            ]
+          },
+          "send": {
+            "val": [],
+            "bool": []
+          },
+          "read": {
+            "val": [
+              "lines"
+            ],
+            "bool": []
+          },
+          "close": {
+            "val": [],
+            "bool": [
+              "force"
+            ]
+          },
+          "cancel": {
+            "val": [
+              "reason"
+            ],
+            "bool": [
+              "hard"
+            ]
+          },
+          "resume": {
+            "val": [],
+            "bool": []
+          },
+          "adopt": {
+            "val": [],
+            "bool": [
+              "all"
+            ]
+          },
+          "list": {
+            "val": [],
+            "bool": [
+              "all"
+            ]
+          }
+        },
+        "env": {
+          "role": "GHORC_ROLE",
+          "uuid": "GHORC_WORKER_UUID",
+          "tmp": "GHORC_TMP",
+          "leadSession": "CLAUDE_CODE_SESSION_ID",
+          "toolTimeout": "GHORC_TOOL_TIMEOUT_MS"
+        }
+      },
+      "experimental": {
+        "note": "file-mode launcher behaviour and every host other than hosts.stable"
+      }
+    },
+    "hosts": {
+      "stable": {
+        "ids": [
+          "herdr",
+          "none"
+        ],
+        "modes": {
+          "herdr": "full",
+          "none": "none"
+        },
+        "caps": [
+          "spawn",
+          "send",
+          "read",
+          "list",
+          "close",
+          "hostStatus"
+        ],
+        "verified": [
+          "herdr",
+          "none"
+        ]
+      },
+      "experimental": {
+        "ids": [
+          "hc",
+          "tmux",
+          "wezterm",
+          "wtcli",
+          "wt",
+          "warp"
+        ]
+      }
+    },
+    "cli": {
+      "stable": {
+        "checkConfig": [
+          "--cwd",
+          "--get",
+          "--sample"
+        ],
+        "checkPublic": [
+          "--help",
+          "-h",
+          "--range",
+          "--baseline",
+          "--preflight",
+          "--install-hook",
+          "--ci",
+          "--show"
+        ],
+        "clone": {
+          "prepare": [
+            "--name",
+            "--from",
+            "--cwd"
+          ],
+          "take": [
+            "--name",
+            "--branch",
+            "--into",
+            "--full",
+            "--cwd"
+          ],
+          "drop": [
+            "--name",
+            "--discard",
+            "--cwd"
+          ],
+          "list": [
+            "--cwd"
+          ]
+        },
+        "unattended": {
+          "run": [
+            "--cwd"
+          ],
+          "status": [
+            "--cwd"
+          ],
+          "add": [
+            "--id",
+            "--title",
+            "--text",
+            "--file",
+            "--from",
+            "--cwd"
+          ],
+          "schedule-line": [
+            "--at",
+            "--every",
+            "--cwd"
+          ]
+        }
+      },
+      "experimental": {}
+    },
+    "ticket": {
+      "experimental": {
+        "schema": "ghorc-ticket/1",
+        "stages": [
+          "spec",
+          "plan",
+          "tasks",
+          "analyze",
+          "implement",
+          "review",
+          "update",
+          "deliver"
+        ],
+        "gates": [
+          "spec",
+          "analyze"
+        ],
+        "subcommands": [
+          "new",
+          "status",
+          "list",
+          "stage",
+          "gate",
+          "check-plan",
+          "profile",
+          "branch",
+          "authority",
+          "docs-delta",
+          "reviewed",
+          "block"
+        ]
+      }
+    },
+    "commentGuard": {
+      "stable": {
+        "rules": [
+          "T1",
+          "T2",
+          "T3",
+          "T4",
+          "T5",
+          "T6",
+          "T7",
+          "T8",
+          "T9",
+          "T10",
+          "T11",
+          "T12",
+          "T13",
+          "T14"
+        ],
+        "modes": [
+          "off",
+          "observe",
+          "enforce"
+        ]
+      },
+      "experimental": {}
+    },
+    "env": {
+      "stable": [
+        "GHORC_ROLE",
+        "GHORC_WORKER_UUID",
+        "GHORC_TMP",
+        "GHORC_HOME",
+        "GHORC_USER_FILE",
+        "GHORC_COMMENT_GUARD",
+        "GHORC_OUTBOX",
+        "GHORC_PROFILE",
+        "GHORC_NO_AUTOSTART",
+        "GHORC_OWNER",
+        "GHORC_DENYLIST_FILE",
+        "GHORC_SESSION",
+        "GHORC_CLAUDE_BIN",
+        "GHORC_HERDR_BIN",
+        "GHORC_HC_BIN",
+        "GHORC_TMUX_BIN",
+        "GHORC_WEZTERM_BIN",
+        "GHORC_WTCLI_BIN",
+        "GHORC_WT_BIN",
+        "GHORC_WARP_OPEN_BIN",
+        "GHORC_TOOL_TIMEOUT_MS"
+      ],
+      "experimental": []
+    }
+  }
+}

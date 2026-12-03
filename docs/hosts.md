@@ -1,6 +1,6 @@
 # Terminal hosts and the worker protocol
 
-ghorc 0.21.0 starts, feeds and watches workers the same way on every terminal host. The lead runs
+Since 0.21.0 ghorc starts, feeds and watches workers the same way on every terminal host. The lead runs
 `node scripts/worker.cjs <verb>`; that script is the only caller of a host CLI. A worker is a Claude session in a new
 tab or pane. Its own hooks write a status file, it writes a report file, and `worker.cjs wait` wakes the lead on the
 change. Nothing is read from the screen except by `worker.cjs read` and the delivery check of `send`.
@@ -94,6 +94,6 @@ time match what was recorded. Details of the hook side: [hooks.md](hooks.md#work
 
 ## Not covered
 
-Runner tabs (`--runner`) are not part of 0.21.0: start a dev server in a tab by hand. A lead that runs on WSL does not
+Runner tabs (`--runner`) are not part of the host protocol: start a dev server in a tab by hand. A lead that runs on WSL does not
 drive a Windows host. The guards still deny the raw host forms (`tmux send-keys`, `wezterm cli send-text`,
 `wtcli send-keys`, `wt new-tab`, `warp://`) for a lead; use `worker.cjs`.
