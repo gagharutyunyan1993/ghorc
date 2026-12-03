@@ -250,9 +250,11 @@ function lookup({ sessionId, claudePid: cpid, env = process.env, proc = {} } = {
 const baseLower = (p) => String(p || '').split(/[\\/]/).pop().toLowerCase();
 const CLAUDE_ENTRY = /@anthropic-ai[\\/]claude-code|claude-code[\\/](?:cli|bin)|[\\/]claude(?:\.exe|\.js|\.cjs)?(?:\s|"|$)/i;
 
-// One run of a host-independent system tool; the seam `exec` has execFileSync's signature.
+// One run of a host-independent system tool; the seam `exec` has execFileSync's signature. 15 s: a cold PowerShell CIM
+// query took more than 5 s on a loaded CI runner, and a timeout here means "cannot be told" (no kill), never a wrong answer.
+const SYS_TIMEOUT_MS = 15000;
 function sys(exec, program, args) {
-  return String((exec || execFileSync)(program, args, { encoding: 'utf8', shell: false, windowsHide: true, timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }));
+  return String((exec || execFileSync)(program, args, { encoding: 'utf8', shell: false, windowsHide: true, timeout: SYS_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'] }));
 }
 const POWERSHELL = ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command'];
 

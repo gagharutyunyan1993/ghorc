@@ -158,8 +158,13 @@ does not get a file you do not own. It refuses "no" in a public repository and w
   of the request is materialised on disk, at `<tmp>/ghorc-<user>/review-trees/<slug>-<run id>` (outside every
   project; the run id keeps two reviews of one request apart). It is removed after the map, also on BLOCKED; a tree
   left by a crashed review is removed by the next review once it is older than 24 hours. `git worktree add` runs with
-  `core.hooksPath` set to an empty folder and LFS smudge skipped, so neither your hooks nor hooks of the head run
-  (checked on git 2.56.1, also with a relative hooks path that resolves inside the new tree). Nothing is built or run
+  `core.hooksPath` set to a fresh empty folder made for that call inside the private trees folder and removed after
+  it, and LFS smudge skipped, so neither your hooks, nor hooks of the head, nor a hook planted by someone else run
+  (checked on git 2.56.1, also with a relative hooks path that resolves inside the new tree). Before any git call the
+  script checks that the tmp root and the trees folder are private directories of this user (a real folder, not a
+  link, owned by you where the platform reports owners, not writable by group or others; one of yours that others can
+  write to is set to 0700 first); otherwise it prints `tree: none` and runs no git, and `remove` refuses. On a shared
+  temp folder another user therefore cannot plant the folder, a link or a hook there. Nothing is built or run
   there. `remove` refuses every path that is not a review tree of that folder. The worker profile adds the folder
   with `--add-dir` so a verifier tab can read the tree; Claude Code has no read-only form of that flag, and ghorc's
   confinement treats the folder as a read-only root, so a subagent's write there is refused.

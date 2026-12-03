@@ -3,11 +3,15 @@
 // outside every project, under <tmp>/ghorc-<user>/review-trees/<slug>-<run id>. The run id (time plus random hex) keeps two
 // reviews of the same request apart, so one never removes the other's tree.
 //   add --head <sha> --slug <slug> [--repo <dir>] [--max-age-h <n>]
-//       First removes trees there older than --max-age-h hours (default 24), then runs git worktree add --detach with hooks off
-//       (core.hooksPath set to an empty folder, so no hook of the repository or of the head runs) and LFS smudge skipped, and
-//       checks that HEAD of the new tree is <sha>. Prints `tree: <path>` and `run: <id>`, or `tree: none` and `reason: <text>`.
+//       First checks that the tmp root and the review-trees folder are private (a real directory, not a link, owned by this
+//       user and not writable by group or others where the platform reports it), else prints `tree: none` and a reason and
+//       runs no git. Then removes trees there older than --max-age-h hours (default 24) and runs git worktree add --detach with
+//       hooks off (core.hooksPath set to a fresh empty folder made for this call and removed after it, so no hook of the
+//       repository, of the head or of another user runs) and LFS smudge skipped, and checks that HEAD of the new tree is <sha>.
+//       Prints `tree: <path>` and `run: <id>`, or `tree: none` and `reason: <text>`.
 //   remove --tree <path> [--repo <dir>]
-//       Refuses any path that is not a direct child of the review-trees folder with the name shape <slug>-<run id> (exit 2).
+//       Refuses any path that is not a direct child of the review-trees folder with the name shape <slug>-<run id>, and any
+//       path when that folder or the tmp root is not private (exit 2).
 //       Runs git worktree remove --force, deletes what is left, and git worktree prune. Prints `removed: <path>`.
 // Exit 0 for a done step and for `tree: none`; exit 2 for bad arguments or a refused path. Never touches the repository's own
 // working tree: only `git worktree` and `git rev-parse` run, always with -C <repo> or -C <tree>.
@@ -15,7 +19,7 @@ const cp = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { tmpDir } = require('./lib/tmp.cjs');
+const { tmpDir, privateDir, privateReady } = require('./lib/tmp.cjs');
 
 const SLUG = /^[A-Za-z0-9._-]{1,80}$/;
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -23,7 +27,7 @@ const TREE_NAME = /^[A-Za-z0-9._-]{1,80}-[0-9]{14}-[0-9a-f]{6}$/;
 const HOUR_MS = 3600 * 1000;
 
 const treesDir = () => path.join(tmpDir(), 'review-trees');
-const noHooksDir = () => path.join(treesDir(), '.no-hooks');
+const HOOKS_PREFIX = '.hooks-';
 const clean = (s) => String(s === undefined ? '' : s).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200);
 
 function git(args, cwd) {
@@ -36,9 +40,31 @@ function git(args, cwd) {
   });
   return { ok: r.status === 0, out: String(r.stdout || '').trim(), err: clean(r.stderr || (r.error && r.error.message)) };
 }
-// git with hooks off: core.hooksPath points at an empty folder of ours, so neither the repository's hooks nor a hooks path
-// that resolves inside the new tree (a relative core.hooksPath) can run
-const gitNoHooks = (args, cwd) => git(['-c', `core.hooksPath=${noHooksDir()}`, ...args], cwd);
+// The tmp root and the review-trees folder must be private before any git call: on a shared temp folder another user could
+// plant either one (or a link) with a hook inside. -> null when both are, else the reason. make: create them when missing.
+function rootsProblem(make) {
+  for (const d of [tmpDir(), treesDir()]) {
+    const ok = make ? privateReady(d) : privateDir(d);
+    if (!ok) return `${d} is not a private directory of this user (a link, a file, another owner, or writable by others)`;
+  }
+  return null;
+}
+
+// git with hooks off: core.hooksPath points at a fresh empty folder made for this one call inside the private trees folder
+// and removed after it, so neither the repository's hooks, nor a hooks path that resolves inside the new tree (a relative
+// core.hooksPath), nor a hook planted by someone else can run
+function gitNoHooks(args, cwd) {
+  let hooks;
+  try {
+    hooks = fs.mkdtempSync(path.join(treesDir(), HOOKS_PREFIX));
+    if (!privateDir(hooks) || fs.readdirSync(hooks).length) return { ok: false, out: '', err: 'the empty hooks folder could not be made' };
+    return git(['-c', `core.hooksPath=${hooks}`, ...args], cwd);
+  } catch (e) {
+    return { ok: false, out: '', err: clean(`the empty hooks folder could not be made: ${e.message}`) };
+  } finally {
+    if (hooks) fs.rmSync(hooks, { recursive: true, force: true });
+  }
+}
 
 function runId(now = new Date()) {
   const stamp = now.toISOString().replace(/[^0-9]/g, '').slice(0, 14); // YYYYMMDDHHMMSS, UTC
@@ -92,8 +118,18 @@ function sweep(repo, maxAgeH, now = Date.now()) {
     return removed;
   }
   for (const d of names) {
-    if (!d.isDirectory() || d.isSymbolicLink() || !TREE_NAME.test(d.name)) continue;
+    if (!d.isDirectory() || d.isSymbolicLink()) continue;
     const p = path.join(treesDir(), d.name);
+    if (d.name.startsWith(HOOKS_PREFIX)) {
+      // an empty hooks folder a killed call left behind
+      try {
+        if (now - fs.lstatSync(p).mtimeMs > maxAgeH * HOUR_MS) fs.rmSync(p, { recursive: true, force: true });
+      } catch {
+        /* the next sweep tries again */
+      }
+      continue;
+    }
+    if (!TREE_NAME.test(d.name)) continue;
     let age;
     try {
       age = now - fs.lstatSync(p).mtimeMs;
@@ -106,7 +142,8 @@ function sweep(repo, maxAgeH, now = Date.now()) {
 }
 
 function add({ repo, head, slug, maxAgeH = 24 }) {
-  fs.mkdirSync(noHooksDir(), { recursive: true, mode: 0o700 });
+  const bad = rootsProblem(true);
+  if (bad) return { tree: null, reason: `refused: ${bad}`, swept: [] };
   const swept = sweep(repo, maxAgeH);
   const id = runId();
   const tree = path.join(treesDir(), `${slug}-${id}`);
@@ -126,9 +163,10 @@ function add({ repo, head, slug, maxAgeH = 24 }) {
 const HELP =
   'review-tree.cjs add --head <sha> --slug <slug> [--repo <dir>] [--max-age-h <n>] | remove --tree <path> [--repo <dir>]: the ' +
   'review tree of /ghorc:mr-review, a detached worktree of the head under review in <tmp>/ghorc-<user>/review-trees/<slug>-<run id>. ' +
-  'add first removes trees there older than --max-age-h hours (default 24), then adds the tree with hooks off and LFS smudge ' +
-  'skipped and checks its HEAD; it prints tree: <path> and run: <id>, or tree: none and reason: <text>. remove refuses a path that ' +
-  'is not a review tree there (exit 2), else removes the worktree and prunes; it prints removed: <path>. --repo defaults to the ' +
+  'add first checks that the tmp root and the trees folder are private directories of this user (else tree: none and no git ' +
+  'call), removes trees there older than --max-age-h hours (default 24), then adds the tree with hooks off (a fresh empty ' +
+  'hooks folder per call) and LFS smudge skipped and checks its HEAD; it prints tree: <path> and run: <id>, or tree: none and reason: <text>. remove refuses a path that ' +
+  'is not a review tree there, or any path when those folders are not private (exit 2), else removes the worktree and prunes; it prints removed: <path>. --repo defaults to the ' +
   'current directory. Exit 2 for bad arguments.';
 
 function parseArgs(argv) {
@@ -159,7 +197,7 @@ function parseArgs(argv) {
   return o;
 }
 
-module.exports = { add, refusal, removeTree, sweep, treesDir, runId, TREE_NAME };
+module.exports = { add, refusal, removeTree, sweep, treesDir, runId, rootsProblem, TREE_NAME };
 
 if (require.main === module) {
   const argv = process.argv.slice(2);
@@ -181,7 +219,7 @@ if (require.main === module) {
     console.log(lines.join('\n'));
     process.exit(0);
   }
-  const why = refusal(o.tree);
+  const why = rootsProblem(false) || refusal(o.tree);
   if (why) {
     process.stderr.write(`review-tree: refused: ${why}\n`);
     process.exit(2);

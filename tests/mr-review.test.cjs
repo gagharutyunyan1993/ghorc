@@ -497,6 +497,12 @@ test('D2 D3 D4 D6 D7: the texts state the expected counts, full SHAs, EVIDENCE a
   assert.match(g, /`--expect-verifiers` = `--expect-finders` \(one verifier per finder report\)/);
   assert.match(g, /\| `sr` \| `security-review` [^|]*\| opus \| always \|/);
   assert.match(g, /Every skill report gets its verifier, `sr` included, also when it is empty/);
+  assert.match(g, /--finder <report>\.\.\. --simplify <sim report> --critical <critical report>/);
+  assert.match(g, /the `simplify` runner's report is given with `--simplify <file>` \(not `--finder`\)/);
+  assert.match(g, /An id `sim<n>` in any other report makes the review BLOCKED/);
+  assert.match(flat(skill), /`--simplify` \(the `simplify` runner's report only\)/);
+  assert.match(flat(read('skills/ticket/stages/06-review.md')), /`simplify` runner's report given as `--simplify <file>`/);
+  assert.match(g, /first checks that the tmp root and the review-trees folder are private directories of this user/);
   assert.doesNotMatch(g, /`sr` gets a verifier when/);
   const s7 = flat(skill);
   assert.match(s7, /every report gets one, `sr` included, also when it is empty/);

@@ -29,8 +29,9 @@
 //      covering all of its findings. A VERIFY row for a critical finding id is ignored with a reason line.
 // Usage: review-map.cjs --head <sha> --now <sha> --expect-finders <n> --expect-critical <0|1> [--mode mr|ticket]
 //        --finder <file>... [--critical <file>] [--verifier <file>]...   (the file counts must equal the two expect values)
-//        [--expect-verifiers <n>] [--changed <path>]...   (1.1.0: a short verifier count, or a file the review changed, is BLOCKED;
-//        a simplify finding, id sim<n>, counts at P2 at most)
+//        [--expect-verifiers <n>] [--changed <path>]... [--simplify <file>]   (1.1.0: a short verifier count, or a file the
+//        review changed, is BLOCKED; a finding of the --simplify report counts at P2 at most, and a sim<n> id in any other
+//        report is BLOCKED)
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -205,11 +206,14 @@ function realOf(file) {
   }
 }
 
-// opts: { head, now, mode, finders: [file], critical: [file], verifier: file or [file] }
+// opts: { head, now, mode, finders: [file], simplify: [file], critical: [file], verifier: file or [file] }
 // -> { verdict, reasons: [string], rows: [{ id, sev, final, loc, state, title }], missed, counts }
 function mapReview(opts = {}) {
   const mode = opts.mode === 'ticket' ? 'ticket' : 'mr';
-  const finderFiles = opts.finders || [];
+  // 1.1.0: the report of the simplify runner is a finder report given with --simplify; its findings are capped at P2
+  const simplifyFiles = opts.simplify || [];
+  const finderFiles = [...(opts.finders || []), ...simplifyFiles];
+  const fromSimplify = (i) => i >= finderFiles.length - simplifyFiles.length;
   const criticalFiles = opts.critical || [];
   const verifierFiles = opts.verifier === undefined ? [] : Array.isArray(opts.verifier) ? opts.verifier : [opts.verifier];
   const counts = { confirmed: 0, refuted: 0, unverified: 0, pre: 0 };
@@ -247,7 +251,11 @@ function mapReview(opts = {}) {
   const owner = new Map(); // finding id -> index of its finder report (critical findings: -1)
   const seen = new Set();
   all.forEach((rep, i) => {
+    const simRep = i < finders.length && fromSimplify(i);
     for (const f of rep.findings) {
+      // the cap follows the file a finding came from, never its id: a sim id in any other report is BLOCKED
+      if (simRep) f.simplify = true;
+      else if (/^sim[0-9]/i.test(f.id)) reasons.push(`${rep.name}: the finding id ${f.id} uses the simplify prefix outside the --simplify report`);
       if (seen.has(f.id)) reasons.push(`the finding id ${f.id} is used twice`);
       seen.add(f.id);
       owner.set(f.id, i < finders.length ? i : -1);
@@ -301,11 +309,10 @@ function mapReview(opts = {}) {
   let confirmedBig = false;
   let confirmedAny = false;
   let preNote = false;
-  // 1.1.0: a simplify finding (id sim<n>) is a suggestion: it counts at P2 at most, never as P0 or P1
-  const isSim = (id) => /^sim[0-9]/.test(id);
-  const capSim = (id, s) => (isSim(id) && (s === 'P0' || s === 'P1') ? 'P2' : s);
+  // 1.1.0: a finding of the --simplify report is a suggestion: it counts at P2 at most, never as P0 or P1
+  const capSim = (f, s) => (f.simplify && (s === 'P0' || s === 'P1') ? 'P2' : s);
   for (const f0 of all.flatMap((x) => x.findings)) {
-    const f = isSim(f0.id) && capSim(f0.id, f0.sev) !== f0.sev ? { ...f0, sev: 'P2', given: f0.sev } : f0;
+    const f = capSim(f0, f0.sev) !== f0.sev ? { ...f0, sev: 'P2', given: f0.sev } : f0;
     if (f.given) reasons.push(`${f.id} is a simplify finding given as ${f.given}: counted at P2`);
     const row = { id: f.id, sev: f.sev, final: f.sev, loc: f.loc, state: '', title: f.title };
     let asPre = f.pre;
@@ -320,7 +327,7 @@ function mapReview(opts = {}) {
       else if (v.v === 'SEVERITY') {
         if (v.from !== (f.given || f.sev)) row.state = `UNVERIFIED (verifier names ${v.from}, finder said ${f.given || f.sev})`;
         else {
-          row.final = capSim(f.id, v.to);
+          row.final = capSim(f, v.to);
           row.state = `confirmed at ${row.final}`;
         }
       } else row.state = 'UNVERIFIED';
@@ -399,7 +406,7 @@ function render(res, head) {
 
 const HELP =
   'review-map.cjs --head <sha> --now <sha> --expect-finders <n> --expect-critical <0|1> [--mode mr|ticket] --finder <file>... ' +
-  '[--critical <file>] [--verifier <file>]...: ' +
+  '[--simplify <file>] [--critical <file>] [--verifier <file>]...: ' +
   'maps finder, critical and verifier report files to the review verdict (ACCEPT, ACCEPT_WITH_NOTES, CHANGES_REQUIRED, BLOCKED) and prints ' +
   'the verdict, a compact table and, as the last line, VERDICT <word>. Exit 0 always; an unusable or missing report gives BLOCKED with a ' +
   'reason that names the file and the first offending line number. --head is the pinned head SHA, --now the head SHA read again just before ' +
@@ -407,8 +414,9 @@ const HELP =
   '--expect-finders <n> (n >= 1) and --expect-critical <0|1> are required: the number of --finder files must equal n and of --critical ' +
   'files the given 0 or 1, else BLOCKED. --finder, --critical and --verifier may repeat; the same path twice = BLOCKED. ' +
   '--expect-verifiers <n>: the number of --verifier files must equal n, else BLOCKED. --changed <path> (repeatable): a file the review ' +
-  'changed, from git status before and after; any one = BLOCKED. A finding whose id starts with sim and a digit (a simplify suggestion) ' +
-  'counts at P2 at most, with a reason line, so it never gives CHANGES_REQUIRED. ' +
+  'changed, from git status before and after; any one = BLOCKED. --simplify <file>: the report of the simplify runner, a finder ' +
+  'report counted in --expect-finders; its findings count at P2 at most, with a reason line, so they never give CHANGES_REQUIRED. ' +
+  'An id that starts with sim and a digit in any other report = BLOCKED. ' +
   '-h and --help are accepted only as the single argument. ' +
   'A report is a machine-read file with a strict line grammar. After a BOM and the line ending (LF or CRLF), every line is empty or starts in ' +
   'column 1 with an upper-case keyword and one space (a line of only spaces or tabs is empty; trailing spaces and tabs are trimmed): finder and critical reports use HEAD, FINDING, VERDICT, DONE; verifier reports use HEAD, ' +
@@ -458,6 +466,7 @@ function parseArgs(argv) {
       opts.expectCritical = Number(v);
     }
     else if (a === '--finder') opts.finders.push(val());
+    else if (a === '--simplify') (opts.simplify = opts.simplify || []).push(val());
     else if (a === '--critical') opts.critical.push(val());
     else if (a === '--verifier') (opts.verifier = opts.verifier || []).push(val());
     else throw new Error(`unknown argument ${clip(clean(a), 40)}`);

@@ -127,8 +127,9 @@ Re-read the head just before mapping (host file), then run `scripts/review-map.c
 `--head <pinned> --now <re-read>` (full 40 or 64 lower-case hex), `--expect-finders <n>` with n = the skill reports
 that ran plus the lens finders that ran (`sec` in place of `sr` gives 3 at `high`, not 4),
 `--expect-verifiers <the same n>` and `--expect-critical <1 when the critical reviewer ran (xhigh, max, or a
-`criticalPaths` hit), else 0>`, each report with its own `--finder`, `--critical` or `--verifier` (a count that
-differs from the expected one is BLOCKED), and the `--changed` paths of step 6. The report is its output plus your
+`criticalPaths` hit), else 0>`, each report with its own `--finder`, `--simplify` (the `simplify` runner's report
+only), `--critical` or `--verifier` (a count that differs from the expected one is BLOCKED), and the `--changed`
+paths of step 6. The report is its output plus your
 own sections (the skill reports and lenses that ran; `Ticket compliance` when there is a ticket: each of its
 requirements covered or not, from the confirmed `acc` findings, and what the change does that the ticket does not
 ask; the `sim` findings as simplification suggestions apart from the rest; what was left unverified; the

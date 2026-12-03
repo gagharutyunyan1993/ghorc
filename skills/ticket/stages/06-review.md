@@ -36,9 +36,10 @@ verifier per report and the verdict map.
    output of `ticket.cjs profile` and the report grammar of engine.md.
 5. Verify and map as engine.md says: one `ghorc:finding-verifier` per report (opus, max), also for an empty one and
    for `sr`; run the `git status --porcelain` commands of step 2 again and pass each changed path as `--changed`;
-   then `scripts/review-map.cjs ... --mode ticket --expect-verifiers <the number of finder reports>`. The report is
-   `.claude/ghorc-out/review/<slug>.md` and ends with a `VERDICT` line. A BLOCKED map is not a verdict: re-prompt an
-   unusable report once, else `ticket.cjs block`.
+   then `scripts/review-map.cjs ... --mode ticket --expect-verifiers <the number of finder reports>`, with the
+   `simplify` runner's report given as `--simplify <file>` and every other finder report as `--finder <file>`. The
+   report is `.claude/ghorc-out/review/<slug>.md` and ends with a `VERDICT` line. A BLOCKED map is not a verdict:
+   re-prompt an unusable report once, else `ticket.cjs block`.
 6. Fate of each finding. Take a confirmed one for a fix; a confirmed P2 or P3 whose fix is small, certain and inside
    the ticket's own files is taken too (cheap deferred findings are the ones that never get done). Defer a finding
    only when it is uncertain, large or reaches outside the ticket's files, as a residual risk. Record the fate of

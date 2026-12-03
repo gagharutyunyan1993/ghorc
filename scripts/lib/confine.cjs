@@ -14,7 +14,7 @@ const { findConfig, load, gitCommonRoot } = require('./config.cjs');
 const { canonPath, envProjectDir, projectRoot } = require('./root.cjs');
 const { segments, readHeredocs } = require('./cmd.cjs');
 const { roleOf } = require('./role.cjs');
-const { tmpDir } = require('./tmp.cjs');
+const { tmpDir, privateDir } = require('./tmp.cjs');
 
 const WIN = process.platform === 'win32';
 // Read from the raw file text: a file that does not parse still confines, unless the key is plainly off / false / null.
@@ -369,8 +369,11 @@ function rootsOf(input, cfg, opts = {}) {
   if (Array.isArray(extra)) for (const d of extra) if (typeof d === 'string' && path.isAbsolute(d)) write.push(canonAny(d));
   const writable = [...new Set(write)];
   // 1.1.0: the review trees of /ghorc:mr-review (detached worktrees of a head under review) may be read, never changed
-  const trees = canonAny(path.join(tmpDir(), 'review-trees'));
-  const read = [...new Set([...writable, canonAny(pluginRoot()), trees])];
+  // only when the tmp root and the folder are private directories of this user: on a shared temp folder another user could
+  // plant the folder (or a link to elsewhere), and it must then not become a readable root
+  const treesRaw = path.join(tmpDir(), 'review-trees');
+  const trees = privateDir(tmpDir()) && privateDir(treesRaw) ? canonAny(treesRaw) : null;
+  const read = [...new Set([...writable, canonAny(pluginRoot()), ...(trees ? [trees] : [])])];
   // a root written as a local path whose real path is a network path (a link to a share) turns the lookups on as well
   if (!uncFs && [...read, canonAny(cwd)].some((x) => uncText(x))) uncFs = true;
   return { read, write: writable, project, trees };
