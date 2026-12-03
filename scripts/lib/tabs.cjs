@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn, execFileSync } = require('node:child_process');
-const { segments, matches, compile, stripHeredocs, stdinScripts, encodedScripts } = require('./cmd.cjs');
+const { segments, variants, matches, compile, stripHeredocs, stdinScripts, encodedScripts } = require('./cmd.cjs');
 const backend = require('./backend.cjs');
 const { tmpDir, atomicWrite, rootHash } = require('./tmp.cjs');
 const { safeId } = require('./hook-io.cjs');
@@ -2618,6 +2618,7 @@ function checkParsed(p, ctx) {
   }
 
   // a valid name: not used by a live tab, and room for one more agent worker
+  const LIVE = require('./hosts/contract.cjs').LIVE_STATES;
   const dupAndLimit = (name) => {
     const parsed = parseName(name, s.leadPrefix);
     // this session's own tab is neither a duplicate nor a worker (the second handoff of a lead named lead-next starts lead-next again)
@@ -2627,13 +2628,17 @@ function checkParsed(p, ctx) {
     const entries = all && all.filter((e) => !own(e) && scoped(e));
     const low = name.toLowerCase();
     const dup = entries && entries.find((e) => e.name.toLowerCase() === low);
-    if (ctx.pending.some((x) => x.name === name) || dup) {
+    const regs = (ctx.registered || []).filter((r) => LIVE.includes(r.state));
+    const regDup = regs.find((r) => r.key === low);
+    if (ctx.pending.some((x) => x.name === name) || dup || regDup) {
       v.push(`name ${name} is already used by a live tab: pick another name, or close the old tab first (${kind === 'hc' ? `hc kill ${name}; hc rm ${name}` : `herdr tab close ${(dup && dup.tab) || '<tab_id>'}`})`);
     } else if (parsed.role === 'worker' && !parsed.long && entries) {
-      const inv = inventory(entries, kind, { root: ctx.root, self: ctx.self, leadPrefix: s.leadPrefix, workspace: ownWs, clones: ctx.clones }).filter((e) => !e.parsed.long);
-      const n = inv.length + ctx.pending.filter((x) => x.agent).length;
+      const regKeys = new Set((ctx.registered || []).map((r) => r.key));
+      const inv = inventory(entries, kind, { root: ctx.root, self: ctx.self, leadPrefix: s.leadPrefix, workspace: ownWs, clones: ctx.clones }).filter((e) => !e.parsed.long && !regKeys.has(e.name.toLowerCase()));
+      const held = regs.filter((r) => !r.long);
+      const n = inv.length + held.length + ctx.pending.filter((x) => x.agent).length;
       if (n >= s.maxWorkers) {
-        v.push(`${n} agent workers are already live (tabs.maxWorkers is ${s.maxWorkers}${inv.length ? `: ${inv.map((e) => e.name).join(', ')}` : ''}): accept and close a finished one first (${closeHint}), or raise tabs.maxWorkers`);
+        v.push(`${n} agent workers are already live (tabs.maxWorkers is ${s.maxWorkers}${inv.length + held.length ? `: ${[...inv.map((e) => e.name), ...held.map((r) => r.name)].join(', ')}` : ''}): accept and close a finished one first (${closeHint}), or raise tabs.maxWorkers`);
       }
     }
     ctx.pending.push({ name, agent: parsed.role === 'worker' && !parsed.long });
@@ -2915,7 +2920,8 @@ function checkSend(x, ctx) {
 // parse (an error, nesting deeper than MAX_NEST) is denied; any other command never gets here.
 const UNREADABLE = 'the guard could not parse this command (nesting too deep or an internal error): write it as plain one-line commands';
 // workspace: the own herdr workspace id, or a function that returns it (asked once, only when a herdr command is judged).
-function checkCommand(command, { powershell = false, s, list, root, cwd, self, session, workspace = '', envWorkspace = '', clones = [] }) {
+// registered: the registered worker rows (readRegistered): their live names count as used names and as held slots (B-13).
+function checkCommand(command, { powershell = false, s, list, root, cwd, self, session, workspace = '', envWorkspace = '', clones = [], registered = [] }) {
   try {
     // K-4: the lead's command that names a clone (the hook calls cloneTouch itself for every command; here for direct callers)
     const touched = clones.length ? cloneTouch(command, { clones, powershell, starts: true, cwd, root }) : null;
@@ -2936,7 +2942,7 @@ function checkCommand(command, { powershell = false, s, list, root, cwd, self, s
         ws = '';
       }
     }
-    const ctx = { s, command, root, cwd, self, session, workspace: ws, envWorkspace: String(envWorkspace || '').toLowerCase(), powershell, clones, devRe: compile(s.devCommands), pending: [], list: (kind) => (kind in cache ? cache[kind] : (cache[kind] = list(kind))) };
+    const ctx = { s, command, root, cwd, self, session, workspace: ws, envWorkspace: String(envWorkspace || '').toLowerCase(), powershell, clones, registered, devRe: compile(s.devCommands), pending: [], list: (kind) => (kind in cache ? cache[kind] : (cache[kind] = list(kind))) };
     const lines = [];
     for (const p of cmds) {
       let r;
@@ -2992,6 +2998,95 @@ function checkCommand(command, { powershell = false, s, list, root, cwd, self, s
     return `tabs-guard: tab command refused (config tabs, docs/hooks.md#tabs-guardcjs; tabs.enabled=false turns the guard off).\n${lines.join('\n')}`;
   } catch {
     return `tabs-guard: tab command refused (config tabs, docs/hooks.md#tabs-guardcjs; tabs.enabled=false turns the guard off).\n- ${UNREADABLE}`;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 0.21.0: worker.cjs spawn, and the raw spawn forms of the other terminal hosts (tmux, WezTerm, Windows Terminal, Warp)
+// A worker is started through `worker.cjs spawn`; its arguments are judged here like the claude arguments of a raw start (--model,
+// --effort, --name). The permission arguments come from the config inside worker.cjs, so the command line does not carry them.
+const WORKER_SPAWN = new RegExp(String.raw`^(?:node(?:\.exe)?\s+(?:-[\w-]+(?:=\S+)?\s+)*)?(?:\S*[\\/])?worker\.cjs(?:\s+--(?:session|root)(?:=|\s+)\S+)*\s+spawn(?=\s|$)(.*)$`, 'i');
+const hostProg = (n) => String.raw`^\s*(?:\S*[\\/])?${n}(?:\.exe)?(?:\s+-[\w-]+(?:=\S+)?)*\s+`;
+// the verbs that start a pane, tab or window; a send or a close is not a spawn
+const RAW_SPAWN = [
+  ['tmux', new RegExp(`${hostProg('tmux')}(?:new-window|neww|split-window|splitw|new-session|new)\\b`, 'i')],
+  ['wezterm cli', new RegExp(`${hostProg('wezterm')}cli\\s+(?:spawn|split-pane)\\b`, 'i')],
+  ['wtcli', new RegExp(`${hostProg('wtcli')}new-tab\\b`, 'i')],
+  ['wt', new RegExp(`${hostProg('wt')}(?:new-tab|nt|split-pane|sp)\\b`, 'i')],
+  ['warp', /^.*\bwarp(?:preview)?:\/\//i],
+];
+// a command that starts claude (the program word, with or without a path) or the launcher of worker.cjs
+const STARTS_CLAUDE = /(?<![\w.-])claude(?:\.exe|\.cmd|\.ps1)?(?![\w.-])|(?:^|[\s"'\\/])(?:l-[0-9a-f]{8}|launch)\.cjs\b/i;
+const WORKER_WORD = /worker\.cjs|tmux|wezterm|wtcli|\bwt(?:\.exe)?\b|warp(?:preview)?:\/\//i;
+const WORKER_SPAWN_FORM = 'node "${CLAUDE_PLUGIN_ROOT}/scripts/worker.cjs" spawn --name <pkg>-<kind> --model <opus|sonnet|haiku|fable> --effort <low|medium|high|xhigh|max> --cwd <dir> --brief <file> (plus --profile when isolation.workerProfile is on)';
+
+// The violations of the arguments of one `worker.cjs spawn`: words = the words after `spawn`.
+function workerSpawnLines(words, s) {
+  const v = [];
+  const optv = (name) => {
+    for (let i = 0; i < words.length; i++) {
+      if (words[i] === name) return i + 1 < words.length ? words[i + 1] : '';
+      if (words[i].startsWith(`${name}=`)) return words[i].slice(name.length + 1);
+    }
+    return undefined;
+  };
+  const name = optv('--name');
+  const roleVal = optv('--role');
+  let role = 'worker';
+  if (roleVal !== undefined && !unknownValue(roleVal)) {
+    if (roleVal !== 'worker' && roleVal !== 'lead') v.push(`--role ${roleVal} is not worker or lead`);
+    else role = roleVal;
+  }
+  const shownName = name !== undefined && !unknownValue(name) ? name : null;
+  // --model and --effort, and the name rule, are the ones of a raw start (checkClaudeArgs); its -n line is worded for --name here
+  const args = [];
+  const model = optv('--model');
+  const effort = optv('--effort');
+  if (model !== undefined) args.push('--model', model);
+  if (effort !== undefined) args.push('--effort', effort);
+  if (name !== undefined) args.push('--name', name);
+  const raw = [];
+  checkClaudeArgs(args, shownName, true, [], raw, s.leadPrefix);
+  for (const x of raw) {
+    if (/^-n /.test(x)) continue;
+    v.push(x);
+  }
+  if (name === undefined) {
+    v.push(`--name is missing: pass --name <pkg>-<kind> for a worker, or --name ${s.leadPrefix}<name> with --role lead`);
+  } else if (shownName !== null) {
+    const bad = nameViolation(shownName, s.leadPrefix, '--name');
+    if (bad) v.push(bad);
+    else {
+      const p = parseName(shownName, s.leadPrefix);
+      if (p.role !== role) v.push(`--name ${shownName} is a ${p.role} name but --role is ${role}`);
+    }
+  }
+  return v;
+}
+
+// -> reason string, or null. Never throws (a parse problem is "no objection"): the hook only calls it for the lead.
+function checkWorkerCommand(command, { powershell = false, s } = {}) {
+  try {
+    if (!WORKER_WORD.test(command)) return null;
+    const lines = [];
+    for (const seg of segments(command, { powershell })) {
+      for (const form of variants(seg)) {
+        const m = WORKER_SPAWN.exec(form);
+        if (!m) continue;
+        const bad = workerSpawnLines(m[1].trim().split(/\s+/).filter(Boolean), s);
+        for (const x of bad) if (!lines.includes(`- ${x}`)) lines.push(`- ${x}`);
+        break;
+      }
+    }
+    const head = lines.length ? ['worker.cjs spawn:', ...lines] : [];
+    const hit = RAW_SPAWN.find(([, re]) => matches(command, [re], { powershell }));
+    if (hit && (hit[0] === 'warp' || STARTS_CLAUDE.test(command))) {
+      head.push(`${hit[0]}:`, `- a worker is started through worker.cjs, never by a raw ${hit[0]} command (the status files, the registration and the launcher come with it): ${WORKER_SPAWN_FORM}`);
+    }
+    if (!head.length) return null;
+    return `tabs-guard: worker command refused (config tabs, docs/hooks.md#tabs-guardcjs; tabs.enabled=false turns the guard off).\n${head.join('\n')}`;
+  } catch {
+    return null;
   }
 }
 
@@ -3327,13 +3422,20 @@ function recordClose(session, names, now = Date.now()) {
   writeTabState(session, st, now);
 }
 
-function evaluate(live, prevState, now, { root, s, workspace = '', session = '', clones = [] }) {
+// live: the host list ({ kind, entries, self }) or null when no host list can be read (a file-mode host has none, or the read failed);
+// regs: the registered workers (readRegistered), judged from their registration and status file whatever the host says (G-d).
+function evaluate(live, prevState, now, { root, s, workspace = '', session = '', clones = [], regs = [] }) {
+  const hasHost = Boolean(live);
+  if (!hasHost) live = { kind: 'none', entries: [], self: '' };
   const ws = String(workspace || '').toLowerCase();
-  const inv = inventory(live.entries, live.kind, { root, self: live.self, leadPrefix: s.leadPrefix, workspace: ws, clones });
+  const regKeys = new Set(regs.map((r) => r.key));
+  // a worker with a registration is judged by it alone: its tab in the host list would be a second, contradicting reading
+  const inv = inventory(live.entries, live.kind, { root, self: live.self, leadPrefix: s.leadPrefix, workspace: ws, clones }).filter((e) => !regKeys.has(e.name.toLowerCase()));
   const state = { workers: {} };
   const rows = [];
   const toNotify = [];
   const stopNew = [];
+  const goneLines = [];
   const taskedOld = prevState.tasked && typeof prevState.tasked === 'object' && !Array.isArray(prevState.tasked) ? prevState.tasked : {};
   for (const e of inv) {
     const key = e.name.toLowerCase();
@@ -3399,6 +3501,64 @@ function evaluate(live, prevState, now, { root, s, workspace = '', session = '',
     state.workers[key] = w;
     rows.push({ e, runMin, flags, long });
   }
+  // the registered workers: states and flags from the registration and the status file (FLAG_RULES of hosts/contract.cjs)
+  const regPrev = prevState.reg && typeof prevState.reg === 'object' && !Array.isArray(prevState.reg) ? prevState.reg : {};
+  const regShownOld = prevState.regShown && typeof prevState.regShown === 'object' && !Array.isArray(prevState.regShown) ? prevState.regShown : {};
+  const wr = (name, verb) => `worker.cjs ${verb} ${name}`;
+  const NOT_FINISHED = ['exited', 'cancelled', 'closed', 'dead', 'never_started', 'gone'];
+  const regLive = require('./hosts/contract.cjs').LIVE_STATES;
+  for (const r of regs) {
+    const { reg, name, key, fresh } = r;
+    const prev = regPrev[key];
+    const w = prev && typeof prev === 'object' ? { ...prev } : { notified: false, sb: [] };
+    if (!Array.isArray(w.sb)) w.sb = [];
+    const base = Math.max(Number(reg.spawned_at) || 0, Number(reg.last_send_at) || 0);
+    const st = r.status || {};
+    const flags = [];
+    const finished = Boolean(fresh) && !NOT_FINISHED.includes(r.state);
+    if (r.state === 'blocked') flags.push(['BLOCKED', `${name} waits on a dialog${/^[a-z-]{1,24}$/.test(String(st.waiting_for || '')) ? ` (${st.waiting_for})` : ''}. Read its screen (${wr(name, 'read')}) and tell the owner; never answer a permission prompt yourself.`]);
+    if (finished && BLOCKED_RESULT.test(fresh.line)) {
+      flags.push(['FINISHED', `${name} reported ${JSON.stringify(fresh.line)}: BLOCKED by the worker. Bring it to the owner; close it (${wr(name, 'close')}) after the owner decides.`]);
+    } else if (finished) {
+      flags.push(['FINISHED', `${name} wrote ${JSON.stringify(fresh.line)} but it is still open. Accept the report and close it now: ${wr(name, 'close')}.`]);
+    }
+    const noResult = !r.long && !fresh && (r.state === 'idle' || r.state === 'done') && Number(st.prompt_count) >= 1 && Number(st.ts) > base;
+    if (noResult) {
+      flags.push(['NORESULT', `${name} is ${r.state} and has no fresh result line, so its package is NOT delivered. Expected report: ${reg.report}. Read it (${wr(name, 'read')}), ask the same worker once (worker.cjs send) to write the file with the result line last, and do not continue without it.`]);
+    }
+    const quietMin = Math.floor(r.quiet / 60000);
+    if (!r.long && !fresh && !noResult && r.state === 'idle' && quietMin >= s.idleMin) {
+      flags.push(['STALLED', `${name} has been idle ${quietMin}m without a result line. Read it (${wr(name, 'read')}) and decide.`]);
+    }
+    const runMin = Math.max(0, Math.floor((now - (Number(reg.spawned_at) || now)) / 60000));
+    if (!r.long && r.state === 'working' && now - base >= s.overtimeMin * 60000) {
+      flags.push(['OVERTIME', `${name} runs ${Math.floor((now - base) / 60000)}m (tabs.overtimeMin ${s.overtimeMin}). Read it (${wr(name, 'read')}) and decide.`]);
+    }
+    if (REG_GONE.includes(r.state) && !fresh && regShownOld[key] !== r.state) {
+      const why = r.state === 'never_started' ? 'never reached a hook (its tab did not start claude)' : r.state === 'host-gone' ? 'lost its terminal host' : r.state === 'gone' ? 'left the host list' : 'has no live claude process';
+      flags.push(['GONE', `${name} ${why} and wrote no fresh result line. Read its report (${reg.report}) if there is one, then re-brief or drop the package.`]);
+      state.regPending = { ...(state.regPending || {}), [key]: r.state };
+    }
+    if (r.state !== 'blocked') w.notified = false;
+    else if (!w.notified) {
+      toNotify.push(name);
+      w.notified = true;
+    }
+    const names = flags.map((x) => x[0]);
+    w.sb = w.sb.filter((x) => names.includes(x));
+    for (const x of ['BLOCKED', 'FINISHED', 'NORESULT']) if (names.includes(x) && !w.sb.includes(x)) stopNew.push({ key, flag: x, reg: true });
+    if (regLive.includes(r.state)) {
+      state.reg = { ...(state.reg || {}), [key]: w };
+      rows.push({ e: { name, status: r.state }, runMin, flags, long: r.long });
+    } else {
+      // a worker that is gone has no row, only its flag line
+      for (const [f, text] of flags) goneLines.push(`tabs ${f}: ${text}`);
+    }
+  }
+  // N2: no host list (the read failed): the raw workers seen before are neither judged nor forgotten against an empty list
+  if (!hasHost) state.workers = { ...(prevState.workers || {}) };
+  // a GONE already shown stays remembered while the registration is listed, so it is not said again
+  for (const [key, v] of Object.entries(regShownOld)) if (regKeys.has(key) && regs.find((r) => r.key === key).state === v) state.regShown = { ...(state.regShown || {}), [key]: v };
   // a recorded send is kept while the worker is in the inventory, or while its tab has not shown up yet (never seen, not listed, under
   // TASK_KEEP_MS); a worker that left the inventory is forgotten, so a later tab of the same name starts clean
   const listedNames = new Set(live.entries.map((e) => String(e.name).toLowerCase()));
@@ -3428,6 +3588,7 @@ function evaluate(live, prevState, now, { root, s, workspace = '', session = '',
       if (r.flags.some((f) => f[0] === 'FINISHED')) finishedNames.push(r.e.name);
     }
   }
+  lines.push(...goneLines);
   // live agents of this workspace and project whose names break the policy are not workers to the guard; say so
   for (const e of badNames(live.entries, live.kind, { root, self: live.self, session, leadPrefix: s.leadPrefix, workspace: ws, clones })) {
     const why = parseName(String(e.name).toLowerCase(), s.leadPrefix).why;
@@ -3439,7 +3600,8 @@ function evaluate(live, prevState, now, { root, s, workspace = '', session = '',
   // not block shows nothing.
   const listed = new Set(live.entries.map((e) => String(e.name).toLowerCase()));
   const goneOld = prevState.gone && typeof prevState.gone === 'object' && !Array.isArray(prevState.gone) ? prevState.gone : {};
-  for (const [key, w] of Object.entries({ ...goneOld, ...(prevState.workers || {}) })) {
+  if (!hasHost && Object.keys(goneOld).length) state.gone = { ...goneOld };
+  for (const [key, w] of Object.entries(hasHost ? { ...goneOld, ...(prevState.workers || {}) } : {})) {
     if (listed.has(key) || !w || typeof w !== 'object' || typeof w.firstSeen !== 'number') continue;
     if (parseName(key, s.leadPrefix).long) continue;
     const res = resultLine(root, key, s.outbox);
@@ -3462,17 +3624,63 @@ function evaluate(live, prevState, now, { root, s, workspace = '', session = '',
 }
 
 // The lines of this run reached the lead (a prompt, a session start or a blocking Stop): GONE and CLOSE? are not repeated.
+// A registered worker's GONE (regPending) is remembered per state in regShown, so the same death is said once.
 function markShown(state) {
   delete state.gone;
   delete state.closing;
+  if (state.regPending && typeof state.regPending === 'object') {
+    state.regShown = { ...(state.regShown || {}), ...state.regPending };
+    delete state.regPending;
+  }
 }
 
-// Records in the state that these (name, flag) pairs have blocked Stop.
+// Records in the state that these (name, flag) pairs have blocked Stop. A registered worker's entry lives in state.reg.
 function markStopped(state, stopNew) {
-  for (const { key, flag } of stopNew) {
-    const w = state.workers[key];
+  for (const { key, flag, reg } of stopNew) {
+    const w = reg ? state.reg && state.reg[key] : state.workers[key];
     if (w && !w.sb.includes(flag)) w.sb.push(flag);
   }
+}
+
+// --- registered workers (0.21.0, G-d) ---------------------------------------------------------------------------------
+// The workers this lead started through worker.cjs, from the registration and the status file (lib/workers.cjs), never from the screen
+// or a host list: the states and flags of FLAG_RULES (hosts/contract.cjs) work on every host, file mode included. The state is judged
+// without a host call: a recorded pid by process.kill only (a pid that is gone is a verdict, a pid that is there says nothing more),
+// and the start deadline from the registration time (the guard has no waiter, so a hook run after a suspend may read it late).
+// -> rows { reg, name, key, state, status, fresh, quiet, long }; the closed, exited and cancelled ones are not rows, and a dead one
+// older than a day is dropped. Scope: this lead's session or pid (a /clear keeps the pid) in this root. Never throws.
+const REG_GONE = ['dead', 'gone', 'host-gone', 'never_started'];
+const REG_KEEP_MS = 24 * 3600 * 1000;
+function readRegistered({ root, session = '', leadPid, now = Date.now(), env = process.env, leadPrefix = 'lead-' } = {}) {
+  try {
+    const w = require('./workers.cjs');
+    const c = require('./hosts/contract.cjs');
+    const envPid = Number(env.CLAUDE_PID);
+    const pid = leadPid !== undefined ? leadPid : Number.isInteger(envPid) && envPid > 0 ? envPid : undefined;
+    if (!session && pid === undefined) return [];
+    const out = [];
+    for (const reg of w.listRegistrations({ root, leadSession: session || undefined, leadPid: pid })) {
+      const status = w.readStatus(reg.uuid);
+      const launch = w.readLaunch(reg.uuid);
+      const ended = w.readEnded(reg.uuid);
+      const alive = {
+        claude: status && Number.isInteger(status.claude_pid) ? w.pidAlive(status.claude_pid) : null,
+        launcher: launch && Number.isInteger(launch.launcher_pid) ? w.pidAlive(launch.launcher_pid) : null,
+      };
+      const state = w.effectiveState({ reg, status, launch, ended, now, waitedMs: now - (Number(reg.spawned_at) || 0), alive, inHostList: null, hostDown: false });
+      if (!c.LIVE_STATES.includes(state) && !(REG_GONE.includes(state) && now - (Number(reg.spawned_at) || 0) < REG_KEEP_MS)) continue;
+      const p = parseName(reg.name, leadPrefix);
+      out.push({ reg, name: reg.name, key: String(reg.name).toLowerCase(), state, status, fresh: w.freshResult(reg), quiet: w.quietFor(status, now), long: reg.role === 'lead' || (p.ok && p.long) });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+// The names of the registered rows that hold a slot of tabs.maxWorkers (B-13): agent workers, not long-lived, in a live state.
+function registeredLiveNames(regs) {
+  const live = require('./hosts/contract.cjs').LIVE_STATES;
+  return (regs || []).filter((r) => !r.long && live.includes(r.state)).map((r) => r.key);
 }
 
 // --- handoff in progress ---------------------------------------------------------------------------------------------
@@ -3561,6 +3769,9 @@ module.exports = {
   dirProblem,
   inventory,
   checkCommand,
+  checkWorkerCommand,
+  readRegistered,
+  registeredLiveNames,
   devMatch,
   ownWorkspace,
   devReason,

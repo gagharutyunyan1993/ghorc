@@ -70,8 +70,16 @@
   "backend": {
     "prefer": "hc"
   },
+  "host": {
+    "prefer": "auto",
+    "disabled": [],
+    "warpChannel": "auto"
+  },
   "worker": {
-    "permissionArgs": []
+    "permissionArgs": [],
+    "fileModeEnd": "exit",
+    "startTimeoutS": 90,
+    "window": ""
   },
   "criticalPaths": [],
   "tabs": {

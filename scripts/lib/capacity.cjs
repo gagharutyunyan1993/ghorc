@@ -96,8 +96,11 @@ function agentsFromTasks(tasks, log = () => {}) {
 
 // --- herdr workers ------------------------------------------------------------------------------------------------
 // Live workers in the text of `herdr agent list`: status working or blocked, name not starting with the lead prefix,
-// session not this one. null when the text is not the expected JSON.
-function workersFromHerdr(text, session, leadPrefix = 'lead-') {
+// session not this one. An `unknown` status counts too (H-F13: a fresh session shows it before its first prompt) when the row is a
+// Claude agent (it has an agent session, and an `agent` field, when present, says claude) and its report has no result line:
+// opts.root (a path, or a function that returns one) and opts.outbox name where the report would be; without a root the result line
+// cannot be looked for and the row counts. null when the text is not the expected JSON.
+function workersFromHerdr(text, session, leadPrefix = 'lead-', opts = {}) {
   let list;
   try {
     const j = JSON.parse(text);
@@ -108,9 +111,31 @@ function workersFromHerdr(text, session, leadPrefix = 'lead-') {
   }
   if (!Array.isArray(list)) return null;
   const prefix = String(leadPrefix || '').toLowerCase();
+  let root;
+  const rootOnce = () => {
+    if (root === undefined) {
+      try {
+        root = (typeof opts.root === 'function' ? opts.root() : opts.root) || null;
+      } catch {
+        root = null;
+      }
+    }
+    return root;
+  };
+  const unknownLive = (a) => {
+    if (!(a.agent_session && a.agent_session.value) || (a.agent != null && !/claude/i.test(String(a.agent)))) return false;
+    const r = rootOnce();
+    if (!r || !a.name) return true;
+    try {
+      return !require('./tabs.cjs').resultLine(r, String(a.name).toLowerCase(), opts.outbox || null);
+    } catch {
+      return true;
+    }
+  };
   return list.filter((a) => {
     if (!a || typeof a !== 'object') return false;
-    if (!LIVE_WORKER.has(String(a.agent_status == null ? '' : a.agent_status).toLowerCase())) return false;
+    const status = String(a.agent_status == null ? '' : a.agent_status).toLowerCase();
+    if (!LIVE_WORKER.has(status) && !(status === 'unknown' && unknownLive(a))) return false;
     if (prefix && String(a.name == null ? '' : a.name).toLowerCase().startsWith(prefix)) return false;
     return !(a.agent_session && a.agent_session.value === session);
   }).length;
@@ -119,31 +144,26 @@ function workersFromHerdr(text, session, leadPrefix = 'lead-') {
 // Output of `herdr agent list`; null when herdr is not installed. The error JSON of a stopped herdr server (exit 1, code
 // server_not_running) is returned as text: that means 0 workers. herdr 0.9.5 prints it on stderr with an empty stdout, so
 // stderr is piped (never inherited: it must not reach the hook output) and both streams are read. Other failures throw.
+// X8: the call goes through the backend runner (backend.runTool with herdrSpec), so GHORC_HERDR_BIN and the shared timeout
+// (GHORC_TOOL_TIMEOUT_MS, else 3 s) apply here as they do to every other herdr read.
 function herdrText(exec = execFileSync) {
   const fake = process.env.GHORC_CAPACITY_HERDR_JSON;
   if (fake !== undefined) return fake;
-  try {
-    return exec('herdr', ['agent', 'list'], {
-      encoding: 'utf8',
-      timeout: 3000,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-  } catch (e) {
-    if (e && e.code === 'ENOENT') return null;
-    for (const stream of [e && e.stdout, e && e.stderr]) {
-      if (stream && /"server_not_running"/.test(String(stream))) return String(stream);
-    }
-    throw e;
+  const r = backend.runTool(backend.herdrSpec(), ['agent', 'list'], exec);
+  if (r.missing) return null;
+  if (r.status === 0) return r.stdout;
+  for (const stream of [r.stdout, r.stderr]) {
+    if (stream && /"server_not_running"/.test(String(stream))) return String(stream);
   }
+  throw new Error(`herdr agent list exited with ${r.status}${r.stderr ? `: ${String(r.stderr).trim().slice(0, 200)}` : ''}`);
 }
 
 // Live herdr workers: 0 when herdr is not installed, null (unknown, the cause is logged) on any other failure.
-function herdrWorkers(session, leadPrefix, log = () => {}, text = herdrText) {
+function herdrWorkers(session, leadPrefix, log = () => {}, text = herdrText, opts = {}) {
   try {
     const raw = text();
     if (raw === null) return 0;
-    const n = workersFromHerdr(raw, session, leadPrefix);
+    const n = workersFromHerdr(raw, session, leadPrefix, opts);
     if (n === null) {
       log('herdr agent list: not the expected JSON');
       return null;
@@ -155,19 +175,72 @@ function herdrWorkers(session, leadPrefix, log = () => {}, text = herdrText) {
   }
 }
 
+// --- registered workers (lib/workers.cjs, 0.21.0) ---------------------------------------------------------------------
+// Workers started by worker.cjs on any host. A host whose list this module reads (hc, herdr) already counts its workers; every other
+// host (tmux, WezTerm, Windows Terminal, Warp, none) has no list here, so its registrations are the count. The state of a registration
+// is judged without any host call (workers.effectiveState, a pid by process.kill only), like workers.liveCount.
+const LISTED_HOSTS = ['hc', 'herdr'];
+// The project view of the last liveWorkers call (null: no registration anywhere, the line stays as it was): promptLine prints it.
+let lastProject = null;
+
+// root: a path or a function that returns one (asked only when a registration exists).
+function registeredWorkers(root, now = Date.now()) {
+  try {
+    const w = require('./workers.cjs');
+    const c = require('./hosts/contract.cjs');
+    const regs = w.listRegistrations({});
+    if (!regs.length) return null;
+    const rootLib = require('./root.cjs');
+    const rootPath = typeof root === 'function' ? root() : root;
+    const canon = rootPath ? rootLib.canonPath(rootPath) : null;
+    let machine = 0;
+    let project = 0;
+    for (const reg of regs) {
+      if (reg.role === 'lead') continue; // a candidate lead is not a worker
+      const status = w.readStatus(reg.uuid);
+      const launch = w.readLaunch(reg.uuid);
+      const ended = w.readEnded(reg.uuid);
+      const alive = {
+        claude: status && Number.isInteger(status.claude_pid) ? w.pidAlive(status.claude_pid) : null,
+        launcher: launch && Number.isInteger(launch.launcher_pid) ? w.pidAlive(launch.launcher_pid) : null,
+      };
+      const state = w.effectiveState({ reg, status, launch, ended, now, waitedMs: now - (Number(reg.spawned_at) || 0), alive, inHostList: null, hostDown: false });
+      if (!c.LIVE_STATES.includes(state)) continue;
+      if (!LISTED_HOSTS.includes(reg.host)) machine++;
+      if (canon && rootLib.canonPath(reg.root) === canon) project++;
+    }
+    return { machine, project };
+  } catch {
+    return null;
+  }
+}
+
 // Live workers on whichever backend this session runs on (lib/backend.cjs): 0 on 'none', hc -> `hc ls`, herdr ->
-// `herdr agent list`. null (unknown, the cause is logged) when the active backend fails or answers with something else.
-// Test seams: GHORC_CAPACITY_HC_JSON (the text of `hc ls`) and GHORC_CAPACITY_HERDR_JSON (the text of `herdr agent list`)
-// force that backend without asking the machine; hc is checked first.
+// `herdr agent list`, plus the registered workers of the hosts that have no list here. null (unknown, the cause is logged) when the
+// active backend fails or answers with something else. Test seams: GHORC_CAPACITY_HC_JSON (the text of `hc ls`) and
+// GHORC_CAPACITY_HERDR_JSON (the text of `herdr agent list`) force that backend without asking the machine; hc is checked first.
+// opts.root: the project root (default: found from the cwd, only when a registration exists).
 function liveWorkers(session, leadPrefix, log = () => {}, opts = {}) {
+  lastProject = null;
+  const n = hostWorkers(session, leadPrefix, log, opts);
+  if (n === null) return null;
+  const reg = registeredWorkers(() => opts.root || require('./root.cjs').projectRoot(process.cwd()));
+  if (!reg) return n;
+  lastProject = reg.project;
+  return n + reg.machine;
+}
+
+function hostWorkers(session, leadPrefix, log = () => {}, opts = {}) {
   const env = opts.env || process.env;
+  // the root of a worker's report, asked only when a row with an unknown status needs it
+  const herdrOpts = { root: () => opts.root || require('./root.cjs').projectRoot(process.cwd()) };
   try {
     if (env.GHORC_CAPACITY_HC_JSON !== undefined) {
       const n = backend.workersFromHc(env.GHORC_CAPACITY_HC_JSON, env.HC_TERMINAL_ID, leadPrefix);
       if (n === null) log('hc ls: not the expected JSON');
       return n;
     }
-    if (env.GHORC_CAPACITY_HERDR_JSON !== undefined) return herdrWorkers(session, leadPrefix, log, () => env.GHORC_CAPACITY_HERDR_JSON);
+    if (env.GHORC_CAPACITY_HERDR_JSON !== undefined) return herdrWorkers(session, leadPrefix, log, () => env.GHORC_CAPACITY_HERDR_JSON, herdrOpts);
     const d = backend.detect({ env, exec: opts.exec, session });
     if (d.failed) {
       // also a cached herdr verdict whose list did not answer: unknown, never 0
@@ -181,7 +254,7 @@ function liveWorkers(session, leadPrefix, log = () => {}, opts = {}) {
       if (n === null) log('hc ls: not the expected JSON');
       return n;
     }
-    if (d.backend === 'herdr') return herdrWorkers(session, leadPrefix, log, () => d.raw);
+    if (d.backend === 'herdr') return herdrWorkers(session, leadPrefix, log, () => d.raw, herdrOpts);
     return 0;
   } catch (e) {
     log(`workers: ${e && e.message ? e.message : e}`);
@@ -452,7 +525,10 @@ function promptLine(s, ctx) {
   if (week === null) note = ' Week: no rate_limits in any ctx file, the weekly brake is off.';
   else if (week) note = weekNote(week, s) ? ` ${weekNote(week, s)}` : '';
   const wn = workers ? ` (workers ${workers})` : '';
-  return `agents ${agents === null ? '?' : agents}${wn}/${s.agents} machine-wide, CPU ${fmt(cpu)}%, free ${freeGb === null ? '?' : freeGb.toFixed(1)} GB.${note}`;
+  // the project view (X8, design 9): info only, shown when registered workers exist; ctx.project overrides the last liveWorkers call
+  const proj = ctx.project !== undefined ? ctx.project : lastProject;
+  const pv = finite(proj) ? ` (this project: ${proj})` : '';
+  return `agents ${agents === null ? '?' : agents}${wn}/${s.agents} machine-wide${pv}, CPU ${fmt(cpu)}%, free ${freeGb === null ? '?' : freeGb.toFixed(1)} GB.${note}`;
 }
 
 module.exports = {
@@ -468,6 +544,7 @@ module.exports = {
   herdrText,
   herdrWorkers,
   liveWorkers,
+  registeredWorkers,
   measureCpu,
   measureFreeGb,
   foldLedger,

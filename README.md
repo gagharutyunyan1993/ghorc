@@ -350,8 +350,11 @@ facts. State lives in `<os tmp>/ghorc-<user>`; nothing is written into the proje
 
 <br>
 
-No. Everything except a handoff into a new tab works through the Agent tool. With a terminal backend you also get
-workers in their own tabs and processes: [docs/with-herdr.md](docs/with-herdr.md).
+No. Everything except a handoff into a new tab works through the Agent tool. With a terminal host you also get
+workers in their own tabs and processes, started by one command on herdr, hc, tmux, WezTerm, Windows Terminal (file
+mode, or full mode with Intelligent Terminal), Warp (file mode) and none: [docs/hosts.md](docs/hosts.md). A host whose
+live check has not run is never chosen automatically. The raw `herdr` and `hc` forms:
+[docs/with-herdr.md](docs/with-herdr.md).
 </details>
 
 <details>
@@ -390,7 +393,8 @@ claude plugin marketplace remove ghorc
 | [configuration.md](docs/configuration.md) | every key of `.claude/ghorc.json` |
 | [isolation.md](docs/isolation.md) | opt-in subagent confinement, worker profile and pre-start check |
 | [handoff.md](docs/handoff.md) | handing the lead shift to a fresh session |
-| [with-herdr.md](docs/with-herdr.md) | optional terminal integration (`hc` and `herdr` backends) |
+| [hosts.md](docs/hosts.md) | terminal hosts, modes, the worker protocol and its files |
+| [with-herdr.md](docs/with-herdr.md) | the raw `hc` and `herdr` forms |
 | [troubleshooting.md](docs/troubleshooting.md) | denials, status line, watchdog, updating |
 | [features.md](docs/features.md) | each feature: what it does, its key, the default, how to turn it off |
 | [tone.md](docs/tone.md) | the comment-tone skill and the comment guard: modes, rules, logs, gaps |

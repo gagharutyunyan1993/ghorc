@@ -117,6 +117,12 @@ function build(items) {
 }
 
 run((input) => {
+  // a registered worker's status (`starting`, or `idle` after /clear), written before the opt-in check and with no output line
+  try {
+    require('./worker-status.cjs').step({ ...input, hook_event_name: 'SessionStart' });
+  } catch {
+    /* the status is optional */
+  }
   const version = pluginVersion();
   const cwd = input.cwd || process.cwd();
   if (!optedIn(cwd)) return; // a project without .claude/ghorc.json never opted in: no lines, no watchdog, no cleanup

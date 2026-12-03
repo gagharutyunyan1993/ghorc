@@ -23,6 +23,9 @@ ghorc installs Claude Code hooks, so here is exactly what they do and do not do.
 - `comment-guard.cjs` (PreToolUse on `Bash|PowerShell` and on the GitLab MCP note tools): reads the text of a comment
   that is about to be posted and denies it only in `enforce` mode. Off until you choose a mode, and then it acts with
   or without a project file. See "Comment guard" below.
+- `worker-status.cjs` (PermissionRequest, Notification, StopFailure, PreCompact): the thirteenth hook script. For a
+  registered worker session only, it writes the worker's status file under `<tmp>/workers/`; it prints nothing, denies
+  nothing and fails open.
 - Deny decisions are rule-based and carry a reason; the hooks never rewrite a command or a file.
 
 ## Permission mode of the sessions ghorc starts
@@ -165,6 +168,20 @@ branch and opens a request, and only after the owner's approval wording is recor
 is posted anywhere without that approval. There is no new hook and no network call of its own. Details:
 [docs/ticket.md](docs/ticket.md).
 
+## Workers on terminal hosts (0.21.0)
+
+`scripts/worker.cjs` is the one caller of the host CLIs (herdr, hc, tmux, WezTerm, `wtcli`, `wt.exe`, a Warp link). It
+runs them with argument arrays and no shell, with a timeout. It writes registrations, status files, a launcher and lock
+files under `<tmp>/workers/`, a directory of mode 0700 that ghorc refuses to use when it is a link or belongs to
+another user. The guards deny a subagent or worker that runs the raw host forms or `worker.cjs spawn|send|cancel|close|
+resume|adopt`, and a Write, Edit or shell redirection into that directory. Text that a worker produces (its last
+message, a result line, a screen) is printed as a JSON string with control characters removed, and the lead skill treats
+it as data, never an instruction.
+
+`worker.cjs cancel --hard` and the close of a leftover process kill a process only after its image name and start time
+match what was recorded when the worker was first seen; an own pane or the lead's pid is refused. A host whose live
+check has not run is never chosen by `auto`. Details: [docs/hosts.md](docs/hosts.md).
+
 ## Failure behavior
 
 On an internal error (bad stdin, unreadable state, exception) the guard hooks fail open: the tool call proceeds. The
@@ -179,6 +196,7 @@ The comment guard fails open in every case, and a timeout lets the comment throu
 
 ## Where state lives
 
+Worker registrations, status files and launchers live in `<os tmp dir>/ghorc-<user>/workers/` (0700, see above).
 Per-session read counters, watchdog pid, state and log files, and the config validation cache live in
 `<os tmp dir>/ghorc-<user>` (`GHORC_TMP` replaces that path). The status line writes
 `<os tmp>/ghorc-<user>/ctx/<root hash>/ctx-<session_id>.json` there too, never into the project.

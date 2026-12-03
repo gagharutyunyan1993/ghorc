@@ -3,9 +3,10 @@
 //   hc    herdr-app / herdr-core. Active when HC_TERMINAL_ID is set (hc gives every terminal its address in it).
 //   herdr the older `herdr` CLI. Active when HERDR_ENV=1 and its server answers `herdr agent list`.
 //   none  neither: no tab commands may be run (the skills fall back to the Agent tool and /clear).
-// One module decides, so hooks, scripts and skills never assume a single backend. When both are present the answer is
-// the backend of `backend.prefer` (hc by default); the config is read only then, and only if the caller did not pass
-// `prefer`. Nothing else here reads a project file.
+// One module decides, so hooks, scripts and skills never assume a single backend. When both are present (a herdr pane inside
+// an hc terminal) herdr wins only on the session proof (X1), else the caller's `prefer`, host.prefer or `backend.prefer` (hc by
+// default) decides; the config is read only then (host selection of the other terminals is scripts/lib/hosts/index.cjs).
+// Nothing else here reads a project file.
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
@@ -54,13 +55,29 @@ function runTool(spec, args, run = execFileSync, timeout = timeoutMs()) {
 
 const SERVER_DOWN = /"server_not_running"/;
 
-// backend.prefer of the project config ('hc' | 'herdr'); 'hc' when the config cannot be read or has another value.
-function configuredPrefer(cwd) {
+// The host preferences of the project config, read by hosts/index.cjs (the one place that knows host.prefer, host.disabled
+// and backend.prefer): { prefer: 'auto' | <host id>, disabled, tie: 'hc' | 'herdr' }. Defaults when the config cannot be read.
+function configuredHosts(cwd) {
   try {
-    const v = ((require('./config.cjs').load(cwd) || {}).backend || {}).prefer;
-    return v === 'herdr' ? 'herdr' : 'hc';
+    return require('./hosts/index.cjs').prefer(require('./config.cjs').load(cwd));
   } catch {
-    return 'hc';
+    return { prefer: 'auto', disabled: [], tie: 'hc' };
+  }
+}
+
+// X1: does the text of `herdr agent list` hold this very session (agent_session.value), or else this pane (pane_id)? Only
+// that proves the lead runs in herdr when an hc terminal marker is set as well. false when the text is not that JSON.
+function herdrHoldsSession(raw, session, pane) {
+  try {
+    const list = JSON.parse(raw).result.agents;
+    const sid = String(session || '').trim();
+    const pid = String(pane || '').trim();
+    return (
+      Array.isArray(list) &&
+      list.some((a) => a && typeof a === 'object' && ((sid && a.agent_session && a.agent_session.value === sid) || (pid && a.pane_id === pid)))
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -110,8 +127,11 @@ function runHerdr(env, args, run, timeout) {
 //   none: reason says why; failed is true when herdr was expected (HERDR_ENV=1) but the probe failed in an unknown way
 //         (timeout, odd exit; the reason carries up to 200 characters of stderr): a caller that counts things treats that as
 //         "unknown", not as "zero".
-// Both present (HC_TERMINAL_ID set and HERDR_ENV=1): opts.prefer ('hc' | 'herdr'; else backend.prefer of the project config
-// found from opts.cwd) decides; with 'herdr' the server must answer, otherwise hc stays. One present: that one, always.
+// Both present (HC_TERMINAL_ID set and HERDR_ENV=1): opts.prefer ('hc' | 'herdr'), the caller's own choice, decides; with
+// 'herdr' the server must answer, otherwise hc stays. Without it (X1): host.prefer of the project config if it is hc or
+// herdr; else herdr only when `herdr agent list` holds this session (opts.session) or pane (HERDR_PANE_ID); else the tie-break
+// backend.prefer (hc by default; with herdr the server must answer). A herdr that cannot be proven (no session, no pane) is
+// not asked unless the tie-break is herdr. One present: that one, always.
 // opts.timeoutMs bounds the herdr probe (default: GHORC_TOOL_TIMEOUT_MS or 3 s). opts.session turns on the verdict cache;
 // opts.verdictOnly (with a session) answers from a fresh cache without running herdr, and then has no raw.
 function detect(opts = {}) {
@@ -122,11 +142,23 @@ function detect(opts = {}) {
   const hc = hcId ? { backend: 'hc', reason: `HC_TERMINAL_ID=${hcId}`, terminal: hcId } : null;
   if (hc && !herdrEnv) return hc;
   if (!herdrEnv) return { backend: 'none', reason: 'neither HC_TERMINAL_ID nor HERDR_ENV=1 is set' };
-  if (hc) {
-    const prefer = opts.prefer === 'herdr' || opts.prefer === 'hc' ? opts.prefer : configuredPrefer(opts.cwd || process.cwd());
-    if (prefer !== 'herdr') return hc;
-  }
   const session = String(opts.session || '').trim();
+  const pane = String(env.HERDR_PANE_ID || '').trim();
+  let needProof = false;
+  if (hc) {
+    let want = opts.prefer === 'herdr' || opts.prefer === 'hc' ? opts.prefer : null;
+    let tie = 'hc';
+    if (!want) {
+      const p = configuredHosts(opts.cwd || process.cwd());
+      want = p.prefer === 'hc' || p.prefer === 'herdr' ? p.prefer : null;
+      tie = p.tie;
+    }
+    if (want === 'hc') return hc;
+    if (!want && tie !== 'herdr') {
+      if (!session && !pane) return hc; // nothing to prove herdr with: hc stays and herdr is not asked
+      needProof = true;
+    }
+  }
   const now = Date.now();
   const age = cachedHerdr(session, env, now);
   const cached = age >= 0;
@@ -149,6 +181,7 @@ ${r.stderr}`;
       const reason = `herdr agent list exited with ${r.status}${err ? `: ${err}` : ''}`;
       return hc || keep(reason) || { backend: 'none', reason, failed: true };
     }
+    if (needProof && !herdrHoldsSession(r.stdout, session, pane)) return hc; // X1: a herdr that is not this session's
     // several hooks probe at once: a verdict younger than 10 s is not rewritten (fewer concurrent renames)
     if (!(cached && age < REWRITE_MS)) saveVerdict(session, env, 'herdr', now);
     return { backend: 'herdr', reason: 'HERDR_ENV=1 and the herdr server answers', raw: r.stdout };
@@ -343,4 +376,4 @@ function terminalIsLead(opts = {}) {
   }
 }
 
-module.exports = { detect, herdrStatus, isYes, terminalIsLead, runTool, binSpec, hcSpec, herdrSpec, workersFromHc, leadsFromHc, hcText, hcParent, hcSendTargets, LIVE_WORKER };
+module.exports = { detect, herdrHoldsSession, herdrStatus, isYes, terminalIsLead, runTool, binSpec, hcSpec, herdrSpec, workersFromHc, leadsFromHc, hcText, hcParent, hcSendTargets, LIVE_WORKER };

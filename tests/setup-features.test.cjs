@@ -35,12 +35,12 @@ function settings(dir, name, enabledPlugins) {
   fs.writeFileSync(path.join(dir, '.claude', name), JSON.stringify({ enabledPlugins }));
 }
 
-test('the setup lists 31 items; features and dupMethods are warn items, so the setup stays clean without them', () => {
+test('the setup lists 32 items; features and dupMethods are warn items, so the setup stays clean without them', () => {
   const home = mk('ghorc-sf-home-');
   const proj = tmpProject();
   try {
     const all = items(home, proj);
-    assert.equal(all.length, 31, all.map((i) => i.id).join(','));
+    assert.equal(all.length, 32, all.map((i) => i.id).join(','));
     for (const id of ['features', 'dupMethods']) assert.equal(all.find((i) => i.id === id).warn, true, id);
     const clean = (c) => lastJson(c.out).clean;
     const before = clean(setup(home, proj, ['--check']));
@@ -426,7 +426,7 @@ test('ticket box: unchecked by default, writes ticket.enabled true or false, add
   const home = mk('ghorc-sf-home-');
   const proj = tmpProject();
   try {
-    assert.equal(items(home, proj).length, 31, 'the item count is unchanged');
+    assert.equal(items(home, proj).length, 32, 'the item count is unchanged');
     const box = () => screen(home, proj).boxes.find((b) => b.id === 'ticket');
     assert.equal(box().checked, false);
     assert.equal(box().key, 'ticket.enabled');

@@ -40,9 +40,10 @@ test('M2 and M3: send only to idle or done; a working worker is waited for; a bl
   assert.match(delivery, /`blocked` means delivered and waiting on a dialog/);
 });
 
-test('lead skill: the first task is read once after agent start returns, a dialog goes to the owner', () => {
-  assert.match(lead, /after `agent start` returns without `agent_not_ready`, read the screen once with `herdr pane read <pane_id>/);
-  assert.match(lead, /a dialog goes to the owner; a ready, empty input prompt gets the task/);
+test('with-herdr: the first task is read once after agent start returns, a dialog goes to the owner', () => {
+  const wh = flat(read('docs', 'with-herdr.md'));
+  assert.match(wh, /After `agent start` returns without `agent_not_ready`, read the screen once with `herdr pane read <pane_id>/);
+  assert.match(wh, /a dialog goes to the owner, a ready, empty input prompt gets the task/);
 });
 
 test('lead skill: the handoff exception names pane close only for an idle old session', () => {

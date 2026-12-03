@@ -1102,3 +1102,127 @@ test('the prompt line says it is machine-wide: workers of two workspaces are bot
   const p = setup(base(), { herdr });
   assert.match(line(prompt(p)), /^agents 2 \(workers 2\)\/3 machine-wide, CPU 20%, free 16\.0 GB\./);
 });
+
+// ---- 0.21.0: the herdr text seam, unknown rows, registered workers and the project info line ----
+const os = require('node:os');
+const workersLib = require('../scripts/lib/workers.cjs');
+let capSeq = 0;
+// runs fn with its own GHORC_TMP (a registration of these tests must not reach the counts of the cases above)
+function withTmp(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-cap-'));
+  const saved = process.env.GHORC_TMP;
+  process.env.GHORC_TMP = dir;
+  try {
+    return fn(dir);
+  } finally {
+    if (saved === undefined) delete process.env.GHORC_TMP;
+    else process.env.GHORC_TMP = saved;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+function regWorker(root, name, host, state, extra = {}) {
+  const uuid = `00000000-0000-4000-8000-${String(++capSeq + 2000).padStart(12, '0')}`;
+  const now = Date.now();
+  const reg = { v: 1, uuid, name, role: 'worker', lead_session: 'lead-s', lead_pid: null, root, cwd: root, report: path.join(root, `${name}.md`), brief: path.join(root, 'b.md'), host, claude_argv: ['claude'], spawned_at: now - 5 * 60000, last_send_at: 0, start_s: 60, fileModeEnd: 'stay', profile: false, clone: null, ...extra };
+  assert.ok(workersLib.writeRegistration(reg));
+  if (state) {
+    const st = { v: 1, uuid, name, state, ts: now - 1000, event: 'Stop', detail: '', waiting_for: '', claude_pid: null, session_id: 'x', transcript: '', prompt_count: 1, last_prompt_hash: '', report_line: '', last_message: '', stop_hook_active: false, warnings: [] };
+    assert.ok(workersLib.writeJson(workersLib.paths(uuid).status, st));
+  }
+  return uuid;
+}
+
+test('capacity: seam: herdr agent list goes through the backend runner with the shared timeout and GHORC_HERDR_BIN (X8)', () => {
+  const saved = { j: process.env.GHORC_CAPACITY_HERDR_JSON, t: process.env.GHORC_TOOL_TIMEOUT_MS, b: process.env.GHORC_HERDR_BIN };
+  delete process.env.GHORC_CAPACITY_HERDR_JSON;
+  process.env.GHORC_TOOL_TIMEOUT_MS = '1234';
+  process.env.GHORC_HERDR_BIN = 'fake-herdr-bin';
+  try {
+    const calls = [];
+    const text = cap.herdrText((prog, args, opts) => {
+      calls.push({ prog, args, timeout: opts.timeout });
+      return NO_WORKERS;
+    });
+    assert.equal(text, NO_WORKERS);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].prog, 'fake-herdr-bin');
+    assert.deepEqual(calls[0].args, ['agent', 'list']);
+    assert.equal(calls[0].timeout, 1234);
+    // not installed: no workers
+    assert.equal(cap.herdrText(() => { throw Object.assign(new Error('x'), { code: 'ENOENT' }); }), null);
+    // a stopped server prints its error JSON on stderr with exit 1: that text is the answer
+    const down = '{"error":{"code":"server_not_running"}}';
+    assert.equal(cap.herdrText(() => { throw Object.assign(new Error('x'), { status: 1, stdout: '', stderr: down }); }), down);
+    // any other failure is thrown (the caller logs it and counts unknown)
+    assert.throws(() => cap.herdrText(() => { throw Object.assign(new Error('x'), { status: 2, stdout: '', stderr: 'boom' }); }), /exited with 2/);
+  } finally {
+    for (const [k, v] of [['GHORC_CAPACITY_HERDR_JSON', saved.j], ['GHORC_TOOL_TIMEOUT_MS', saved.t], ['GHORC_HERDR_BIN', saved.b]]) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test('capacity: unknown: a Claude agent row with status unknown counts as live until its report has a result line (H-F13)', () => {
+  const row = (extra) => ({ name: 'a1-implementer', agent_status: 'unknown', agent_session: { value: 's-w' }, ...extra });
+  const count = (rows, opts) => cap.workersFromHerdr(JSON.stringify({ result: { agents: rows } }), 'lead-s', 'lead-', opts);
+  assert.equal(count([row()]), 1);
+  assert.equal(count([row({ agent_session: undefined })]), 0, 'a row with no agent session is no Claude agent');
+  assert.equal(count([row({ agent: 'codex' })]), 0);
+  assert.equal(count([row({ agent: 'claude-code' })]), 1);
+  assert.equal(count([row({ name: 'lead-next' })]), 0, 'a lead is no worker');
+  assert.equal(count([row({ agent_status: 'idle' })]), 0);
+  assert.equal(count([row({ agent_status: 'working' }), row({ name: 'a2-implementer' })]), 2);
+  // a result line already written: finished, not live
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-capr-'));
+  try {
+    const tabs = require('../scripts/lib/tabs.cjs');
+    const f = tabs.reportFile(root, 'a1-implementer');
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, '# report\n\nDONE a1-implementer\n');
+    assert.equal(count([row()], { root }), 0);
+    assert.equal(count([row({ name: 'a2-implementer' })], { root }), 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('capacity: burst: a registered worker counts from spawn until it is done, on a host with no list (B-13)', () => {
+  withTmp(() => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-capp-'));
+    try {
+      regWorker(root, 'a1-implementer', 'tmux', null, { spawned_at: Date.now() - 1000 }); // just spawned: starting, no status yet
+      regWorker(root, 'a2-implementer', 'tmux', 'working');
+      regWorker(root, 'a3-implementer', 'tmux', 'idle');
+      regWorker(root, 'a4-implementer', 'herdr', 'working'); // a listed host: its own list counts it, not the registration
+      const r = cap.registeredWorkers(root);
+      assert.equal(r.machine, 3);
+      assert.equal(r.project, 4);
+      // another project root has none of them
+      const none = fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-capq-'));
+      try {
+        assert.equal(cap.registeredWorkers(none).project, 0);
+      } finally {
+        fs.rmSync(none, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+test('capacity: info-line: the prompt line counts registered workers machine-wide and names this project', () => {
+  withTmp((tmp) => {
+    const p = setup(base());
+    const root = fs.realpathSync.native(p.cwd);
+    regWorker(root, 'a1-implementer', 'tmux', 'working');
+    regWorker(root, 'a2-implementer', 'wezterm', 'working');
+    regWorker(path.join(tmp, 'other'), 'b1-implementer', 'tmux', 'working'); // another project of this machine
+    const r = prompt(p, {}, { GHORC_TMP: tmp, CLAUDE_PROJECT_DIR: root });
+    assert.match(line(r), /^agents 3 \(workers 3\)\/3 machine-wide \(this project: 2\), CPU 20%, free 16\.0 GB\./);
+    // no registration anywhere: the line is as it was
+    const q = setup(base());
+    const plain = prompt(q, {}, { GHORC_TMP: path.join(tmp, 'empty') });
+    assert.match(line(plain), /^agents 0\/3 machine-wide, CPU 20%/);
+  });
+});

@@ -107,7 +107,7 @@ test('prefer: the key is validated and defaulted', () => {
 
 // ---- step 2: worker.permissionArgs --------------------------------------------------------------------------------------
 test('worker.permissionArgs: default [] (the owner picks the mode at setup), strings only', () => {
-  assert.deepEqual(defaults.worker, { permissionArgs: [] });
+  assert.deepEqual(defaults.worker.permissionArgs, []);
   assert.deepEqual(defaults.handoff.candidatePermissionArgs, []);
   const check = (cfg) => validate.checkFile(path.join(tmpProject(cfg), '.claude', 'ghorc.json'));
   assert.deepEqual(check({ worker: { permissionArgs: ['--permission-mode', 'acceptEdits'] } }).problems, []);
@@ -402,4 +402,39 @@ test('step 4: outside a linked worktree the root is the project root as before (
   assert.equal(real(sessionRoot(sub)), real(main));
   const plain = fs.mkdtempSync(path.join(TEST_TMP, 'nogit-'));
   assert.equal(real(sessionRoot(plain)), real(plain), 'no git: cwd');
+});
+
+// ---- 0.21.0: the registration is read before GHORC_ROLE (P-F18) ----
+test('worker-status: no-env-role: a registered worker is a worker without GHORC_ROLE; the registration beats the variable', () => {
+  const workersLib = require('../scripts/lib/workers.cjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-role-'));
+  const saved = process.env.GHORC_TMP;
+  process.env.GHORC_TMP = dir;
+  try {
+    const uuid = '00000000-0000-4000-8000-000000000301';
+    const root = path.join(dir, 'proj');
+    const reg = { v: 1, uuid, name: 'a1-implementer', role: 'worker', lead_session: 'lead-s', lead_pid: null, root, cwd: root, report: path.join(root, 'r.md'), brief: path.join(root, 'b.md'), host: 'tmux', claude_argv: ['claude'], spawned_at: Date.now(), last_send_at: 0, start_s: 60, fileModeEnd: 'stay', profile: false, clone: null };
+    // no registration yet: the variable decides, as before
+    assert.equal(role.role({ env: {}, sessionId: 'worker-s' }), '');
+    assert.equal(role.isWorker({ env: { GHORC_ROLE: 'worker' }, sessionId: 'worker-s' }), true);
+    assert.ok(workersLib.writeRegistration(reg));
+    const st = { v: 1, uuid, name: reg.name, state: 'idle', ts: Date.now(), event: 'SessionStart', detail: '', waiting_for: '', claude_pid: null, session_id: 'worker-s', transcript: '', prompt_count: 0, last_prompt_hash: '', report_line: '', last_message: '', stop_hook_active: false, warnings: [] };
+    assert.ok(workersLib.writeJson(workersLib.paths(uuid).status, st));
+    // found by its session id, with no GHORC_ROLE at all
+    assert.equal(role.role({ env: {}, sessionId: 'worker-s' }), 'worker');
+    assert.equal(role.isWorker({ env: {}, sessionId: 'worker-s' }), true);
+    assert.equal(role.isLead({ env: {}, sessionId: 'worker-s' }), false);
+    assert.equal(role.provenLead({ env: {}, sessionId: 'worker-s' }), false);
+    // a lost or wrong GHORC_ROLE does not make a registered worker a lead
+    assert.equal(role.role({ env: { GHORC_ROLE: 'lead' }, sessionId: 'worker-s' }), 'worker');
+    // found by GHORC_WORKER_UUID when the session id is not known
+    assert.equal(role.role({ env: { GHORC_WORKER_UUID: uuid } }), 'worker');
+    // another session with no registration keeps the plain reading
+    assert.equal(role.role({ env: { GHORC_ROLE: ' Lead ' }, sessionId: 'other-s' }), 'lead');
+    assert.equal(role.roleOf({ GHORC_ROLE: ' Worker ' }), 'worker');
+  } finally {
+    if (saved === undefined) delete process.env.GHORC_TMP;
+    else process.env.GHORC_TMP = saved;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -1,6 +1,6 @@
 # Hooks, status line, watchdog and scripts
 
-ghorc registers twelve hook scripts (the call ledger has three entries and the comment guard two; the git, CI retry
+ghorc registers thirteen hook scripts (the call ledger has three entries and the comment guard two; the git, CI retry
 and comment guards are opt-in) in `hooks/hooks.json`. They are plain Node.js, make no network calls and never
 rewrite a command or a file: a PreToolUse hook either stays silent (the call proceeds) or prints a deny decision with a
 reason. Every deny is also appended to the denial log (below), except the one of `report-check.cjs`: its reason would
@@ -14,8 +14,9 @@ an unreadable file still counts). Without one every hook is silent: nothing is d
 (no ledger, no watchdog, no ctx files), and the status line shows its line but writes no ctx file for it. `/ghorc:setup` (item `config`) opts a project in.
 
 **Who is a subagent.** A hook input with `agent_id` is a subagent; a call without it counts as the main session.
-`GHORC_ROLE=worker` (a herdr worker session) counts as a subagent for the heavy guard. `GHORC_ROLE` is optional for the
-lead; `GHORC_ROLE=lead` only switches on the strict mode (`readGuard.leadNoMedia`, `heavyGuard.requireLeadEnv`).
+`GHORC_ROLE=worker` (a worker session, or a registered worker) counts as a subagent for the heavy guard. `GHORC_ROLE` is
+optional for the lead; `GHORC_ROLE=lead` only switches on the strict mode (`readGuard.leadNoMedia`,
+`heavyGuard.requireLeadEnv`).
 
 **Failure behavior.** A hook that fails internally (bad stdin, unreadable state, an exception) allows the call. The
 only deliberate deny on an error is the "config invalid" one of the heavy guard, and the opt-in isolation checks
@@ -764,6 +765,22 @@ with `clone.cjs drop` ([isolation.md](isolation.md#worker-clones)).
 **How to disable.** `lead.remind: false` drops the reminder for a plain main session; `GHORC_NO_AUTOSTART=1` never
 starts the watchdog.
 
+## worker-status.cjs
+
+**When it fires.** PermissionRequest, Notification, StopFailure and PreCompact: four rare events, each with its own
+`hooks.json` entry (no PostToolUse entry without a matcher). It prints nothing, exits 0 always and never denies. It acts
+only for a session that is a registered worker (`worker.cjs spawn`): the lookup is the session id, then
+`<tmp>/workers/pid-<PID>.json`, then `GHORC_WORKER_UUID`. For any other session it does nothing.
+
+**What it writes.** `<tmp>/workers/<uuid>.json` (mode 0700 directory, atomic write): `blocked` for a permission or
+elicitation dialog and `agent_needs_input`, `idle` for `idle_prompt` only when nothing happened for 55 s, `failed`
+for StopFailure (`error=<type>`), a `compacting` note for PreCompact. An unknown notification type goes to
+`warnings`. The other events of the same file are written by the scripts that already run on them: `session-start.cjs`
+(`starting`, `clear` to `idle`, the pid map), `context-guard.cjs` (UserPromptSubmit, a PreToolUse that moves the
+worker back to `working`, the cancel deny, Stop with `done` or `idle` and the fresh result line) and `ledger.cjs end`
+(`exited`). Each of them calls the status step first, in its own try/catch, so a failure there never changes their
+own output. States and fields: [hosts.md](hosts.md). The lead reads the file through `worker.cjs`.
+
 ## comment-guard.cjs
 
 **When it fires.** PreToolUse with a 10 s timeout, registered twice: on `Bash|PowerShell`, and on the create and
@@ -890,7 +907,7 @@ its next poll. It also exits when its project root no longer exists.
 ## The leak-guard git hook
 
 `scripts/check-public.cjs --install-hook` writes `.git/hooks/pre-push`. It is a git hook, not a Claude Code hook: it is
-not in `hooks/hooks.json` and the count of twelve above does not change. It runs when you push from that clone, checks
+not in `hooks/hooks.json` and the count of thirteen above does not change. It runs when you push from that clone, checks
 the pushed range against the denylist in `~/.ghorc/` and exits 1 on a finding or 2 when it cannot run. A worker clone and
 the unattended runner run git with an empty hooks directory, so they never trigger it ([features.md](features.md#leak-guard)).
 
@@ -916,6 +933,9 @@ the unattended runner run git with an empty hooks directory, so they never trigg
 - `report-check.cjs --file <path> --kind <red-team-critic|evidence-scout>`: checks a saved agent report by hand.
 - `check-public.cjs [--range <a..b>] [--preflight] [--install-hook] [--ci] [--show]` and `user-prefs.cjs set|get <key>`:
   the leak guard and the per-user answers ([features.md](features.md#governance-0160)).
+- `worker.cjs <host|spawn|wait|status|send|read|close|cancel|resume|adopt|list>`: the lead's command for workers
+  on every terminal host ([hosts.md](hosts.md)); `launch.cjs` is the Node launcher the file-mode and launcher hosts
+  run in the new tab (not a hook, not run by hand); `worker-status.cjs` is the hook above.
 - `comment-guard.cjs` (stdin): the comment guard; `--help` describes it ([tone.md](tone.md)).
 - `check-skills.cjs [root]`: the size caps of skill listings, agent descriptions and SKILL.md files, and the checks
   of the methods package (CI runs it).

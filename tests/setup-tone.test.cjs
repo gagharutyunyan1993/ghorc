@@ -242,7 +242,7 @@ test('--apply all skips ownGuard and the guard keys; naming ownGuard is refused 
     assert.match(r.out, /ownGuard has no apply/);
     assert.ok(!fs.existsSync(userFileOf(home)));
     const all = lastJson(setup(home, proj, ['--check']).out).items;
-    assert.equal(all.length, 31);
+    assert.equal(all.length, 32);
     assert.equal(all.find((i) => i.id === 'ownGuard').warn, true);
   } finally {
     rm(home, proj);

@@ -10,6 +10,7 @@
 // backslash is plain text, the -Command argument runs to the last quote); a segment found either way counts.
 // extraTexts() adds more readings of the same command (line continuations, quotes and escapes dropped, a quoted program in
 // command position, scripts sent to a shell on stdin, -EncodedCommand); their segments are only added to the plain ones.
+const { LEAD_ONLY_VERBS, WORKERS_DIR } = require('./hosts/contract.cjs');
 
 // Subagent-only denies, built in (not from config).
 // herdr: starting an agent, and every way to put text or keys into another pane (the lead's prompt channel).
@@ -20,11 +21,52 @@ const HERDR = String.raw`^\s*(?:\S*[\\/])?herdr(?:\.exe)?(?:\s+-[\w-]+(?:=\S+)?)
 // the list: it is the report channel of a worker to its parent, so heavy-check-guard.cjs judges it by its target
 // (hcSendTargets below).
 const HC = String.raw`^\s*(?:\S*[\\/])?hc(?:\.exe)?(?:\s+-[\w-]+(?:=\S+)?)*\s+`;
+// 0.21.0: the same for the other terminal hosts (tmux, WezTerm, Windows Terminal, Warp) and for worker.cjs, whose lead-only verbs
+// (contract LEAD_ONLY_VERBS) a subagent or worker never runs. Written as words after the program name; canonical() moves the verb
+// up front when a global option sits in between (tmux -L sock send-keys, wezterm cli --prefer-mux spawn, wt -w 0 nt).
+const prog = (name) => String.raw`^\s*(?:\S*[\\/])?${name}(?:\.exe)?(?:\s+-[\w-]+(?:=\S+)?)*\s+`;
+const TMUX = prog('tmux');
+const WEZTERM = prog('wezterm');
+const WTCLI = prog('wtcli');
+const WT = prog('wt');
+const WORKER_VERBS = LEAD_ONLY_VERBS.join('|');
+// where the lead's worker files live: <tmp>/workers/ (the contract's WORKERS_DIR). The default tmp dir is ghorc-<user>, so that
+// name is recognised in any spelling; an explicit GHORC_TMP is matched literally, with either slash.
+const sepRe = (p) => String(p).replace(/[.*+?^${}()|[\]\\\/]/g, (ch) => (ch === '\\' || ch === '/' ? String.raw`[\\/]` : `\\${ch}`));
+function workersPathSource() {
+  const parts = [String.raw`ghorc-[\w.-]+[\\/]${WORKERS_DIR}[\\/]`, String.raw`\$\{?GHORC_TMP\}?["']?[\\/]${WORKERS_DIR}[\\/]`];
+  try {
+    const t = require('./tmp.cjs').tmpDir();
+    if (t) parts.push(`${sepRe(String(t).replace(/[\\/]+$/, ''))}[\\\\/]${WORKERS_DIR}[\\\\/]`);
+  } catch {
+    /* the default spelling above stands */
+  }
+  return parts.join('|');
+}
+const WORKERS_PATH = new RegExp(workersPathSource(), 'i');
 const BUILTIN_SUBAGENT_DENY = [
   /^\s*claude\b.*\s(?:-p|--print)\b/i,
-  new RegExp(`${HERDR}(?:agent\\s+(?:start|prompt|send-keys)|pane\\s+(?:run|send-keys|send-text))\\b`, 'i'),
+  // herdr tab create (X14): a worker has no business opening tabs
+  new RegExp(`${HERDR}(?:agent\\s+(?:start|prompt|send-keys)|pane\\s+(?:run|send-keys|send-text)|tab\\s+create)\\b`, 'i'),
   new RegExp(`${HC}(?:run|exec|keys|interrupt)\\b`, 'i'),
+  new RegExp(`${TMUX}(?:send-keys|send|paste-buffer|pasteb|new-window|neww|split-window|splitw|new-session|new|kill-pane|killp)\\b`, 'i'),
+  new RegExp(`${WEZTERM}cli\\s+(?:send-text|spawn|split-pane|kill-pane)\\b`, 'i'),
+  new RegExp(`${WTCLI}(?:new-tab|send-keys|kill-pane)\\b`, 'i'),
+  new RegExp(`${WT}(?:new-tab|nt|split-pane|sp)\\b`, 'i'),
+  // a Warp URI (warp:// or warppreview://) anywhere in the segment; a quoted one is unquoted first (see segments)
+  /^.*\bwarp(?:preview)?:\/\//i,
+  // node .../worker.cjs <lead-only verb>; a quoted path to worker.cjs is unquoted first (see segments)
+  new RegExp(String.raw`^(?:node(?:\.exe)?\s+(?:-[\w-]+(?:=\S+)?\s+)*)?(?:\S*[\\/])?worker\.cjs(?:\s+--(?:session|root)(?:=|\s+)\S+)*\s+(?:${WORKER_VERBS})(?=\s|$)`, 'i'),
+  // a write into <tmp>/workers/ by redirection or a file command (B-18); Write and Edit are judged by inWorkersDir()
+  new RegExp(String.raw`^.*(?:\d*>>?\s*|\btee\b(?:\s+-\w+)*\s+)["']?\S*?(?:${workersPathSource()})`, 'i'),
+  new RegExp(String.raw`^(?:cp|mv|rm|touch|ln|install|Set-Content|Add-Content|Out-File|Clear-Content|Remove-Item|Copy-Item|Move-Item|New-Item)\b.*(?:${workersPathSource()})`, 'i'),
 ];
+// F6: the quoted spellings (Out-File "$env:GHORC_TMP\workers\x", > "${GHORC_TMP}/workers/x") are blanked or split by segments(), so
+// the raw command text is read once more with one pattern: a write verb or redirection, then a path into <tmp>/workers/.
+const RAW_WORKERS_WRITE = new RegExp(
+  String.raw`(?:\d*>>?\s*|\btee\b(?:\s+-\w+)*\s+|\b(?:cp|mv|rm|touch|ln|install|Set-Content|Add-Content|Out-File|Clear-Content|Remove-Item|Copy-Item|Move-Item|New-Item)\b[^|;&\n]*?)["']?[^\s"'|;&]*?(?:${workersPathSource()}|\$\{?env:GHORC_TMP\}?["']?[\\/]${WORKERS_DIR}[\\/])`,
+  'i',
+);
 // hc and herdr have global options that take a value (--on <machine>, --via ..., --session x), so a regex cannot tell where
 // the subcommand starts. canonical() therefore reads the segment as words: the first dangerous verb (hc) or verb pair
 // (herdr agent start, ...) anywhere after the program name - else, for hc, the first send - is moved right behind the
@@ -32,7 +74,16 @@ const BUILTIN_SUBAGENT_DENY = [
 const HC_PROGRAM = /^(?:\S*[\\/])?hc(?:\.exe)?$/i;
 const HERDR_PROGRAM = /^(?:\S*[\\/])?herdr(?:\.exe)?$/i;
 const HC_DANGEROUS = new Set(['run', 'exec', 'keys', 'interrupt']);
-const HERDR_DANGEROUS = { agent: new Set(['start', 'prompt', 'send-keys']), pane: new Set(['run', 'send-keys', 'send-text']) };
+const HERDR_DANGEROUS = { agent: new Set(['start', 'prompt', 'send-keys']), pane: new Set(['run', 'send-keys', 'send-text']), tab: new Set(['create']) };
+// tmux, wezterm cli, wtcli and wt(.exe): the first dangerous verb anywhere after the program name (wezterm: after `cli`).
+const TMUX_PROGRAM = /^(?:\S*[\\/])?tmux(?:\.exe)?$/i;
+const WEZTERM_PROGRAM = /^(?:\S*[\\/])?wezterm(?:\.exe)?$/i;
+const WTCLI_PROGRAM = /^(?:\S*[\\/])?wtcli(?:\.exe)?$/i;
+const WT_PROGRAM = /^(?:\S*[\\/])?wt(?:\.exe)?$/i;
+const TMUX_DANGEROUS = new Set(['send-keys', 'send', 'paste-buffer', 'pasteb', 'new-window', 'neww', 'split-window', 'splitw', 'new-session', 'new', 'kill-pane', 'killp']);
+const WEZTERM_DANGEROUS = new Set(['send-text', 'spawn', 'split-pane', 'kill-pane']);
+const WTCLI_DANGEROUS = new Set(['new-tab', 'send-keys', 'kill-pane']);
+const WT_DANGEROUS = new Set(['new-tab', 'nt', 'split-pane', 'sp']);
 function canonical(v) {
   const words = v.trim().split(/\s+/);
   const low = words.slice(1).map((w) => w.toLowerCase());
@@ -42,6 +93,16 @@ function canonical(v) {
     if (i < 0) i = low.indexOf('send');
   } else if (HERDR_PROGRAM.test(words[0])) {
     i = low.findIndex((w, k) => HERDR_DANGEROUS[w] instanceof Set && HERDR_DANGEROUS[w].has(low[k + 1]));
+  } else if (TMUX_PROGRAM.test(words[0])) {
+    i = low.findIndex((w) => TMUX_DANGEROUS.has(w));
+  } else if (WTCLI_PROGRAM.test(words[0])) {
+    i = low.findIndex((w) => WTCLI_DANGEROUS.has(w));
+  } else if (WT_PROGRAM.test(words[0])) {
+    i = low.findIndex((w) => WT_DANGEROUS.has(w));
+  } else if (WEZTERM_PROGRAM.test(words[0])) {
+    const c = low.indexOf('cli');
+    const j = c < 0 ? -1 : low.findIndex((w, k) => k > c && WEZTERM_DANGEROUS.has(w));
+    return j < 0 ? null : [words[0], 'cli', ...words.slice(1 + j)].join(' ');
   } else return null;
   return i < 0 ? null : [words[0], ...words.slice(1 + i)].join(' ');
 }
@@ -138,6 +199,10 @@ const NODE_RUNNER = /^node(?:\.exe)?\s+(?:-[\w-]+(?:=\S+)?\s+)*(?:\S*[\\/])?node
 // The program word of a segment without its directory and .cmd/.exe/.bat/.ps1/.com: C:\x\npm.cmd test -> npm test.
 const HEAD_PATH = /^(?:\S*[\\/])?([\w.@+-]+?)(?:\.(?:cmd|bat|exe|ps1|com))?(?=\s|$)/i;
 const QUOTED_SLOT_PATH =/(["'])(?:[^"']*[\\/])?heavy-slot\.cjs\1/g;
+// the same for a quoted path to worker.cjs ("${CLAUDE_PLUGIN_ROOT}/scripts/worker.cjs" would be blanked), and for a quoted Warp URI,
+// whose query holds characters that cut a segment (& ;): only the scheme is kept
+const QUOTED_WORKER_PATH = /(["'])(?:[^"']*[\\/])?worker\.cjs\1/g;
+const QUOTED_WARP_URI = /(["'])(warp(?:preview)?:\/\/)[^"'\n]*\1/gi;
 const BASH_DQ = String.raw`"(?:[^"\\]|\\.)*"`;
 const PS_DQ = String.raw`"(?:[^"\x60]|\x60[\s\S])*"`;
 const SQ = "'[^']*'";
@@ -857,6 +922,8 @@ function segments(command, opts = {}) {
     .replace(QUOTED_HC_VERB, unquoteVerb)
     .replace(QUOTED_HERDR_VERB, unquoteVerb)
     .replace(QUOTED_SLOT_PATH, 'heavy-slot.cjs')
+    .replace(QUOTED_WORKER_PATH, 'worker.cjs')
+    .replace(QUOTED_WARP_URI, '$2')
     .replace(QUOTED_PROGRAM, '$2');
   const out = cutRaw(raw, opts);
   try {
@@ -909,6 +976,7 @@ function variants(segment) {
 
 // regexes: RegExp[]. True when any matches at the start of any segment.
 function matches(command, regexes, opts = {}) {
+  if (regexes === BUILTIN_SUBAGENT_DENY && RAW_WORKERS_WRITE.test(String(command))) return true;
   for (const seg of segments(command, opts)) {
     for (const v of variants(seg)) {
       for (const re of regexes) {
@@ -952,7 +1020,16 @@ function hcSendTargets(command, opts = {}) {
   return out;
 }
 
+// Is this file inside <tmp>/workers/? For the Write and Edit tools (B-18): a worker never writes the lead's status or registration
+// files. The ghorc-<user>/workers shape in any spelling, or a path under the actual tmp dir; either slash, any case.
+function inWorkersDir(file) {
+  const p = String(file == null ? '' : file).replace(/\\/g, '/');
+  return Boolean(p) && (WORKERS_PATH.test(p) || /(?:^|\/)ghorc-[\w.-]+\/workers\//i.test(p));
+}
+
 module.exports = {
+  inWorkersDir,
+  WORKERS_PATH,
   inlineWrapped,
   stripHeredocs,
   readHeredocs,

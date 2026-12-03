@@ -396,6 +396,42 @@ directory, or a clone and its registry go with it.
   `GIT_SSH_COMMAND="ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=40"`, write the output to a file and compare
   `git ls-remote` with the local SHA instead of trusting the exit code.
 
+## Workers started with worker.cjs
+
+Every refusal is one stderr line `worker.cjs: <code>: <text>` and exit 2 (refused), 1 (the host or the disk failed) or 3
+(wait timeout). Hosts and the protocol: [hosts.md](hosts.md).
+
+- `never_started`: No hook of the worker arrived within `worker.startTimeoutS`. Read the tab (`worker.cjs read <n>`):
+  a dialog (trust folder, bypass warning) or a wrong `claude` path. Two in a row make `spawn` answer `start-failures`.
+- `dead`, `gone`, `host-gone`: The worker's process is gone, its tab left the host's list, or the host does not
+  answer. Read the report file, then re-brief; `host-gone` may come back, `dead` does not.
+- `blocked`: A dialog waits (`waiting_for` names the kind). `send` is refused with `blocked`; read the screen and tell
+  the owner.
+- `unsupported`: The host (or its mode) has no such verb: `send` does not exist on a file-mode host (`read` prints the
+  last message only), nor does `spawn` on `none`. Write a new brief and start a new worker, or use the Agent tool.
+- `remote`: File mode is refused in an SSH, container or Codespaces session. Use a full-mode host.
+- `capacity`: `tabs.maxWorkers` or `capacity.agents` has no room: accept and close before opening.
+- `not-idle`: The worker is not `idle` or `done` after the 3 s settle, or its input box holds text. Wait for the
+  background `wait`.
+- `submit-not-observed`: No prompt with the sent text reached the worker's hook within 10 s. Read the screen once
+  before any new send: the text may have arrived.
+- `owner-prompt`: The owner typed into the worker after it finished. `close` needs `--force`, only on the owner's
+  word.
+- `name-taken`: A registration of that name is not in a final state. `worker.cjs list`, then close or cancel it.
+- `not-mine`: The registration belongs to another lead: `adopt` it when that lead is gone.
+- `io`: A file under `<tmp>/workers/` could not be written. The directory must be a private directory of yours (not a
+  link).
+- `profile-required`, `profile-off`, `profile-refused`: The worker profile rules of [isolation.md](isolation.md):
+  `--profile` is needed while `isolation.workerProfile` is on and refused while it is off.
+
+A file-mode tab (`wt`, Warp) shows the tab title the lead printed; if `worker.fileModeEnd` is `stay` the owner closes
+the
+tab after `worker.cjs close`. Warp needs the app to be running and, for the `warp://` link, the channel of
+`host.warpChannel`; a missing hook within the longer start window means the link opened nothing.
+A raw `tmux`, `wezterm cli`, `wtcli`, `wt`, `warp://` or `worker.cjs spawn|send|cancel|close|resume|adopt` command
+from a
+subagent or a worker, and a Write, Edit or redirection into `<tmp>/workers/`, is denied by the guards.
+
 ## Where files live
 
 `<tmp>` is the OS temp directory (`%TEMP%` on Windows, usually `/tmp` on Linux); the plugin works in
@@ -405,6 +441,7 @@ an alert offset file and read counters; for everyone `denials.log` and `config-v
 `<os tmp>/ghorc-<user>/ctx/<root hash>/ctx-<session_id>.json` (before 0.11 `<project>/.claude/ctx-*.json`; session start deletes those).
 With `isolation.clone` on, worker clones live in `<tmp>/ghorc-<user>/clones-<root hash>/<name>` with their registry in
 `.meta/` next to them; the cleanup leaves `clones-*` alone ([isolation.md](isolation.md#worker-clones)).
+The files of `worker.cjs` live in `<tmp>/ghorc-<user>/workers/` ([hosts.md](hosts.md#files)).
 
 Per-user files that no project owns live in `~/.ghorc/`: `denylist.txt` for the leak guard and `user.json` with the
 `publicRemotes` answer (`GHORC_DENYLIST_FILE` and `GHORC_USER_FILE` move one file each).

@@ -104,12 +104,32 @@ const stateFile = (root) => path.join(tmpDir(), `watchdog-${rootHash(root)}.stat
 const alertsFile = (root) => path.join(tmpDir(), `alerts-${rootHash(root)}.log`);
 const offsetFile = (root, sid) => path.join(tmpDir(), `alerts-${rootHash(root)}.${safeName(sid || 'nosession')}.offset`);
 
-// Write through a temp file and rename, so a reader never sees a half-written file.
+// Blocks this process for ms (the writers are short-lived hook and CLI processes: there is nothing else to run meanwhile).
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// The rename onto a file a reader or a scanner holds open fails on Windows with EPERM, EBUSY or EACCES for a few milliseconds
+// (X18). The retry delays and codes are the contract's; it is loaded only on such a failure, so a plain write stays cheap.
+function renameWithRetry(from, to) {
+  for (let i = 0; ; i++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (e) {
+      const c = require('./hosts/contract.cjs');
+      if (!c.RENAME_RETRY_CODES.includes(e && e.code) || i >= c.TIMING.renameRetryMs.length) throw e; // the last failure throws as before
+      sleepSync(c.TIMING.renameRetryMs[i]);
+    }
+  }
+}
+
+// Write through a temp file and rename, so a reader never sees a half-written file. The rename is retried (renameWithRetry).
 function atomicWrite(file, data) {
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   try {
     fs.writeFileSync(tmp, data);
-    fs.renameSync(tmp, file);
+    renameWithRetry(tmp, file);
   } catch (e) {
     try {
       fs.rmSync(tmp, { force: true });

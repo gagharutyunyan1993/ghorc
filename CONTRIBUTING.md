@@ -25,6 +25,11 @@ tests on Windows and Linux, so avoid platform-specific assumptions or guard them
 The ticket pipeline has its own tests: `tests/ticket.test.cjs` (the CLI), `tests/ticket-skill.test.cjs` (the skill and
 its stage docs) and `tests/ticket-config.test.cjs` (config keys). Run them with `node --test tests/ticket*.test.cjs`.
 
+The terminal hosts have fake programs under `tests/fakes/` (`herdr`, `hc`, `tmux`, `wezterm`, `wtcli`, `wt`,
+`warp-open`). A test points `GHORC_<HOST>_BIN` at `[node, <fake>]` as a JSON array, sets `GHORC_FAKE_SCENARIO` and
+`GHORC_FAKE_LOG`, and asserts on the logged argument lists. Never start a real terminal host or a real `claude` in a
+test; use `GHORC_CLAUDE_BIN` with `tests/fake-claude.cjs`.
+
 ## Release checklist
 
 - Run `node scripts/check-public.cjs --preflight`: the hook is installed and the denylist is present.

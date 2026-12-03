@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.21.0 - 2026-12-03
+
+### Security-relevant
+- A thirteenth hook script, `worker-status.cjs`, on four rare events. It writes the status file of a registered worker
+  session only; it prints nothing and denies nothing.
+- Worker files (registrations, status, launchers, report pointers) live under `<tmp>/workers/`, a directory of mode
+  0700 that ghorc refuses to use when it is a link or belongs to someone else. The guards deny a subagent any write
+  into that directory, also through quoted spellings of the path.
+- `worker.cjs` kills a process only after an image name plus start-time match, so a reused pid is left alone.
+
+### Added
+- One worker protocol across herdr, hc, tmux, WezTerm, Windows Terminal and Intelligent Terminal (`wt`, `wtcli`),
+  Warp and `none`. Hosts with a screen channel run in full mode; `wt` and Warp run in file mode (a tab opens and the
+  worker's hooks and report file are the whole channel).
+- `scripts/worker.cjs` (`host`, `spawn`, `wait`, `status`, `send`, `read`, `close`, `cancel`, `resume`, `adopt`,
+  `list`) and `scripts/launch.cjs`, the Node launcher that starts `claude` in hosts that cannot do it directly.
+- Config keys `host` (`prefer`, `disabled`, `warpChannel`) and `worker` (`permissionArgs`, `fileModeEnd`,
+  `startTimeoutS`, `window`), validated and non-fatal. `backend.prefer` stays an alias of `host.prefer` for `hc` and
+  `herdr`.
+- The `host` item of `/ghorc:setup` (report only) and a `host:` line in `/ghorc:status`.
+- `docs/hosts.md`: the host matrix, the file and full modes, and how to pick a host.
+
+### Changed
+- The lead skill, the handoff skill and `STATE.md` start workers through `worker.cjs` in any host but `none`.
+  Rule 18 now reads "terminal host" instead of "terminal backend".
+- `claude_start` joins the fields of the pid map files (`PIDMAP_FIELDS`).
+
+### Fixed
+- X1: herdr wins the tie against hc only on a session proof.
+- X8: the capacity check reads herdr through the shared runner with the shared timeout.
+- X14: `herdr tab create` and the other worker-starting forms are denied to subagents.
+- X18: the atomic write retries the rename on EPERM, EBUSY and EACCES.
+
+### Per host
+- herdr: verified. `none`: verified. hc: weak, several of its forms are unverified.
+- tmux, WezTerm, Windows Terminal (`wt`), Intelligent Terminal (`wtcli`), Warp: Not run against a live host. Their
+  adapters are tested against a fake program that records argument lists. `auto` never picks them; set `host.prefer`
+  to use one.
+
 ## 0.20.0 - 2026-12-03
 
 ### Changed
