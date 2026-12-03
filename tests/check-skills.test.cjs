@@ -209,3 +209,15 @@ test('the repository itself passes (the methodology package is checked once it i
   const r = run(root);
   assert.equal(r.status, 0, r.stderr);
 });
+
+test('1.1.0: the method agents keep their trigger phrases within the 350-character cap', () => {
+  const desc = (f) => fs.readFileSync(path.join(__dirname, '..', 'agents', f), 'utf8').match(/^description: (.*)$/m)[1];
+  const critic = desc('red-team-critic.md');
+  for (const p of ['second opinion', 'what could go wrong', 'stress test', "devil's advocate", 'poke holes',
+    'money, auth, data or contracts', 'Not for a single fact']) assert.ok(critic.includes(p), p);
+  const scout = desc('evidence-scout.md');
+  for (const p of ['check what competitor X charges', 'spawn several in parallel', 'find sources', 'collect the facts']) {
+    assert.ok(scout.includes(p), p);
+  }
+  for (const d of [critic, scout]) assert.ok(d.length <= 350, String(d.length));
+});

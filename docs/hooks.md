@@ -784,9 +784,8 @@ own output. States and fields: [hosts.md](hosts.md). The lead reads the file thr
 ## comment-guard.cjs
 
 **When it fires.** PreToolUse with a 10 s timeout, registered twice: on `Bash|PowerShell`, and on the create and
-update note tools of a GitLab MCP server
-named `gitlab`
-(the matcher is in `hooks/hooks.json`). Off by default. The setup box
+update note tools and the two publish tools of every MCP server whose name contains `gitlab` in any case (the
+matcher is in `hooks/hooks.json`). Off by default. The setup box
 "comment-tone guard" or the user key `commentGuard` turns it on; `GHORC_COMMENT_GUARD=off` turns it off again. Unlike
 the guards above it does not wait for `.claude/ghorc.json`: the mode of the user file applies in every project, and the
 project file can only raise it. The second hook that acts without a project file, after `report-check.cjs`.
@@ -803,9 +802,10 @@ sole word piped into `Set-Content`, `Out-File` or `Add-Content`, or the literal 
 value. After an earlier `cd`, a redirect to a dynamic target or an `exec` descriptor, the command text stands in.
 Every rule, the modes, the order of the sources and the gaps: [tone.md](tone.md).
 
-When the GitLab MCP server is named `gitlab`, a draft note that `/ghorc:mr-review` creates passes through this guard
-like any other comment, when the mode is not `off` ([review.md](review.md)). A server under another name, and `gh`,
-are not matched; the skill then checks the tone itself.
+When the GitLab MCP server's name contains `gitlab`, a draft note that `/ghorc:mr-review` creates passes through this
+guard like any other comment, when the mode is not `off` ([review.md](review.md)). A publish call carries no text: in
+`enforce` mode the guard answers `ask`, so the client asks you first. A server under another name, and `gh`, are not
+matched; the skill then checks the tone itself.
 
 **What it stores.** The observe log `<tmp>/ghorc-<user>/tone-observe.log` and, on a deny, a line in `denials.log`.
 Both hold rule ids, a time, a session prefix and a surface word only, never a part of the comment. The observe log is

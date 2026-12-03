@@ -1,6 +1,6 @@
 ---
 name: evidence-scout
-description: evidence-scout - gathers sourced, dated, tier-tagged facts for product, market, competitor, pricing or customer research, one narrow scope per call. Returns one strict JSON evidence report, no advice. Use for "find sources", "collect the facts", «собери факты», «найди источники».
+description: evidence-scout - gathers sourced, dated, tier-tagged facts for product, market, competitor, pricing or customer research, one narrow scope per call; spawn several in parallel for more. One strict JSON evidence report, no advice. Use for "find sources", "collect the facts", "check what competitor X charges", «собери факты», «найди источники».
 tools: Read, Glob, Grep, WebSearch, WebFetch
 model: sonnet
 effort: medium

@@ -86,10 +86,10 @@ test('a project file: enabled follows review.enabled, host, repo and level come 
   assert.equal(first(o, 'slug-suffix'), sha8('example.test/team/project'));
   assert.equal(first(o, 'level'), 'xhigh');
   assert.equal(first(o, 'source'), 'project');
-  // a project file without a review section is not enabled; a bad host is a warning and auto
+  // 1.1.0: a project file without a review section is enabled (only an explicit false stops it); a bad host is a warning
   const bare = repo({ project: { project: { host: 'bitbucket' } } });
   const b = parse(run(bare).out);
-  assert.equal(first(b, 'enabled'), 'false');
+  assert.equal(first(b, 'enabled'), 'true');
   assert.equal(first(b, 'host'), 'auto');
   assert.match(first(b, 'warning'), /project\.host/);
 });
@@ -247,4 +247,17 @@ test('S4: the documented settings line, run through bash with the placeholder si
     env: { ...process.env, SCRIPT: script, GHORC_USER_FILE: userFileIn() },
   });
   assert.notEqual(unquoted.status, 0, 'a bad substitution without the quotes');
+});
+
+test('1.1.0: --repo reads another repository than the current directory; a missing directory is exit 2', () => {
+  const target = repo({ origin: 'https://example.test/team/other.git', project: { review: { level: 'low' } } });
+  const elsewhere = mk('ghorc-rs-cwd-');
+  const o = parse(run(elsewhere, ['--repo', target]).out);
+  assert.equal(first(o, 'origin'), 'example.test/team/other');
+  assert.equal(first(o, 'project-file'), 'yes');
+  assert.equal(first(o, 'enabled'), 'true');
+  assert.equal(first(o, 'level'), 'low');
+  const bad = run(elsewhere, ['--repo', path.join(elsewhere, 'missing')]);
+  assert.equal(bad.code, 2);
+  assert.match(bad.err, /--repo is not a directory/);
 });

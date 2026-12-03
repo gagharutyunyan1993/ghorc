@@ -218,8 +218,6 @@ test('a command without gh or glab exits at once: no config or user file is read
 
 test('the other tools are ignored: a GitLab tool that carries no note, another server, an empty body, other tool names', () => {
   const ctx = ctxOf({ user: { commentGuard: 'enforce' } });
-  silent(call(mcp(HARSH, 'mcp__gitlab__publish_draft_note'), ctx));
-  silent(call(mcp(HARSH, 'mcp__gitlab__bulk_publish_draft_notes'), ctx));
   silent(call(mcp(HARSH, 'mcp__other__create_note'), ctx));
   silent(call(mcp(HARSH, 'mcp__gitlab__create_merge_request'), ctx));
   silent(call(mcp('', 'mcp__gitlab__create_draft_note'), ctx));
@@ -242,9 +240,34 @@ test('the GitLab MCP tool names: create and update note tools, a plugin-provided
     'mcp__gitlab__create_note',
     'mcp__GitLab__update_note',
     'mcp__plugin_acme_gitlab__create_draft_note',
+    // 1.1.0: any server whose name contains gitlab
+    'mcp__gitlab_work__create_draft_note',
+    'mcp__my-gitlab__create_merge_request_note',
+    'mcp__GITLAB__update_issue_note',
+    'mcp__plugin_acme_gitlab_work__create_note',
   ]) {
     assert.ok(isDeny(call(mcp(HARSH, t), ctx)), t);
   }
+});
+
+test('1.1.0: publish calls of a gitlab server: enforce asks the user, observe logs, off does nothing', () => {
+  const pub = (tool) => ({ tool_name: tool, tool_input: { project_id: '1', merge_request_iid: '2' } });
+  const tools = ['mcp__gitlab__bulk_publish_draft_notes', 'mcp__gitlab__publish_draft_note', 'mcp__gitlab_work__bulk_publish_draft_notes'];
+  const enf = ctxOf({ user: { commentGuard: 'enforce' } });
+  for (const t of tools) {
+    const r = call(pub(t), enf);
+    assert.equal(r.code, 0, t);
+    const o = JSON.parse(r.out).hookSpecificOutput;
+    assert.equal(o.permissionDecision, 'ask', t);
+    assert.match(o.permissionDecisionReason, /publishes GitLab draft notes/, t);
+  }
+  const obs = ctxOf({ user: { commentGuard: 'observe' } });
+  silent(call(pub(tools[0]), obs));
+  assert.match(observeLog(obs), / publish would-ask\n$/);
+  const off = ctxOf({ user: { commentGuard: 'off' } });
+  silent(call(pub(tools[0]), off));
+  assert.deepEqual(files(off.tmp), []);
+  silent(call(pub('mcp__other__bulk_publish_draft_notes'), enf));
 });
 
 test('the note text keys of an MCP tool: body, note, text, comment, message', () => {
@@ -604,7 +627,7 @@ test('hooks.json: one Bash|PowerShell registration and one GitLab MCP note match
   assert.equal(mine.length, 2);
   assert.deepEqual(mine.map((e) => e.matcher), [
     'Bash|PowerShell',
-    '^mcp__(?:plugin_.+_)?(gitlab|GitLab)__(create|update)_(draft_note|merge_request_note|merge_request_discussion_note|merge_request_thread|issue_note|note)$',
+    '^mcp__(?:[A-Za-z0-9-]|_(?!_))*[Gg][Ii][Tt][Ll][Aa][Bb](?:[A-Za-z0-9-]|_(?!_))*__((create|update)_(draft_note|merge_request_note|merge_request_discussion_note|merge_request_thread|issue_note|note)|publish_draft_note|bulk_publish_draft_notes)$',
   ]);
   for (const e of mine) {
     assert.equal(e.hooks.length, 1);
@@ -617,8 +640,10 @@ test('hooks.json: one Bash|PowerShell registration and one GitLab MCP note match
   }
   assert.match(doc.description, /comment guard \(PreToolUse on the GitLab MCP note tools and Bash\|PowerShell; acts where the effective mode is not off\)/);
   const mcpRe = new RegExp(mine[1].matcher);
-  for (const t of ['mcp__gitlab__create_draft_note', 'mcp__GitLab__update_note', 'mcp__plugin_acme_gitlab__create_issue_note']) assert.ok(mcpRe.test(t), t);
-  for (const t of ['mcp__gitlab__publish_draft_note', 'mcp__other__create_note', 'Bash', 'mcp__gitlab__create_merge_request']) assert.ok(!mcpRe.test(t), t);
+  for (const t of ['mcp__gitlab__create_draft_note', 'mcp__GitLab__update_note', 'mcp__plugin_acme_gitlab__create_issue_note',
+    'mcp__gitlab_work__create_draft_note', 'mcp__gitlab__publish_draft_note', 'mcp__gitlab__bulk_publish_draft_notes']) assert.ok(mcpRe.test(t), t);
+  for (const t of ['mcp__other__create_note', 'Bash', 'mcp__gitlab__create_merge_request', 'mcp__gitlab__list_draft_notes',
+    'mcp__git__create_note', 'mcp__gitlab__x__create_note']) assert.ok(!mcpRe.test(t), t);
 });
 
 test('a line continuation right after the program name still reaches the guard (N12)', () => {

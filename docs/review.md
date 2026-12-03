@@ -1,9 +1,11 @@
 # Reviewing a merge request or pull request
 
 `/ghorc:mr-review [ticket] <MR|PR URL> [level] [--simplify]` reads one GitLab merge request or GitHub pull request,
-sends lens finders over the change, has every finding checked by `ghorc:finding-verifier`, and writes one report that
-ends with a verdict. It posts nothing on its own. It is not the headless reviewer of `docs/unattended.md`, which
-reviews a task queue.
+runs the three bundled Claude Code review skills over its exact range (`/code-review` at the depth with every finding
+kept, `/security-review`, and `/simplify` in report-only mode), each in its own subagent and all three in parallel,
+adds ghorc's lens finders at the higher depths, has every report checked by `ghorc:finding-verifier`, and writes one
+report that ends with a verdict. It posts nothing on its own. It is not the headless reviewer of `docs/unattended.md`,
+which reviews a task queue.
 
 ## Usage
 
@@ -14,18 +16,22 @@ reviews a task queue.
 ```
 
 - The one URL with `/merge_requests/<n>` or `/pull/<n>` is the target. Any other URL or text is the ticket: the
-  intent of the change, read with a matching tool when one is installed.
+  intent of the change, read with a matching tool when one is installed. Without a ticket argument the skill looks
+  for a tracker id in the source branch, the title and the description, and reads it the same way. With a ticket the
+  report has a `Ticket compliance` section: each requirement covered or not, and what the change does beyond it.
+- The repository under review need not be the current directory: the skill looks among the session's working
+  directories (and their subfolders named like the project) for the checkout whose `origin` matches the URL, runs
+  every git command there with `git -C`, and asks once when none matches.
 - You can type it, and the model may start it too (for example when a project rule says to review after delivery). A
   review the model started stops at the offer line and posts nothing until you say yes in the conversation.
-- `--simplify` is accepted for later. The built-in finder layer is not part of this release, so the flag only adds the
-  line `built-in layer not available, ran lens pass only`.
-- A project that has a `.claude/ghorc.json` must have `review.enabled` set to `true`: tick the review box of
-  `/ghorc:setup` (`/ghorc:setup` then asks for the default depth and stores it as `review.level`). Until then the
-  skill stops with a message. A repository without a project file may always run it; ghorc then writes nothing into
-  the project, and `/ghorc:status` prints `review: enabled` there.
+- `--simplify` is accepted and changes nothing: `/simplify` runs in every review (since 1.1.0), report-only.
+- The review runs in every repository unless its `.claude/ghorc.json` sets `review.enabled` to `false` (untick the
+  review box of `/ghorc:setup`); then the skill stops with a message. An unset key means on (since 1.1.0). Ticking
+  the box lets `/ghorc:setup` ask for the default depth and store it as `review.level`. Without a project file ghorc
+  writes nothing into the project, and `/ghorc:status` prints `review: enabled` there.
 - Inside the review the reports and the final report are written in the language of the plugin option `language`
-  (`/plugin configure ghorc@ghorc`); comments you ask it to draft stay English. If the option is empty or not
-  replaced, the language is English.
+  (`/plugin configure ghorc@ghorc`); comments you ask it to draft stay English. If the option is empty (the default
+  since 1.1.0) or not replaced, the report is in the language you write to the model in.
 
 ## Depth
 
@@ -39,18 +45,27 @@ The words are `low`, `medium`, `high`, `xhigh`, `max`. The skill reads all sourc
 4. the plugin setting `reviewLevel` (change it with `/plugin configure ghorc@ghorc`);
 5. `high`.
 
-A word that is not one of the five is ignored with one warning line. Depth never raises a model or an effort: it
-adds lenses and widens what is verified.
+A word that is not one of the five is ignored with one warning line. Depth never raises a model or an effort: it is
+the level passed to `/code-review`, and at the top two depths it adds lenses.
 
-| Depth | Lenses run | Verified |
+| Depth | Runs | Verified |
 |---|---|---|
-| low | correctness | every finding |
-| medium | + security | every finding |
-| high | + silent failure, + type design when the diff defines types | every finding |
-| xhigh | + comments and docs, + the critical reviewer always | every finding |
-| max | + callers of every changed signature | every finding |
+| low | `/code-review low`, `/security-review`, `/simplify` | every finding |
+| medium | `/code-review medium` and the other two | every finding |
+| high | `/code-review high` and the other two | every finding |
+| xhigh | `/code-review xhigh`, the other two, + silent failure, comments, critical reviewer always | every finding |
+| max | `/code-review max`, the other two, the xhigh lenses, + callers of every changed signature | every finding |
 
-The critical reviewer also runs at any depth when the diff touches `criticalPaths`.
+The critical reviewer also runs at any depth when the diff touches `criticalPaths`. When a ticket is given or found,
+an acceptance lens (`acc`) checks the change against it and against the project's rule files.
+
+Each skill runs in a `ghorc:skill-reviewer` subagent: `/code-review` and `/security-review` on Opus (a finding the
+skill misses never reaches the verifier), `/simplify` on Sonnet (its suggestions are optional). The runner passes the
+range and `--max-findings all` explicitly, replaces the diff `/security-review` embeds (against `origin/HEAD`) with
+the request's own range, keeps `/simplify` from applying anything, and turns each skill's findings into the report
+grammar below. The skills' own subagents run inside the runner. A skill that did not load ends the review BLOCKED; it
+is never read as a clean report. `/security-review` needs `refs/remotes/origin/HEAD`: without it the review runs the
+security lens instead and says so (`git remote set-head origin --auto` sets the ref).
 Every finding is sent to the verifier at every depth;
 one the verifier leaves open is listed as UNVERIFIED and never counts as confirmed.
 
@@ -63,9 +78,13 @@ one the verifier leaves open is listed as UNVERIFIED and never counts as confirm
    the settings call (with `--remember` when you answer the depth question), that fetch and a `git rev-parse`,
    `git log --format=%B <base>..<head>`, `git status --short` before and after (it must not change), the map
    script, and the removal of the old report files the review itself names (never a pattern).
-2. Never checks the branch out and never runs its code. Finders read `git show <head>:<path>` and
-   `git diff <base>...<head>`, so a hostile branch cannot change your project settings or hooks.
-3. Runs the finders in batches of at most `tabs.maxWorkers`, as tabs under a backend, else as Agent calls. Without a
+2. Never checks out or switches your working tree and never runs the change's code. It adds one detached worktree of
+   the head outside the project (`<tmp>/ghorc-<user>/review-trees/<slug>`), which the skill runners, their
+   subagents and the verifiers read by absolute path, and removes it after the map. Nothing starts inside that tree,
+   so a hostile branch cannot change your project settings or hooks. Lens finders read `git show <head>:<path>`
+   and `git diff <base>...<head>`; verifiers also search the head with `git grep -n <pattern> <head>`.
+3. Starts the three skill runners in one response (always Agent calls: they need the Skill tool), then runs the lens
+   finders, if any, in batches of at most `tabs.maxWorkers`, as tabs under a backend, else as Agent calls. Without a
    project file, or with `isolation.clone` on, they are Agent calls. Finders run only read-only git: no tests, no
    builds, no code of the change. A report is a machine-read file with a strict line grammar: every line is empty or
    starts in column 1 with `HEAD`, `FINDING`, `VERDICT` or `DONE` (verifiers: `HEAD`, `VERIFY`, `EVIDENCE`,
@@ -73,18 +92,20 @@ one the verifier leaves open is listed as UNVERIFIED and never counts as confirm
    (Agent call) or `DONE <tab name> <n>` (tab), n counting its FINDING lines; a P0..P3 token stands only in the
    severity field; each VERIFY line is followed directly by one EVIDENCE line; the critical reviewer covers
    `criticalPaths`, so the lens finders do not stop for them.
-4. Runs one verifier per finder report, in batches of at most `tabs.maxWorkers` like the finders, and maps the
-   answers with `scripts/review-map.cjs`. A verifier reads each cited file with `git show <head>:<path>` and, as a
-   tab, writes only its report; as an Agent call it writes nothing. The critical reviewer's findings have no verifier.
-   Any other line (prose, heading, table, fence, bullet, decoration, lower case, a non-ASCII or zero-width character),
-   a missing `HEAD` line or another SHA (the full lower-case SHA, compared as a whole string), no `DONE` last
-   line, a count that differs from the lines parsed, a severity token outside its field, or a
-   `VERDICT CHANGES_REQUIRED` without a P0 or P1 finding makes the report unusable, and an unusable or missing
-   report of any kind gives BLOCKED with the file and the first offending line number. When
-   the reason is the format, the lead sends that author the report and the reason once and asks for the same findings
-   in the grammar; it never edits a report, and a second unusable answer stays BLOCKED. The map command also gets
-   `--expect-finders <the lens finders that ran; typ counts only when it ran>` and `--expect-critical <1 when the
-   critical reviewer ran (xhigh, max, or a `criticalPaths` hit), else 0>`; a file count that differs is BLOCKED.
+4. Runs one verifier per finder report (for `/code-review` and `/simplify` also when the report is empty, to look for
+   missed problems; for `/security-review` when it has findings or the change touches request, auth, permission,
+   secret or input handling), in batches of at most `tabs.maxWorkers` like the finders, and maps the answers with
+   `scripts/review-map.cjs`. A verifier reads each cited file with `git show <head>:<path>` and, as a tab, writes only
+   its report; as an Agent call it writes nothing. The critical reviewer's findings have no verifier. Any other line
+   (prose, heading, table, fence, bullet, decoration, lower case, a non-ASCII or zero-width character), a missing
+   `HEAD` line or another SHA (the full lower-case SHA, compared as a whole string), no `DONE` last line, a count that
+   differs from the lines parsed, a severity token outside its field, or a `VERDICT CHANGES_REQUIRED` without a P0 or
+   P1 finding makes the report unusable, and an unusable or missing report of any kind gives BLOCKED with the file and
+   the first offending line number. When the reason is the format, the lead sends that author the report and the
+   reason once and asks for the same findings in the grammar; it never edits a report, and a second unusable answer
+   stays BLOCKED. The map command also gets `--expect-finders <the finder reports: three skill reports plus the lens
+   finders that ran>` and `--expect-critical <1 when the critical reviewer ran (xhigh, max, or a `criticalPaths` hit),
+   else 0>`; a file count that differs is BLOCKED.
 5. Re-reads the head. If it moved, the verdict is BLOCKED.
 6. Writes the report and offers drafts.
 
@@ -129,17 +150,21 @@ skill deletes the old report files of the same slug, so an earlier report is nev
 ## Posting
 
 After the report the skill makes one offer line and waits. On your explicit yes it loads `ghorc:comment-tone` and
-writes drafts: inline ones for confirmed P0 to P2 findings on changed lines, one summary draft for the rest. It never
+writes drafts from confirmed findings only: inline ones for confirmed P0 to P2 code findings on changed lines, and
+one summary draft for the confirmed findings that cannot sit inline, the confirmed P3 and the confirmed `/simplify`
+suggestions. Refuted and UNVERIFIED findings stay in the report and go into no draft. It never
 publishes, never bulk-publishes and never updates a draft, and it lists the drafts afterwards. The lead posts, behind
 the client's permission prompt; a worker never does. When the comment guard is on and denies a draft, the skill
-rewrites it once and then prints it. The guard sees a draft note only when the GitLab MCP server is named `gitlab`;
-under another name, and on GitHub, the skill checks the text itself.
+rewrites it once and then prints it. The guard sees a draft note of any MCP server whose name
+contains `gitlab` (for example `gitlab`, `GitLab` or `gitlab_work`, also with a plugin prefix); under another name,
+and on GitHub, the skill checks the text itself.
 
 On GitLab the drafts are draft notes you publish in the web page. On GitHub the comments are printed for you to post.
 
 ## Limits and what is not proven
 
-- Needs a GitLab MCP server (any name; the comment guard matches only `gitlab`), or `gh` signed in, to read the request.
+- Needs a GitLab MCP server (any name; the comment guard matches names that contain `gitlab`), or `gh` signed in, to
+  read the request.
 - Needs the head of the request to be fetchable from `origin`. If the origin does not match the URL (compared after
   lower-casing and dropping the scheme and `.git`), the review ends BLOCKED instead of guessing.
 - A file whose path holds a P0..P3 token (for example `P1/a.js`) cannot be cited: the review stops BLOCKED.
@@ -147,6 +172,13 @@ On GitLab the drafts are draft notes you publish in the web page. On GitHub the 
   other.
 - Verified here by tests: the skill text, the report line formats and the mapping. Not tried against a live host:
   the draft calls on GitLab and the GitHub pending-review path (printing is the default for that reason).
-- Not tried yet: whether a typed `/ghorc:mr-review` starts from a worker's prompt, and the built-in finder layer.
-- Costs: a review runs one finder per lens plus one verifier per finder report; higher depths run more of them.
+- Not tried yet: whether a typed `/ghorc:mr-review` starts from a worker's prompt, whether
+  `isolation.subagents` confinement lets a bundled skill's embedded git commands run, whether the skills' own
+  subagents keep to the review tree when told to, and whether a verifier tab under the worker profile may read the
+  tree or run `git grep` (neither is on its allow list; it then reads with `git show`).
+- Tried in a scratch repository (1.1.0): a `ghorc:skill-reviewer` started by the lead passes the agent guard, loads
+  `code-review` (a forked run inside the runner), `security-review` (its sub-tasks ran as read-only agents) and
+  `simplify` (four read-only reviewers), and returns reports that `review-map.cjs` reads.
+- Costs: every review runs the three skills (with their own subagents) and up to three verifiers; `/code-review` at
+  `xhigh` and `max` starts many reviewer subagents, and those depths add lenses with a verifier each.
 - The depth for `${user_config.reviewLevel}` falls back to `high` when the plugin setting is not replaced (unreplaced).

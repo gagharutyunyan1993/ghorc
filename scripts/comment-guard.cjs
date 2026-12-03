@@ -5,7 +5,8 @@
 //
 // Where it acts: a shell command that really starts gh pr|issue comment|review or glab mr|issue note|comment (lib/body.cjs finds
 // the command position, so a verb inside an echo, a string, a commit message or the heredoc of another command is not judged),
-// and the create/update note tools of a GitLab MCP server. Unlike the other guards it does not wait for .claude/ghorc.json: the
+// the create/update note tools of a GitLab MCP server (any server whose name contains gitlab), and its two publish tools
+// (publish_draft_note, bulk_publish_draft_notes: in enforce mode the user is asked, since the call carries no text). Unlike the other guards it does not wait for .claude/ghorc.json: the
 // user's own mode (the per-user file) applies everywhere; a project file can only raise it.
 // It reads the comment being posted and stores rule ids only: the observe log and the denial log never hold comment text.
 // No network call. Processes: at most one `git` call per hook run, only for a recognised comment call, only to find the project
@@ -31,7 +32,12 @@ if (process.argv.includes('--help')) {
   process.exit(0);
 }
 
-const MCP_NOTE_TOOLS = /^mcp__(?:plugin_.+_)?(gitlab|GitLab)__(create|update)_(draft_note|merge_request_note|merge_request_discussion_note|merge_request_thread|issue_note|note)$/;
+// 1.1.0: any MCP server whose name contains gitlab (any case, also with a plugin prefix): gitlab, GitLab, gitlab_work, my-gitlab.
+// The server part never holds a double underscore, which separates it from the tool name.
+const SERVER = '(?:[A-Za-z0-9-]|_(?!_))*[Gg][Ii][Tt][Ll][Aa][Bb](?:[A-Za-z0-9-]|_(?!_))*';
+const MCP_NOTE_TOOLS = new RegExp(`^mcp__${SERVER}__(create|update)_(draft_note|merge_request_note|merge_request_discussion_note|merge_request_thread|issue_note|note)$`);
+// A publish call carries no text: the drafts were checked when they were written, but a draft written elsewhere was not.
+const MCP_PUBLISH_TOOLS = new RegExp(`^mcp__${SERVER}__(publish_draft_note|bulk_publish_draft_notes)$`);
 const TEXT_KEYS = ['body', 'note', 'text', 'comment', 'comment_text', 'commentText', 'message'];
 // `gh ` or `glab ` as a word of the command (also gh.exe, and a quoted program path): the cheap test before anything else is loaded.
 // The word boundary keeps "through " and "high " out. A line continuation after the name (gh\ + newline) counts as the space.
@@ -41,6 +47,7 @@ const MAX_QUOTE = 80;
 function surfaceOf(input) {
   const tool = String(input.tool_name || '');
   const ti = input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : {};
+  if (MCP_PUBLISH_TOOLS.test(tool)) return { kind: 'publish' };
   if (MCP_NOTE_TOOLS.test(tool)) {
     const texts = TEXT_KEYS.filter((k) => typeof ti[k] === 'string' && ti[k].trim()).map((k) => ti[k]);
     return texts.length ? { kind: 'mcp', texts, opaque: false } : null;
@@ -70,6 +77,14 @@ function modeFor(cwd) {
 
 const quoteOf = (h) => (Number(h.id.slice(1)) >= 12 ? h.quote : `"${h.quote.length > MAX_QUOTE ? `${h.quote.slice(0, MAX_QUOTE - 3)}...` : h.quote}"`);
 
+const PUBLISH_REASON =
+  'Comment guard: this call publishes GitLab draft notes, and their text is not part of the call, so the guard cannot check it. ' +
+  'Drafts written through the guard were checked; others were not. Confirm only after reading the drafts in the merge request.';
+// The ask decision of a PreToolUse hook: the client shows its permission prompt with the reason.
+function askUser(reason) {
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: reason } }));
+}
+
 function reasonFor(hits, opaque) {
   const found = hits.map((h) => `(${h.id}) ${h.label}: ${quoteOf(h)}`).join('; ');
   return (
@@ -88,6 +103,17 @@ function guard(input) {
   let { texts, opaque } = surface;
   let standIns = [];
   let mode;
+  if (surface.kind === 'publish') {
+    // enforce: the user confirms the publish in the client (the guard cannot read the drafts); observe: one log line
+    mode = modeFor(cwd).mode;
+    if (mode === 'enforce') askUser(PUBLISH_REASON);
+    else if (mode === 'observe') {
+      const { appendCapped, OBSERVE_LOG } = require('./lib/tmp.cjs');
+      const sid8 = require('./lib/hook-io.cjs').safeId(input.session_id).slice(0, 8);
+      appendCapped(OBSERVE_LOG, `${new Date().toISOString()} ${sid8} publish would-ask`);
+    }
+    return;
+  }
   if (surface.kind === 'mcp') mode = modeFor(cwd).mode;
   else {
     // recognise first: the mode (the user file, the project file, at most one `git` call) is read only for a real comment call

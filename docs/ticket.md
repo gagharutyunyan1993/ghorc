@@ -17,7 +17,7 @@ of `/ghorc:setup` offers a box for it, unchecked.
 | 3 | Tasks | `tasks.md`: blocks `## T1`, `## T2`, ... and a `## Waves` section |
 | 4 | Analyze | `analysis.md`: spec, plan and tasks read against each other and against the code |
 | 5 | Implement | the code, by `ghorc:implementer`, wave by wave |
-| 6 | Review | `review.md` and the review report; fix rounds up to `review.maxFixRounds` |
+| 6 | Review | `review.md` and the review report of the review engine; up to 3 fix rounds |
 | 7 | Update | the docs the project profile names are brought in line with the change |
 | 8 | Deliver | push, request; only after the owner's approval wording is recorded |
 
@@ -84,9 +84,23 @@ branch is `<id>-<slug>`. The base is `project.baseBranch`; empty means the defau
 
 ## Review and fixes
 
-The Review stage uses `ghorc:reviewer` (and `ghorc:reviewer-critical` for critical paths) and the review engine of
-[review.md](review.md). The report is `.claude/ghorc-out/review/<slug>.md` and ends with a `VERDICT` line. Fix rounds
-use `review.maxFixRounds` (2). A comment the lead drafts for a request passes the tone rules of [tone.md](tone.md).
+The Review stage runs the review engine of [review.md](review.md) on the ticket's range by default, at both sizes:
+
+- the three bundled review skills (`/code-review` at the review depth with every finding kept, `/security-review`,
+  `/simplify` report-only), each in a `ghorc:skill-reviewer`;
+- an acceptance lens (`ghorc:reviewer`) against every acceptance id of `spec.md` and the project's rule files,
+  always;
+- lenses the change triggers, decided from the file list and names-only searches: security whenever authentication,
+  sessions, cookies, security headers, secrets or input validation are touched (never skipped), silent failure, type
+  design, comments and architecture by their triggers, plus the depth's own lenses and `ghorc:reviewer-critical` for
+  critical paths;
+- one `ghorc:finding-verifier` per report and the verdict map (`--mode ticket`).
+
+The report is `.claude/ghorc-out/review/<slug>.md` and ends with a `VERDICT` line. Fix rounds: at most 3, each fix
+increment re-reviewed by the same acceptance reviewer; `review.maxFixRounds` (2) caps the lead's own packages, not
+this stage. A change a user looks at needs a visual check in the running app; when that is not possible, `review.md`
+records `UI not verified: <why>` under residual risks. A comment the lead drafts for a request passes the tone rules
+of [tone.md](tone.md).
 
 ## Limits and notes
 

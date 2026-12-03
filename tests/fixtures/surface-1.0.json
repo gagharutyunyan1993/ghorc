@@ -48,7 +48,9 @@
         "ghorc:reviewer-critical",
         "ghorc:scout"
       ],
-      "experimental": []
+      "experimental": [
+        "ghorc:skill-reviewer"
+      ]
     },
     "userConfig": {
       "stable": [

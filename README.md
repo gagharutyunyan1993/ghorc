@@ -248,7 +248,8 @@ migration, and changes model only at a handoff.
 | `scout` | sonnet / medium | read-only facts with `file:line`, written to a file |
 | `log-reader` | haiku / medium | failing cases from test output and logs, written to a file |
 | `reviewer-critical` (advanced) | opus / high (fable on Opus work) | adversarial review of `criticalPaths` |
-| `finding-verifier` (advanced) | opus / high | checks one review finding against the code at a head SHA |
+| `finding-verifier` (advanced) | opus / max | checks one review finding against the code at a head SHA |
+| `skill-reviewer` (advanced) | opus / high | runs one bundled review skill for `/ghorc:mr-review`, report only |
 | `media` (advanced) | sonnet / medium | the only subagent role that reads PDFs and images |
 | `consult` (advanced) | sonnet / low | asks external models in a browser (needs a browser MCP) |
 

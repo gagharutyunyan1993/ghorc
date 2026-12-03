@@ -1,6 +1,6 @@
 ---
 name: red-team-critic
-description: red-team-critic - independent adversarial review of a decision, plan, architecture or conclusion before anyone commits to it, especially a hard-to-reverse one. Returns one strict JSON report (defects, hypotheses, checks to run), never a rewrite. Use for "second opinion", "what could go wrong", «перепроверь план», «покритикуй», «речек».
+description: red-team-critic - adversarial review of a decision, plan or architecture before commit, esp. hard to reverse or touching money, auth, data or contracts. Strict JSON report, no rewrite. Use for "second opinion", "what could go wrong", "stress test", "devil's advocate", "poke holes", «перепроверь план», «покритикуй», «речек». Not for a single fact.
 tools: Read, Glob, Grep
 model: opus
 effort: medium

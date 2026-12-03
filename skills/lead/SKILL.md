@@ -6,7 +6,7 @@ user-invocable: true
 # Orchestrating lead
 
 Project config: `.claude/ghorc.json` (checks, critical areas, thresholds). Plugin roles: `ghorc:implementer`, `ghorc:reviewer`, `ghorc:reviewer-critical`, `ghorc:integrator`, `ghorc:release`, `ghorc:scout`, `ghorc:log-reader`, `ghorc:consult`, `ghorc:media`, `ghorc:red-team-critic`, `ghorc:evidence-scout`,
-`ghorc:finding-verifier`.
+`ghorc:finding-verifier`, `ghorc:skill-reviewer`.
 
 ## Rules on one page
 1. The lead is Opus/medium by default, set explicitly at launch (`--model opus --effort medium`). For a major refactor, a migration, an architecture plan, many packages in parallel or a long unattended run the lead is Fable/medium (`lead.model: fable`). Change the lead's model only at a handoff (skill `ghorc:handoff`), never with `/model` in a running lead: the prompt cache belongs to the model, and reasoning is dropped on a move down a tier. The lead's effort and fast mode change only at a handoff too (a change can invalidate the cache). Source of every model choice: `docs/models.md` (from Anthropic's model guide).
@@ -142,7 +142,8 @@ Triage line, written before any package starts: `Route: trivial | standard | tic
 | Critical review of Opus work (migration, performance) | `ghorc:reviewer-critical` | fable / medium | disputed P0: the arbiter |
 | Scouting (facts about code, git) | `ghorc:scout` | sonnet / medium | high |
 | Logs, test output, the output of a background `full` | `ghorc:log-reader` | haiku / medium | `ghorc:scout` |
-| One review finding checked against code (`/ghorc:mr-review`) | `ghorc:finding-verifier` | opus / high | none |
+| One review finding checked against code (`/ghorc:mr-review`) | `ghorc:finding-verifier` | opus / max | none |
+| A bundled review skill in a review (`code-review`, `security-review`; `simplify` on sonnet / medium) | `ghorc:skill-reviewer` | opus / high | none |
 | Mechanical work with a machine check | ad hoc, brief Template 3 | haiku / medium | sonnet / low |
 | Attachments (PDFs, screenshots) | `ghorc:media` | sonnet / medium | high; opus / medium for a long vision-heavy loop |
 | Consultation with external models | `ghorc:consult` | sonnet / low | medium |

@@ -16,8 +16,11 @@ The guard is a PreToolUse hook on two kinds of call:
   not checked. `glab mr note list`, `view`, `get` and `show` only read (also after a repo flag), so they are not
   checked either;
 - the create and update note tools of a GitLab MCP server (draft note, merge request note, discussion note, thread,
-  issue note, note), including a server that a plugin provides. The text is read from the `body`, `note`, `text`,
-  `comment`, `comment_text`, `commentText` or `message` argument.
+  issue note, note) of every MCP server whose name contains `gitlab` in any case (`gitlab`, `GitLab`,
+  `gitlab_work`, `my-gitlab`), including a server that a plugin provides. The text is read from the `body`, `note`,
+  `text`, `comment`, `comment_text`, `commentText` or `message` argument;
+- the publish tools of such a server (`publish_draft_note`, `bulk_publish_draft_notes`, since 1.1.0). They carry no
+  text, so `enforce` asks you to confirm in the client's permission prompt and `observe` logs `publish would-ask`.
 
 For a command it reads the body of the comment: the value of `--body`, `-b`, `--message` or `-m` (also `--body=x`,
 `-bx` and a combined short flag such as `-rb x`; quoted, in a heredoc, or in a PowerShell here-string) and the file
@@ -188,10 +191,11 @@ above), the deny says the text of the command that carries it was checked instea
 ## Known gaps
 
 - Artifact thread replies and other tools that post text outside the two surfaces above.
-- `publish_draft_note` and `bulk_publish_draft_notes` carry no text and are not matched.
+- The text of the drafts that `publish_draft_note` and `bulk_publish_draft_notes` publish: the call does not carry
+  it, so the guard asks instead of checking.
 - `gh api` and `glab api` calls that write a comment.
 - The GitLab MCP create and update tools for merge requests, issues and wikis: they carry a description, not a note.
-- Comments on a task tracker, and any MCP server whose name is not `gitlab` or `GitLab`.
+- Comments on a task tracker, and any MCP server whose name does not contain `gitlab`.
 - Forms of a command that hide the verb: a shell function or alias, a program name held in a variable, a command
   assembled from strings, `eval`, `source`, `-EncodedCommand`. Deliberate obfuscation is out of scope: the guard is a
   seat belt for tone, not a boundary.

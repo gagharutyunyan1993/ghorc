@@ -76,7 +76,7 @@
         ]
       },
       {
-        "matcher": "^mcp__(?:plugin_.+_)?(gitlab|GitLab)__(create|update)_(draft_note|merge_request_note|merge_request_discussion_note|merge_request_thread|issue_note|note)$",
+        "matcher": "^mcp__(?:[A-Za-z0-9-]|_(?!_))*[Gg][Ii][Tt][Ll][Aa][Bb](?:[A-Za-z0-9-]|_(?!_))*__((create|update)_(draft_note|merge_request_note|merge_request_discussion_note|merge_request_thread|issue_note|note)|publish_draft_note|bulk_publish_draft_notes)$",
         "hooks": [
           { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/comment-guard.cjs\"", "timeout": 10 }
         ]
