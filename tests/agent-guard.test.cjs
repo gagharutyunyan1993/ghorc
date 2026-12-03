@@ -56,3 +56,19 @@ test('silent for subagents, workers, projects without a config, and with agentGu
   assert.equal(guard(call(tmpProject({ agentGuard: { enabled: false } }), bad)).out, '');
   assert.equal(guard({ ...call(tmpProject(), bad), tool_name: 'Bash' }).out, '');
 });
+
+test('1.1.0: the lead may start ghorc:skill-reviewer with a model; the skills inside it start their own agents', () => {
+  const cwd = tmpProject();
+  for (const m of ['opus', 'sonnet']) {
+    assert.ok(!isDeny(guard(call(cwd, { subagent_type: 'ghorc:skill-reviewer', model: m, prompt: 'x' }))), m);
+  }
+  const noModel = guard(call(cwd, { subagent_type: 'ghorc:skill-reviewer', prompt: 'x' }));
+  assert.ok(isDeny(noModel));
+  assert.match(reason(noModel), /pass model/);
+  // a bundled skill run inside the runner starts general-purpose or Explore reviewers; a subagent's call is
+  // not the lead's
+  for (const t of ['general-purpose', 'Explore', 'Plan', undefined]) {
+    const sub = { agent_id: 'a1b2c3', agent_type: 'ghorc:skill-reviewer' };
+    assert.ok(!isDeny(guard(call(cwd, { subagent_type: t, prompt: 'x' }, sub))), String(t));
+  }
+});

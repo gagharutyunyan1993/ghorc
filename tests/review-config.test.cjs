@@ -29,7 +29,7 @@ function check(cfg) {
 }
 
 test('defaults: the new keys are there and the defaults validate', () => {
-  assert.equal(defaults.review.enabled, false);
+  assert.equal(defaults.review.enabled, true, '1.1.0: an unset key means on');
   assert.equal(defaults.review.level, '');
   assert.equal(defaults.review.maxFixRounds, 2, 'untouched');
   assert.deepEqual(Object.keys(defaults.project).sort(), ['baseBranch', 'branchPattern', 'commitLanguage', 'host', 'mrTemplate', 'repo']);

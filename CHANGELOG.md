@@ -1,5 +1,95 @@
 # Changelog
 
+## 1.1.0 - 2026-12-03
+
+### Changed
+- `/ghorc:mr-review` runs the three bundled Claude Code review skills on the request's exact range at every depth:
+  `/code-review <depth> --max-findings all <base>...<head>`, `/security-review` (its embedded diff against
+  `origin/HEAD` is replaced by the range) and `/simplify` in report-only mode, each in its own subagent and all
+  three in parallel; `code-review` and `security-review` on Opus, `simplify` on Sonnet. Each skill report is a
+  finder report in the existing line grammar, checked by its own `ghorc:finding-verifier` and mapped by
+  `review-map.cjs` as before. Lens finders now run only where they add an angle the skills do not aim at: `sil`
+  and `com` at `xhigh`, `cal` at `max`, `acc` when a ticket is given, `sec` in place of `/security-review` when
+  `refs/remotes/origin/HEAD` is missing. mr-review is experimental, so this changes behaviour in a minor.
+- `--simplify` is still accepted and changes nothing: `/simplify` always runs. The line
+  `built-in layer not available, ran lens pass only` is gone.
+- `ghorc:finding-verifier` tries to refute a finding before it confirms it: it names the trigger, checks that a
+  caller or an allowed input reaches it, reads the guards and the real input range, reads the scope of a cited rule,
+  and never uses a severity change to soften a scenario it showed cannot happen. A verifier brief names the check of
+  its report, and missed problems are looked for only within that check.
+- The ticket Review stage runs the same engine on the ticket's range by default, at both sizes: the three skill
+  reports, an acceptance lens (`acc`) against every acceptance id and the project's rule files, the lenses the change
+  triggers (security whenever authentication, sessions, cookies, security headers, secrets or input validation are
+  touched, decided from the change, not only from `criticalPaths`), a verifier per report and the map in ticket mode.
+  Fix rounds: at most 3, each fix increment re-reviewed by the same acceptance reviewer. A change a user looks at needs
+  a visual check; when it cannot run, `review.md` records `UI not verified: <why>` under residual risks.
+- The verifier searches the head with `git grep -n <pattern> <head>` (never `-O` or `--no-index`), so it finds a
+  caller the change itself adds; its brief and its agent file now say the same thing. It runs at effort `max`
+  (routing table, tab start rows, docs).
+- The review checks the pinned head out once as a detached worktree outside the project
+  (`<tmp>/ghorc-<user>/review-trees/<slug>-<run id>`) with the new `scripts/review-tree.cjs add`, which the skill
+  runners, their subagents and the verifiers read by absolute path, and removes it with `review-tree.cjs remove` after
+  the map, also on BLOCKED. The lead's own working tree is never checked out or switched, and nothing starts inside the
+  review tree. The skill runners start their skill with the review tree as the working directory and tell it to apply
+  no fix.
+- Every report gets a verifier, also an empty one and also `sr`; `review-map.cjs` takes `--expect-verifiers <n>` and
+  is BLOCKED when fewer verifier files arrive. `--expect-finders` counts the skill reports that ran plus the lens
+  finders that ran, so `sec` in place of `sr` gives 3 at `high`.
+- `review-map.cjs` caps a `simplify` finding at P2: a `sim` finding given as P0 or P1, or moved there by a
+  verifier, is counted at P2 with a note and never makes the verdict `CHANGES_REQUIRED`.
+- Ticket fix rounds re-run `/code-review` on the fix increment's range, next to the acceptance reviewer, each with a
+  verifier.
+- `review.enabled` unset now means on: only an explicit `false` in the project file stops `/ghorc:mr-review`. The
+  default in `defaults.json` is `true`, the setup box is pre-checked, and `/ghorc:status` prints `review: enabled`
+  for a project file without the key.
+- Drafts are made from confirmed findings only. Refuted and UNVERIFIED findings go into no draft, not even the
+  summary draft, and every confirmed `simplify` finding goes into the summary draft, never inline.
+- The plugin option `language` defaults to empty; an empty or unreplaced value means the language the user writes in,
+  not English.
+- The comment guard matches the note tools of every MCP server whose name contains `gitlab` in any case (for example
+  `gitlab_work`), and also `publish_draft_note` and `bulk_publish_draft_notes`: they carry no text, so `enforce`
+  answers `ask` and the client asks you first; `observe` logs `publish would-ask`.
+- The descriptions of `ghorc:red-team-critic` and `ghorc:evidence-scout` carry their trigger phrases again ("stress
+  test", "devil's advocate", "poke holes", "Not for a single fact"; "check what competitor X charges", "spawn several
+  in parallel"), within the 350-character cap.
+
+### Added
+- Agent role `ghorc:skill-reviewer` (experimental): runs one bundled review skill on a pinned range and returns its
+  findings in the report grammar. It has the Skill and Agent tools, runs only as an Agent call of the lead, and edits
+  nothing. The agent guard allows it like every ghorc role; the skills' own subagents run inside it.
+- `/ghorc:mr-review` without a ticket argument looks for a tracker id in the source branch, the title and the
+  description and reads it with a matching tool; with a ticket the report has a `Ticket compliance` section (each
+  requirement covered or not, and what the change does beyond it).
+- The repository under review need not be the current directory: the skill looks for the checkout whose origin
+  matches the URL among the session's working directories and their subfolders named like the project, runs git
+  there with `git -C`, and passes `--repo <dir>` (a new flag of `review-settings.cjs`) to the settings call.
+
+### Security-relevant
+- Comment guard default set (a guard default-set change, so in a minor): the matcher now covers the note tools of any
+  MCP server whose name contains `gitlab` in any case, and `publish_draft_note` / `bulk_publish_draft_notes` are
+  answered `ask` in `enforce` (logged `publish would-ask` in `observe`). It still acts with or without a project
+  file and stays off until you pick a mode. `comment-guard.cjs --help` says so.
+- `/ghorc:mr-review` is on unless `review.enabled` is explicitly `false`.
+- The review materialises the untrusted head on disk as a detached worktree under
+  `<tmp>/ghorc-<user>/review-trees/`, made with hooks off (`core.hooksPath` set to an empty folder, LFS smudge
+  skipped) and removed after the map; trees older than 24 hours are swept by the next review. `review-tree.cjs remove`
+  refuses every path that is not a review tree there.
+- That folder is a read-only root of ghorc's confinement, and the worker profile adds it with `--add-dir` (Claude Code
+  has no read-only form of the flag; the confinement refuses writes there).
+- Report-only is checked: `git status --porcelain` of the user's checkout (and the ticket worktree) and of the review
+  tree before and after the skill runners; any change makes the review BLOCKED (`review-map.cjs --changed <path>`)
+  with the changed files listed. Nothing is reverted automatically.
+
+### Known limitations
+- `/code-review` remembers the level and `--max-findings` a review passes, so running `/ghorc:mr-review` may change
+  the default of your next manual `/code-review`. No workaround is applied.
+
+### Not verified before this release
+- Whether the bundled skills' own subagents keep to the review tree when told to (the report-only check catches a
+  write, not a read elsewhere), and whether a verifier tab under the worker profile may run `git grep` (it is not on
+  its allow list; it then reads with `git show`).
+- The `ask` answer of the comment guard on a publish call against a live client.
+
 ## 1.0.1 - 2026-12-03
 
 ### Fixed

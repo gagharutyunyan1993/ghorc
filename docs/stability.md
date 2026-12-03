@@ -50,7 +50,8 @@ A surface is experimental when its live check had not run at 1.0.0. It ships, it
   `worker.startTimeoutS` and `worker.window`. `worker.permissionArgs` and `backend.prefer` are stable.
 - **The report check** (`report-check.cjs`): parsing of the live hook payloads was never run against a live client.
 - **`/ghorc:mr-review` and `/ghorc:ticket`**, with their keys (every key of `review`, `project` and `ticket`), until each has
-  run against a real code host.
+  run against a real code host. The agent `ghorc:skill-reviewer` (1.1.0), which runs the bundled review skills for
+  them, is experimental with them.
 
 [configuration.md](configuration.md) marks each experimental key.
 

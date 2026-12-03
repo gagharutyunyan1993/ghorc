@@ -63,7 +63,7 @@ test('the screen lists the shipped boxes (methods pre-checked, the guard uncheck
       boxes: [
         { id: 'methods', label: 'decision methods and red-team critic', key: 'methods.enabled', checked: true },
         { id: 'commentTone', label: 'comment-tone guard', key: 'commentTone.enabled', checked: false, mode: '' },
-        { id: 'review', label: 'MR review (/ghorc:mr-review)', key: 'review.enabled', checked: false, level: '' },
+        { id: 'review', label: 'MR review (/ghorc:mr-review)', key: 'review.enabled', checked: true, level: '' },
         {
           id: 'ticket',
           label: 'ticket pipeline (/ghorc:ticket)',
@@ -75,7 +75,7 @@ test('the screen lists the shipped boxes (methods pre-checked, the guard uncheck
     });
     const f = item(home, proj, 'features');
     assert.equal(f.ok, false, 'an opted-in project with the key unset is listed');
-    assert.equal(f.current, 'methods not chosen (on); comment-tone guard not chosen (off); MR review not chosen (off)');
+    assert.equal(f.current, 'methods not chosen (on); comment-tone guard not chosen (off); MR review not chosen (on)');
     assert.deepEqual(readCfg(proj), { thresholds: { ctxPrepare: 120000, ctxHandoff: 150000 } }, 'the screen and check write nothing');
     const out = setup(home, proj, ['--check']).out;
     assert.match(out, /^WARN +features \[project\]/m);

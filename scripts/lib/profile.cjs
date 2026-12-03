@@ -131,13 +131,18 @@ function settingsObject(cfg, platform) {
 const settingsText = (cfg, platform = process.platform) => `${JSON.stringify(settingsObject(cfg, platform), null, 2)}\n`;
 const settingsFor = (cfg, platform = process.platform) => settingsObject(cfg, platform);
 
+// The review trees of /ghorc:mr-review: detached worktrees of a head under review, which a verifier tab reads.
+const reviewTreesDir = () => `${base()}/review-trees`;
+
 // The claude words of a profiled start, one contiguous run in this order.
 function claudeWords(root, cfg) {
   return [
     '--setting-sources', 'project',
     '--settings', settingsPath(root),
     '--plugin-dir', pluginRoot(),
-    '--add-dir', outboxDir(root),
+    // the outbox, and since 1.1.0 the review trees, which stay read-only (ghorc's PreToolUse hook refuses any change there);
+    // one --add-dir with two values, since the tabs guard allows each profile option once
+    '--add-dir', outboxDir(root), reviewTreesDir(),
     '--strict-mcp-config',
     '--tools', iso(cfg).workerTools.join(','),
     '--permission-mode', 'dontAsk',
@@ -157,7 +162,7 @@ function envWords(cfg, root = projectRoot(process.cwd())) {
 // A path that cannot be a plain word of the start command (a space, a quote or a shell-active character).
 const NOT_PLAIN = /[\s"'`$&|;<>()^%!]/;
 // The first path of the profile words that cannot be a plain word, or null.
-const badPath = (root) => [settingsPath(root), outboxDir(root), pluginRoot()].find((p) => NOT_PLAIN.test(p)) || null;
+const badPath = (root) => [settingsPath(root), outboxDir(root), pluginRoot(), reviewTreesDir()].find((p) => NOT_PLAIN.test(p)) || null;
 // -> the startState text of state `path`, or null.
 function pathProblem(root) {
   const p = badPath(root);

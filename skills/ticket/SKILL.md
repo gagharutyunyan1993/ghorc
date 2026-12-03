@@ -37,7 +37,7 @@ Guide for people: `docs/ticket.md`. State format: `references/state.md`. Project
 one repository; nothing touching a critical path from `.claude/ghorc.json`, authentication, secrets or input
 validation. Unsure means `full`. A ticket may grow from `light` to `full` mid-flight and never shrinks back. Light
 keeps every stage and both gates but spends less in each: one scout in Spec, a half-page plan, one or two tasks, one
-critic in Analyze, one reviewer in Review. Each stage doc says what changes.
+critic in Analyze. Review is the same at both sizes: the full review engine. Each stage doc says what changes.
 
 ## Stages
 | # | Stage | Artifact | Who works | Ends with |
@@ -47,7 +47,7 @@ critic in Analyze, one reviewer in Review. Each stage doc says what changes.
 | 3 | Tasks | `tasks.md` | one scout drafts, you judge | `check-plan` passes |
 | 4 | Analyze | `analysis.md` | critic and a consistency scout | owner gate `analyze` |
 | 5 | Implement | code in the worktree | implementers, by wave | fast checks green per wave |
-| 6 | Review | `review.md` | reviewers, then fix rounds | verdict ACCEPT and `reviewedSha` |
+| 6 | Review | `review.md` | review engine (skills, lenses, verifiers), fix rounds | verdict ACCEPT and `reviewedSha` |
 | 7 | Update | docs edits | one scout surveys, you edit | docs match the diff |
 | 8 | Deliver | push, request | you | owner approval recorded first |
 
@@ -72,7 +72,8 @@ back a third time, say there is an impasse and ask the owner to decide. Gate app
 ## Delegation
 - Every agent call names `subagent_type` and `model` (and effort from the lead's Routing table); the agent guard
   denies a call without them. Roles: `ghorc:scout` to read, `ghorc:implementer` to code, `ghorc:reviewer` and
-  `ghorc:reviewer-critical` to review, `ghorc:red-team-critic` to attack a plan. The built-in `Explore`, `Plan` and
+  `ghorc:reviewer-critical`, `ghorc:skill-reviewer` and `ghorc:finding-verifier` to review, `ghorc:red-team-critic` to
+  attack a plan. The built-in `Explore`, `Plan` and
   `general-purpose` agents are not used.
 - A brief is one tagged structure (skill `ghorc:brief`), at most 500 words. Paste the output of `ticket.cjs profile`
   into every brief that asks for code, review or doc work: clones and tab workers see only `.claude/ghorc.json`.
@@ -102,7 +103,8 @@ through Review on its own diff; docs-only changes are checked in Update. Deliver
 `reviewedSha` before it asks for approval, then pushes (stage 8).
 
 ## Caps
-- Fix rounds in Review: `review.maxFixRounds` (2). After that, a closure check; an open P0 or P1 means blocked.
+- Fix rounds in Review: at most 3, each re-reviewed by the same `acc` reviewer (`review.maxFixRounds` caps lead
+  packages, not this stage). An open P0 or P1 after that means blocked.
 - Plan and Tasks: two redrafts, the second with a new agent. Analyze: two revise rounds with a new critic each.
 - Implement: two attempts per task, then blocked.
 - Same agent twice on one failing cause is not a third try: change the task statement first.
@@ -122,5 +124,5 @@ scope. On resume the blocked reason is reported first.
 
 ## Reply form
 One line per transition (`stage -> plan`, `gate spec recorded`), at most 25 lines per message, big text in files. Show
-the owner prose in `${user_config.language}`; artifacts and commit text follow `project.commitLanguage` only where a
-stage doc says so, otherwise English.
+the owner prose in `${user_config.language}` (unreplaced or empty: the language the owner writes in); artifacts and
+commit text follow `project.commitLanguage` only where a stage doc says so, otherwise English.

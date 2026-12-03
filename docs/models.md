@@ -48,7 +48,9 @@ run the gap between Fable and Opus comes down to uncached input and output, beca
 | Critical review of Fable work | `reviewer-critical` | opus / high | a disputed P0 goes to the arbiter | ghorc's rule (another model); Opus at high is the strongest other model |
 | Scouting: facts about code and git | `scout` | sonnet / medium | high | "Subagents that search files, read logs, or summarize": Haiku or Sonnet at the model's default; ghorc keeps Sonnet because scout facts become briefs, and a wrong fact costs a whole package |
 | Logs and test output: which cases failed, first error line | `log-reader` | haiku / medium | `scout` on sonnet | "Subagents that read logs": Haiku; a mistake is cheap to spot against the log |
-| One review finding checked against code | `finding-verifier` | opus / high | none | Read-only; not `max` |
+| One review finding checked against code | `finding-verifier` | opus / max | none | Read-only; tries to refute each finding first, so it runs at `max` |
+| A bundled review skill in a review (`code-review`, `security-review`) | `skill-reviewer` | opus / high | none | `code-review` picks its recipe by the model it runs on |
+| The bundled `simplify` skill in a review, report only | `skill-reviewer` | sonnet / medium | none | Its suggestions are optional, so the cheaper model |
 | Mechanical work with a machine check | ad hoc (brief Template 3) | haiku / medium | sonnet / low | "Classification, routing, extraction": Haiku at its default |
 | Attachments: PDFs, images | `media` | sonnet / medium | high; opus / medium for a long vision-heavy loop | "Everyday documents": Sonnet; "Computer use and vision-heavy workflows": Opus |
 | Consultation in a browser | `consult` | sonnet / low | medium | Paste, wait, save: a wrong answer file is cheap to spot |
@@ -74,7 +76,8 @@ The guide's order, in ghorc terms:
 4. A second `CHANGES_REQUIRED` changes the task statement or splits it; nothing is raised further. This is also the
    end of every path once the "Next step" column is used up. The critical reviewer never moves past its start effort.
 
-`xhigh` and `max` are not used by default anywhere. They need a measured gain in the ledger for that role.
+`xhigh` and `max` are not used by default anywhere except `finding-verifier` (`max`, since 1.1.0: one verifier per
+report decides what reaches the verdict). Elsewhere they need a measured gain in the ledger for that role.
 
 ## Cascade
 

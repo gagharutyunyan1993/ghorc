@@ -14,6 +14,7 @@ const { findConfig, load, gitCommonRoot } = require('./config.cjs');
 const { canonPath, envProjectDir, projectRoot } = require('./root.cjs');
 const { segments, readHeredocs } = require('./cmd.cjs');
 const { roleOf } = require('./role.cjs');
+const { tmpDir } = require('./tmp.cjs');
 
 const WIN = process.platform === 'win32';
 // Read from the raw file text: a file that does not parse still confines, unless the key is plainly off / false / null.
@@ -40,6 +41,7 @@ const T_B2 = (p, project) =>
   `${P}${p} is outside the project (${project}). A subagent may use the project, its .claude/ghorc-out, the session memory ` +
   'directory and isolation.extraDirs; the lead copies an outside file into .claude/ghorc-out first.';
 const T_B2R = (p) => `${P}${p} is in the plugin directory, which a subagent may read but not change.`;
+const T_B2T = (p) => `${P}${p} is in a review tree (the head under review, checked out by the lead), which a subagent may read but not change.`;
 const T_B2G = (p) =>
   `${P}${p} is inside a .git directory, which a subagent's commands may not name and its tools may not change (git settings and hooks run programs).`;
 const T_B2C = (p) =>
@@ -366,11 +368,16 @@ function rootsOf(input, cfg, opts = {}) {
   const extra = isoOf(cfg).extraDirs;
   if (Array.isArray(extra)) for (const d of extra) if (typeof d === 'string' && path.isAbsolute(d)) write.push(canonAny(d));
   const writable = [...new Set(write)];
-  const read = [...new Set([...writable, canonAny(pluginRoot())])];
+  // 1.1.0: the review trees of /ghorc:mr-review (detached worktrees of a head under review) may be read, never changed
+  const trees = canonAny(path.join(tmpDir(), 'review-trees'));
+  const read = [...new Set([...writable, canonAny(pluginRoot()), trees])];
   // a root written as a local path whose real path is a network path (a link to a share) turns the lookups on as well
   if (!uncFs && [...read, canonAny(cwd)].some((x) => uncText(x))) uncFs = true;
-  return { read, write: writable, project };
+  return { read, write: writable, project, trees };
 }
+
+// the refusal for a read-only root: the review trees have their own text, the rest is the plugin directory
+const roText = (vars, shown, roots) => (roots.trees && within(vars, [roots.trees]) ? T_B2T(shown) : T_B2R(shown));
 
 // ---- tool and path rules --------------------------------------------------------------------------------------------
 
@@ -468,7 +475,7 @@ function pathReason(tool, ti, cwd, roots) {
     const vars = readings(value, cwd);
     if (needWrite && inGitDir([shown, ...vars])) return T_B2G(shown);
     if (!within(vars, needWrite ? roots.write : roots.read)) {
-      return needWrite && within(vars, roots.read) ? T_B2R(shown) : T_B2(shown, roots.project);
+      return needWrite && within(vars, roots.read) ? roText(vars, shown, roots) : T_B2(shown, roots.project);
     }
     if (needWrite && vars.some((x) => inProtectedClaude(x, roots.write))) return T_B2C(shown);
   }
@@ -704,7 +711,7 @@ function wordCore(w, shown, cwd, roots) {
   const p = wordPath(w);
   if (p === null) return T_B6(shown, roots.project);
   const vars = readings(p, cwd);
-  if (!within(vars, roots.write)) return within(vars, roots.read) ? T_B2R(shown) : T_B6(shown, roots.project);
+  if (!within(vars, roots.write)) return within(vars, roots.read) ? roText(vars, shown, roots) : T_B6(shown, roots.project);
   if (inGitDir([path.resolve(cwd, p), ...vars])) return T_B2G(shown);
   if (vars.some((x) => inProtectedClaude(x, roots.write))) return T_B2C(shown);
   return shortAlias(w, shown);
@@ -730,7 +737,7 @@ function targetCore(w, shown, cwd, roots) {
   const p = wordPath(w);
   if (p === null) return T_B6(shown, roots.project);
   const vars = readings(p, cwd);
-  if (!within(vars, roots.write)) return within(vars, roots.read) ? T_B2R(shown) : T_B6(shown, roots.project);
+  if (!within(vars, roots.write)) return within(vars, roots.read) ? roText(vars, shown, roots) : T_B6(shown, roots.project);
   if (inGitDir([path.resolve(cwd, p), ...vars])) return T_B2G(shown);
   if (vars.some((x) => inProtectedClaude(x, roots.write))) return T_B2C(shown);
   return shortAlias(w, shown);

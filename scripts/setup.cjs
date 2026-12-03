@@ -131,7 +131,7 @@ const SWITCH = ['on', 'off'];
 const FEATURE_BOXES = [
   { id: 'methods', key: 'methods.enabled', label: 'decision methods and red-team critic' },
   { id: 'commentTone', key: 'commentTone.enabled', label: 'comment-tone guard', unchecked: true },
-  { id: 'review', key: 'review.enabled', label: 'MR review (/ghorc:mr-review)', unchecked: true },
+  { id: 'review', key: 'review.enabled', label: 'MR review (/ghorc:mr-review)' },
   { id: 'ticket', key: 'ticket.enabled', label: 'ticket pipeline (/ghorc:ticket)', unchecked: true },
 ];
 const TICKET_BOX = FEATURE_BOXES.find((b) => b.id === 'ticket');
@@ -978,13 +978,13 @@ function check(cwd, opts = {}) {
     what: `${cfgFile}: methods.enabled, commentTone.enabled, review.enabled`,
     current: !hasProject
       ? 'no project file'
-      : `${methodsChosen ? (methodsVal ? 'decision methods on' : 'decision methods off') : 'methods not chosen (on)'}; ${toneChosen ? (sub('commentTone').enabled ? 'comment-tone guard on' : 'comment-tone guard off') : 'comment-tone guard not chosen (off)'}; ${reviewChosen ? (sub('review').enabled ? 'MR review on' : 'MR review off') : 'MR review not chosen (off)'}`,
+      : `${methodsChosen ? (methodsVal ? 'decision methods on' : 'decision methods off') : 'methods not chosen (on)'}; ${toneChosen ? (sub('commentTone').enabled ? 'comment-tone guard on' : 'comment-tone guard off') : 'comment-tone guard not chosen (off)'}; ${reviewChosen ? (sub('review').enabled ? 'MR review on' : 'MR review off') : 'MR review not chosen (on)'}`,
     recommended: !hasProject
       ? 'opt the project in first (--apply config)'
       : methodsChosen && toneChosen && reviewChosen
         ? 'as chosen'
         : 'show the checkbox screen: --interview features; then pass the answers: --interview features --answers-stdin',
-    why: 'decision methods and red-team critic (skill, /ghorc:method, the two agents and their report check); unchecked, the skill stops at its preamble and the report check stays off in this project. The comment-tone guard checks the text of an MR, PR or issue comment before it is posted; checked, it asks observe or enforce. MR review (/ghorc:mr-review) is off until checked; checked, it may ask the default depth. The ticket pipeline (/ghorc:ticket) is off until checked; checked, it may ask the base branch, the branch pattern, the commit language and your author prefix',
+    why: 'decision methods and red-team critic (skill, /ghorc:method, the two agents and their report check); unchecked, the skill stops at its preamble and the report check stays off in this project. The comment-tone guard checks the text of an MR, PR or issue comment before it is posted; checked, it asks observe or enforce. MR review (/ghorc:mr-review) is on unless unchecked; checked, it may ask the default depth. The ticket pipeline (/ghorc:ticket) is off until checked; checked, it may ask the base branch, the branch pattern, the commit language and your author prefix',
     ok: !hasProject || (methodsChosen && toneChosen && reviewChosen),
     boxes: featuresScreen(cwd).boxes,
   });

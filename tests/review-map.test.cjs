@@ -754,3 +754,44 @@ test('D8: whitespace-only lines count as empty; trailing spaces and tabs are tri
   for (const re of [/trailing spaces and tabs are trimmed/, /every VERIFY line is followed directly by exactly one EVIDENCE line/i, /runs upward/,
     /full 40 or 64 lower-case hex/, /only as the single argument/, /all unknown/]) assert.match(h, re);
 });
+
+test('1.1.0: --expect-verifiers blocks a short verifier count; an empty verifier file counts', () => {
+  const empty = verifier();
+  assert.equal(map({ finders: [finder()], verifier: [empty], expectVerifiers: 1 }).verdict, 'ACCEPT');
+  const short = map({ finders: [finder(), finder()], verifier: [verifier()], expectVerifiers: 2 });
+  assert.equal(short.verdict, 'BLOCKED');
+  assert.match(reasons(short), /1 verifier file\(s\) given, 2 expected/);
+  const cli = runScript('review-map.cjs', '', { args: ['--head', HEAD, '--now', HEAD, ...EXP, '--expect-verifiers', '1',
+    '--finder', finder()] });
+  assert.match(cli.out, /0 verifier file\(s\) given, 1 expected/);
+  assert.match(cli.out, /VERDICT BLOCKED\s*$/);
+});
+
+test('1.1.0: a file the review changed (--changed) is BLOCKED with its path', () => {
+  const r = map({ finders: [finder()], changed: ['src/a.js', 'notes.txt'] });
+  assert.equal(r.verdict, 'BLOCKED');
+  assert.match(reasons(r), /the review changed src\/a\.js: report-only was broken/);
+  assert.match(reasons(r), /the review changed notes\.txt/);
+  const cli = runScript('review-map.cjs', '', { args: ['--head', HEAD, '--now', HEAD, ...EXP, '--finder', finder(),
+    '--changed', 'src/a.js'] });
+  assert.match(cli.out, /VERDICT BLOCKED\s*$/);
+});
+
+test('1.1.0: a simplify finding is capped at P2 and never gives CHANGES_REQUIRED', () => {
+  for (const sev of ['P0', 'P1']) {
+    const r = map({ finders: [finder(F('sim1', sev))], verifier: verifier('VERIFY sim1 CONFIRMED') });
+    assert.equal(r.verdict, 'ACCEPT_WITH_NOTES', sev);
+    assert.equal(r.rows[0].final, 'P2');
+    assert.match(reasons(r), new RegExp(`sim1 is a simplify finding given as ${sev}: counted at P2`));
+  }
+  const up = map({ finders: [finder(F('sim1', 'P2'))], verifier: verifier('VERIFY sim1 SEVERITY P2->P0') });
+  assert.equal(up.verdict, 'ACCEPT_WITH_NOTES');
+  assert.equal(up.rows[0].final, 'P2');
+  const sev = map({ finders: [finder(F('sim1', 'P1'))], verifier: verifier('VERIFY sim1 SEVERITY P1->P3') });
+  assert.equal(sev.rows[0].final, 'P3');
+  // an unverified sim P1 counts as a P2 left unverified, not as a blocking P1
+  const unv = map({ finders: [finder(F('sim1', 'P1'))], verifier: verifier('VERIFY sim1 UNVERIFIED') });
+  assert.equal(unv.verdict, 'ACCEPT_WITH_NOTES');
+  // a code-review P1 still counts in full
+  assert.equal(map({ finders: [finder(F('cr1', 'P1'))], verifier: verifier('VERIFY cr1 CONFIRMED') }).verdict, 'CHANGES_REQUIRED');
+});

@@ -52,7 +52,7 @@
   },
   "review": {
     "maxFixRounds": 2,
-    "enabled": false,
+    "enabled": true,
     "level": ""
   },
   "project": {

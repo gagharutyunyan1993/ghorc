@@ -7,7 +7,7 @@
       "name": "ghorc",
       "source": "./",
       "description": "Multi-agent orchestration, with built-in decision methods and a red-team critic: an Opus lead plans, Sonnet subagents work, hooks block repeated reads and worker test-suite runs. It also reviews merge and pull requests.",
-      "version": "1.0.1"
+      "version": "1.1.0"
     }
   ],
   "renames": { "methodology-toolkit": null }

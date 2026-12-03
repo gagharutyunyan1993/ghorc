@@ -1290,7 +1290,7 @@ const ROLE_ROW = {
   consult: ['sonnet', 'low'],
   media: ['sonnet', 'medium'],
   'log-reader': ['haiku', 'medium'],
-  'finding-verifier': ['opus', 'high'],
+  'finding-verifier': ['opus', 'max'],
 };
 function roleRow(name, leadPrefix) {
   const p = name ? parseName(String(name).toLowerCase(), leadPrefix) : null;

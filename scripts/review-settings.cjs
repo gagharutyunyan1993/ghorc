@@ -3,7 +3,7 @@
 // working directory (the repository under review), reads the project file (config.findConfig from the cwd upwards, CLAUDE_PROJECT_DIR is
 // ignored so that the project file and the origin come from the same repository), the per-user file (user-prefs.cjs) and the `origin` remote, and prints plain
 // `key: value` lines:
-//   project-file: yes|no      enabled: true|false (no project file = true: the skill runs without one)
+//   project-file: yes|no      enabled: true|false (false only when the project file sets review.enabled to false)
 //   host: auto|gitlab|github  repo: <project.repo or empty>
 //   origin: <host/path | none | refused>   (the remote normalised by normRemote; one that holds a secret prints `refused`, nothing of it)
 //   slug-suffix: <first 8 hex of sha256 of the normalised origin, 00000000 without one>
@@ -62,7 +62,7 @@ function settings(cwd, opts = {}) {
   warnings.push(...r.warnings);
   return {
     projectFile: Boolean(file),
-    enabled: file ? rev.enabled === true : true,
+    enabled: rev.enabled !== false, // only an explicit false stops it (1.1.0: an unset key means on)
     host,
     repo,
     origin,
@@ -103,8 +103,8 @@ function render(s) {
 }
 
 const HELP =
-  'review-settings.cjs [--arg <word>] [--userconfig <value>] [--remember <word>]: prints the settings of the review skill for the repository ' +
-  'in the current directory as key: value lines, in this order: project-file (yes or no), enabled (true or false; true when there is no project file), ' +
+  'review-settings.cjs [--arg <word>] [--userconfig <value>] [--remember <word>] [--repo <dir>]: prints the settings of the review skill for the repository ' +
+  'in the current directory (or in --repo <dir>) as key: value lines, in this order: project-file (yes or no), enabled (false only when the project file sets review.enabled to false), ' +
   'host (auto, gitlab or github), repo (project.repo or empty), origin (the origin remote as host/path, none, or refused when it holds a secret; ' +
   'the raw URL is never printed), slug-suffix (the first 8 hex characters of the sha256 of the normalised origin, 00000000 without one), ' +
   'level (low, medium, high, xhigh or max) and source (argument, project, user, userConfig or default), then warning lines. ' +
@@ -124,6 +124,7 @@ function parseArgs(argv) {
     if (a === '--arg') o.arg = val();
     else if (a === '--userconfig') o.userConfig = val();
     else if (a === '--remember') o.remember = val();
+    else if (a === '--repo') o.repo = val();
     else throw new Error(`unknown argument ${clean(a).slice(0, 40)}`);
   }
   return o;
@@ -144,10 +145,16 @@ if (require.main === module) {
     process.stderr.write(`review-settings: ${clean(e.message)}\n`);
     process.exit(2);
   }
-  const s = settings(process.cwd(), { arg: o.arg, userConfig: o.userConfig });
+  // --repo: the repository under review when it is not the current directory (1.1.0); it must be an existing directory
+  const dir = o.repo === undefined ? process.cwd() : require('node:path').resolve(o.repo);
+  if (o.repo !== undefined && !require('node:fs').statSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
+    process.stderr.write('review-settings: --repo is not a directory\n');
+    process.exit(2);
+  }
+  const s = settings(dir, { arg: o.arg, userConfig: o.userConfig });
   const lines = render(s);
   if (o.remember !== undefined) {
-    const r = remember(process.cwd(), o.remember);
+    const r = remember(dir, o.remember);
     lines.push(r.ok ? `remembered: ${o.remember}` : `warning: not remembered: ${r.reason}`);
   }
   console.log(lines.join('\n'));

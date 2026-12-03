@@ -194,7 +194,7 @@ test('claudeWords: exact order and forward slashes', () => {
     '--setting-sources', 'project',
     '--settings', `${base}/worker-settings-${hash}.json`,
     '--plugin-dir', fwd(path.resolve(__dirname, '..')),
-    '--add-dir', `${base}/worker-out-${hash}`,
+    '--add-dir', `${base}/worker-out-${hash}`, `${base}/review-trees`,
     '--strict-mcp-config',
     '--tools', 'Read,Edit,Bash',
     '--permission-mode', 'dontAsk',
@@ -203,6 +203,7 @@ test('claudeWords: exact order and forward slashes', () => {
   assert.equal(profile.settingsPath(p.root), words[3]);
   assert.equal(profile.outboxDir(p.root), words[7]);
   assert.equal(profile.pluginRoot(), words[5]);
+  assert.equal(words[8], `${base}/review-trees`, 'the review trees of mr-review, read-only by the hook');
   assert.equal(profile.verdictPath(p.root), `${base}/worker-canary-${hash}.json`);
   assert.equal(profile.logPath(p.root), `${base}/worker-canary-${hash}.log`);
 });

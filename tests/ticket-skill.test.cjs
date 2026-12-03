@@ -66,7 +66,43 @@ test('rule text: two owner gates, approval before push, only the lead writes sta
   assert.match(read(path.join(SKILL, 'stages', '08-deliver.md')), /unattended\.enabled/);
   assert.match(read(path.join(SKILL, 'stages', '08-deliver.md')), /not `ghorc:release`/);
   assert.match(read(path.join(SKILL, 'stages', '06-review.md')), /review\.maxFixRounds/);
-  assert.doesNotMatch(skillFiles().map(read).join('\n'), /\b3 (fix )?rounds\b/);
+  // 1.1.0: the Review stage has its own cap of 3 code-changing fix rounds (the owner's order); elsewhere no "3 rounds"
+  const review = read(path.join(SKILL, 'stages', '06-review.md')).replace(/\s+/g, ' ');
+  assert.match(review, /At most 3 rounds that change product code; `review\.maxFixRounds` governs lead packages/);
+  const others = skillFiles().filter((f) => !f.endsWith('06-review.md'));
+  assert.doesNotMatch(others.map(read).join('\n'), /\b3 (fix )?rounds\b/);
+});
+
+test('1.1.0: Review runs the review engine by default, with acceptance and triggered lenses and a UI check', () => {
+  const review = read(path.join(SKILL, 'stages', '06-review.md')).replace(/\s+/g, ' ');
+  assert.match(review, /runs the review engine of `\/ghorc:mr-review`/);
+  assert.match(review, /by default, at every size/);
+  assert.match(review, /the three skill runners \(`ghorc:skill-reviewer`/);
+  assert.match(review, /the acceptance lens `acc` \(`ghorc:reviewer`, sonnet, medium\), always/);
+  assert.match(review, /`sec` whenever the change touches authentication, sessions, cookies, security headers,/);
+  assert.match(review, /secrets or input validation \(never skipped/);
+  assert.match(review, /never from reading the diff/);
+  assert.match(review, /one `ghorc:finding-verifier` per report/);
+  assert.match(review, /--mode ticket/);
+  assert.match(review, /to the same `acc` reviewer/);
+  assert.match(review, /a visual check is required/);
+  assert.match(review, /`UI not verified: <why>` under `Residual risks`/);
+  assert.match(review, /ticket\.cjs" reviewed <slug>/);
+  assert.doesNotMatch(review, /may instead use the merge request engine/);
+  assert.match(review, /Make the review tree of engine\.md/);
+  assert.match(review, /Remove each review tree with/);
+  assert.match(review, /scripts\/review-tree\.cjs" remove --repo <repo> --tree <tree>`/);
+  assert.match(review, /scripts\/review-tree\.cjs" add --repo <repo> --head <head> --slug <slug>`/);
+  assert.doesNotMatch(review, /git worktree (add|remove)/);
+  const fr = review.replace(/\s+/g, ' ');
+  assert.match(fr, /`git status --porcelain` of the ticket worktree, of the user's own checkout/);
+  assert.match(fr, /re-run `\/code-review` \(a skill runner, code `cr`\) on the fix increment's range `<last reviewed sha>\.\.\.HEAD`/);
+  assert.match(fr, /one verifier per report \(`acc` and `cr`, also when empty\)/);
+  assert.match(fr, /also for an empty one and for `sr`/);
+  assert.match(review, /one `ghorc:finding-verifier` per report \(opus, max\)/);
+  const skill = read(path.join(SKILL, 'SKILL.md'));
+  assert.match(skill, /Review is the same at both sizes: the full review engine/);
+  assert.doesNotMatch(skill, /one reviewer in Review/);
 });
 
 test('every Agent example names subagent_type and model', () => {

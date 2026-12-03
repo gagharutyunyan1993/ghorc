@@ -40,7 +40,7 @@ Since 1.0.0 every key below is part of the stable surface ([stability.md](stabil
     "statePath": "STATE.md",
     "handoffPath": "HANDOFF.md"
   },
-  "review": { "maxFixRounds": 2, "enabled": false, "level": "" },
+  "review": { "maxFixRounds": 2, "enabled": true, "level": "" },
   "project": {
     "host": "auto",
     "repo": "",
@@ -394,8 +394,8 @@ Experimental until `/ghorc:mr-review` has run against a real code host.
 closure check (closed or not closed with evidence per finding, plus a scan of the fix diff for new P0/P1), not a full
 re-review. P0/P1 still open after the last round: the package is blocked and the lead narrows the task.
 
-`enabled` (false): `/ghorc:mr-review` may run in this project ([review.md](review.md)); without a project file it is
-always available. `level` (`""`): the review
+`enabled` (true): `/ghorc:mr-review` may run in this project ([review.md](review.md)); only an explicit `false` stops
+it (an unset key means on since 1.1.0), and without a project file it is always available. `level` (`""`): the review
 depth, one of `low`, `medium`, `high`, `xhigh`, `max`; empty falls through to the next source. The depth is an
 argument to the finders and never a tab's `--effort`. Precedence, first match wins: the `[level]` argument of the
 command; `review.level`; the user key `repos.<origin>`; the plugin option `reviewLevel`; then `high`. The review skill

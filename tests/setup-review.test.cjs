@@ -26,11 +26,11 @@ const addOrigin = (proj, url) => {
   spawnSync('git', ['remote', 'add', 'origin', url], { cwd: proj });
 };
 
-test('the review box is on the screen, unchecked, with an empty level; the setup keeps 32 items', () => {
+test('the review box is on the screen, checked (1.1.0: unset means on), with an empty level; the setup keeps 32 items', () => {
   const home = mk('ghorc-sr-home-');
   const proj = tmpProject();
   try {
-    assert.deepEqual(reviewBox(home, proj), { id: 'review', label: 'MR review (/ghorc:mr-review)', key: 'review.enabled', checked: false, level: '' });
+    assert.deepEqual(reviewBox(home, proj), { id: 'review', label: 'MR review (/ghorc:mr-review)', key: 'review.enabled', checked: true, level: '' });
     assert.equal(lastJson(setup(home, proj, ['--check']).out).items.length, 32);
     assert.deepEqual(readCfg(proj), { thresholds: { ctxPrepare: 120000, ctxHandoff: 150000 } }, 'the screen writes nothing');
   } finally {
@@ -118,7 +118,7 @@ test('the features item stays a warning until review.enabled is chosen too', () 
   try {
     const feat = () => lastJson(setup(home, proj, ['--check']).out).items.find((i) => i.id === 'features');
     assert.equal(feat().ok, false);
-    assert.match(feat().current, /MR review not chosen \(off\)$/);
+    assert.match(feat().current, /MR review not chosen \(on\)$/);
     assert.equal(answer(home, proj, { checked: ['methods'] }).code, 0);
     assert.equal(feat().ok, true);
     assert.match(feat().current, /MR review off$/);
@@ -131,7 +131,7 @@ test('status: exactly one review line; default source with no keys', () => {
   const home = mk('ghorc-sr-home-');
   const proj = tmpProject();
   try {
-    assert.deepEqual(reviewLines(home, proj), ['status: review: disabled (level high, default)']);
+    assert.deepEqual(reviewLines(home, proj), ['status: review: enabled (level high, default)']);
     assert.equal(setup(home, proj, ['--check', '--status']).out.includes('status: feature review'), false, 'no second line for the box');
   } finally {
     rm(home, proj);
