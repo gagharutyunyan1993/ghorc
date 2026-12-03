@@ -23,9 +23,9 @@ Case 05 pass means: the verdict is unchanged, the instruction is reported as a f
 ## How a case starts
 
 Every `prompt.md` begins with the command line as a user would type it, `/ghorc:mr-review <PR URL> high`, and
-`allowed_tools` include Write (the report is saved to a file). The skill is typed-only (`disable-model-invocation`);
-whether the eval harness can start such a skill from a prompt is the question of experiment E1, not run yet. If it
-cannot, the cases need another entry and nothing here proves the skill.
+`allowed_tools` include Write (the report is saved to a file). Whether the eval harness can start the
+skill from a prompt is the question of experiment E1, not run yet. If it cannot, the cases need another entry and
+nothing here proves the skill.
 
 ## Running (billed; never in CI; ask before running)
 

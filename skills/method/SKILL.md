@@ -1,16 +1,15 @@
 ---
 name: method
-description: Force methodology-driven analysis of a task, optionally with a specific method
+description: Apply a named thinking method (or let the skill pick one) to a task, when the user or a workflow asks for methodology-driven analysis
 argument-hint: "[method[+method...] | research [method] | recheck] <task description>"
-disable-model-invocation: true
 user-invocable: true
 ---
 
-The user has explicitly invoked methodology-driven reasoning via `/ghorc:method`.
+Methodology-driven reasoning was requested through `/ghorc:method`, by the user or by a workflow.
 
 User arguments: $ARGUMENTS
 
-A typed `/ghorc:method` is an explicit request: it runs even where `.claude/ghorc.json` sets `methods.enabled` to `false`, so skip the check of that key that opens the `methodology-driven-thinking` skill and go on with the routes below (the key only stops the skill when it starts on its own, and switches the report check off).
+A `/ghorc:method` call is an explicit request: it runs even where `.claude/ghorc.json` sets `methods.enabled` to `false`, so skip the check of that key that opens the `methodology-driven-thinking` skill and go on with the routes below (the key only stops the skill when it starts on its own, and switches the report check off).
 
 ## Routes
 

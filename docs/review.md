@@ -15,7 +15,8 @@ reviews a task queue.
 
 - The one URL with `/merge_requests/<n>` or `/pull/<n>` is the target. Any other URL or text is the ticket: the
   intent of the change, read with a matching tool when one is installed.
-- The skill runs only when you type it (`disable-model-invocation: true`); the model does not start it on its own.
+- You can type it, and the model may start it too (for example when a project rule says to review after delivery). A
+  review the model started stops at the offer line and posts nothing until you say yes in the conversation.
 - `--simplify` is accepted for later. The built-in finder layer is not part of this release, so the flag only adds the
   line `built-in layer not available, ran lens pass only`.
 - A project that has a `.claude/ghorc.json` must have `review.enabled` set to `true`: tick the review box of

@@ -498,7 +498,7 @@ The decision methods and the red-team critic that ship with ghorc: the skill `gh
 and the agents `ghorc:red-team-critic` and `ghorc:evidence-scout` with their report check
 ([hooks.md](hooks.md#report-checkcjs)). `enabled` (true): they are on. `false`: the skill stops at its first step (it reads `.claude/ghorc.json` in the project root with the Read tool, no
 shell command, stops on `false` and points to `/ghorc:setup`; a missing or unreadable file, or any other value, means it
-goes on) and the report check does nothing in this project. A typed `/ghorc:method` is an explicit request and runs
+goes on) and the report check does nothing in this project. A `/ghorc:method` call is an explicit request and runs
 anyway. The two agents stay callable, and the skill listing still shows the skill; to remove them altogether disable the
 plugin. `node scripts/check-config.cjs --get methods.enabled` prints the merged value (`true`, `false` or `no-project`)
 for scripts. Without a `.claude/ghorc.json` the methods are on and `--get` prints `no-project`. `/ghorc:setup` item `features`
