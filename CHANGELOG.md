@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.1 - 2026-12-03
+
+### Fixed
+- `mr-review` and `method` no longer set `disable-model-invocation`, so the model can start them (a project rule that
+  says to review after delivery, an agent workflow that loads a method). A review the model started still stops at
+  the offer line of step 8 and posts nothing without the user's go. Their descriptions now say when to use them.
+
 ## 1.0.0 - 2026-12-03
 
 ### Added

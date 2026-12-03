@@ -30,9 +30,9 @@ const D7 = 'built-in layer not available, ran lens pass only';
 const VERDICTS = ['ACCEPT', 'ACCEPT_WITH_NOTES', 'CHANGES_REQUIRED', 'BLOCKED'];
 const DEPTHS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
-test('frontmatter: name, typed-only, argument hint, short description, no allowed-tools', () => {
+test('frontmatter: name, model-invocable, argument hint, short description, no allowed-tools', () => {
   assert.equal(fm.name, 'mr-review');
-  assert.equal(fm['disable-model-invocation'], 'true');
+  assert.notEqual(fm['disable-model-invocation'], 'true');
   assert.equal(fm['argument-hint'], '[ticket] <MR|PR URL> [level] [--simplify]');
   assert.ok(fm.description.length > 0 && fm.description.length <= 300, `description is ${fm.description.length} chars`);
   const head = skill.match(/^---\n([\s\S]*?)\n---\n/)[1];
