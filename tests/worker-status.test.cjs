@@ -149,6 +149,28 @@ function livePid() {
 }
 const startOf = (pid) => String(require('../scripts/lib/workers.cjs').processId(pid).start);
 
+// The hook runs as a child process, so the exec seam of processId cannot be reached from here. On Windows the identity read is
+// a PowerShell CIM call, which took longer than its timeout on a loaded CI runner and left the pid map without a start time.
+// A preload answers that one call (a live pid has a fixed start, a dead pid no answer); other child calls run as usual.
+const FAKE_START = (pid) => `638000000${String(pid).padStart(9, '0')}`;
+const FAKE_PRELOAD = `
+const cp = require('node:child_process');
+const real = cp.execFileSync;
+cp.execFileSync = function (program, args, ...rest) {
+  const m = /ProcessId=([0-9]+)[^]*CreationDate/.exec(String((args || [])[(args || []).length - 1] || ''));
+  if (!m) return real.call(this, program, args, ...rest);
+  const pid = Number(m[1]);
+  try { process.kill(pid, 0); } catch (e) { if (e.code !== 'EPERM') return ''; }
+  return '638000000' + String(pid).padStart(9, '0') + '|C:/fake/node.exe|node.exe';
+};
+`;
+function fakeIdentityEnv(sb) {
+  if (process.platform !== 'win32') return {};
+  const file = path.join(sb.dir, 'fake-identity.cjs');
+  fs.writeFileSync(file, FAKE_PRELOAD);
+  return { NODE_OPTIONS: `--require "${file.split(path.sep).join('/')}"` };
+}
+
 function childEnv(sb, extra = {}) {
   return {
     ...process.env,
@@ -256,7 +278,7 @@ test('P-F7 clear-chain: after /clear a tmux worker without launcher env is found
   const sb = sandbox();
   const reg = register(sb, 1, { host: 'tmux' });
   const pid = livePid();
-  const env = { CLAUDE_PID: String(pid) }; // no GHORC_WORKER_UUID, no GHORC_ROLE
+  const env = { CLAUDE_PID: String(pid), ...fakeIdentityEnv(sb) }; // no GHORC_WORKER_UUID, no GHORC_ROLE
   ok(hook(sb, 'session-start.cjs', payload(sb, reg, 'SessionStart', { source: 'startup' }), { env }));
   let st = readStatus(sb, reg);
   assert.equal(st.state, 'starting');
@@ -264,7 +286,7 @@ test('P-F7 clear-chain: after /clear a tmux worker without launcher env is found
   assert.equal(st.session_id, reg.uuid);
   const map = JSON.parse(fs.readFileSync(path.join(sb.W, C.fileName('pidmap', pid)), 'utf8'));
   assert.deepEqual([map.uuid, map.session_id], [reg.uuid, reg.uuid]);
-  assert.equal(map.claude_start, startOf(pid), 'the map carries the start time of the claude process');
+  assert.equal(map.claude_start, process.platform === 'win32' ? FAKE_START(pid) : startOf(pid), 'the map carries the start time of the claude process');
   // /clear: a new session id; only the pid map can find the registration
   const cleared = { session_id: 'sess-after-clear', hook_event_name: 'SessionStart', source: 'clear', cwd: sb.root, transcript_path: sb.transcript };
   hook(sb, 'session-start.cjs', cleared, { env });
