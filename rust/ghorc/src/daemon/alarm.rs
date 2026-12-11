@@ -3,7 +3,9 @@
 //! alert as JSON on its stdin. The command is polled, never waited for, so the core is not locked
 //! while it works. One command per alert at a time; while the alert burns the command is called
 //! again every `repeat_ms` (0: once). `notified` in the alert record is the memory of it, so a
-//! restart of the daemon neither raises the alert again nor calls the command at once.
+//! restart of the daemon neither raises the alert again nor calls the command at once. An alert
+//! that goes and comes back (a heartbeat that is late every other time) has no `notified` again:
+//! the moment of the last call of each `id` is kept here, and a new burn waits for `repeat_ms` too.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -34,16 +36,17 @@ pub struct Alarm {
     pub timeout_s: u64,
     env: EnvVars,
     flights: HashMap<String, Flight>,
+    /// The last call by alert id, while it is younger than `repeat_ms` (an alert raised again).
+    called: HashMap<String, u64>,
 }
 
-/// Whether the command is to be called for `a` at `now`.
-pub fn due(a: &Alert, now: u64, repeat_ms: u64) -> bool {
+/// Whether the command is to be called for `a` at `now`; `last` is the last call of its `id` that
+/// this process made.
+pub fn due(a: &Alert, now: u64, repeat_ms: u64, last: Option<u64>) -> bool {
+    let after = |at: u64| now >= at.saturating_add(repeat_ms);
     match &a.notified {
-        None => true,
-        Some(n) => {
-            let last = parse_rfc3339(&n.last_at);
-            repeat_ms > 0 && last.is_none_or(|at| now >= at.saturating_add(repeat_ms))
-        }
+        None => last.is_none_or(after),
+        Some(n) => repeat_ms > 0 && parse_rfc3339(&n.last_at).is_none_or(after),
     }
 }
 
@@ -65,6 +68,7 @@ impl Alarm {
             timeout_s: COMMAND_S,
             env: run::build_env(None, "ghorc", "alarm", &daemon),
             flights: HashMap::new(),
+            called: HashMap::new(),
         }
     }
 
@@ -145,10 +149,14 @@ impl Alarm {
         log: &dyn Fn(&str),
     ) -> Result<()> {
         self.reap(core, log)?;
+        self.called
+            .retain(|_, at| now < at.saturating_add(self.repeat_ms));
         for mut a in core.store.alerts()? {
-            if self.flights.contains_key(&a.id) || !due(&a, now, self.repeat_ms) {
+            let last = self.called.get(&a.id).copied();
+            if self.flights.contains_key(&a.id) || !due(&a, now, self.repeat_ms, last) {
                 continue;
             }
+            self.called.insert(a.id.clone(), now);
             let count = a.notified.as_ref().map_or(0, |n| n.count) + 1;
             let started = self.launch(&a, count);
             if let Err(m) = &started {

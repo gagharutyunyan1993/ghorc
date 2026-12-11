@@ -25,16 +25,6 @@ pub(super) struct WatchState {
     pub(super) high: BTreeMap<(String, String), u32>,
 }
 
-/// An alert that must burn.
-struct Want {
-    id: String,
-    kind: AlertKind,
-    project: Option<String>,
-    run_id: Option<String>,
-    message: String,
-    since: String,
-}
-
 pub fn kind_name(kind: AlertKind) -> String {
     serde_json::to_value(kind)
         .ok()
@@ -88,21 +78,13 @@ impl<S: Store, E: Executor> Core<S, E> {
             }
         }
         for w in wanted.iter().filter(|w| !burning.contains(&w.id)) {
-            let alert = Alert {
-                id: w.id.clone(),
-                kind: w.kind,
-                since: w.since.clone(),
-                project: w.project.clone(),
-                run_id: w.run_id.clone(),
-                message: w.message.clone(),
-                notified: None,
-            };
-            self.store.raise_alert(&alert, now)?;
+            self.store.raise_alert(w, now)?;
         }
         Ok(())
     }
 
-    fn wanted(&mut self, now: u64, burning: &BTreeSet<String>) -> Result<Vec<Want>> {
+    /// The alerts that must burn, not yet notified.
+    fn wanted(&mut self, now: u64, burning: &BTreeSet<String>) -> Result<Vec<Alert>> {
         use AlertKind::*;
         let old = std::mem::take(&mut self.watch.seen);
         let mut seen = BTreeMap::new();
@@ -112,20 +94,21 @@ impl<S: Store, E: Executor> Core<S, E> {
             id.extend(key.into_iter().flatten().map(String::from));
             let [project, run_id] = key.map(|k| k.map(String::from));
             let (id, since) = (id.join(":"), rfc3339(since));
-            Want {
+            Alert {
                 id,
                 kind,
+                since,
                 project,
                 run_id,
                 message,
-                since,
+                notified: None,
             }
         };
         // A condition that must hold for `after_s` first (it burns already: no wait).
-        let mut timed = |w: Want, after_s: u64| {
+        let mut timed = |w: Alert, after_s: u64| {
             let since = held(&old, &mut seen, &w.id, now);
             let ripe = burning.contains(&w.id) || now.saturating_sub(since) >= after_s * 1000;
-            ripe.then(|| Want {
+            ripe.then(|| Alert {
                 since: rfc3339(since),
                 ..w
             })

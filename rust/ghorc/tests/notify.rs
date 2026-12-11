@@ -115,3 +115,34 @@ fn failures_have_their_codes_and_say_nothing_of_the_token() {
     child.stdin.take().unwrap().write_all(b"nope").unwrap();
     assert_eq!(child.wait_with_output().unwrap().status.code(), Some(2));
 }
+
+#[test]
+fn a_curlrc_of_the_profile_is_not_read() {
+    // curl reads `.curlrc` of the profile unless `-q` comes first; this one would trace the
+    // request, token and all, into a file.
+    let home = profile("notify-curlrc", TOKEN, "-100777");
+    let trace = home.join("trace.txt");
+    let rc = format!(
+        "verbose\ntrace-ascii = \"{}\"\n",
+        trace.to_string_lossy().replace('\\', "/")
+    );
+    for name in [".curlrc", "_curlrc"] {
+        std::fs::write(home.join(name), &rc).unwrap();
+    }
+    let api = Receiver::start(200, Duration::ZERO);
+    let out = notify(&home, &api.url).wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    assert_eq!(api.count(), 1);
+    assert!(!trace.exists(), "curl read the .curlrc of the profile");
+    assert!(!said(&out).contains("T0KEN"));
+}
+
+#[test]
+fn only_a_2xx_answer_is_a_delivery() {
+    let home = profile("notify-3xx", TOKEN, "-100777");
+    let api = Receiver::start(302, Duration::ZERO);
+    let out = notify(&home, &api.url).wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(5), "{}", said(&out));
+    assert!(said(&out).contains("302"), "{}", said(&out));
+    assert!(!said(&out).contains("T0KEN"), "{}", said(&out));
+}

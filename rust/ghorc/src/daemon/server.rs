@@ -85,25 +85,20 @@ impl ServerOptions {
             let value = it
                 .next()
                 .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
-            let seconds = || {
-                value
-                    .parse::<u64>()
-                    .map_err(|_| format!("{flag}: not a number"))
+            let number = |zero_ok: bool| {
+                (value.parse::<u64>().ok().filter(|n| zero_ok || *n > 0)).ok_or_else(|| {
+                    format!(
+                        "{flag}: not a {}number",
+                        if zero_ok { "" } else { "positive " }
+                    )
+                })
             };
-            let number = || value.parse::<usize>().ok().filter(|n| *n > 0);
             match flag.as_str() {
                 "--home" => o.home = PathBuf::from(value),
                 "--pipe" => o.pipe = value.clone(),
-                "--slots" => o.slots = number().ok_or("--slots: not a positive number")? as u32,
-                "--max-connections" => {
-                    o.max_connections =
-                        number().ok_or("--max-connections: not a positive number")?
-                }
-                "--min-free-memory-mib" => {
-                    let n = value.parse::<u64>();
-                    o.min_free_memory_mib =
-                        Some(n.map_err(|_| "--min-free-memory-mib: not a number")?);
-                }
+                "--slots" => o.slots = number(false)? as u32,
+                "--max-connections" => o.max_connections = number(false)? as usize,
+                "--min-free-memory-mib" => o.min_free_memory_mib = Some(number(true)?),
                 "--alarm-cmd" => {
                     let cmd = serde_json::from_str::<Vec<String>>(value).ok();
                     o.alarm_cmd = Some(
@@ -111,9 +106,9 @@ impl ServerOptions {
                             .ok_or("--alarm-cmd: not a JSON array")?,
                     );
                 }
-                "--alarm-repeat-s" => o.alarm_repeat_s = seconds()?,
-                "--stuck-after-s" => o.stuck_after_s = seconds()?,
-                "--idle-after-s" => o.idle_after_s = seconds()?,
+                "--alarm-repeat-s" => o.alarm_repeat_s = number(true)?,
+                "--stuck-after-s" => o.stuck_after_s = number(true)?,
+                "--idle-after-s" => o.idle_after_s = number(true)?,
                 other => return Err(format!("unknown option {other}\n{USAGE}")),
             }
         }

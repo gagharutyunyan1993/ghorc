@@ -1204,6 +1204,27 @@ fn a_failing_command_is_written_down<S: Store>(make: Make<S>) {
     );
 }
 
+fn a_flapping_alert_is_not_called_again_before_the_repeat<S: Store>(make: Make<S>) {
+    let dir = TempDir::new();
+    let calls = dir.0.join("calls.txt").to_string_lossy().into_owned();
+    let (mut c, mut alarm) = alarm_over(
+        make,
+        &dir,
+        &["cmd.exe", "/c", "more", ">>", &calls],
+        3_600_000,
+    );
+    // A heartbeat every 32 s at `interval_s` 10: missed for 2 s of each 32, again and again.
+    for s in 0..=320 {
+        if s % 32 == 0 {
+            beat(&mut c, s, 0, 0);
+        }
+        settle_alarm(&mut c, &mut alarm, T0 + s * 1000);
+    }
+    assert!(count_kind(&c, "alert_raised") >= 9, "the alert did flap");
+    let said = std::fs::read_to_string(&calls).unwrap_or_default();
+    assert_eq!(said.matches("engine_heartbeat_missed").count(), 1, "{said}");
+}
+
 macro_rules! both {
     ($($name:ident),* $(,)?) => {
         mod memory {
@@ -1255,4 +1276,5 @@ both!(
     the_alarm_command_repeats_while_the_alert_burns,
     a_hung_command_is_killed_and_does_not_hold_the_next,
     a_failing_command_is_written_down,
+    a_flapping_alert_is_not_called_again_before_the_repeat,
 );

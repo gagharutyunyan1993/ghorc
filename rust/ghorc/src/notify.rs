@@ -7,6 +7,7 @@
 //!
 //! Exit codes: 0 sent; 2 the call or the alert on stdin is wrong; 3 the token or the chat id is
 //! missing or unusable; 4 no `curl.exe`; 5 curl failed (the network, or an answer other than 2xx).
+//! `curl -q` comes first: a `.curlrc` of the profile must not turn the request into a trace.
 
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
@@ -14,10 +15,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 /// The Bot API of the real service; `--api` replaces it (tests).
 pub const API: &str = "https://api.telegram.org";
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const STDIN_MAX: u64 = 64 * 1024;
 const TEXT_MAX: usize = 1000;
 
@@ -80,7 +81,7 @@ fn config(api: &str, token: &str, chat: &str, text: &str) -> String {
     );
     format!(
         "url = {url}\ndata-urlencode = {chat}\ndata-urlencode = {text}\nsilent\nshow-error\nfail\n\
-         connect-timeout = 10\nmax-time = 30\n"
+         output = \"NUL\"\nwrite-out = \"%{{http_code}}\"\nconnect-timeout = 10\nmax-time = 30\n"
     )
 }
 
@@ -141,7 +142,7 @@ pub fn run(args: &[String], input: &mut dyn Read, profile: Option<&Path>) -> Res
     let chat = secret(&dir, "telegram-chat-id.txt")?;
     let cfg = config(api, &token, &chat, &text_of(&alert));
     let mut child = Command::new(curl_path())
-        .args(["-K", "-"])
+        .args(["-q", "-K", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -157,7 +158,9 @@ pub fn run(args: &[String], input: &mut dyn Read, profile: Option<&Path>) -> Res
     let out = child
         .wait_with_output()
         .map_err(|_| (5, "curl did not finish".to_string()))?;
-    if wrote.is_ok() && out.status.success() {
+    // The body is discarded (`output`): what curl prints is the status of the answer.
+    let http = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if wrote.is_ok() && out.status.success() && http.starts_with('2') {
         return Ok(());
     }
     // What curl says about itself, without the token, one line.
@@ -173,7 +176,7 @@ pub fn run(args: &[String], input: &mut dyn Read, profile: Option<&Path>) -> Res
         .status
         .code()
         .map_or("none".to_string(), |c| c.to_string());
-    Err((5, format!("curl exit {code}: {line}")))
+    Err((5, format!("curl exit {code}, http {http}: {line}")))
 }
 
 #[cfg(test)]
