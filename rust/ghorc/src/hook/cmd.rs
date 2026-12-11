@@ -19,7 +19,7 @@
 //! is matched as written, as in 1.1.x (`hooks.md:239`).
 //!
 //! Left out of the port, by the approved differences: the `<tmp>/workers/` and `worker.cjs` forms
-//! (О13), `hcSendTargets` (О5), `isPaneSend` and the interlocutor (О6).
+//! (O13), `hcSendTargets` (O5), `isPaneSend` and the interlocutor (O6).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashSet};
@@ -50,6 +50,11 @@ impl Re {
     /// JS `test`.
     pub(crate) fn test(&self, s: &str) -> bool {
         self.re.is_match(s)
+    }
+
+    /// JS `m = re.exec(s); m && m.index === 0` (`cmd.cjs:1021-1022`).
+    pub(crate) fn at_start(&self, s: &str) -> bool {
+        self.re.find(s).is_some_and(|m| m.start() == 0)
     }
 
     fn span(&self, c: &Captures) -> (usize, usize) {
@@ -253,8 +258,9 @@ const SHELLS: &str = r"(?:\S*[\\/])?(?:bash|sh|zsh|dash|ksh|cmd|powershell|pwsh)
 /// env with a path and its options (cmd.cjs:173-179). JS `-(?![iv0]*S\S)\w*` (an option that is
 /// not an attached `-S` string) is spelled as the words it allows: `-`, then `[iv0]*`, then
 /// nothing, `s` alone, or a word character other than `i v 0 s` and the rest; the `\s+` after it
-/// makes it a whole word either way. `--(?=\s)` before `\s+` is plain `--`.
-const ENV_WRAPPER: &str = r"(?:\S*[\\/])?env(?:\.exe)?\s+(?:(?:-[iv0]*[uCa]\s+\S+|-[iv0]*(?:[^\Wiv0s]\w*|s)?|--(?:unset|chdir|argv0)\s+\S+|--|--[\w-]+(?:=\S*)?|[A-Za-z_][A-Za-z0-9_]*=\S*)\s+)*(?:-[iv0]*S(?<la>\S))?";
+/// makes it a whole word either way (`[^\Wiv0s]` written as its set, see `NOT_START`).
+/// `--(?=\s)` before `\s+` is plain `--`.
+const ENV_WRAPPER: &str = r"(?:\S*[\\/])?env(?:\.exe)?\s+(?:(?:-[iv0]*[uCa]\s+\S+|-[iv0]*(?:[A-HJ-RT-UW-Za-hj-rt-uw-z1-9_]\w*|s)?|--(?:unset|chdir|argv0)\s+\S+|--|--[\w-]+(?:=\S*)?|[A-Za-z_][A-Za-z0-9_]*=\S*)\s+)*(?:-[iv0]*S(?<la>\S))?";
 const XARGS_WRAPPER: &str =
     r"(?:\S*[\\/])?xargs(?:\.exe)?\s+(?:(?:-[InPsEdaLJ]\s*\S+|--[\w-]+(?:=\S+)?|-\w+)\s+)*";
 re!(
@@ -295,7 +301,7 @@ re!(
     )
 );
 // The slot wrapper up to `run`; its options are read word by word (peel_slot). v2: `ghorc
-// run [options] -- cmd` (О4); the 1.1.x `node heavy-slot.cjs run` stays readable until H4.
+// run [options] -- cmd` (O4); the 1.1.x `node heavy-slot.cjs run` stays readable until H4.
 re!(
     SLOT_START,
     true,
@@ -698,8 +704,9 @@ const PS_DQ: &str = r#""(?:[^"\x60]|\x60[\s\S])*""#;
 const SQ: &str = "'[^']*'";
 /// JS `(?!start\b)\w+` before `\s+` is a whole word other than `start` (any case), spelled out:
 /// in `cmd /c start "title" hc run claude` the title is blanked, not inlined.
-const NOT_START: &str =
-    r"(?:[^\Ws]\w*|s(?:[^\Wt]\w*)?|st(?:[^\Wa]\w*)?|sta(?:[^\Wr]\w*)?|star(?:[^\Wt]\w*)?|start\w+)";
+/// `[^\Ws]` is written as the word characters without `s` and `S` (the same set; a negated
+/// negated class costs the `regex` crate milliseconds to fold under `i`).
+const NOT_START: &str = r"(?:[A-RT-Za-rt-z0-9_]\w*|s(?:[A-SU-Za-su-z0-9_]\w*)?|st(?:[B-Zb-z0-9_]\w*)?|sta(?:[A-QS-Za-qs-z0-9_]\w*)?|star(?:[A-SU-Za-su-z0-9_]\w*)?|start\w+)";
 const SHELLS_OTHER: &str = r"(?:\S*[\\/])?(?:bash|sh|zsh|dash|ksh|powershell|pwsh)(?:\.exe)?";
 const SHELL_CMD: &str = r"(?:\S*[\\/])?cmd(?:\.exe)?";
 const ENV_S_HEAD: &str = r"(?:\S*[\\/])?env(?:\.exe)?\s+(?:-\w+\s+)*?-S\s+";
@@ -1753,6 +1760,85 @@ pub fn variants(segment: &str) -> Vec<String> {
         }
     }
     out.out
+}
+
+// ---- built-in lists (P3, P4) ------------------------------------------------------------------
+
+/// A program in command position with its global options (`cmd.cjs:19-29`).
+fn prog(name: &str) -> String {
+    format!(r"^\s*(?:\S*[\\/])?{name}(?:\.exe)?(?:\s+-[\w-]+(?:=\S+)?)*\s+")
+}
+
+/// P3: what a subagent or a daemon attempt may not run (`cmd.cjs:47-63` without the worker
+/// lines, O13), plus `hc send` (O5) and the daemon verbs of `ghorc` (O14).
+pub(crate) static AGENT_START: LazyLock<Vec<Re>> = LazyLock::new(|| {
+    let (herdr, hc, tmux) = (prog("herdr"), prog("hc"), prog("tmux"));
+    let (wezterm, wtcli, wt, ghorc) = (prog("wezterm"), prog("wtcli"), prog("wt"), prog("ghorc"));
+    [
+        r"^\s*claude\b.*\s(?:-p|--print)\b".to_string(),
+        format!(r"{herdr}(?:agent\s+(?:start|prompt|send-keys)|pane\s+(?:run|send-keys|send-text)|tab\s+create)\b"),
+        format!(r"{hc}(?:run|exec|keys|interrupt|send)\b"),
+        format!(r"{tmux}(?:send-keys|send|paste-buffer|pasteb|new-window|neww|split-window|splitw|new-session|new|kill-pane|killp)\b"),
+        format!(r"{wezterm}cli\s+(?:send-text|spawn|split-pane|kill-pane)\b"),
+        format!(r"{wtcli}(?:new-tab|send-keys|kill-pane)\b"),
+        format!(r"{wt}(?:new-tab|nt|split-pane|sp)\b"),
+        r"^.*\bwarp(?:preview)?:\/\/".to_string(),
+        format!(r"{ghorc}(?:submit|cancel|drain|daemon)\b"),
+    ]
+    .iter()
+    .map(|p| Re::new(p, true))
+    .collect()
+});
+
+/// P4 while the config is invalid: the 1.1.x default heavy commands (`cmd.cjs:157-167`).
+pub(crate) static DEFAULT_HEAVY: LazyLock<Vec<Re>> = LazyLock::new(|| {
+    [
+        r"^npm\s+(?:run\s+)?test\b",
+        r"^npm\s+run\s+(?:test:\S+|wf:check|e2e)\b",
+        r"^npx\s+(?:playwright|vitest|jest)\b",
+        r"^(?:pytest|py\.test)\b",
+        r"^cargo\s+test\b",
+        r"^go\s+test\b",
+        r"^dotnet\s+test\b",
+        r"^make\s+(?:full|test|check)\b",
+        r"^(?:gradlew?|mvn)\s+(?:test|verify)\b",
+    ]
+    .iter()
+    .map(|p| Re::new(p, true))
+    .collect()
+});
+
+re!(GHORC_RUN, true, r"^(?:\S*[\\/])?ghorc(?:\.exe)?\s+run\s");
+
+/// O4: a reading of a segment that is `ghorc run [options] -- cmd` with `--slot heavy` (or
+/// `--slot=heavy`) among the options. The daemon holds the slot; P4 lets the command through.
+pub fn heavy_slot_wrapped(variant: &str) -> bool {
+    let v = ENV_PREFIX.strip(trim(variant));
+    if !GHORC_RUN.test(&v) {
+        return false;
+    }
+    let words = split_ws(&v);
+    let mut i = 2;
+    while i < words.len() {
+        let w = words[i];
+        if w == "--" {
+            return false;
+        }
+        if w.eq_ignore_ascii_case("--slot=heavy") {
+            return words[i + 1..].contains(&"--");
+        }
+        if w.eq_ignore_ascii_case("--slot") {
+            if words
+                .get(i + 1)
+                .is_some_and(|n| n.eq_ignore_ascii_case("heavy"))
+            {
+                return words[i + 2..].contains(&"--");
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// True when `hit` accepts a form of a segment (cmd.cjs:1015-1027); each distinct segment once. `hit` gets one variant and

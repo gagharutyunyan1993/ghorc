@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
-const { runScript, isDeny, tmpProject, sid } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, sid, HOOK_BIN, AGENT_ENV } = require('./helpers.cjs');
 const slots = require('../scripts/lib/slots.cjs');
 const { hookIn, world, deadPid, exitedPid, sleepNode, exitNode, wait, waitClaim } = require('./slots-helpers.cjs');
 
@@ -165,7 +165,7 @@ test('hook: subagents and workers are still denied as before, with or without sl
   const r = runScript('heavy-check-guard.cjs', hookIn(w.cwd, 'make full', sid(), { agent_id: 'ag1' }), { env: w.env });
   assert.equal(isDeny(r), true);
   assert.match(JSON.parse(r.out).hookSpecificOutput.permissionDecisionReason, /only the lead/);
-  assert.equal(isDeny(runScript('heavy-check-guard.cjs', hookIn(w.cwd, 'make full'), { env: { ...w.env, GHORC_ROLE: 'worker' } })), true);
+  assert.equal(isDeny(runScript('heavy-check-guard.cjs', hookIn(w.cwd, 'make full'), { env: { ...w.env, ...AGENT_ENV } })), true);
 });
 
 test('the wrapper does not hide a heavy command from a subagent: heavyCommands are matched after `--`', () => {
@@ -180,6 +180,11 @@ test('the wrapper does not hide a heavy command from a subagent: heavyCommands a
   }
   assert.equal(isDeny(call('node scripts/heavy-slot.cjs status')), false);
   assert.equal(isDeny(call('node scripts/heavy-slot.cjs run -- git status')), false);
+  if (HOOK_BIN) {
+    // ghorc 2 (O4): `ghorc run` hides a heavy command only with --slot heavy
+    for (const c of ['ghorc run -- make full', 'ghorc run --label x -- npm run test:e2e', 'ghorc run --slot light -- make full']) assert.equal(isDeny(call(c)), true, c);
+    for (const c of ['ghorc run --slot heavy -- make full', 'ghorc run --label x --slot=heavy -- npm run test:e2e']) assert.equal(isDeny(call(c)), false, c);
+  }
 });
 
 test('heavySlots.slots above 8 is clipped to 8 with a warning; unusable values switch slots off', () => {

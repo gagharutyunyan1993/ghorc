@@ -1,12 +1,13 @@
-//! PreToolUse rules in plan order: P1 (`confine`), P2 (`secret`), P6 (`agent-guard.cjs`, with
-//! O16 and O17), P7 (`read_guard`); P3-P5 come with the command parser (H2).
+//! PreToolUse rules in plan order: P1 (`confine`), P2 (`secret`), P3-P5 (`shell.rs`, H2), P6 (the
+//! port of `agent-guard.cjs`, with O16 and O17), P7 (`read_guard`).
 
 use std::path::Path;
 
 use serde_json::Value;
 
-use super::Decision;
 use super::config::Config;
+use super::shell::{self, Command, Verdict};
+use super::{Decision, cannot_decide};
 
 /// The rules in plan order; the first deny is the answer. `tmp` is the ghorc temporary directory,
 /// `proc_cwd` the directory of this process (a relative `cwd` of the input is read from it).
@@ -35,6 +36,9 @@ pub fn pre_tool_use(
         Ok(None) => {}
         Err(e) => return super::cannot_decide(&format!("secret paths: {e}")),
     }
+    if let Some(d) = command_rules(input, cfg, var) {
+        return d;
+    }
     if let Some(reason) = agent_guard(input, cfg) {
         return Decision::Deny(6, "agent-guard", reason);
     }
@@ -42,6 +46,38 @@ pub fn pre_tool_use(
         return Decision::Deny(7, "read-guard", reason);
     }
     Decision::Allow
+}
+
+/// P3–P5 on a Bash or PowerShell command; the command is read at most once.
+fn command_rules(
+    input: &Value,
+    cfg: &Config,
+    var: &dyn Fn(&str) -> Option<String>,
+) -> Option<Decision> {
+    let tool = input.get("tool_name").and_then(Value::as_str)?;
+    if tool != "Bash" && tool != "PowerShell" {
+        return None;
+    }
+    let text = input
+        .pointer("/tool_input/command")
+        .and_then(Value::as_str)?;
+    // O16: a subagent (agent_id) or a daemon attempt (GHORC_RUN_ID); GHORC_ROLE is not read
+    let sub = truthy(input.get("agent_id")) || var("GHORC_RUN_ID").is_some_and(|v| !v.is_empty());
+    let git = shell::git_guard(cfg);
+    if !sub && cfg.invalid.is_none() && !(git.is_some() && shell::may_be_git(text)) {
+        return None;
+    }
+    let c = Command::read(text, tool == "PowerShell");
+    if sub && let Some(why) = shell::agent_start(&c) {
+        return Some(Decision::Deny(3, "heavy-check-guard", why));
+    }
+    match shell::heavy(&c, cfg, sub) {
+        Verdict::Pass => {}
+        Verdict::Deny(why) => return Some(Decision::Deny(4, "heavy-check-guard", why)),
+        Verdict::Undecided(what) => return Some(cannot_decide(&what)),
+    }
+    let why = shell::git(&c, git.as_deref()?)?;
+    Some(Decision::Deny(5, "git-guard", why))
 }
 
 /// JS truthiness of an input field.

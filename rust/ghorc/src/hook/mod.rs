@@ -10,6 +10,7 @@ pub mod paths;
 mod read_guard;
 mod rules;
 mod secret;
+pub mod shell;
 
 use std::io::{Read, Write};
 use std::panic::AssertUnwindSafe;

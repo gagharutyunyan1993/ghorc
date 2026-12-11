@@ -1,11 +1,12 @@
-//! State of the mock server, driven by an explicit clock: no pipe, no waiting.
+// State of the mock server, driven by an explicit clock: no pipe, no waiting. Included by
+// `mock.rs` once per store, so `Backend` and `new_mock` come from the module around it.
 
-use super::*;
+type M = Mock<Backend>;
 
 const T0: u64 = 1_000_000_000_000; // 2001-09-09T01:46:40Z
 
-fn mock(slots: u32) -> Mock {
-    Mock::new(
+fn mock(slots: u32) -> M {
+    new_mock(
         MockOptions {
             slots,
             ..MockOptions::default()
@@ -19,7 +20,7 @@ fn frame(proto: u32, cmd: &str, args: Value) -> Vec<u8> {
 }
 
 /// Sends a request at `T0 + at_s` seconds; returns the parsed response.
-fn call(m: &mut Mock, at_s: u64, cmd: &str, args: Value) -> Value {
+fn call(m: &mut M, at_s: u64, cmd: &str, args: Value) -> Value {
     let out = m
         .handle(T0 + at_s * 1000, &frame(PROTO, cmd, args))
         .expect("answered");
@@ -33,19 +34,19 @@ fn run_args(id: &str, sleep_s: &str) -> Value {
     })
 }
 
-fn submit(m: &mut Mock, at_s: u64, args: Value) -> Value {
+fn submit(m: &mut M, at_s: u64, args: Value) -> Value {
     let r = call(m, at_s, "submit", args);
     assert_eq!(r["ok"], true, "{r}");
     r["result"].clone()
 }
 
-fn get(m: &mut Mock, at_s: u64, id: &str) -> Value {
+fn get(m: &mut M, at_s: u64, id: &str) -> Value {
     let r = call(m, at_s, "get", json!({"project": "demo", "run_id": id}));
     assert_eq!(r["ok"], true, "{r}");
     r["result"]["run"].clone()
 }
 
-fn kinds(m: &mut Mock, at_s: u64) -> Vec<(u64, String, String)> {
+fn kinds(m: &mut M, at_s: u64) -> Vec<(u64, String, String)> {
     let r = call(m, at_s, "events", json!({"after": 0}));
     r["result"]["events"]
         .as_array()
@@ -253,7 +254,7 @@ fn cancelling_a_queued_run_never_starts_it_and_the_neighbour_keeps_running() {
 
 #[test]
 fn other_protocol_version_is_refused_without_effect_except_hello() {
-    let mut m = Mock::new(
+    let mut m = new_mock(
         MockOptions {
             proto: 2,
             ..MockOptions::default()
@@ -285,7 +286,7 @@ fn other_protocol_version_is_refused_without_effect_except_hello() {
 
 #[test]
 fn events_window_cursor_and_expiry() {
-    let mut m = Mock::new(
+    let mut m = new_mock(
         MockOptions {
             slots: 4,
             event_window: 3,
@@ -308,7 +309,7 @@ fn events_window_cursor_and_expiry() {
     assert_eq!(r["error"]["retry"], "never");
     assert_eq!(
         r["error"]["details"],
-        json!({"oldest_seq": 6, "latest_seq": 8, "epoch": m.epoch})
+        json!({"oldest_seq": 6, "latest_seq": 8, "epoch": m.store.epoch()})
     );
     // A cursor ahead of the daemon means its database was recreated.
     assert_eq!(
@@ -318,16 +319,16 @@ fn events_window_cursor_and_expiry() {
     // after = 0 reads from the oldest stored event and never expires.
     let r = call(&mut m, 1, "events", json!({"after": 0}));
     assert_eq!(r["result"]["events"][0]["seq"], 6);
-    assert_eq!(r["result"]["epoch"], m.epoch.as_str());
+    assert_eq!(r["result"]["epoch"], m.store.epoch());
     // A cursor of another epoch (another database) is expired even inside the window.
     let r = call(&mut m, 1, "events", json!({"after": 7, "epoch": "other"}));
     assert_eq!(error_code(&r), "cursor_expired");
-    let same = json!({"after": 7, "epoch": m.epoch});
+    let same = json!({"after": 7, "epoch": m.store.epoch()});
     assert_eq!(call(&mut m, 1, "events", same)["ok"], true);
     // list tells where to continue.
     let list = call(&mut m, 1, "list", json!({}));
     assert_eq!(list["result"]["as_of_seq"], 8);
-    assert_eq!(list["result"]["epoch"], m.epoch.as_str());
+    assert_eq!(list["result"]["epoch"], m.store.epoch());
     assert_eq!(list["result"]["runs"][0]["run_id"], "r3");
     // limit
     let r = call(&mut m, 1, "events", json!({"after": 5, "limit": 2}));
@@ -336,7 +337,7 @@ fn events_window_cursor_and_expiry() {
 
 #[test]
 fn dropped_reply_still_executes_and_counts_down() {
-    let mut m = Mock::new(
+    let mut m = new_mock(
         MockOptions {
             drop_reply: BTreeMap::from([("submit".to_string(), 1)]),
             ..MockOptions::default()
@@ -389,7 +390,7 @@ fn drain_refuses_new_runs_and_keeps_the_queue() {
 #[test]
 fn bad_frames_are_invalid_request_with_the_id_when_there_is_one() {
     let mut m = mock(1);
-    let bad = |m: &mut Mock, raw: &str| -> Value {
+    let bad = |m: &mut M, raw: &str| -> Value {
         serde_json::from_slice(&m.handle(T0, raw.as_bytes()).unwrap()).unwrap()
     };
     let r = bad(&mut m, "not json");
@@ -697,7 +698,7 @@ fn largest_run_args(n: usize) -> Value {
         "task": ctl(defaults::TASK_MAX_BYTES),
         "cmd": ["mock:sleep", "9", ctl(line)],
         "cwd": format!("C:/{}", ctl(defaults::CWD_MAX_UNITS - 3)),
-        "timeout_s": 3600, "start_within_s": 10_000_000_000_000_u64, "silence_s": u64::MAX / 2,
+        "timeout_s": 3600, "start_within_s": 604_800_u64, "silence_s": u64::MAX / 2,
         "priority": i32::MIN,
         "limits": {"memory_mib": u64::MAX, "cpu_max_percent": u32::MAX,
                    "processes_warn": u32::MAX, "processes_max": u32::MAX,
@@ -904,7 +905,7 @@ fn keys_over_the_caps_are_invalid_request_and_cancel_closes_nothing() {
             assert_eq!(r["error"]["details"]["field"], field, "{cmd}");
         }
     }
-    assert!(m.closed.is_empty(), "a key that cannot exist is not closed");
+    assert!(m.store.keys_closed_before(u64::MAX).unwrap().is_empty(), "a key that cannot exist is not closed");
     // At the cap: an ordinary not_found, and cancel closes the key.
     let at_cap = json!({"project": "p".repeat(defaults::PROJECT_MAX_BYTES),
                         "run_id": "r".repeat(defaults::RUN_ID_MAX_BYTES)});
@@ -913,7 +914,7 @@ fn keys_over_the_caps_are_invalid_request_and_cancel_closes_nothing() {
         "not_found"
     );
     assert_eq!(error_code(&call(&mut m, 0, "cancel", at_cap)), "not_found");
-    assert_eq!(m.closed.len(), 1);
+    assert_eq!(m.store.keys_closed_before(u64::MAX).unwrap().len(), 1);
 }
 
 #[test]
@@ -943,9 +944,8 @@ fn session_heartbeat_and_hold_over_a_cap_are_invalid_request_naming_the_field() 
         );
     }
     assert!(
-        m.sessions
-            .keys()
-            .all(|id| id.len() <= defaults::SESSION_ID_MAX_BYTES)
+        (m.store.sessions().unwrap().iter())
+            .all(|s| s.info.session_id.len() <= defaults::SESSION_ID_MAX_BYTES)
     );
 
     let hb = json!({"project": "demo", "engine": "e", "interval_s": 10, "ready": 0, "running": 0});
@@ -976,7 +976,7 @@ fn session_heartbeat_and_hold_over_a_cap_are_invalid_request_naming_the_field() 
     );
     assert_eq!(error_code(&r), "invalid_request");
     assert_eq!(r["error"]["details"]["field"], "label");
-    assert!(m.leases.is_empty());
+    assert!(m.store.leases().unwrap().is_empty());
     let r = call(
         &mut m,
         0,
@@ -1083,7 +1083,7 @@ fn a_lost_session_is_removed_after_a_day_in_lost() {
     assert_eq!(st["result"]["sessions"][0]["status"], "lost");
     let st = call(&mut m, ttl + keep + 1, "status", json!({}));
     assert_eq!(st["result"]["sessions"], json!([]));
-    assert!(m.sessions.is_empty());
+    assert!(m.store.sessions().unwrap().is_empty());
     // A later report brings it back as a new session.
     call(
         &mut m,
@@ -1144,7 +1144,7 @@ fn heartbeat(project: &str, interval_s: u64) -> Value {
 }
 
 /// Sends the frame; the response must be a short `invalid_request` naming `field`.
-fn refused_shortly(m: &mut Mock, frame: &[u8], field: &str) -> String {
+fn refused_shortly(m: &mut M, frame: &[u8], field: &str) -> String {
     let out = m.handle(T0, frame).expect("answered");
     assert!(out.len() < 4096, "{field}: response of {} bytes", out.len());
     let r: Value = serde_json::from_slice(&out).unwrap();
@@ -1194,7 +1194,7 @@ fn an_error_message_repeats_at_most_256_bytes_of_a_value() {
         let message = refused_shortly(&mut m, &frame(PROTO, "submit", args), field);
         assert!(message.contains('…'), "{message}");
     }
-    assert!(m.runs.is_empty());
+    assert!(m.store.query_runs(&crate::daemon::store::RunQuery::ALL).unwrap().is_empty());
 
     // The cut is at a character boundary: 'é' is 2 bytes, 255 of them do not split one.
     assert_eq!(clip(&("a".to_string() + &"é".repeat(200))).len(), 255 + 3);
@@ -1209,12 +1209,12 @@ fn heartbeat_interval_is_from_1_to_3600_seconds() {
         assert_eq!(error_code(&r), "invalid_request", "{bad}");
         assert_eq!(r["error"]["details"]["field"], "interval_s", "{bad}");
     }
-    assert!(m.engines.is_empty());
+    assert!(m.store.engines().unwrap().is_empty());
     for (project, good) in [("one", 1), ("hour", 3600)] {
         let r = call(&mut m, 0, "heartbeat", heartbeat(project, good));
         assert_eq!(r["ok"], true, "{good}");
     }
-    let state = |m: &mut Mock, at_s, project: &str| {
+    let state = |m: &mut M, at_s, project: &str| {
         let r = call(m, at_s, "status", json!({}));
         let engines = r["result"]["engines"].as_array().unwrap().clone();
         let found = engines.iter().find(|e| e["project"] == project).unwrap();
@@ -1229,12 +1229,22 @@ fn heartbeat_interval_is_from_1_to_3600_seconds() {
 #[test]
 fn time_arithmetic_saturates_on_any_request() {
     let mut m = mock(1);
+    // Above the ceiling of seven days the request is refused before anything is written.
+    for field in ["timeout_s", "start_within_s"] {
+        let mut args = run_args("big", "1");
+        args[field] = json!(u64::MAX);
+        let r = call(&mut m, 0, "submit", args);
+        assert_eq!(error_code(&r), "invalid_request", "{field}");
+        assert_eq!(r["error"]["details"]["field"], field);
+    }
+    assert!(m.store.key("demo", "big").unwrap().is_none());
+    let week = 7 * 24 * 3600;
     let mut args = run_args("a", &u64::MAX.to_string());
-    args["timeout_s"] = json!(u64::MAX);
+    args["timeout_s"] = json!(week);
     let r = submit(&mut m, 0, args);
-    assert_eq!(r["run"]["deadline_at"], "9999-12-31T23:59:59.999Z");
+    assert_eq!(r["run"]["deadline_at"], rfc3339(T0 + week * 1000));
     let mut queued = run_args("b", "1");
-    queued["start_within_s"] = json!(u64::MAX);
+    queued["start_within_s"] = json!(week);
     assert_eq!(submit(&mut m, 1, queued)["run"]["state"], "queued");
     assert_eq!(get(&mut m, 2, "b")["state"], "queued");
     // A cursor at the end of u64 is outside the window, not an overflow.
@@ -1252,7 +1262,7 @@ fn a_new_project_over_64_heartbeat_records_is_refused() {
     let r = call(&mut m, 0, "heartbeat", heartbeat("new", 10));
     assert_eq!(error_code(&r), "invalid_request");
     assert_eq!(r["error"]["details"]["field"], "project");
-    assert_eq!(m.engines.len(), defaults::ENGINES_MAX);
+    assert_eq!(m.store.engines().unwrap().len(), defaults::ENGINES_MAX);
     // A recorded project still reports, and `status` shows every record.
     assert_eq!(
         call(&mut m, 0, "heartbeat", heartbeat("p0", 10))["ok"],
@@ -1279,11 +1289,11 @@ fn a_stopping_record_is_removed_after_a_day_without_a_heartbeat() {
     }
     let r = call(&mut m, keep, "heartbeat", heartbeat("new", 10));
     assert_eq!(error_code(&r), "invalid_request");
-    assert!(m.engines.contains_key("p0"));
-    let seq = m.seq;
+    assert!(m.store.engine("p0").unwrap().is_some());
+    let seq = m.latest_seq().unwrap();
     let r = call(&mut m, keep + 1, "heartbeat", heartbeat("new", 10));
     assert_eq!(r["ok"], true);
-    assert!(!m.engines.contains_key("p0"));
-    assert!(m.engines.contains_key("p1"), "only the stopping one goes");
-    assert_eq!(m.seq, seq, "removed without an event");
+    assert!(!m.store.engine("p0").unwrap().is_some());
+    assert!(m.store.engine("p1").unwrap().is_some(), "only the stopping one goes");
+    assert_eq!(m.latest_seq().unwrap(), seq, "removed without an event");
 }

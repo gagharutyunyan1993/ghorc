@@ -1,0 +1,510 @@
+//! The commands of the core: `submit`, `list`, `cancel`, `logs`, `events`, `heartbeat`,
+//! `session`, `hold` and `status`, over the `Store`. The order of the checks of `submit` is
+//! section 5.3 of the protocol.
+
+use serde_json::{Value, json};
+
+use super::check::*;
+use super::core::{Core, Executor};
+use super::store::*;
+use crate::proto::*;
+
+impl<S: Store, E: Executor> Core<S, E> {
+    /// A key that is taken answers as before, whatever the settings are now (a lowered
+    /// ceiling, `drain`): closed or pruned is `conflict`, another request is `conflict`, the
+    /// same request is the stored record with `created: false`.
+    fn answer_taken(
+        &self,
+        project: &str,
+        run_id: &str,
+        fingerprint: &str,
+        key: &KeyRow,
+    ) -> Reply<Value> {
+        let flag = match key.state() {
+            KeyState::Closed => Some(("closed", "was closed by cancel before it arrived")),
+            KeyState::Pruned => Some(("pruned", "is kept as a key only, its record was removed")),
+            KeyState::Run => None,
+        };
+        if let Some((name, what)) = flag {
+            let e = ErrorBody::new(
+                ErrorCode::Conflict,
+                format!("{project}/{run_id} {what}; use a new run_id"),
+            );
+            return Err(e.with_details(json!({ "project": project, "run_id": run_id, name: true })));
+        }
+        let stored = self.find(project, run_id)?.rec;
+        if stored.fingerprint != fingerprint {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                format!("{project}/{run_id} exists with a different request; use a new run_id"),
+            )
+            .with_details(json!({
+                "project": stored.project,
+                "run_id": stored.run_id,
+                "fingerprint": stored.fingerprint,
+            })));
+        }
+        to_value(&SubmitResult {
+            created: false,
+            run: stored,
+        })
+    }
+
+    /// Order (section 5.3): the key first, then the checks of the request and of the daemon
+    /// settings, then `drain`, then the new record.
+    pub(super) fn submit(&mut self, now: u64, req: RunRequest, raw: &Value) -> Reply<Value> {
+        let fingerprint = fingerprint(raw);
+        if let Some(key) = self.store.key(&req.project, &req.run_id)? {
+            return self.answer_taken(&req.project, &req.run_id, &fingerprint, &key);
+        }
+        if req.project.is_empty() {
+            return Err(invalid("project is empty", "project"));
+        }
+        if req.run_id.is_empty() {
+            return Err(invalid("run_id is empty", "run_id"));
+        }
+        if req.cmd.is_empty() || req.cmd[0].is_empty() {
+            return Err(invalid("cmd is empty", "cmd"));
+        }
+        if !std::path::Path::new(&req.cwd).is_absolute() {
+            return Err(invalid("cwd must be an absolute path", "cwd"));
+        }
+        if req.start_within_s == Some(0) {
+            return Err(invalid(
+                "start_within_s must be at least 1",
+                "start_within_s",
+            ));
+        }
+        check_time_caps(&req, self.opts.time_cap_s)?;
+        check_sizes(&req)?;
+        check_env(req.env.as_ref())?;
+        let ceiling = self.opts.memory_ceiling_mib;
+        if let Some(mib) = req.limits.as_ref().and_then(|l| l.memory_mib)
+            && mib > ceiling
+        {
+            return Err(invalid(
+                format!("limits.memory_mib {mib} is above the machine ceiling {ceiling}"),
+                "limits.memory_mib",
+            ));
+        }
+        if self.draining {
+            return Err(self.draining_error()?);
+        }
+        let (project, run_id) = (req.project.clone(), req.run_id.clone());
+        let rec = RunRecord {
+            project: req.project,
+            run_id: req.run_id,
+            task: req.task,
+            cmd: req.cmd,
+            cwd: req.cwd,
+            slot: req.slot.unwrap_or_default(),
+            priority: req.priority.unwrap_or(0),
+            limits: req.limits.unwrap_or_default().effective(),
+            timeout_s: req.timeout_s,
+            start_within_s: req.start_within_s,
+            silence_s: req.silence_s.unwrap_or(defaults::SILENCE_S),
+            fingerprint: fingerprint.clone(),
+            state: RunState::Queued,
+            wait_reason: None,
+            silent: false,
+            silent_since: None,
+            outcome: None,
+            submitted_at: rfc3339(now),
+            started_at: None,
+            deadline_at: None,
+            finished_at: None,
+            cancel_requested_at: None,
+            pid: None,
+            peak_memory_mib: None,
+            peak_processes: None,
+            memory_mib: None,
+            processes: None,
+            cpu_percent: None,
+            log: LogInfo {
+                stdout_bytes: 0,
+                stderr_bytes: 0,
+                truncated: false,
+            },
+        };
+        match self.store.submit_run(rec, req.env, req.stdin)? {
+            Submit::Exists(key) => {
+                return self.answer_taken(&project, &run_id, &fingerprint, &key);
+            }
+            Submit::Created => {}
+        }
+        self.tick(now)?;
+        let run = self.find(&project, &run_id)?.rec;
+        to_value(&SubmitResult { created: true, run })
+    }
+
+    pub(super) fn list(&self, a: ListArgs) -> Reply<Value> {
+        // Above the maximum is clamped, not refused (section 4.1).
+        let limit = a
+            .limit
+            .unwrap_or(defaults::LIST_LIMIT)
+            .min(defaults::LIST_LIMIT_MAX) as usize;
+        let q = RunQuery {
+            project: a.project.as_deref(),
+            states: a.states.as_deref(),
+            newest_first: true,
+            limit: limit.saturating_add(1),
+        };
+        let mut runs: Vec<RunRecord> = (self.store.query_runs(&q)?.into_iter())
+            .map(|r| r.rec)
+            .collect();
+        let mut truncated = runs.len() > limit;
+        runs.truncate(limit);
+        let fit = fitting(&runs);
+        if fit < runs.len() {
+            runs.truncate(fit);
+            truncated = true;
+        }
+        to_value(&ListResult {
+            runs,
+            as_of_seq: self.store.latest_seq()?,
+            truncated,
+            epoch: self.store.epoch().to_string(),
+        })
+    }
+
+    pub(super) fn cancel(&mut self, now: u64, a: CancelArgs) -> Reply<Value> {
+        check_key(&a.project, &a.run_id)?;
+        if a.reason
+            .as_ref()
+            .is_some_and(|r| r.chars().count() > defaults::CANCEL_REASON_MAX_CHARS)
+        {
+            return Err(invalid("reason is over 200 characters", "reason"));
+        }
+        let row = match self.find(&a.project, &a.run_id) {
+            Ok(row) => row,
+            Err(e) => {
+                // The key is closed: a submit that arrives later gets `conflict` (section 10).
+                self.store.close_key(&a.project, &a.run_id, now)?;
+                return Err(e);
+            }
+        };
+        match row.rec.state {
+            RunState::Finished => {}
+            RunState::Queued => {
+                let outcome = Outcome::Cancelled { reason: a.reason };
+                self.store.finish_run(&a.project, &a.run_id, now, outcome)?;
+                self.schedule(now)?;
+            }
+            RunState::Starting | RunState::Running => {
+                // The request is written first, so it wins the race against any outcome.
+                if self
+                    .store
+                    .request_cancel(&a.project, &a.run_id, now, a.reason)?
+                {
+                    self.exec.cancel(&a.project, &a.run_id, now);
+                }
+                self.tick(now)?;
+            }
+        }
+        let run = self.find(&a.project, &a.run_id)?.rec;
+        to_value(&RunResult { run })
+    }
+
+    pub(super) fn logs(&self, a: LogsArgs) -> Reply<Value> {
+        if a.offset.is_some() && a.tail_bytes.is_some() {
+            return Err(invalid(
+                "offset and tail_bytes exclude each other",
+                "tail_bytes",
+            ));
+        }
+        check_key(&a.project, &a.run_id)?;
+        let row = self.find(&a.project, &a.run_id)?;
+        let stream = a.stream.unwrap_or_default();
+        let name = match stream {
+            LogStream::Stdout => "stdout",
+            LogStream::Stderr => "stderr",
+        };
+        // Reading the files of the executor is its own work (D3); until it is connected a
+        // log is empty.
+        to_value(&LogsResult {
+            stream,
+            path: format!("mock://{}/{}/{name}.log", a.project, a.run_id),
+            offset: 0,
+            next_offset: 0,
+            size: 0,
+            data: String::new(),
+            truncated: false,
+            complete: row.rec.state == RunState::Finished,
+        })
+    }
+
+    pub(super) fn events(&self, a: EventsArgs) -> Reply<Value> {
+        let (oldest, latest) = (self.store.oldest_seq()?, self.store.latest_seq()?);
+        let epoch = self.store.epoch();
+        // `after: 0` reads from the oldest stored event and never expires (section 6); any
+        // other cursor must lie inside the window of this epoch.
+        let other_epoch = a.epoch.as_ref().is_some_and(|e| e != epoch);
+        if other_epoch || (a.after != 0 && (a.after.saturating_add(1) < oldest || a.after > latest))
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::CursorExpired,
+                format!(
+                    "events after {} are no longer stored; rebuild with list, then read events from as_of_seq",
+                    a.after
+                ),
+            )
+            .with_details(json!({ "oldest_seq": oldest, "latest_seq": latest, "epoch": epoch })));
+        }
+        let limit = a
+            .limit
+            .unwrap_or(defaults::EVENTS_LIMIT)
+            .min(defaults::EVENTS_LIMIT_MAX) as usize;
+        let mut events = self.store.events_after(a.after, limit)?;
+        events.truncate(fitting(&events));
+        to_value(&EventsResult {
+            events,
+            oldest_seq: oldest,
+            latest_seq: latest,
+            epoch: epoch.to_string(),
+        })
+    }
+
+    pub(super) fn heartbeat(&mut self, now: u64, a: HeartbeatArgs) -> Reply<Value> {
+        check_bytes("project", &a.project, defaults::PROJECT_MAX_BYTES)?;
+        if let Some(engine) = &a.engine {
+            check_bytes("engine", engine, defaults::ENGINE_MAX_BYTES)?;
+        }
+        check_interval(a.interval_s)?;
+        if self.store.engine(&a.project)?.is_none()
+            && self.store.engines()?.len() >= defaults::ENGINES_MAX
+        {
+            return Err(invalid(
+                format!(
+                    "project: {} heartbeat records are kept already",
+                    defaults::ENGINES_MAX
+                ),
+                "project",
+            ));
+        }
+        let row = EngineRow {
+            project: a.project,
+            engine: a.engine,
+            interval_s: a.interval_s,
+            last_ms: now,
+            ready: a.ready,
+            running: a.running,
+            stopping: a.state == Some(EngineReport::Stopping),
+        };
+        self.store.atomic(|s| s.put_engine(&row))?;
+        to_value(&HeartbeatResult {
+            received_at: rfc3339(now),
+        })
+    }
+
+    pub(super) fn session(&mut self, now: u64, a: SessionArgs) -> Reply<Value> {
+        if a.status == SessionStatus::Lost {
+            return Err(invalid("status lost is set by the daemon", "status"));
+        }
+        check_session(&a)?;
+        let known = self.store.session(&a.session_id)?;
+        let changed = known.as_ref().is_none_or(|s| s.info.status != a.status);
+        self.store.atomic(|s| {
+            if a.status == SessionStatus::Ended {
+                s.remove_session(&a.session_id)?;
+            } else {
+                let updated_at = match &known {
+                    Some(k) if !changed => k.info.updated_at.clone(),
+                    _ => rfc3339(now),
+                };
+                s.put_session(&SessionRow {
+                    info: SessionInfo {
+                        session_id: a.session_id.clone(),
+                        cwd: a.cwd.clone(),
+                        project: a.project.clone(),
+                        status: a.status,
+                        hook_event: a.hook_event.clone(),
+                        message: a.message.clone(),
+                        updated_at,
+                        last_seen: rfc3339(now),
+                    },
+                    last_ms: now,
+                })?;
+            }
+            if changed {
+                let body = EventBody::SessionStatus {
+                    session_id: a.session_id.clone(),
+                    status: a.status,
+                };
+                s.emit(now, body)?;
+            }
+            Ok(())
+        })?;
+        to_value(&SessionResult {})
+    }
+
+    pub(super) fn hold(&mut self, now: u64, a: HoldArgs) -> Reply<Value> {
+        if a.key.is_empty() || a.key.chars().count() > 128 {
+            return Err(invalid("key must be 1-128 characters", "key"));
+        }
+        if a.label.is_empty() {
+            return Err(invalid("label is empty", "label"));
+        }
+        check_bytes("label", &a.label, defaults::HOLD_LABEL_MAX_BYTES)?;
+        if let Some(l) = self.store.lease(&a.key)? {
+            // A repeat without `pid_created_at` means the time the daemon read at the first hold.
+            let same = l.lease.class == a.class
+                && l.lease.label == a.label
+                && l.lease.pid == a.pid
+                && a.pid_created_at.is_none_or(|t| t == l.lease.pid_created_at);
+            if !same {
+                return Err(ErrorBody::new(
+                    ErrorCode::Conflict,
+                    format!("lease {} exists for another holder", clip(&a.key)),
+                )
+                .with_details(json!({ "key": a.key })));
+            }
+            // Same key, same holder: a poll.
+            return to_value(&HoldResult { lease: l.lease });
+        }
+        if self.draining {
+            return Err(self.draining_error()?);
+        }
+        // Without `pid_created_at` the daemon reads the creation time of `pid` itself; a
+        // process it cannot read gets the request time (the lease ends at the next pass if
+        // the wrapper is gone).
+        let created = a
+            .pid_created_at
+            .or_else(|| self.host.creation_ms(a.pid))
+            .unwrap_or(now);
+        let key = a.key.clone();
+        self.store.atomic(|s| {
+            let order = s.next_order()?;
+            s.put_lease(&LeaseRow {
+                lease: Lease {
+                    key: a.key,
+                    class: a.class,
+                    label: a.label,
+                    pid: a.pid,
+                    pid_created_at: created,
+                    state: LeaseState::Waiting,
+                    wait_reason: None,
+                    requested_at: rfc3339(now),
+                    granted_at: None,
+                },
+                order,
+            })
+        })?;
+        self.schedule(now)?;
+        let lease = self
+            .store
+            .lease(&key)?
+            .map(|l| l.lease)
+            .ok_or_else(|| ErrorBody::new(ErrorCode::Internal, "lease was just added"))?;
+        to_value(&HoldResult { lease })
+    }
+
+    pub(super) fn status(&self, now: u64) -> Reply<Value> {
+        let states = [RunState::Starting, RunState::Running];
+        let started = RunQuery {
+            states: Some(&states),
+            ..RunQuery::ALL
+        };
+        let started = self.store.query_runs(&started)?;
+        let silent = started.iter().filter(|r| r.rec.silent).count() as u32;
+        let mut holders: Vec<HeavyHolder> = (started.iter())
+            .filter(|r| r.rec.slot == SlotClass::Heavy)
+            .map(|r| HeavyHolder {
+                project: Some(r.rec.project.clone()),
+                run_id: Some(r.rec.run_id.clone()),
+                label: None,
+                key: None,
+                pid: r.rec.pid.unwrap_or(0),
+                since: r.rec.started_at.clone().unwrap_or_default(),
+            })
+            .collect();
+        holders.extend(
+            (self.store.leases()?.into_iter())
+                .filter(|l| l.lease.class == SlotClass::Heavy && l.lease.state == LeaseState::Held)
+                .map(|l| HeavyHolder {
+                    project: None,
+                    run_id: None,
+                    label: Some(l.lease.label),
+                    key: Some(l.lease.key),
+                    pid: l.lease.pid,
+                    since: l.lease.granted_at.unwrap_or_default(),
+                }),
+        );
+        let ttl_ms = defaults::SESSION_TTL_S * 1000;
+        // Caps of section 4.4, the most recent first: the largest `status` fits into a frame.
+        let (holders, cut_holders) = capped(holders, defaults::STATUS_HOLDERS_MAX);
+        let mut engines = self.store.engines()?;
+        // All of them: no more than ENGINES_MAX are kept.
+        engines.sort_by_key(|e| (std::cmp::Reverse(e.last_ms), e.project.clone()));
+        let mut sessions = self.store.sessions()?;
+        sessions.sort_by_key(|s| (std::cmp::Reverse(s.last_ms), s.info.session_id.clone()));
+        let (sessions, cut_sessions) = capped(sessions, defaults::STATUS_SESSIONS_MAX);
+        let truncated = (cut_holders || cut_sessions).then_some(true);
+        let used = self
+            .store
+            .leases()?
+            .iter()
+            .fold(started.len() as u32, |n, l| {
+                n + u32::from(l.lease.state == LeaseState::Held)
+            });
+        to_value(&StatusResult {
+            daemon: DaemonInfo {
+                version: crate::VERSION.to_string(),
+                proto: self.opts.proto,
+                pid: std::process::id(),
+                started_at: rfc3339(self.started_ms),
+                state: self.state(),
+                restarts_24h: self.store.restarts_24h(now)?,
+            },
+            machine: None,
+            slots: Slots {
+                total: self.opts.slots,
+                used,
+                cpu_budget_percent: defaults::CPU_BUDGET_PERCENT,
+                heavy: HeavySlot {
+                    total: self.opts.heavy_slots,
+                    holders,
+                },
+            },
+            runs: RunCounts {
+                queued: self.store.count_runs(RunState::Queued)?,
+                starting: self.store.count_runs(RunState::Starting)?,
+                running: self.store.count_runs(RunState::Running)?,
+                silent,
+            },
+            engines: engines
+                .into_iter()
+                .map(|e| EngineInfo {
+                    project: e.project,
+                    engine: e.engine,
+                    state: if e.stopping {
+                        EngineState::Stopping
+                    } else if now.saturating_sub(e.last_ms)
+                        <= e.interval_s.saturating_mul(3).saturating_mul(1000)
+                    {
+                        EngineState::Alive
+                    } else {
+                        EngineState::Missed
+                    },
+                    interval_s: e.interval_s,
+                    last_heartbeat_at: rfc3339(e.last_ms),
+                    ready: e.ready,
+                    running: e.running,
+                })
+                .collect(),
+            alerts: self.store.alerts()?,
+            sessions: sessions
+                .into_iter()
+                .map(|s| {
+                    let mut info = s.info;
+                    if now.saturating_sub(s.last_ms) > ttl_ms {
+                        info.status = SessionStatus::Lost;
+                    }
+                    info
+                })
+                .collect(),
+            latest_seq: self.store.latest_seq()?,
+            epoch: self.store.epoch().to_string(),
+            truncated,
+        })
+    }
+}

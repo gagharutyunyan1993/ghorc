@@ -1,11 +1,14 @@
 'use strict';
 // Writes rust/ghorc/src/hook/testdata/cmd-parity.json: segments() and variants() of lib/cmd.cjs (1.1.x) for every string
 // literal of the H2 test files plus odd and long inputs. cmd_tests.rs checks the Rust port against it (plan, section 6: U).
-// Left out: quoted worker.cjs paths (О13) and `ghorc run` (the v2 slot wrapper), where the port differs on purpose.
+// Left out: quoted worker.cjs paths (O13) and `ghorc run` (the v2 slot wrapper), where the port differs on purpose.
+// Each case also carries the 1.1.x answers of P3 and of the built-in heavy list: p3 is the built-in subagent deny or a
+// `hc send` (O5: always denied now); null for the <tmp>/workers/ forms (O13). dh is matches(DEFAULT_HEAVY), git the rule of git-guard decide() with main and master protected.
 // Run: node tests/v2/cmd-parity-gen.cjs
 const fs = require('node:fs');
 const path = require('node:path');
 const cmd = require('../../scripts/lib/cmd.cjs');
+const { decide } = require('../../scripts/git-guard.cjs');
 
 const FILES = ['heavy-forms', 'review040', 'v051', 'wrappers', 'wrappers-fix1', 'env-wrapper-start', 'backend', 'tabs-guard', 'heavy-guard', 'v040', 'heavy-slots-fix1', 'git-guard', 'herdr-fixes'];
 const LIT = /'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|String\.raw`[^`$]*`|`[^`$\\]*`/g;
@@ -41,7 +44,9 @@ for (const c of corpus) {
   if (/worker\.cjs/i.test(c) || /ghorc(?:\.exe)?\s+run\b/i.test(c)) continue;
   for (const ps of [false, true]) {
     const segs = cmd.segments(c, { powershell: ps });
-    cases.push({ c, ps, segs, vars: segs.map((s) => cmd.variants(s)) });
+    const o = { powershell: ps };
+    const p3 = /workers/i.test(c) ? null : cmd.matches(c, cmd.BUILTIN_SUBAGENT_DENY, o) || cmd.hcSendTargets(c, o).length > 0;
+    cases.push({ c, ps, segs, vars: segs.map((s) => cmd.variants(s)), p3, dh: cmd.matches(c, cmd.DEFAULT_HEAVY, o), git: (decide(c, o) || {}).rule || null });
   }
 }
 const out = path.join(__dirname, '..', '..', 'rust', 'ghorc', 'src', 'hook', 'testdata', 'cmd-parity.json');
@@ -51,5 +56,6 @@ const hf = fs.readFileSync(path.join(__dirname, '..', 'heavy-forms.test.cjs'), '
 const src = hf.slice(hf.indexOf('const FAMILIES = {') + 'const FAMILIES = '.length, hf.indexOf('\n};\n', hf.indexOf('const FAMILIES')) + 2);
 const families = eval(`(${src})`); // our own test file's object literal
 const heavy = eval(/const HEAVY = (\[.*\]);/.exec(hf)[1]);
-fs.writeFileSync(out, JSON.stringify({ cases, families, heavy }));
+// non-ASCII as \u escapes: no Cyrillic in tracked files (CI)
+fs.writeFileSync(out, JSON.stringify({ cases, families, heavy }).replace(/[\u0080-\uffff]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`));
 console.log(`${cases.length} cases, ${fs.statSync(out).size} bytes`);

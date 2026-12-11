@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
-const { runScript, isDeny, tmpProject, sid, HOOK_BIN } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, sid, HOOK_BIN, binGarbage } = require('./helpers.cjs');
 
 const bash = (cwd, command, agent_id) => ({
   hook_event_name: 'PreToolUse',
@@ -58,6 +58,7 @@ test('a broken regex and garbage on stdin do not crash the hook', () => {
   assert.equal(r.code, 0);
   assert.equal(isDeny(r), false);
   assert.equal(runScript('heavy-check-guard.cjs', '###').code, 0);
+  if (HOOK_BIN) binGarbage('heavy-check-guard.cjs'); // ghorc 2 (O2): a deny on PreToolUse, empty elsewhere
 });
 
 // b8 C-1: cmd.segments() reads here-documents with one reader now, so a document tag the old reader read wrongly (EOF.x, EOF-1, a/b,

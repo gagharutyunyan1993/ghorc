@@ -1,0 +1,818 @@
+//! Storage of the daemon: the data of the stand-in (`mock.rs`) behind one trait.
+//!
+//! `Store` has two kinds of methods. The primitives (`run`, `put_run`, `write_event`, `doc_*`,
+//! `bump`, ...) are what an implementation provides: `MemoryStore` for the stand-in and the
+//! tests, `SqliteStore` (WAL) for the daemon. The domain methods (`submit_run`, `begin_start`,
+//! `mark_running`, `finish_run`, `start_daemon`, `prune`, ...) are written here once, over the
+//! primitives, each inside `atomic`: a state change and its event are one transaction, so the
+//! rules of `docs/v2/protocol.md` hold for both implementations alike.
+//!
+//! Order of writing (section 5.4 of the protocol): `begin_start` writes `starting` before the
+//! process exists; `mark_running` and `finish_run` write the state and the event together;
+//! the first outcome written wins, and a later one is refused. Time is an argument (Unix
+//! milliseconds), as in the stand-in.
+//!
+//! `epoch` is the identity of the database and survives a restart (protocol, section 6): it
+//! changes only when the database is created anew. What grows with every daemon start is the
+//! start number (`start_daemon`).
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use super::check::rfc3339;
+use crate::proto::*;
+
+/// A full record stays this long after `finished_at`; so does the mark of a closed key.
+pub const KEEP_MS: u64 = 30 * 24 * 3600 * 1000;
+/// Daemon starts are remembered this long (`restarts_24h`).
+pub const START_KEEP_MS: u64 = 24 * 3600 * 1000;
+/// A queued run waits at most this long, whatever `start_within_s` says (plan, section 6.1):
+/// the store never keeps a deadline further off than seven days.
+pub const START_WITHIN_CAP_S: u64 = 7 * 24 * 3600;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreError(pub String);
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "store: {}", self.0)
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        StoreError(e.to_string())
+    }
+}
+
+impl From<serde_json::Error> for StoreError {
+    fn from(e: serde_json::Error) -> Self {
+        StoreError(e.to_string())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: `push_event` fails on this thread, to prove `emit` leaves no gap in `seq`.
+    pub(crate) static FAIL_PUSH_EVENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// Unix milliseconds of a time written by `rfc3339` (`2026-12-11T09:30:00.120Z`).
+fn parse_rfc3339(text: &str) -> Option<u64> {
+    let b = text.as_bytes();
+    let fixed = b.len() == 24
+        && [
+            (4, b'-'),
+            (7, b'-'),
+            (10, b'T'),
+            (13, b':'),
+            (16, b':'),
+            (19, b'.'),
+            (23, b'Z'),
+        ]
+        .iter()
+        .all(|&(i, c)| b[i] == c);
+    if !fixed {
+        return None;
+    }
+    let num = |from: usize, to: usize| -> Option<i64> {
+        let part = &text[from..to];
+        if !part.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    };
+    let (year, month, day) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (hour, min, sec, milli) = (num(11, 13)?, num(14, 16)?, num(17, 19)?, num(20, 23)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    // Days since 1970-01-01 from a civil date (proleptic Gregorian), the inverse of `rfc3339`.
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3600 + min * 60 + sec;
+    u64::try_from(secs * 1000 + milli).ok()
+}
+
+pub(crate) fn to_json<T: Serialize>(v: &T) -> Result<String> {
+    Ok(serde_json::to_string(v)?)
+}
+
+pub(crate) fn from_json<T: DeserializeOwned>(text: &str) -> Result<T> {
+    Ok(serde_json::from_str(text)?)
+}
+
+// ---------------------------------------------------------------- rows
+
+/// What the scheduler reads of a queued run: no environment, no input, no record to decode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedRun {
+    pub project: String,
+    pub run_id: String,
+    pub order: u64,
+    pub priority: i32,
+    pub slot: SlotClass,
+    pub wait_reason: Option<WaitReason>,
+    /// `limits.memory_mib` in force.
+    pub memory_mib: u64,
+    pub expire_at_ms: Option<u64>,
+    pub start_within_s: Option<u64>,
+}
+
+impl QueuedRun {
+    pub fn of(row: &RunRow) -> QueuedRun {
+        QueuedRun {
+            project: row.rec.project.clone(),
+            run_id: row.rec.run_id.clone(),
+            order: row.order,
+            priority: row.rec.priority,
+            slot: row.rec.slot,
+            wait_reason: row.rec.wait_reason,
+            memory_mib: row.rec.limits.memory_mib,
+            expire_at_ms: row.expire_at_ms,
+            start_within_s: row.rec.start_within_s,
+        }
+    }
+}
+
+/// A run as stored: the record of the protocol plus what the daemon needs to start it later.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunRow {
+    pub rec: RunRecord,
+    /// Arrival order shared with leases; breaks priority ties.
+    pub order: u64,
+    /// While queued: the moment the run expires (`start_within_s`).
+    pub expire_at_ms: Option<u64>,
+    pub finished_ms: Option<u64>,
+    /// Reason given to the first `cancel` that reached a started run.
+    pub cancel_reason: Option<String>,
+    /// Kept until the run finishes: a queued run may start after a daemon restart.
+    pub env: Option<EnvSpec>,
+    pub stdin: Option<StdinRef>,
+}
+
+/// What is remembered about a key forever (section 5.3): its fingerprint, and whether it was
+/// closed by `cancel` or its full record was pruned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRow {
+    pub fingerprint: Option<String>,
+    pub closed_at_ms: Option<u64>,
+    pub pruned: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyState {
+    /// A run is stored under the key.
+    Run,
+    /// Closed by `cancel` before any `submit`.
+    Closed,
+    /// The full record (or the closed mark) is gone; the key stays taken.
+    Pruned,
+}
+
+impl KeyRow {
+    pub fn state(&self) -> KeyState {
+        if self.pruned {
+            KeyState::Pruned
+        } else if self.closed_at_ms.is_some() {
+            KeyState::Closed
+        } else {
+            KeyState::Run
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LeaseRow {
+    pub lease: Lease,
+    pub order: u64,
+}
+
+/// Heartbeat record of one project (`stopping` = the engine reported a planned stop).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EngineRow {
+    pub project: String,
+    pub engine: Option<String>,
+    pub interval_s: u64,
+    pub last_ms: u64,
+    pub ready: u32,
+    pub running: u32,
+    pub stopping: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionRow {
+    pub info: SessionInfo,
+    pub last_ms: u64,
+}
+
+/// Which runs `query_runs` returns: arrival order, or newest first.
+#[derive(Clone, Copy)]
+pub struct RunQuery<'a> {
+    pub project: Option<&'a str>,
+    /// `None`: any state; `Some(&[])`: none.
+    pub states: Option<&'a [RunState]>,
+    pub newest_first: bool,
+    pub limit: usize,
+}
+
+impl RunQuery<'static> {
+    pub const ALL: RunQuery<'static> = RunQuery {
+        project: None,
+        states: None,
+        newest_first: false,
+        limit: usize::MAX,
+    };
+}
+
+/// Small keyed documents: one table each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Doc {
+    Leases,
+    Engines,
+    Sessions,
+    Alerts,
+}
+
+impl Doc {
+    pub fn table(self) -> &'static str {
+        match self {
+            Doc::Leases => "leases",
+            Doc::Engines => "engines",
+            Doc::Sessions => "sessions",
+            Doc::Alerts => "alerts",
+        }
+    }
+}
+
+/// Counters that never go back: they live in the database, so they survive a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Counter {
+    Order,
+    Seq,
+    Start,
+}
+
+impl Counter {
+    pub fn name(self) -> &'static str {
+        match self {
+            Counter::Order => "order",
+            Counter::Seq => "seq",
+            Counter::Start => "start",
+        }
+    }
+}
+
+pub fn state_name(state: RunState) -> &'static str {
+    match state {
+        RunState::Queued => "queued",
+        RunState::Starting => "starting",
+        RunState::Running => "running",
+        RunState::Finished => "finished",
+    }
+}
+
+/// What `start_daemon` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaemonStart {
+    /// How many times the daemon started on this database, this start included.
+    pub start_no: u64,
+    pub interrupted: u32,
+    pub expired: u32,
+}
+
+/// What `submit_run` found, read in the same transaction that wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Submit {
+    /// The key was free: the run is stored as `queued`.
+    Created,
+    /// The key is taken already (by a run, a closed mark or a pruned record); nothing changed.
+    /// The row is the key as it stood in that transaction.
+    Exists(KeyRow),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Pruned {
+    pub runs: u32,
+    pub keys: u32,
+}
+
+/// A run becomes `finished`: everything that only means something while it lives is cleared.
+fn settle(row: &mut RunRow, now: u64, outcome: Outcome) {
+    let rec = &mut row.rec;
+    rec.state = RunState::Finished;
+    rec.wait_reason = None;
+    rec.finished_at = Some(rfc3339(now));
+    rec.outcome = Some(outcome);
+    rec.silent = false;
+    rec.silent_since = None;
+    rec.memory_mib = None;
+    rec.processes = None;
+    rec.cpu_percent = None;
+    row.finished_ms = Some(now);
+    row.expire_at_ms = None;
+    row.env = None;
+    row.stdin = None;
+}
+
+fn finished_event(rec: &RunRecord, outcome: Outcome) -> EventBody {
+    EventBody::RunFinished {
+        project: rec.project.clone(),
+        run_id: rec.run_id.clone(),
+        outcome,
+    }
+}
+
+macro_rules! typed_docs {
+    ($doc:expr, $row:ty, $id:expr, $one:ident, $all:ident, $put:ident, $del:ident) => {
+        fn $one(&self, id: &str) -> Result<Option<$row>> {
+            self.doc_get($doc, id)?.map(|t| from_json(&t)).transpose()
+        }
+        fn $all(&self) -> Result<Vec<$row>> {
+            self.doc_all($doc)?.iter().map(|t| from_json(t)).collect()
+        }
+        fn $put(&mut self, row: &$row) -> Result<()> {
+            let id: String = ($id)(row);
+            self.doc_put($doc, &id, &to_json(row)?)
+        }
+        fn $del(&mut self, id: &str) -> Result<bool> {
+            self.doc_del($doc, id)
+        }
+    };
+}
+
+pub trait Store: Sized {
+    // ------------------------------------------------------------ primitives
+
+    /// Identity of the database; see the module comment.
+    fn epoch(&self) -> &str;
+    /// Runs `f`; its writes all happen or none do. Nests: an inner failure undoes the inner
+    /// part only. A panic undoes the writes too.
+    fn atomic<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T>;
+    fn counter(&self, c: Counter) -> Result<u64>;
+    /// Adds one and returns the new value.
+    fn bump(&mut self, c: Counter) -> Result<u64>;
+
+    fn run(&self, project: &str, run_id: &str) -> Result<Option<RunRow>>;
+    fn put_run(&mut self, row: &RunRow) -> Result<()>;
+    fn delete_run(&mut self, project: &str, run_id: &str) -> Result<()>;
+    fn query_runs(&self, q: &RunQuery<'_>) -> Result<Vec<RunRow>>;
+    /// The queued runs in arrival order, as much of each as the scheduler needs; it asks on
+    /// every request, so a store may not decode whole records for it.
+    fn queued_runs(&self) -> Result<Vec<QueuedRun>>;
+    /// Keys of runs with `finished_ms` before `ms`.
+    fn runs_finished_before(&self, ms: u64) -> Result<Vec<(String, String)>>;
+
+    fn key(&self, project: &str, run_id: &str) -> Result<Option<KeyRow>>;
+    fn put_key(&mut self, project: &str, run_id: &str, key: &KeyRow) -> Result<()>;
+    /// Keys whose closed mark was set before `ms`.
+    fn keys_closed_before(&self, ms: u64) -> Result<Vec<(String, String)>>;
+
+    /// Stores an event and drops the ones that fell out of the window. Use `push_event`.
+    fn write_event(&mut self, event: &Event) -> Result<()>;
+    /// Events with `seq > after`, ascending, at most `limit`.
+    fn events_after(&self, after: u64, limit: usize) -> Result<Vec<Event>>;
+    /// First stored `seq`; one past the last one when nothing is stored.
+    fn oldest_seq(&self) -> Result<u64>;
+
+    fn doc_get(&self, doc: Doc, id: &str) -> Result<Option<String>>;
+    /// All documents of one kind, ordered by id.
+    fn doc_all(&self, doc: Doc) -> Result<Vec<String>>;
+    fn doc_put(&mut self, doc: Doc, id: &str, text: &str) -> Result<()>;
+    fn doc_del(&mut self, doc: Doc, id: &str) -> Result<bool>;
+
+    /// Remembers a daemon start (number `n`) and forgets the ones older than a day. Use
+    /// `add_start`.
+    fn write_start(&mut self, n: u64, at_ms: u64) -> Result<()>;
+    fn starts_since(&self, ms: u64) -> Result<u32>;
+
+    // ------------------------------------------------------------ typed documents
+
+    typed_docs!(
+        Doc::Engines,
+        EngineRow,
+        |r: &EngineRow| r.project.clone(),
+        engine,
+        engines,
+        put_engine,
+        remove_engine
+    );
+    typed_docs!(
+        Doc::Sessions,
+        SessionRow,
+        |r: &SessionRow| r.info.session_id.clone(),
+        session,
+        sessions,
+        put_session,
+        remove_session
+    );
+    typed_docs!(
+        Doc::Alerts,
+        Alert,
+        |a: &Alert| a.id.clone(),
+        alert,
+        alerts,
+        put_alert,
+        remove_alert
+    );
+    typed_docs!(
+        Doc::Leases,
+        LeaseRow,
+        |l: &LeaseRow| l.lease.key.clone(),
+        lease,
+        leases_by_key,
+        put_lease,
+        remove_lease
+    );
+
+    /// Leases in arrival order.
+    fn leases(&self) -> Result<Vec<LeaseRow>> {
+        let mut all = self.leases_by_key()?;
+        all.sort_by_key(|l| l.order);
+        Ok(all)
+    }
+
+    // ------------------------------------------------------------ domain
+
+    fn latest_seq(&self) -> Result<u64> {
+        self.counter(Counter::Seq)
+    }
+
+    /// Next arrival number, for runs and leases alike.
+    fn next_order(&mut self) -> Result<u64> {
+        self.atomic(|s| s.bump(Counter::Order))
+    }
+
+    fn count_runs(&self, state: RunState) -> Result<u32> {
+        let states = [state];
+        let q = RunQuery {
+            states: Some(&states),
+            ..RunQuery::ALL
+        };
+        Ok(self.query_runs(&q)?.len() as u32)
+    }
+
+    /// Stores an event and drops the ones that fell out of the window, as one transaction.
+    fn push_event(&mut self, event: &Event) -> Result<()> {
+        self.atomic(|s| {
+            #[cfg(test)]
+            if FAIL_PUSH_EVENT.get() {
+                return Err(StoreError("push_event fails (test)".into()));
+            }
+            s.write_event(event)
+        })
+    }
+
+    /// Remembers a daemon start, as one transaction.
+    fn add_start(&mut self, n: u64, at_ms: u64) -> Result<()> {
+        self.atomic(|s| s.write_start(n, at_ms))
+    }
+
+    /// Writes the next event and returns its `seq`. The counter and the event are one
+    /// transaction, so a failure between them leaves no gap in `seq`.
+    fn emit(&mut self, now_ms: u64, body: EventBody) -> Result<u64> {
+        self.atomic(|s| {
+            let seq = s.bump(Counter::Seq)?;
+            let at = rfc3339(now_ms);
+            s.push_event(&Event { seq, at, body })?;
+            Ok(seq)
+        })
+    }
+
+    /// Takes the key and stores a `queued` run; the answer comes from the same transaction
+    /// (`Submit`). The moment a queued run expires is worked out here, from `submitted_at` and
+    /// `start_within_s` (at most `START_WITHIN_CAP_S`), and from nowhere else.
+    fn submit_run(
+        &mut self,
+        rec: RunRecord,
+        env: Option<EnvSpec>,
+        stdin: Option<StdinRef>,
+    ) -> Result<Submit> {
+        let expire_at_ms = match rec.start_within_s {
+            None => None,
+            Some(within) => {
+                let from = parse_rfc3339(&rec.submitted_at).ok_or_else(|| {
+                    StoreError(format!("submitted_at is not a time: {}", rec.submitted_at))
+                })?;
+                let secs = within.min(START_WITHIN_CAP_S);
+                Some(from.saturating_add(secs * 1000))
+            }
+        };
+        self.atomic(|s| {
+            if let Some(key) = s.key(&rec.project, &rec.run_id)? {
+                return Ok(Submit::Exists(key));
+            }
+            let key = KeyRow {
+                fingerprint: Some(rec.fingerprint.clone()),
+                closed_at_ms: None,
+                pruned: false,
+            };
+            s.put_key(&rec.project, &rec.run_id, &key)?;
+            let order = s.next_order()?;
+            let row = RunRow {
+                rec,
+                order,
+                expire_at_ms,
+                finished_ms: None,
+                cancel_reason: None,
+                env,
+                stdin,
+            };
+            s.put_run(&row)?;
+            Ok(Submit::Created)
+        })
+    }
+
+    /// `cancel` of a key that has no run: no run may ever take it. `true` when newly closed.
+    fn close_key(&mut self, project: &str, run_id: &str, now_ms: u64) -> Result<bool> {
+        self.atomic(|s| {
+            if s.key(project, run_id)?.is_some() {
+                return Ok(false);
+            }
+            let key = KeyRow {
+                fingerprint: None,
+                closed_at_ms: Some(now_ms),
+                pruned: false,
+            };
+            s.put_key(project, run_id, &key)?;
+            Ok(true)
+        })
+    }
+
+    /// Reads a run, lets `f` change it, and stores it when `f` answers `Some`. Everything,
+    /// events written by `f` included, is one transaction.
+    fn edit_run<T>(
+        &mut self,
+        project: &str,
+        run_id: &str,
+        f: impl FnOnce(&mut Self, &mut RunRow) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        self.atomic(|s| {
+            let Some(mut row) = s.run(project, run_id)? else {
+                return Ok(None);
+            };
+            let Some(out) = f(s, &mut row)? else {
+                return Ok(None);
+            };
+            s.put_run(&row)?;
+            Ok(Some(out))
+        })
+    }
+
+    /// Records why a queued run waits. `true`: this was the first reason, `run_queued` went out.
+    fn set_wait_reason(
+        &mut self,
+        project: &str,
+        run_id: &str,
+        reason: WaitReason,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let done = self.edit_run(project, run_id, |s, row| {
+            let rec = &mut row.rec;
+            if rec.state != RunState::Queued || rec.wait_reason == Some(reason) {
+                return Ok(None);
+            }
+            let first = rec.wait_reason.is_none();
+            rec.wait_reason = Some(reason);
+            if first {
+                let body = EventBody::RunQueued {
+                    project: rec.project.clone(),
+                    run_id: rec.run_id.clone(),
+                    task: rec.task.clone(),
+                    wait_reason: reason,
+                };
+                s.emit(now_ms, body)?;
+            }
+            Ok(Some(first))
+        })?;
+        Ok(done.unwrap_or(false))
+    }
+
+    /// The intent to start: `queued` -> `starting`. Written before the process is created; a
+    /// run is started only from `queued`, so `false` means: do not start it.
+    fn begin_start(&mut self, project: &str, run_id: &str) -> Result<bool> {
+        let done = self.edit_run(project, run_id, |_, row| {
+            if row.rec.state != RunState::Queued {
+                return Ok(None);
+            }
+            row.rec.state = RunState::Starting;
+            row.rec.wait_reason = None;
+            row.expire_at_ms = None;
+            Ok(Some(()))
+        })?;
+        Ok(done.is_some())
+    }
+
+    /// The process exists: `starting` -> `running` with `run_started`.
+    fn mark_running(
+        &mut self,
+        project: &str,
+        run_id: &str,
+        now_ms: u64,
+        pid: u32,
+        deadline_at: &str,
+    ) -> Result<bool> {
+        let done = self.edit_run(project, run_id, |s, row| {
+            let rec = &mut row.rec;
+            if rec.state != RunState::Starting {
+                return Ok(None);
+            }
+            rec.state = RunState::Running;
+            rec.started_at = Some(rfc3339(now_ms));
+            rec.deadline_at = Some(deadline_at.to_string());
+            rec.pid = Some(pid);
+            let body = EventBody::RunStarted {
+                project: rec.project.clone(),
+                run_id: rec.run_id.clone(),
+                pid,
+                deadline_at: deadline_at.to_string(),
+            };
+            s.emit(now_ms, body)?;
+            Ok(Some(()))
+        })?;
+        Ok(done.is_some())
+    }
+
+    /// `cancel` reached a run that has started (`starting` or `running`): the request is
+    /// written first, so it wins the race against any outcome (section 5.4). `false`: nothing
+    /// to do (not started, finished, or already requested).
+    fn request_cancel(
+        &mut self,
+        project: &str,
+        run_id: &str,
+        now_ms: u64,
+        reason: Option<String>,
+    ) -> Result<bool> {
+        let done = self.edit_run(project, run_id, |s, row| {
+            let rec = &mut row.rec;
+            let started = matches!(rec.state, RunState::Starting | RunState::Running);
+            if !started || rec.cancel_requested_at.is_some() {
+                return Ok(None);
+            }
+            rec.cancel_requested_at = Some(rfc3339(now_ms));
+            row.cancel_reason = reason;
+            let body = EventBody::RunCancelRequested {
+                project: rec.project.clone(),
+                run_id: rec.run_id.clone(),
+            };
+            s.emit(now_ms, body)?;
+            Ok(Some(()))
+        })?;
+        Ok(done.is_some())
+    }
+
+    /// Writes the outcome: the first one written wins. `Some(outcome)` is what was recorded
+    /// (a cancel requested earlier turns any outcome into `cancelled`); `None`: no such run, or
+    /// it was finished already, and nothing changed.
+    fn finish_run(
+        &mut self,
+        project: &str,
+        run_id: &str,
+        now_ms: u64,
+        outcome: Outcome,
+    ) -> Result<Option<Outcome>> {
+        self.edit_run(project, run_id, |s, row| {
+            if row.rec.state == RunState::Finished {
+                return Ok(None);
+            }
+            let outcome = if row.rec.cancel_requested_at.is_some() {
+                Outcome::Cancelled {
+                    reason: row.cancel_reason.clone(),
+                }
+            } else {
+                outcome
+            };
+            settle(row, now_ms, outcome.clone());
+            s.emit(now_ms, finished_event(&row.rec, outcome.clone()))?;
+            Ok(Some(outcome))
+        })
+    }
+
+    /// A daemon starts (section 1.7 of the plan, section 5.4 of the protocol), in one
+    /// transaction and before any request: counts the start, `starting` -> `interrupted` /
+    /// `daemon_restart`, `running` -> `interrupted` / `daemon_stopped` (either one with a cancel
+    /// written before: `cancelled`, as `finish_run` does), a queued run past
+    /// `start_within_s` -> `expired`; `finished_at` is `now_ms`. Other queued runs stay.
+    fn start_daemon(&mut self, now_ms: u64) -> Result<DaemonStart> {
+        self.atomic(|s| {
+            let start_no = s.bump(Counter::Start)?;
+            s.add_start(start_no, now_ms)?;
+            let mut out = DaemonStart {
+                start_no,
+                interrupted: 0,
+                expired: 0,
+            };
+            let states = [RunState::Starting, RunState::Running, RunState::Queued];
+            let q = RunQuery {
+                states: Some(&states),
+                ..RunQuery::ALL
+            };
+            for mut row in s.query_runs(&q)? {
+                let cancelled = row.rec.cancel_requested_at.is_some();
+                let outcome = match row.rec.state {
+                    // The cancel was written before the restart: it wins (4.1, 5.4).
+                    RunState::Starting | RunState::Running if cancelled => Outcome::Cancelled {
+                        reason: row.cancel_reason.clone(),
+                    },
+                    RunState::Starting => Outcome::Interrupted {
+                        reason: InterruptReason::DaemonRestart,
+                    },
+                    RunState::Running => Outcome::Interrupted {
+                        reason: InterruptReason::DaemonStopped,
+                    },
+                    _ => match row.expire_at_ms {
+                        Some(at) if at <= now_ms => Outcome::Expired {
+                            start_within_s: row.rec.start_within_s.unwrap_or(0),
+                        },
+                        _ => continue,
+                    },
+                };
+                match outcome {
+                    Outcome::Expired { .. } => out.expired += 1,
+                    Outcome::Interrupted { .. } => out.interrupted += 1,
+                    _ => {}
+                }
+                settle(&mut row, now_ms, outcome.clone());
+                s.put_run(&row)?;
+                s.emit(now_ms, finished_event(&row.rec, outcome))?;
+            }
+            Ok(out)
+        })
+    }
+
+    /// Daemon starts in the last 24 hours, this one included.
+    fn restarts_24h(&self, now_ms: u64) -> Result<u32> {
+        self.starts_since(now_ms.saturating_sub(START_KEEP_MS))
+    }
+
+    /// Cleanup: a full record older than 30 days after `finished_at` goes, and so does the
+    /// closed mark of that age; the key stays, as `pruned` (section 5.3). Logs on disk are
+    /// not touched here.
+    fn prune(&mut self, now_ms: u64) -> Result<Pruned> {
+        self.atomic(|s| {
+            let cutoff = now_ms.saturating_sub(KEEP_MS);
+            let mut out = Pruned::default();
+            for (project, run_id) in s.runs_finished_before(cutoff)? {
+                let fingerprint = s.key(&project, &run_id)?.and_then(|k| k.fingerprint);
+                s.delete_run(&project, &run_id)?;
+                let key = KeyRow {
+                    fingerprint,
+                    closed_at_ms: None,
+                    pruned: true,
+                };
+                s.put_key(&project, &run_id, &key)?;
+                out.runs += 1;
+            }
+            for (project, run_id) in s.keys_closed_before(cutoff)? {
+                let key = KeyRow {
+                    fingerprint: None,
+                    closed_at_ms: None,
+                    pruned: true,
+                };
+                s.put_key(&project, &run_id, &key)?;
+                out.keys += 1;
+            }
+            Ok(out)
+        })
+    }
+
+    /// Stores a new alert with `alert_raised`. `false`: an alert with this id is active.
+    fn raise_alert(&mut self, alert: &Alert, now_ms: u64) -> Result<bool> {
+        self.atomic(|s| {
+            if s.alert(&alert.id)?.is_some() {
+                return Ok(false);
+            }
+            s.put_alert(alert)?;
+            s.emit(
+                now_ms,
+                EventBody::AlertRaised {
+                    alert: alert.clone(),
+                },
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Removes an alert with `alert_cleared`. `false`: there was none.
+    fn clear_alert(&mut self, id: &str, now_ms: u64) -> Result<bool> {
+        self.atomic(|s| {
+            if !s.remove_alert(id)? {
+                return Ok(false);
+            }
+            let body = EventBody::AlertCleared {
+                alert_id: id.to_string(),
+            };
+            s.emit(now_ms, body)?;
+            Ok(true)
+        })
+    }
+}
