@@ -1,11 +1,15 @@
-//! The daemon: the store (`store*`) and the core over it (`core*`, `check`). The executor and
-//! the server are connected to the core through its two seams (`Executor`, `Host`).
+//! The daemon (stage 2, `docs/v2/daemon-plan.md`): the store (`store*`), the core over it
+//! (`core*`, `check`), the attempt executor (`exec`: the seam between the core and `run/`) and the
+//! attempt logs on disk (`logs`). The executor and the server are connected to the core through
+//! its two seams (`Executor`, `Host`).
 
 pub mod check;
 pub mod core;
 mod core_cmds;
 mod core_sched;
+pub mod exec;
 pub mod host;
+pub mod logs;
 pub mod store;
 pub mod store_memory;
 pub mod store_sqlite;
