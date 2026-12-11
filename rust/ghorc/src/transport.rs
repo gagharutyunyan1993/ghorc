@@ -4,10 +4,11 @@
 
 use std::io::{self, Read, Write};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use crate::pipe::{self, PipeListener};
+use crate::pipe::{self, Accept, Pipe, PipeListener, Stop};
 use crate::proto::{ENV_PIPE, ErrorBody, ErrorCode, MAX_FRAME_BYTES, PIPE_PREFIX, PROTO, Response};
 
 /// Client waits this long for a free pipe instance.
@@ -155,23 +156,89 @@ pub fn bind(pipe_name: &str) -> io::Result<Listener> {
 /// cannot be created.
 pub fn serve(mut listener: Listener, handler: Arc<Handler>) -> io::Result<()> {
     loop {
-        let mut pipe = listener.accept()?;
+        let pipe = listener.accept()?;
         let handler = Arc::clone(&handler);
-        thread::spawn(move || {
-            pipe.set_timeout(REQUEST_WAIT);
-            let answer = match read_frame(&mut pipe) {
-                Ok(frame) => handler(Incoming::Frame(&frame)),
-                Err(FrameError::TooLarge) => handler(Incoming::TooLarge),
-                // The client never finished its frame (silent past `REQUEST_WAIT`, or gone):
-                // nothing to answer, the connection is closed.
-                Err(_) => None,
-            };
-            if let Some(answer) = answer {
-                pipe.set_timeout(REQUEST_WAIT);
-                // A client that left meanwhile only loses its own answer.
-                let _ = write_frame(&mut pipe, &fit_answer(answer));
+        thread::spawn(move || serve_connection(pipe, &*handler));
+    }
+}
+
+fn serve_connection(mut pipe: Pipe, handler: &Handler) {
+    pipe.set_timeout(REQUEST_WAIT);
+    let answer = match read_frame(&mut pipe) {
+        Ok(frame) => handler(Incoming::Frame(&frame)),
+        Err(FrameError::TooLarge) => handler(Incoming::TooLarge),
+        // The client never finished its frame (silent past `REQUEST_WAIT`, or gone): nothing to
+        // answer, the connection is closed.
+        Err(_) => None,
+    };
+    if let Some(answer) = answer {
+        pipe.set_timeout(REQUEST_WAIT);
+        // A client that left meanwhile only loses its own answer.
+        let _ = write_frame(&mut pipe, &fit_answer(answer));
+    }
+}
+
+/// Connections being served now and the most there ever were.
+#[derive(Default)]
+pub struct Conns {
+    pub open: AtomicUsize,
+    pub peak: AtomicUsize,
+}
+
+/// A place among the open connections, given back when the thread ends, panic included.
+struct Slot(Arc<Conns>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Unknown accept errors in a row after which `serve_until` gives up (Q-S2-1, N2).
+pub const ACCEPT_ERRORS_MAX: u32 = 20;
+
+/// `serve` for the daemon: ends `Ok` when `stop` is set; serves at most `max` connections at a
+/// time (a connection over the limit is closed unanswered, the service goes on); every error of
+/// the accept goes to `log`, and `ACCEPT_ERRORS_MAX` in a row end it with that error.
+pub fn serve_until(
+    mut listener: Listener,
+    handler: Arc<Handler>,
+    stop: &Stop,
+    max: usize,
+    conns: &Arc<Conns>,
+    log: &dyn Fn(&str),
+) -> io::Result<()> {
+    let mut errors = 0;
+    loop {
+        let failure = match listener.accept_until(stop) {
+            Ok(Accept::Client(pipe)) => {
+                errors = 0;
+                let now = conns.open.fetch_add(1, Ordering::SeqCst) + 1;
+                let slot = Slot(Arc::clone(conns));
+                if now > max {
+                    // Over the limit: closed unanswered (`slot` and `pipe` drop here).
+                    continue;
+                }
+                conns.peak.fetch_max(now, Ordering::SeqCst);
+                let handler = Arc::clone(&handler);
+                let spawned = thread::Builder::new().spawn(move || {
+                    let _slot = slot;
+                    serve_connection(pipe, &*handler);
+                });
+                if let Err(e) = spawned {
+                    log(&format!("cannot start a connection thread: {e}"));
+                }
+                continue;
             }
-        });
+            Ok(Accept::Stopped) => return Ok(()),
+            Ok(Accept::Failed(e)) | Err(e) => e,
+        };
+        errors += 1;
+        log(&format!("accept failed ({errors} in a row): {failure}"));
+        if errors >= ACCEPT_ERRORS_MAX {
+            return Err(failure);
+        }
+        thread::sleep(Duration::from_millis(50));
     }
 }
 

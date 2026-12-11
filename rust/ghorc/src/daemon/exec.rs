@@ -246,7 +246,16 @@ impl Executor {
                 Some(Box::new(move |o: &Outcome| sink.outcome(&key, o)))
             },
         };
-        match (self.start)(&spec, hooks) {
+        // A panic of the start or of `Sink::running` must not leave the key held for good.
+        let started =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.start)(&spec, hooks)));
+        let started = started.unwrap_or_else(|_| {
+            Err(StartError {
+                code: StartFailure::CreateFailed,
+                message: "internal error while creating the process".into(),
+            })
+        });
+        match started {
             Err(e) => {
                 self.live().remove(&a.key);
                 let _ = self.sink.outcome(&a.key, &e.outcome());
@@ -475,6 +484,44 @@ mod tests {
         // A machine setting above what `run/` can honour does not raise the ceiling.
         assert!(check_deadlines(week + 1, None, u64::MAX).is_err());
         assert!(check_deadlines(61, None, 60).is_err());
+    }
+
+    /// A panic of `run::start` (or of `Sink::running` inside it) leaves nothing held: the key
+    /// is free, an outcome is reported, the caller gets an error.
+    #[test]
+    fn a_panic_in_start_holds_nothing() {
+        fn panics(_: &Spec, _: Hooks) -> Result<Run, StartError> {
+            panic!("a start that panics");
+        }
+        let root = std::env::temp_dir().join(format!("ghorc-exec-panic-{}", std::process::id()));
+        let rec = Arc::new(Rec::default());
+        let mut ex = Executor::new(Config::new(root.join("runs")), rec.clone());
+        ex.start = panics;
+        let launch = Launch {
+            key: Key {
+                project: "p".into(),
+                run_id: "boom".into(),
+            },
+            cmd: vec!["x".into()],
+            cwd: root.clone(),
+            stdin: None,
+            env: Vec::new(),
+            limits: EffectiveLimits {
+                memory_mib: 256,
+                cpu_max_percent: 50,
+                processes_warn: 16,
+                processes_max: 32,
+                log_max_bytes: 1 << 20,
+            },
+            timeout_s: 60,
+            silence_s: 0,
+        };
+        let err = ex.launch(launch.clone()).unwrap_err();
+        assert_eq!(err.code, StartFailure::CreateFailed);
+        assert_eq!(ex.live_count(), 0);
+        assert_eq!(rec.names().len(), 1, "{:?}", rec.names());
+        assert_eq!(ex.cancel(&launch.key, None), Cancelled::Unknown);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

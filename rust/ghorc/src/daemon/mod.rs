@@ -3,6 +3,7 @@
 //! attempt logs on disk (`logs`). The executor and the server are connected to the core through
 //! its two seams (`Executor`, `Host`).
 
+pub mod acl;
 pub mod check;
 pub mod core;
 mod core_cmds;
@@ -10,9 +11,12 @@ mod core_sched;
 pub mod exec;
 pub mod host;
 pub mod logs;
+pub mod real;
+pub mod server;
 pub mod store;
 pub mod store_memory;
 pub mod store_sqlite;
+pub mod svclog;
 
 #[cfg(test)]
 mod core_tests;

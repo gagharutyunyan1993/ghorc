@@ -11,6 +11,11 @@ path = "src/lib.rs"
 name = "ghorc"
 path = "src/main.rs"
 
+# The daemon without a console window (windows subsystem), for the scheduler.
+[[bin]]
+name = "ghorcd"
+path = "src/bin/ghorcd.rs"
+
 [[bin]]
 name = "ghorc-mockd"
 path = "src/bin/ghorc-mockd.rs"

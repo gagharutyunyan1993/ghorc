@@ -1,0 +1,535 @@
+//! Criterion of D4 on the real service (`ghorcd.exe`) with `ghorc-stub` as the program: one
+//! instance, a bound on connections, the restart pass after a kill in every phase of a start,
+//! `drain`, no console, a clean service log. Every test has its own directory and pipe.
+
+mod common;
+
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use common::*;
+use ghorc::daemon::store::Store;
+use ghorc::daemon::store_sqlite::SqliteStore;
+use ghorc::proto::RunState;
+use ghorc::transport::{self, CallError};
+use serde_json::{Value, json};
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+const GHORCD: &str = env!("CARGO_BIN_EXE_ghorcd");
+const GHORC: &str = env!("CARGO_BIN_EXE_ghorc");
+const LONG: Duration = Duration::from_secs(30);
+
+struct Svc {
+    child: Child,
+    pipe: String,
+}
+
+impl Drop for Svc {
+    fn drop(&mut self) {
+        // A test that failed leaves no daemon behind: ask first, then end our own child.
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = call(&self.pipe, "drain", json!({}));
+            std::thread::sleep(Duration::from_millis(500));
+            if self.child.try_wait().ok().flatten().is_none() {
+                let _ = self.child.kill();
+            }
+        }
+        let _ = self.child.wait();
+    }
+}
+
+fn call(pipe: &str, cmd: &str, args: Value) -> Result<Value, CallError> {
+    let req = json!({"proto": 1, "id": "t", "cmd": cmd, "args": args});
+    let wait = (Duration::from_secs(5), Duration::from_secs(20));
+    let out = transport::call_with(pipe, &serde_json::to_vec(&req).unwrap(), wait.0, wait.1)?;
+    Ok(serde_json::from_slice(&out).unwrap())
+}
+
+fn rpc(pipe: &str, cmd: &str, args: Value) -> Value {
+    call(pipe, cmd, args).unwrap_or_else(|e| panic!("{cmd}: {e}"))
+}
+
+fn pipe_of(name: &str) -> String {
+    format!(r"\\.\pipe\ghorc-test-{name}-{}", std::process::id())
+}
+
+/// Starts `ghorcd.exe` on `home` and waits until it answers.
+fn start_at(home: &Path, pipe: &str, extra: &[&str], env: &[(&str, String)]) -> Svc {
+    let mut cmd = Command::new(GHORCD);
+    cmd.args(["--home", &home.to_string_lossy(), "--pipe", pipe]);
+    cmd.args(["--min-free-memory-mib", "0", "--slots", "4"])
+        .args(extra);
+    cmd.envs(env.iter().map(|(k, v)| (k, v)));
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().expect("spawn ghorcd");
+    let end = Instant::now() + LONG;
+    loop {
+        if let Ok(v) = call(pipe, "hello", json!({})) {
+            assert_eq!(v["ok"], true, "{v}");
+            break;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("ghorcd exited early: {status:?}\n{}", log_of(home));
+        }
+        assert!(Instant::now() < end, "ghorcd never answered");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Svc {
+        child,
+        pipe: pipe.to_string(),
+    }
+}
+
+fn log_of(home: &Path) -> String {
+    std::fs::read_to_string(home.join("service.log")).unwrap_or_default()
+}
+
+fn wait_exit(svc: &mut Svc, secs: u64) -> Option<i32> {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        if let Some(status) = svc.child.try_wait().unwrap() {
+            return status.code();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    None
+}
+
+fn submit(pipe: &str, id: &str, cwd: &Path, stub_args: &[&str], pids: Option<&Path>) -> Value {
+    let mut cmd = vec![STUB.to_string()];
+    cmd.extend(stub_args.iter().map(|s| s.to_string()));
+    let mut args = json!({
+        "project": "p", "run_id": id, "cmd": cmd, "cwd": cwd.to_string_lossy(),
+        "timeout_s": 120,
+        "limits": {"memory_mib": 256, "cpu_max_percent": 50, "processes_warn": 16,
+                   "processes_max": 32, "log_max_bytes": 1048576},
+    });
+    if let Some(p) = pids {
+        args["env"] = json!({"set": {"STUB_PIDS": p.to_string_lossy()}});
+    }
+    rpc(pipe, "submit", args)
+}
+
+fn get(pipe: &str, id: &str) -> Value {
+    rpc(pipe, "get", json!({"project": "p", "run_id": id}))["result"]["run"].clone()
+}
+
+fn wait_run(pipe: &str, id: &str, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+    let end = Instant::now() + LONG;
+    loop {
+        let run = get(pipe, id);
+        if pred(&run) {
+            return run;
+        }
+        assert!(Instant::now() < end, "{id}: never {what}: {run}");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn finished(run: &Value) -> bool {
+    run["state"] == "finished"
+}
+
+/// The report of `window --child 1`: both processes sit on a console without a window that is
+/// not the daemon's.
+fn assert_hidden_console(out: &str, owner: u32) {
+    let reports: Vec<&str> = out.lines().filter(|l| l.starts_with("window: ")).collect();
+    assert_eq!(reports.len(), 2, "{out}");
+    for l in reports {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        let [
+            "window:",
+            "pid",
+            pid,
+            "hwnd",
+            "0",
+            "visible",
+            "0",
+            "console",
+            list,
+        ] = w[..]
+        else {
+            panic!("no hidden console: {out}");
+        };
+        let attached: Vec<&str> = list.split(',').collect();
+        assert!(attached.contains(&pid), "{out}");
+        assert!(
+            !attached.contains(&owner.to_string().as_str()),
+            "inherited: {out}"
+        );
+    }
+}
+
+fn subsystem(exe: &str) -> u16 {
+    let b = std::fs::read(exe).unwrap();
+    let pe = u32::from_le_bytes(b[0x3c..0x40].try_into().unwrap()) as usize;
+    // Optional header starts 24 bytes after the signature; `Subsystem` is 68 bytes into it.
+    u16::from_le_bytes(b[pe + 24 + 68..pe + 24 + 70].try_into().unwrap())
+}
+
+#[test]
+fn the_service_runs_attempts_without_a_console_and_logs_no_secrets() {
+    assert_eq!(
+        subsystem(GHORCD),
+        2,
+        "ghorcd.exe is not a Windows-subsystem program"
+    );
+    assert_eq!(subsystem(GHORC), 3, "ghorc.exe is a console program");
+    let home = dir("svc-basic");
+    let pipe = pipe_of("basic");
+    let mut svc = start_at(&home, &pipe, &[], &[]);
+    let work = dir("svc-basic-work");
+
+    // The program's output reaches `logs`, byte for byte as on disk.
+    submit(
+        &pipe,
+        "echo",
+        &work,
+        &["print", "--every-ms", "5", "--count", "4"],
+        None,
+    );
+    wait_run(&pipe, "echo", "finished", finished);
+    let logs = rpc(&pipe, "logs", json!({"project": "p", "run_id": "echo"}))["result"].clone();
+    let disk = std::fs::read_to_string(logs["path"].as_str().unwrap()).unwrap();
+    assert!(
+        !disk.is_empty() && logs["data"] == disk.as_str() && logs["complete"] == true,
+        "{logs}"
+    );
+
+    // The daemon has no console, and the attempt gets a hidden one of its own.
+    submit(&pipe, "win", &work, &["window", "--child", "1"], None);
+    let run = wait_run(&pipe, "win", "finished", finished);
+    assert_eq!(run["outcome"]["kind"], "succeeded", "{run}");
+    let out =
+        rpc(&pipe, "logs", json!({"project": "p", "run_id": "win"}))["result"]["data"].clone();
+    assert_hidden_console(out.as_str().unwrap(), svc.child.id());
+
+    // A program that cannot start ends once, with `start_failed`.
+    let mut bad = json!({"project": "p", "run_id": "bad", "cmd": ["C:/no/such/program.exe"],
+                         "cwd": work.to_string_lossy(), "timeout_s": 60});
+    bad["limits"] = json!({"memory_mib": 256});
+    rpc(&pipe, "submit", bad);
+    let run = wait_run(&pipe, "bad", "finished", finished);
+    assert_eq!(run["outcome"]["kind"], "start_failed", "{run}");
+    let events =
+        rpc(&pipe, "events", json!({"after": 0, "limit": 500}))["result"]["events"].clone();
+    let ends = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "run_finished" && e["run_id"] == "bad");
+    assert_eq!(ends.count(), 1, "{events}");
+
+    // An attempt that asks for more memory than the machine has is refused at once.
+    let mut huge = json!({"project": "p", "run_id": "huge", "cmd": [STUB, "sleep", "--ms", "1"],
+                          "cwd": work.to_string_lossy(), "timeout_s": 60});
+    huge["limits"] = json!({"memory_mib": 100_000_000u64});
+    let refused = rpc(&pipe, "submit", huge);
+    assert_eq!(refused["error"]["code"], "invalid_request", "{refused}");
+    assert_eq!(
+        refused["error"]["details"]["field"], "limits.memory_mib",
+        "{refused}"
+    );
+
+    // Secrets and paths of a request stay out of the service log.
+    let mut secret = json!({"project": "p", "run_id": "secret", "cmd": [STUB, "exit", "--code", "0"],
+                            "cwd": work.to_string_lossy(), "timeout_s": 60});
+    secret["env"] = json!({"set": {"TOKEN_X": "hunter2-secret"}});
+    secret["limits"] = json!({"memory_mib": 256});
+    rpc(&pipe, "submit", secret);
+    wait_run(&pipe, "secret", "finished", finished);
+
+    rpc(&pipe, "drain", json!({}));
+    assert_eq!(wait_exit(&mut svc, 20), Some(0), "{}", log_of(&home));
+    let log = log_of(&home);
+    assert!(log.contains("cmd=submit key=p/secret -> ok"), "{log}");
+    assert!(
+        log.contains("cmd=submit key=p/huge -> invalid_request"),
+        "{log}"
+    );
+    for leak in ["hunter2", "TOKEN_X", "svc-basic-work", "program.exe"] {
+        assert!(!log.contains(leak), "{leak} in the service log:\n{log}");
+    }
+}
+
+#[test]
+fn a_second_instance_does_not_start_and_does_not_touch_the_database() {
+    let home = dir("svc-second");
+    let pipe = pipe_of("second");
+    let svc = start_at(&home, &pipe, &[], &[]);
+    let work = dir("svc-second-work");
+    submit(&pipe, "long", &work, &["sleep", "--ms", "60000"], None);
+    wait_run(&pipe, "long", "running", |r| r["state"] == "running");
+    let epoch = rpc(&pipe, "hello", json!({}))["result"]["epoch"].clone();
+    let second = Command::new(GHORC)
+        .args([
+            "daemon",
+            "--home",
+            &home.to_string_lossy(),
+            "--pipe",
+            &pipe_of("second-b"),
+        ])
+        .args(["--min-free-memory-mib", "0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .output()
+        .expect("second daemon");
+    assert_eq!(second.status.code(), Some(1), "{second:?}");
+    let said = String::from_utf8_lossy(&second.stderr);
+    assert!(said.contains("another daemon already runs"), "{said}");
+    // A second start pass would have turned the running attempt into `interrupted`.
+    assert_eq!(get(&pipe, "long")["state"], "running");
+    assert_eq!(rpc(&pipe, "hello", json!({}))["result"]["epoch"], epoch);
+    let log = log_of(&home);
+    assert_eq!(log.matches(" start pid=").count(), 1, "{log}");
+    assert!(log.contains("start failed: another daemon"), "{log}");
+    rpc(&pipe, "cancel", json!({"project": "p", "run_id": "long"}));
+    drop(svc);
+}
+
+#[test]
+fn drain_exits_with_zero_and_the_queue_starts_after_the_next_start() {
+    let home = dir("svc-drain");
+    let pipe = pipe_of("drain");
+    let mut svc = start_at(&home, &pipe, &["--slots", "1"], &[]);
+    let work = dir("svc-drain-work");
+    submit(&pipe, "first", &work, &["sleep", "--ms", "1500"], None);
+    submit(&pipe, "second", &work, &["exit", "--code", "0"], None);
+    assert_eq!(get(&pipe, "second")["state"], "queued");
+    let drained = rpc(&pipe, "drain", json!({}));
+    assert_eq!(drained["result"]["state"], "draining", "{drained}");
+    assert_eq!(drained["result"]["running"], 1, "{drained}");
+    assert_eq!(drained["result"]["queued"], 1, "{drained}");
+    // The last attempt ends, and the service leaves with 0.
+    assert_eq!(wait_exit(&mut svc, 20), Some(0), "{}", log_of(&home));
+    // The queue is whole in the database, and starts with the next daemon.
+    let store = SqliteStore::open(&home.join("ghorc.db"), 100, 1).expect("database");
+    let queued = store
+        .run("p", "second")
+        .unwrap()
+        .expect("the queued run is kept");
+    assert_eq!(queued.rec.state, RunState::Queued);
+    assert_eq!(
+        store
+            .run("p", "first")
+            .unwrap()
+            .unwrap()
+            .rec
+            .outcome
+            .map(|o| format!("{o:?}")),
+        Some("Succeeded".into())
+    );
+    assert!(store.secure_delete().unwrap(), "secure_delete is off");
+    drop(store);
+    let again = start_at(&home, &pipe, &[], &[]);
+    let run = wait_run(&pipe, "second", "finished", finished);
+    assert_eq!(run["outcome"]["kind"], "succeeded", "{run}");
+    drop(again);
+}
+
+#[test]
+fn a_flood_of_connections_neither_kills_the_service_nor_passes_the_bound() {
+    let home = dir("svc-flood");
+    let pipe = pipe_of("flood");
+    let mut svc = start_at(&home, &pipe, &["--max-connections", "8"], &[]);
+    // Idle connections hold their places: a client over the bound is closed unanswered.
+    let idle: Vec<_> = (0..12)
+        .filter_map(|_| ghorc::pipe::connect(&pipe, Duration::from_millis(300)).ok())
+        .collect();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        call(&pipe, "hello", json!({})).is_err(),
+        "answered over the bound"
+    );
+    drop(idle);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(200));
+    let workers: Vec<_> = (0..200)
+        .map(|_| {
+            let (pipe, barrier) = (pipe.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                let req = br#"{"proto":1,"id":"f","cmd":"hello","args":{}}"#;
+                transport::call_with(&pipe, req, Duration::from_secs(8), Duration::from_secs(8))
+                    .is_ok()
+            })
+        })
+        .collect();
+    let answered = workers
+        .into_iter()
+        .map(|w| w.join().unwrap())
+        .filter(|ok| *ok)
+        .count();
+    assert!(answered >= 1, "nobody was answered");
+    assert_eq!(
+        rpc(&pipe, "hello", json!({}))["ok"],
+        true,
+        "the service is down"
+    );
+    rpc(&pipe, "drain", json!({}));
+    assert_eq!(wait_exit(&mut svc, 20), Some(0));
+    let log = log_of(&home);
+    let peak: usize = log
+        .split("peak_connections=")
+        .nth(1)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!((1..=8).contains(&peak), "peak {peak}\n{log}");
+}
+
+/// Kills the service once `phase` is reached, checks that no process of the attempt is left
+/// 2 s later, then starts the service again: the attempt is `interrupted` as in plan 1.7.
+fn killed_in(name: &str, phase: Option<&str>, min: usize, reason: &str) {
+    let home = dir(name);
+    let pipe = pipe_of(name);
+    let work = dir(&format!("{name}-work"));
+    let pids = pidfile(&work);
+    let mut env = vec![];
+    if let Some(p) = phase {
+        env.push(("GHORC_TEST_PHASE", p.to_string()));
+        env.push(("GHORC_TEST_PHASE_FILE", pids.to_string_lossy().into_owned()));
+    }
+    let mut svc = start_at(&home, &pipe, &[], &env);
+    let tree = [
+        "tree",
+        "--parent-ms",
+        "60000",
+        "--linger-ms",
+        "60000",
+        "--grandchildren",
+        "3",
+    ];
+    // The service holds its lock inside a paused start: the answer never comes.
+    let (p2, w2, pids2) = (pipe.clone(), work.clone(), pids.clone());
+    let sender = std::thread::spawn(move || {
+        let mut cmd = vec![STUB.to_string()];
+        cmd.extend(tree.iter().map(|s| s.to_string()));
+        let args = json!({"project": "p", "run_id": "t", "cmd": cmd, "cwd": w2.to_string_lossy(),
+            "timeout_s": 120, "env": {"set": {"STUB_PIDS": pids2.to_string_lossy()}},
+            "limits": {"memory_mib": 256, "cpu_max_percent": 50, "processes_warn": 16,
+                       "processes_max": 32, "log_max_bytes": 1048576}});
+        let req = json!({"proto": 1, "id": "s", "cmd": "submit", "args": args});
+        let _ = transport::call_with(
+            &p2,
+            &serde_json::to_vec(&req).unwrap(),
+            LONG,
+            Duration::from_secs(3),
+        );
+    });
+    let reached = match phase {
+        Some(p) => wait_lines(&pids, LONG, |l| {
+            l.iter().any(|x| x == &format!("phase {p}"))
+        }),
+        None => wait_lines(&pids, LONG, |l| count(l, "sleep") >= 1),
+    };
+    assert!(
+        reached,
+        "phase {phase:?} not reached: {:?}\n{}",
+        lines(&pids),
+        log_of(&home)
+    );
+    let t0 = Instant::now();
+    svc.child.kill().expect("kill the service");
+    svc.child.wait().expect("the service is gone");
+    assert_dead_within_2s(&pids, t0, min);
+    sender.join().unwrap();
+    // The next start: the pass of plan 1.7 runs before the first request.
+    let again = start_at(&home, &pipe, &[], &[]);
+    let run = get(&pipe, "t");
+    assert_eq!(run["state"], "finished", "{run}");
+    assert_eq!(
+        run["outcome"],
+        json!({"kind": "interrupted", "reason": reason}),
+        "{run}"
+    );
+    assert_eq!(
+        rpc(&pipe, "status", json!({}))["result"]["daemon"]["restarts_24h"],
+        2
+    );
+    drop(again);
+}
+
+#[test]
+fn killed_after_the_intent_before_the_process() {
+    killed_in("kill-starting", Some("starting"), 0, "daemon_restart");
+}
+
+#[test]
+fn killed_between_create_and_resume() {
+    killed_in("kill-suspended", Some("suspended"), 1, "daemon_restart");
+}
+
+#[test]
+fn killed_right_after_the_resume() {
+    killed_in("kill-resumed", Some("resumed"), 1, "daemon_restart");
+}
+
+#[test]
+fn killed_while_the_tree_runs() {
+    killed_in("kill-running", None, 3, "daemon_stopped");
+}
+
+#[test]
+fn a_cancel_right_after_the_submit_always_ends_cancelled() {
+    let home = dir("svc-cancel");
+    let pipe = pipe_of("cancel");
+    let mut svc = start_at(&home, &pipe, &["--slots", "2"], &[]);
+    let work = dir("svc-cancel-work");
+    for n in 0..12 {
+        let id = format!("c{n}");
+        submit(&pipe, &id, &work, &["sleep", "--ms", "60000"], None);
+        rpc(&pipe, "cancel", json!({"project": "p", "run_id": id}));
+        let run = wait_run(&pipe, &id, "finished", finished);
+        assert_eq!(run["outcome"]["kind"], "cancelled", "{run}");
+    }
+    // The slots came back: another attempt starts and ends.
+    submit(&pipe, "after", &work, &["exit", "--code", "0"], None);
+    assert_eq!(
+        wait_run(&pipe, "after", "finished", finished)["outcome"]["kind"],
+        "succeeded"
+    );
+    rpc(&pipe, "drain", json!({}));
+    assert_eq!(wait_exit(&mut svc, 20), Some(0));
+}
+
+/// Q-S2-1: the stop event ends the wait for a client at once, the connections in flight are
+/// counted, and the pipe is gone afterwards.
+#[test]
+fn the_stop_event_ends_the_accept_loop() {
+    use ghorc::daemon::server::{self, Exit, ServerOptions};
+    use ghorc::pipe::Stop;
+    use ghorc::transport::Conns;
+    use std::sync::Arc;
+    let pipe = pipe_of("stop");
+    let o = ServerOptions {
+        home: dir("svc-stop"),
+        pipe: pipe.clone(),
+        slots: 2,
+        max_connections: 4,
+        min_free_memory_mib: Some(0),
+    };
+    let (stop, conns) = (Arc::new(Stop::new().unwrap()), Arc::new(Conns::default()));
+    let serving = {
+        let (stop, conns) = (stop.clone(), conns.clone());
+        std::thread::spawn(move || server::run(&o, &stop, &conns))
+    };
+    let end = Instant::now() + LONG;
+    while call(&pipe, "hello", json!({})).is_err() {
+        assert!(Instant::now() < end, "never answered");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let t0 = Instant::now();
+    stop.set();
+    assert_eq!(serving.join().unwrap(), Ok(Exit::Stopped));
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    assert!(conns.peak.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    assert!(matches!(
+        call(&pipe, "hello", json!({})),
+        Err(CallError::NoDaemon)
+    ));
+}

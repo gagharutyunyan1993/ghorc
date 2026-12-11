@@ -144,6 +144,7 @@ impl Executor for SleepExec {
         Ok(Launched {
             pid: self.next_pid,
             deadline_ms: later(now_ms, timeout_s),
+            started_ms: None,
         })
     }
 

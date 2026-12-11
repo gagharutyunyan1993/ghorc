@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use super::check::*;
 use super::core::{Core, Executor};
+use super::logs::LogState;
 use super::store::*;
 use crate::proto::*;
 
@@ -214,13 +215,19 @@ impl<S: Store, E: Executor> Core<S, E> {
         }
         check_key(&a.project, &a.run_id)?;
         let row = self.find(&a.project, &a.run_id)?;
+        let db = LogState {
+            finished: row.rec.state == RunState::Finished,
+            truncated: row.rec.log.truncated,
+        };
+        if let Some(read) = self.exec.read_logs(&a, db) {
+            return to_value(&read?);
+        }
         let stream = a.stream.unwrap_or_default();
         let name = match stream {
             LogStream::Stdout => "stdout",
             LogStream::Stderr => "stderr",
         };
-        // Reading the files of the executor is its own work (D3); until it is connected a
-        // log is empty.
+        // An executor without logs (the stand-in): a log is empty.
         to_value(&LogsResult {
             stream,
             path: format!("mock://{}/{}/{name}.log", a.project, a.run_id),

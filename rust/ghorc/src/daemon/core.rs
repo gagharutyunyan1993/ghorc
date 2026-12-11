@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use super::check::*;
+use super::logs::LogState;
 use super::store::*;
 use crate::proto::*;
 use crate::transport;
@@ -70,6 +71,8 @@ pub struct Launched {
     pub pid: u32,
     /// When the attempt is killed for its time: start + `timeout_s`.
     pub deadline_ms: u64,
+    /// When the process was created, by the executor's clock; `None`: the core's `now`.
+    pub started_ms: Option<u64>,
 }
 
 /// Why an attempt could not start; the message carries no paths (protocol, section 5.4).
@@ -99,6 +102,21 @@ pub trait Executor {
     }
     /// The run is finished: drop what is kept for it.
     fn forget(&mut self, _project: &str, _run_id: &str) {}
+    /// The executor runs real processes: it reports ends when they happen, so a moment
+    /// already gone (`schedule_at(.., past: true)`) starts nothing, whatever memory says.
+    fn real_time(&self) -> bool {
+        false
+    }
+    /// Slot classes of attempts that have an outcome but whose process tree is not gone yet:
+    /// their slots stay taken.
+    fn lingering(&self) -> Vec<SlotClass> {
+        Vec::new()
+    }
+    /// `logs` of an attempt; `db` is what the store knows when the executor holds no state of
+    /// it. `None`: this executor keeps no logs (the stand-in).
+    fn read_logs(&self, _a: &LogsArgs, _db: LogState) -> Option<Reply<LogsResult>> {
+        None
+    }
 }
 
 pub trait Host {
