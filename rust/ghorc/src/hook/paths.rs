@@ -215,10 +215,10 @@ pub fn real(p: &str) -> Result<Option<String>, CanonError> {
 }
 
 /// "Not there" for a walk up: no such file, a file in the place of a directory, a name the file
-/// system cannot hold (Windows 123 ERROR_INVALID_NAME, 161 ERROR_BAD_PATHNAME, 67 bad network name).
+/// system cannot hold (Windows 123 ERROR_INVALID_NAME, 161 ERROR_BAD_PATHNAME, 67 bad network name, 64 network name no longer available).
 fn missing(e: &std::io::Error) -> bool {
     matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
-        || (WIN && matches!(e.raw_os_error(), Some(123 | 161 | 67 | 53 | 3)))
+        || (WIN && matches!(e.raw_os_error(), Some(123 | 161 | 67 | 64 | 53 | 3)))
 }
 
 /// `canonPath`: the real path of the nearest existing ancestor with the rest appended; lower case on Windows.
@@ -391,7 +391,8 @@ pub fn in_git_dir(p: &str) -> bool {
 }
 
 /// The protected part of `.claude` in a relative path (or a command word): the last `.claude`
-/// segment not followed by `ghorc-out` or `worktrees`; `.mcp.json` anywhere.
+/// segment not followed by `ghorc-out` or `worktrees`, or followed by a `..` anywhere after it
+/// (`.claude/ghorc-out/../settings.json`); `.mcp.json` anywhere.
 pub fn protected_claude(rel: &str) -> bool {
     let rel = low_segments(rel);
     if rel.iter().any(|s| s == ".mcp.json") {
@@ -401,7 +402,7 @@ pub fn protected_claude(rel: &str) -> bool {
         !matches!(
             rel.get(i + 1).map(String::as_str),
             Some("ghorc-out" | "worktrees")
-        )
+        ) || rel[i + 1..].iter().any(|s| s == "..")
     })
 }
 

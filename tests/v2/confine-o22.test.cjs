@@ -131,3 +131,36 @@ test('O12 review: quoted words, globs and the pieces of a word name .env; a deep
   assert.equal(binIn(p, 'mcp__x__y', { q: deep }), '');
   assert.match(binIn(p, 'Read', { file_path: 'a', q: deep }), /cannot decide/);
 });
+
+// Closing review of H3 (s3-h3c-reviewer-critical.md), the exact inputs of N1, N2 and N3.
+test('O12 N1: a very long word is decided at once (the set scan is not quadratic)', { skip }, () => {
+  const p = tmpProject({});
+  const word = 'a'.repeat(300000);
+  for (const [tool, c] of [['Bash', `echo ${word}`], ['Bash', `echo "${word}"`], ['PowerShell', `echo ${word}`]]) {
+    const t0 = Date.now();
+    const r = bin(p, tool, c);
+    const ms = Date.now() - t0;
+    assert.equal(r, '', `${tool}: ${r.slice(0, 80)}`);
+    assert.ok(ms < 200, `${tool}: ${ms} ms`);
+  }
+  assert.match(bin(p, 'Bash', 'cat .env'), /^secret paths:/);
+  assert.match(bin(p, 'Bash', 'cat .e[n]v'), /^secret paths:/);
+});
+
+test('O22 N2: a `..` after .claude leaves ghorc-out and worktrees for the protected part', { skip }, () => {
+  const p = proj();
+  for (const c of ['git mv -f sub/evil.json .claude/ghorc-out/../settings.json', 'git mv -f sub/evil.json .claude/worktrees/../settings.json', 'git mv -f sub/evil.json .claude/ghorc-out/a/../../settings.json']) {
+    denied(run(p, 'Bash', c), /\.claude directory/, c);
+  }
+  denied(run(p, 'PowerShell', 'git mv -f sub/evil.json .claude\\ghorc-out\\..\\settings.json'), /\.claude directory/);
+  for (const c of ['git add .claude/ghorc-out/x.md', 'git add .claude/worktrees/s/x.md']) allowed(run(p, 'Bash', c), c);
+});
+
+test('O22 N3: a drive prefix `X:` on a word is a path from the current directory of that drive', { skip }, () => {
+  const p = proj();
+  denied(run(p, 'Bash', 'git log -1 --output=D:.git/config'), /\.git directory/);
+  denied(run(p, 'Bash', 'git show HEAD:x --output=D:.mcp.json'), /\.mcp\.json is inside a \.claude directory/);
+  denied(run(p, 'Bash', 'git log -1 --output=d:.claude/settings.json'), /\.claude directory/);
+  denied(run(p, 'PowerShell', 'git log -1 --output=D:.git\\config'), /\.git directory/);
+  for (const c of ['git log -1 --output=D:out.txt', 'git show HEAD:x']) allowed(run(p, 'Bash', c), c);
+});

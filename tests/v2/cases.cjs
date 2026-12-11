@@ -197,6 +197,9 @@ const CASES = {
       "O22/O12: .env and .env.* (not .env.example) in the words of a command, for every session",
       "O22 review: a descriptor copy glued to a word is a file; listed commands may not name .git, .claude or .mcp.json",
       "O12 review: quoted words, globs and the pieces of a word name .env; a deep MCP input is no refusal",
+      "O12 N1: a very long word is decided at once (the set scan is not quadratic)",
+      "O22 N2: a `..` after .claude leaves ghorc-out and worktrees for the protected part",
+      "O22 N3: a drive prefix `X:` on a word is a path from the current directory of that drive",
     ],
     // O22 (R fate): the tool parts of the X cases of confine.test.cjs; the binary and the 1.1.x scripts
     'v2/confine-o22-tools': [

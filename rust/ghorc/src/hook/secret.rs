@@ -110,11 +110,16 @@ enum Tok {
 /// A glob name (the last path segment, glob characters marked) that the shell could expand to
 /// `.env` or `.env.<x>`; a name that starts with no literal `.` matches no dot file.
 fn glob_secret(name: &[(char, bool)]) -> bool {
+    if name.len() > 255 {
+        return false; // no file name is that long; the exact `.env` forms are judged by `secret_name`
+    }
     let mut t = Vec::new();
     let mut i = 0;
     while i < name.len() {
         let (c, g) = name[i];
-        let close = name[i + 1..].iter().skip(1).position(|x| x.0 == ']');
+        let close = (c == '[' && g)
+            .then(|| name[i + 1..].iter().skip(1).position(|x| x.0 == ']'))
+            .flatten();
         t.push(match (c, g) {
             ('*', true) => Tok::Star,
             ('?', true) => Tok::One,

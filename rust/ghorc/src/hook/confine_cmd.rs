@@ -219,6 +219,11 @@ fn protected_word(text: &str, ps: bool) -> Option<String> {
             .chain(w.split('=').skip(1))
             .chain(w.strip_prefix("-o"));
         parts.find_map(|p| {
+            // `D:.git/config` is a path from the current directory of drive D
+            let p = match p.as_bytes() {
+                [d, b':', ..] if d.is_ascii_alphabetic() => &p[2..],
+                _ => p,
+            };
             if paths::in_git_dir(p) {
                 Some(t_b2g(p))
             } else {
