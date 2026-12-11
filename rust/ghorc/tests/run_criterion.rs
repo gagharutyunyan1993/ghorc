@@ -5,12 +5,15 @@
 
 mod common;
 
+use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use common::*;
 use ghorc::proto::{KillLimit, Outcome};
 use ghorc::run::{self, Hooks};
+use windows_sys::Win32::System::Console::GetConsoleCP;
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const LONG: Duration = Duration::from_secs(30);
 
@@ -205,42 +208,70 @@ fn neighbour_survives_the_cancel_of_the_first() {
     );
 }
 
+/// Both reports of `window --child 1`: the run's process and its child each sit on a console
+/// without a window, and `owner`, the process that started the run, is not attached to it, so
+/// the console was not inherited from the owner.
+fn assert_own_hidden_console(out: &str, owner: u32) {
+    let reports: Vec<&str> = out.lines().filter(|l| l.starts_with("window: ")).collect();
+    assert_eq!(reports.len(), 2, "{out}");
+    for l in reports {
+        let words: Vec<&str> = l.split_whitespace().collect();
+        let [
+            "window:",
+            "pid",
+            pid,
+            "hwnd",
+            "0",
+            "visible",
+            "0",
+            "console",
+            list,
+        ] = words[..]
+        else {
+            panic!("no hidden console: {out}");
+        };
+        let attached: Vec<&str> = list.split(',').collect();
+        assert!(attached.contains(&pid), "{out}");
+        assert!(
+            !attached.contains(&owner.to_string().as_str()),
+            "console inherited from the owner {owner}: {out}"
+        );
+    }
+}
+
 #[test]
 fn no_console_window() {
+    // Without a console here the check would prove nothing, and a broken run could open one.
+    // SAFETY: a plain query, no pointers.
+    assert_ne!(
+        unsafe { GetConsoleCP() },
+        0,
+        "the test process has no console"
+    );
     let s = spec("window", &["window", "--child", "1"]);
     let r = run::start(&s, Hooks::default()).expect("start");
     let snap = r.wait_timeout(LONG).expect("finished");
     assert_eq!(snap.outcome, Some(Outcome::Succeeded), "{snap:?}");
-    let out = stdout(&s);
-    let reports: Vec<&str> = out.lines().filter(|l| l.starts_with("window: ")).collect();
-    assert_eq!(reports.len(), 2, "{out}");
-    for l in reports {
-        assert!(l.ends_with("visible 0"), "{out}");
-    }
+    assert_own_hidden_console(&stdout(&s), std::process::id());
 }
 
-/// The test process may itself sit on a console without a window (then any child inherits
-/// one, flag or not): the owner here leaves its console first, so a child created without
-/// `CREATE_NO_WINDOW` would get a new, visible console.
+/// The owner sits on a hidden console of its own: a run that does not ask for a new one
+/// inherits it and shows the owner in the list, and no window appears either way.
 #[test]
-fn no_console_window_from_an_owner_without_console() {
-    let d = dir("window-detached");
+fn no_console_window_from_an_owner_with_a_hidden_console() {
+    let d = dir("window-owner");
     let pids = pidfile(&d);
-    let status = Command::new(STUB)
-        .args(["supervise", "detached", &pids.to_string_lossy(), STUB])
+    let mut owner = Command::new(STUB)
+        .args(["supervise", "once", &pids.to_string_lossy(), STUB])
         .args(["window", "--child", "1"])
+        .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .spawn()
         .expect("owner");
+    let status = owner.wait().expect("owner gone");
     assert!(status.success(), "{status:?} {:?}", lines(&pids));
     let out = std::fs::read_to_string(format!("{}.out", pids.display())).unwrap_or_default();
-    let reports: Vec<&str> = out.lines().filter(|l| l.starts_with("window: ")).collect();
-    assert_eq!(reports.len(), 2, "{out}");
-    // No console window at all, not merely a hidden one: a terminal host may hide a new
-    // console's window, so visibility alone would not catch a missing CREATE_NO_WINDOW.
-    for l in reports {
-        assert!(l.ends_with("hwnd 0 visible 0"), "{out}");
-    }
+    assert_own_hidden_console(&out, owner.id());
 }

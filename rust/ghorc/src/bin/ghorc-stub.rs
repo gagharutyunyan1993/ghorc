@@ -18,18 +18,21 @@
 //!   stdin                               print the length of stdin
 //!   env                                 print the environment, one NAME=value per line
 //!   exit --code N                       exit with code N
-//!   window [--child 1]                  print whether a console window exists and is visible,
-//!                                       also for one child spawned the ordinary way
+//!   window [--child 1]                  print the console window (`hwnd`, `visible`) and the
+//!                                       PIDs attached to the console, or `no console`; with a
+//!                                       console, the same for one child spawned the ordinary way
 //!   supervise <phase> <pidfile> <cmd...>
 //!                                       own a run of `cmd` (limits 256 MiB, 32 processes)
 //!                                       and never exit; phase `suspended` stops inside
 //!                                       `before_resume`, `resumed` reports right after start;
-//!                                       `detached` first leaves its console (a child created
-//!                                       without `CREATE_NO_WINDOW` would get a new, visible
-//!                                       one), waits for the run and exits
+//!                                       `once` waits for the run and exits
+//!
+//! No mode may open a window, also when the run that started the stub is broken: a stub
+//! without a console gives its children a hidden one.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::thread::sleep;
@@ -37,7 +40,8 @@ use std::time::{Duration, Instant};
 
 use ghorc::proto::EffectiveLimits;
 use ghorc::run::{self, Hooks, Spec};
-use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleWindow};
+use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
 fn ms(n: u64) -> Duration {
@@ -62,8 +66,32 @@ fn record(role: &str, pid: u32) {
     }
 }
 
+/// PIDs attached to this process's console; empty without a console.
+fn console_pids() -> Vec<u32> {
+    let mut pids = vec![0u32; 64];
+    loop {
+        // SAFETY: the pointer and the length describe `pids`.
+        let n = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) } as usize;
+        if n <= pids.len() {
+            pids.truncate(n);
+            return pids;
+        }
+        pids.resize(n, 0);
+    }
+}
+
+/// A copy of the stub. Without a console of its own to inherit, the copy would get a new,
+/// visible one: it gets a hidden one instead.
+fn copy(me: &PathBuf) -> Command {
+    let mut c = Command::new(me);
+    if console_pids().is_empty() {
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
 fn spawn(me: &PathBuf, role: &str, args: &[&str]) -> std::io::Result<std::process::Child> {
-    let child = Command::new(me).args(args).spawn()?;
+    let child = copy(me).args(args).spawn()?;
     record(role, child.id());
     Ok(child)
 }
@@ -152,7 +180,7 @@ fn main() -> ExitCode {
             let linger = opt("linger-ms", 5_000).to_string();
             let mut failed = 0;
             for _ in 0..opt("n", 10) {
-                let r = Command::new(&me)
+                let r = copy(&me)
                     .args(["sleep", "--ms", &linger])
                     .stdout(Stdio::null())
                     .spawn();
@@ -194,15 +222,23 @@ fn main() -> ExitCode {
         }
         "exit" => return ExitCode::from(opt("code", 0) as u8),
         "window" => {
+            let pids = console_pids();
+            // Without a console no child is spawned: it would be given a new one.
+            if pids.is_empty() {
+                println!("window: pid {} no console", std::process::id());
+                return ExitCode::SUCCESS;
+            }
             // SAFETY: plain queries, no pointers.
             let hwnd = unsafe { GetConsoleWindow() };
             // SAFETY: as above; a null window is simply not visible.
             let visible = !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) } != 0;
+            let list: Vec<String> = pids.iter().map(u32::to_string).collect();
             println!(
-                "window: pid {} hwnd {} visible {}",
+                "window: pid {} hwnd {} visible {} console {}",
                 std::process::id(),
                 !hwnd.is_null() as u8,
-                visible as u8
+                visible as u8,
+                list.join(",")
             );
             if opt("child", 0) == 1 {
                 match spawn(&me, "child", &["window"]) {
@@ -227,11 +263,7 @@ fn supervise(args: &[String]) -> ExitCode {
         eprintln!("usage: ghorc-stub supervise <phase> <pidfile> <cmd...>");
         return ExitCode::from(2);
     };
-    let detached = phase == "detached";
-    if detached {
-        // SAFETY: no pointers; leaving no console is harmless.
-        unsafe { FreeConsole() };
-    }
+    let once = phase == "once";
     let daemon: Vec<(String, String)> = std::env::vars().collect();
     let mut env = run::build_env(None, "test", "supervised", &daemon);
     env.push(("STUB_PIDS".into(), pidfile.clone()));
@@ -271,7 +303,7 @@ fn supervise(args: &[String]) -> ExitCode {
         Ok(r) => {
             append(pidfile, "phase resumed");
             r.wait();
-            if detached {
+            if once {
                 return ExitCode::SUCCESS;
             }
             loop {
