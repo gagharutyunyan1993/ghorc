@@ -83,7 +83,8 @@ for (const n of ['hc', 'herdr']) {
   }
 }
 const PATH0 = process.env.PATH;
-const DEAD_PID = cp.spawnSync(process.execPath, ['-e', '']).pid;
+// No process has it. The pid of a process that has exited will not do: Windows gives it to a new process soon.
+const DEAD_PID = 2147483000;
 const FAKE_KEYS = [
   'GHORC_FAKE_CLAUDE_MODE', 'GHORC_FAKE_CLAUDE_SEQ', 'GHORC_FAKE_CLAUDE_LOG', 'GHORC_FAKE_CLAUDE_COST', 'GHORC_FAKE_CLAUDE_MODEL',
   'GHORC_FAKE_CLAUDE_RESET', 'GHORC_FAKE_CLAUDE_QUEUE', 'GHORC_FAKE_CLAUDE_NOISE', 'GHORC_FAKE_CLAUDE_PIDS',

@@ -1,5 +1,5 @@
 'use strict';
-// The Cyrillic step of .github/workflows/test.yml (F07): it fails when it finds Cyrillic outside the three named exceptions
+// The Cyrillic step of .github/workflows/test.yml (F07): it fails when it finds Cyrillic outside the named exceptions
 // AND when git grep itself fails (status above 1), which the old pipeline let pass. The step body is taken from the workflow
 // file and run with bash as GitHub runs it (-e -o pipefail) in a scratch repository.
 const test = require('node:test');
@@ -46,6 +46,8 @@ test('F07: no Cyrillic passes; the named exceptions pass; any other Cyrillic fai
     'agents/red-team-critic.md': `---\ndescription: ${RU}\n---\n`,
     'agents/evidence-scout.md': `---\ndescription: ${RU}\n---\n`,
     'evals/x/prompt.md': `${RU}\n`,
+    'docs/v2/a.md': `${RU}\n`,
+    'xp/a.md': `${RU}\n`,
   });
   const docs = repo({ 'docs/a.md': `${RU}\n` });
   const body2 = repo({ 'skills/methodology-driven-thinking/SKILL.md': `---\nwhen_to_use: x\n---\n${RU}\n` });
