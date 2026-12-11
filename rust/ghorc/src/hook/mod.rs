@@ -6,6 +6,7 @@
 pub mod cmd;
 pub mod config;
 mod rules;
+pub mod shell;
 
 use std::io::{Read, Write};
 use std::panic::AssertUnwindSafe;
@@ -34,7 +35,7 @@ pub enum Decision {
     Text(String),
 }
 
-fn cannot_decide(what: &str) -> Decision {
+pub(crate) fn cannot_decide(what: &str) -> Decision {
     Decision::Deny(
         0,
         "ghorc-hook",

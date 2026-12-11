@@ -19,8 +19,11 @@ pub const BACKTRACK_LIMIT: usize = 100_000;
 /// the Unicode class plus U+FEFF minus U+0085, as in JS. Refused (config error, O19): an escaped
 /// letter that JS reads as itself but Rust as something else (`\a \e \z \A \p{..} \c..`), `\0`
 /// before a digit, a short `\x`/`\u`, and `{,n}` (JS: literal text; Rust: a quantifier).
-/// `ascii_b`: `\b \B` as `(?-u:\b)` (the `regex` crate; `fancy-regex` refuses it and keeps the
-/// Unicode `\b`, which differs only next to a non-ASCII letter, queue Q-H1-1).
+/// `ascii_b`: `\b \B` as `(?-u:\b)` (the `regex` crate); else, for `fancy-regex`, which refuses
+/// that, as the same test written with lookaround. `\d \w \D \W` outside a class are wrapped in
+/// `(?-i:..)`, so the `i` flag does not fold the Kelvin sign or the long s into them (JS without
+/// `u` does not). A class escape that ends a range (`[+-\d]`) is refused: JS reads it as three
+/// literals, Rust as a range. The rewrite is linear in the pattern length.
 pub fn js_classes(src: &str, ascii_b: bool) -> Result<String, String> {
     let mut out = String::with_capacity(src.len() + 16);
     let mut chars = src.chars().peekable();
@@ -41,10 +44,15 @@ pub fn js_classes(src: &str, ascii_b: bool) -> Result<String, String> {
                     _ => None,
                 };
                 if let Some(set) = set {
+                    if in_class && range_op {
+                        return Err(format!(
+                            "`-\\{e}` in a class: JS reads a literal `-`, Rust a range; write the `-` as \\-"
+                        ));
+                    }
                     match (in_class, e.is_ascii_lowercase()) {
                         (false, low) => {
                             let neg = if low { "" } else { "^" };
-                            out.push_str(&format!("[{neg}{set}]"));
+                            out.push_str(&format!("(?-i:[{neg}{set}])"));
                         }
                         (true, true) => out.push_str(set),
                         (true, false) => out.push_str(&format!("[^{set}]")),
@@ -56,10 +64,22 @@ pub fn js_classes(src: &str, ascii_b: bool) -> Result<String, String> {
                     'b' if in_class => out.push_str("\\x08"),
                     'B' if in_class => out.push('B'),
                     'b' | 'B' if ascii_b => out.push_str(&format!("(?-u:\\{e})")),
+                    // JS `\b` is ASCII; `fancy-regex` has no `(?-u:\b)`, so the same test by lookaround
+                    'b' => out.push_str(r"(?-i:(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?=[A-Za-z0-9_]))"),
+                    'B' => out.push_str(r"(?-i:(?<=[A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<![A-Za-z0-9_])(?![A-Za-z0-9_]))"),
+                    's' if in_class && range_op => {
+                        return Err("`-\\s` in a class: JS reads a literal `-`, Rust a range; write the `-` as \\-".into());
+                    }
+                    'S' if in_class && range_op => {
+                        return Err("`-\\S` in a class: JS reads a literal `-`, Rust a range; write the `-` as \\-".into());
+                    }
                     // JS `\s` is Unicode White_Space with U+FEFF and without U+0085
-                    's' => out.push_str("[\\s\\x{FEFF}--\\x{85}]"),
-                    'S' => out.push_str("[^\\s\\x{FEFF}--\\x{85}]"),
-                    'b' | 'B' | 'f' | 'n' | 'r' | 't' | 'v' => {
+                    's' if in_class => out.push_str("[\\s\\x{FEFF}--\\x{85}]"),
+                    'S' if in_class => out.push_str("[^\\s\\x{FEFF}--\\x{85}]"),
+                    // no white space has a case: `(?-i:..)` saves the case folding of a huge class
+                    's' => out.push_str("(?-i:[\\s\\x{FEFF}--\\x{85}])"),
+                    'S' => out.push_str("(?-i:[^\\s\\x{FEFF}--\\x{85}])"),
+                    'f' | 'n' | 'r' | 't' | 'v' => {
                         out.push('\\');
                         out.push(e);
                     }
@@ -89,15 +109,14 @@ pub fn js_classes(src: &str, ascii_b: bool) -> Result<String, String> {
             }
             '[' if !in_class => {
                 // JS: `[]` matches nothing, `[^]` any character; a `]` right after `[` closes the class
-                let rest = chars.clone().collect::<String>();
-                if let Some(r) = rest.strip_prefix(']') {
+                let mut ahead = chars.clone();
+                let (a, b) = (ahead.next(), ahead.next());
+                if a == Some(']') {
                     out.push_str("[^\\x00-\\x{10FFFF}]");
-                    let skip = rest.len() - r.len();
-                    advance(&mut chars, skip);
-                } else if let Some(r) = rest.strip_prefix("^]") {
+                    advance(&mut chars, 1);
+                } else if (a, b) == (Some('^'), Some(']')) {
                     out.push_str("[\\x00-\\x{10FFFF}]");
-                    let skip = rest.len() - r.len();
-                    advance(&mut chars, skip);
+                    advance(&mut chars, 2);
                 } else {
                     in_class = true;
                     (prev, range_op) = (0, false);
@@ -136,9 +155,13 @@ pub fn js_classes(src: &str, ascii_b: bool) -> Result<String, String> {
                 out.push(c);
             }
             ']' => out.push_str("\\]"),
-            '.' if !in_class => out.push_str("[^\\n\\r\\x{2028}\\x{2029}]"),
+            '.' if !in_class => out.push_str("(?-i:[^\\n\\r\\x{2028}\\x{2029}])"),
             '{' if !in_class => {
-                let rest: String = chars.clone().take_while(|&c| c != '}').collect();
+                // only digits and commas can make a quantifier: the look-ahead stops at anything else
+                let rest: String = chars
+                    .clone()
+                    .take_while(|&c| c.is_ascii_digit() || c == ',')
+                    .collect();
                 let closed = chars.clone().nth(rest.chars().count()) == Some('}');
                 let (lo, hi) = rest.split_once(',').unwrap_or((&rest, ""));
                 let digits = |s: &str| s.chars().all(|c| c.is_ascii_digit());
@@ -207,6 +230,17 @@ impl Pattern {
         match self {
             Pattern::Plain(re) => Ok(re.is_match(text)),
             Pattern::Fancy(re) => re.is_match(text).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// JS `m = re.exec(text); m && m.index === 0`: the first match starts at 0. `Err` as above.
+    pub fn at_start(&self, text: &str) -> Result<bool, String> {
+        match self {
+            Pattern::Plain(re) => Ok(re.find(text).is_some_and(|m| m.start() == 0)),
+            Pattern::Fancy(re) => re
+                .find(text)
+                .map(|m| m.is_some_and(|m| m.start() == 0))
+                .map_err(|e| e.to_string()),
         }
     }
 }
@@ -601,6 +635,15 @@ impl HeavySet {
 
     /// Whether pattern `i` matches `text`; `Err` when the backtracking limit was hit.
     pub fn is_match(&self, i: usize, text: &str) -> Result<bool, String> {
+        self.check(i, text, false)
+    }
+
+    /// Whether the first match of pattern `i` in `text` starts at 0 (`cmd.cjs:1021-1022`).
+    pub fn at_start(&self, i: usize, text: &str) -> Result<bool, String> {
+        self.check(i, text, true)
+    }
+
+    fn check(&self, i: usize, text: &str, anchored: bool) -> Result<bool, String> {
         let lazy = self.lazy[i].get_or_init(|| {
             let src = &self.src[i];
             Some(match plain(src) {
@@ -614,12 +657,14 @@ impl HeavySet {
         });
         match lazy {
             None => Ok(false),
+            Some(Lazy::Plain(re)) if anchored => Ok(re.find(text).is_some_and(|m| m.start() == 0)),
             Some(Lazy::Plain(re)) => Ok(re.is_match(text)),
             Some(Lazy::Fancy { src, relaxed, full }) => {
                 if relaxed.as_ref().is_some_and(|r| !r.is_match(text)) {
                     return Ok(false);
                 }
                 match full.get_or_init(|| Pattern::compile(src, true).ok()) {
+                    Some(p) if anchored => p.at_start(text),
                     Some(p) => p.is_match(text),
                     None => Ok(false),
                 }
@@ -983,11 +1028,11 @@ mod tests {
         let js = |s: &str, b: bool| js_classes(s, b).unwrap();
         assert_eq!(
             js("\\d\\W[\\w\\D\\b]\\b\\s", true),
-            "[0-9][^A-Za-z0-9_][A-Za-z0-9_[^0-9]\\x08](?-u:\\b)[\\s\\x{FEFF}--\\x{85}]"
+            "(?-i:[0-9])(?-i:[^A-Za-z0-9_])[A-Za-z0-9_[^0-9]\\x08](?-u:\\b)(?-i:[\\s\\x{FEFF}--\\x{85}])"
         );
         assert_eq!(
-            js("[]x[^]\\b", false),
-            "[^\\x00-\\x{10FFFF}]x[\\x00-\\x{10FFFF}]\\b"
+            js("[]x[^]", false),
+            "[^\\x00-\\x{10FFFF}]x[\\x00-\\x{10FFFF}]"
         );
         assert_eq!(js("[a&&b~~[c]\\/", true), "[a\\&\\&b\\~\\~\\[c]/");
         // JS meaning, not Unicode: a Cyrillic letter is not \w, an Arabic-Indic digit is not \d
@@ -995,6 +1040,70 @@ mod tests {
         assert!(p.is_match("ab1 ").unwrap());
         assert!(!p.is_match("\u{44f}1 ").unwrap());
         assert!(!p.is_match("a\u{0663} ").unwrap());
+    }
+
+    /// H2, item 5: a class escape after a range `-` is refused; the rewrite is linear; `\b` is
+    /// ASCII also in the `fancy-regex` path; `i` does not fold the Kelvin sign or the long s into
+    /// `\w \d \W` (Q-H1-1).
+    #[test]
+    fn h1_leftovers() {
+        for p in ["[+-\\d]", "[a-\\W]", "[+-\\s]", "[+-\\S]"] {
+            let e = js_classes(p, true).unwrap_err();
+            assert!(e.contains("write the `-` as"), "{p}: {e}");
+        }
+        assert!(js_classes("[\\d-]", true).is_ok());
+        assert!(js_classes("[a-z\\d]", true).is_ok());
+        let budget =
+            std::time::Duration::from_millis(if cfg!(debug_assertions) { 500 } else { 50 });
+        for (unit, n) in [
+            ("[a]", 50_000),
+            ("[]", 50_000),
+            ("{", 100_000),
+            ("{1", 50_000),
+            ("x{1,", 40_000),
+        ] {
+            let p = unit.repeat(n);
+            let t = std::time::Instant::now();
+            let _ = js_classes(&p, true);
+            let _ = js_classes(&p, false);
+            assert!(t.elapsed() < budget, "{unit} x {n}: {:?}", t.elapsed());
+        }
+        // JS `\b` next to a non-ASCII letter: `\u{e9}t\b` does not end a word at `\u{e9}` in ASCII terms
+        let fancy = Pattern::compile("\\bt\\b(?!x)", true).unwrap();
+        assert!(matches!(fancy, Pattern::Fancy(_)));
+        let plain = Pattern::compile("\\bt\\b", true).unwrap();
+        for (text, want) in [
+            ("t", true),
+            ("\u{e9}t", true),
+            ("at", false),
+            ("\u{44f}t", true),
+            ("t\u{e9}", true),
+        ] {
+            assert_eq!(plain.is_match(text).unwrap(), want, "plain {text}");
+            assert_eq!(fancy.is_match(text).unwrap(), want, "fancy {text}");
+        }
+        let b_inner = Pattern::compile("a\\Bb(?!c)", true).unwrap();
+        assert!(b_inner.is_match("ab").unwrap());
+        assert!(!b_inner.is_match("a b").unwrap());
+        // `i` and the ASCII classes: the Kelvin sign and the long s are not \w (JS without `u`)
+        for p in ["^\\w$", "^\\w$(?!x)"] {
+            let re = Pattern::compile(p, true).unwrap();
+            assert!(
+                re.is_match("k").unwrap() && re.is_match("S").unwrap(),
+                "{p}"
+            );
+            assert!(
+                !re.is_match("\u{212a}").unwrap() && !re.is_match("\u{17f}").unwrap(),
+                "{p}"
+            );
+        }
+        for p in ["^\\W$", "^\\W$(?!x)"] {
+            let re = Pattern::compile(p, true).unwrap();
+            assert!(
+                re.is_match("\u{212a}").unwrap() && !re.is_match("k").unwrap(),
+                "{p}"
+            );
+        }
     }
 
     /// Review r3, P1-2 and P2: each pattern against texts with the JS verdict (`new RegExp(p, 'i')`,

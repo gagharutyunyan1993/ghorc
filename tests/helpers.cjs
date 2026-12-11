@@ -22,9 +22,12 @@ const HOOK_RULES = {
   'agent-guard.cjs': ['P6'],
   'read-guard.cjs': ['P7'],
 };
-// The rules the binary carries so far: H2 adds P3-P5, H3 P1, P2 and P7. A test part that needs a missing rule is skipped
+// The rules the binary carries so far: H2 added P3-P5, H3 adds P1, P2 and P7. A test part that needs a missing rule is skipped
 // in binary mode through binLacks(); the list shrinks to nothing when H3 is done.
-const BIN_RULES = new Set(['P0', 'P6']);
+const BIN_RULES = new Set(['P0', 'P3', 'P4', 'P5', 'P6']);
+// O16: a session that is not the lead and not a subagent. ghorc 2 does not read GHORC_ROLE; such a session is a daemon
+// attempt (GHORC_RUN_ID). Without the binary it is the 1.1.x worker.
+const AGENT_ENV = HOOK_BIN ? { GHORC_RUN_ID: 'r-test' } : { GHORC_ROLE: 'worker' };
 const binLacks = (...rules) => (HOOK_BIN && rules.some((r) => !BIN_RULES.has(r)) ? `ghorc ${rules.join(', ')} not in the binary yet` : false);
 
 // ghorc 2 (O2): garbage on stdin of PreToolUse in a project with a config is a deny "[P0] ... cannot decide"; every other
@@ -73,7 +76,7 @@ function runScript(name, input, opts = {}) {
     input: typeof input === 'string' ? input : JSON.stringify(input),
     encoding: 'utf8',
     // the herdr ids of a test run inside a herdr pane must not reach the hooks (own workspace, HERDR_BIN_PATH fallback)
-    env: { ...process.env, CLAUDE_PROJECT_DIR: '', GHORC_ROLE: '', HC_TERMINAL_ID: '', HERDR_ENV: '', HERDR_PANE_ID: '', HERDR_WORKSPACE_ID: '', HERDR_TAB_ID: '', HERDR_BIN_PATH: '', GHORC_TMP: TEST_TMP, GHORC_HOME: path.join(TEST_TMP, 'home'), CLAUDE_CONFIG_DIR: '', GHORC_USER_FILE: '', GHORC_DENYLIST_FILE: '', GHORC_OWNER: '', GHORC_DENYLIST: '', GHORC_WATCHDOG_ROOT: TEST_ROOT, GHORC_NO_AUTOSTART: '1', GHORC_HOOK_GIT_TIMEOUT_MS: '15000', GHORC_TOOL_TIMEOUT_MS: '30000', ...(bin ? { GHORC_HOOK_RULE_TAG: '1' } : {}), ...(opts.env || {}) }, // root.cjs gives git 1000 ms, backend.cjs and the tabs guard give a fake hc or herdr 3 s or 2.5 s: too little under load
+    env: { ...process.env, CLAUDE_PROJECT_DIR: '', GHORC_ROLE: '', GHORC_RUN_ID: '', HC_TERMINAL_ID: '', HERDR_ENV: '', HERDR_PANE_ID: '', HERDR_WORKSPACE_ID: '', HERDR_TAB_ID: '', HERDR_BIN_PATH: '', GHORC_TMP: TEST_TMP, GHORC_HOME: path.join(TEST_TMP, 'home'), CLAUDE_CONFIG_DIR: '', GHORC_USER_FILE: '', GHORC_DENYLIST_FILE: '', GHORC_OWNER: '', GHORC_DENYLIST: '', GHORC_WATCHDOG_ROOT: TEST_ROOT, GHORC_NO_AUTOSTART: '1', GHORC_HOOK_GIT_TIMEOUT_MS: '15000', GHORC_TOOL_TIMEOUT_MS: '30000', ...(bin ? { GHORC_HOOK_RULE_TAG: '1' } : {}), ...(opts.env || {}) }, // root.cjs gives git 1000 ms, backend.cjs and the tabs guard give a fake hc or herdr 3 s or 2.5 s: too little under load
     cwd: opts.cwd,
   });
   if (!bin) return { code: r.status, out: r.stdout, err: r.stderr };
@@ -184,4 +187,4 @@ function sid() {
   return id;
 }
 
-module.exports = { HOOK_BIN, binLacks, binGarbage, killTree, stopWatchdogs, runScript, isDeny, tmpProject, bareProject, ctxPath, sid, TEST_TMP, TEST_ROOT };
+module.exports = { HOOK_BIN, AGENT_ENV, binLacks, binGarbage, killTree, stopWatchdogs, runScript, isDeny, tmpProject, bareProject, ctxPath, sid, TEST_TMP, TEST_ROOT };

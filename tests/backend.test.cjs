@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { runScript, isDeny, tmpProject, sid, TEST_TMP } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, sid, TEST_TMP, HOOK_BIN, AGENT_ENV } = require('./helpers.cjs');
 const backend = require('../scripts/lib/backend.cjs');
 const cap = require('../scripts/lib/capacity.cjs');
 const cmd = require('../scripts/lib/cmd.cjs');
@@ -409,9 +409,24 @@ test('E408 fix1: agent-start detection sees the same forms; hc send target throu
 
 const hgInput = (cwd, command, extra = {}) => ({ hook_event_name: 'PreToolUse', session_id: sid(), cwd, tool_name: 'Bash', tool_input: { command }, ...extra });
 const hg = (input, env) => runScript('heavy-check-guard.cjs', input, { env: toEnv(env) });
+// ghorc 2 (O5): the three hc send cases below are one: hc send is denied to a subagent and a daemon attempt whatever the
+// target; the main session sends freely
+function v2HcSend(cwd) {
+  const send = (command, extra = {}, env = AGENT_ENV) => isDeny(hg(hgInput(cwd, command, extra), envOf(env)));
+  for (const c of ['hc send t5 "E408: DONE"', 'hc send --force t5 x', 'hc send t1f a && hc send t5 b', 'hc send $HC_TERMINAL_ID x', 'timeout 5 hc send t5 x']) {
+    assert.equal(send(c), true, `daemon attempt: ${c}`);
+    assert.equal(send(c, { agent_id: 'ag1' }), true, `subagent: ${c}`);
+    assert.equal(send(c, {}, {}), false, `main session: ${c}`);
+  }
+  assert.equal(send('hc ls'), false);
+  assert.equal(send('hc read t5'), false);
+  const r = hg(hgInput(cwd, 'hc send t5 x'), envOf(AGENT_ENV));
+  assert.match(JSON.parse(r.out).hookSpecificOutput.permissionDecisionReason, /hc run\/exec\/keys\/interrupt\/send/);
+}
 
 test('hc send: a worker may report to its own parent, nobody else, no subagent, no unreadable parent', () => {
   const cwd = tmpProject({ heavyCommands: ['^never-matches-anything$'] });
+  if (HOOK_BIN) return v2HcSend(cwd);
   const dir = fakeDir({ 'get_t14.out': JSON.stringify({ address: 't14', parent: 't5', state: 'live' }) });
   const worker = envOf({ GHORC_ROLE: 'worker', HC_TERMINAL_ID: 't14', FAKE_DIR: dir });
   const send = (command, extra = {}, env = worker) => isDeny(hg(hgInput(cwd, command, extra), env));
@@ -444,6 +459,7 @@ test('hc send: a worker may report to its own parent, nobody else, no subagent, 
 
 test('hc send: after a lead handover a worker may also report to a live lead from hc ls, nobody else', () => {
   const cwd = tmpProject({ heavyCommands: ['^never-matches-anything$'] });
+  if (HOOK_BIN) return v2HcSend(cwd);
   const ls = JSON.stringify({
     terminals: [
       { address: 't5', agent: 'claude-code', state: 'finished' }, // the parent: gone after the handover
@@ -488,6 +504,7 @@ test('hc send: after a lead handover a worker may also report to a live lead fro
 
 test('hc send: the cwd of the parent terminal also marks the project (a lead in another directory of the same repository)', () => {
   const cwd = tmpProject({ heavyCommands: ['^never-matches-anything$'] });
+  if (HOOK_BIN) return v2HcSend(cwd);
   const repo = path.join(path.dirname(cwd), 'elsewhere-repo');
   const ls = JSON.stringify({
     terminals: [
@@ -506,5 +523,7 @@ test('hc send: the cwd of the parent terminal also marks the project (a lead in 
 test('the deny holds with an invalid config too', () => {
   const cwd = tmpProject({ heavyCommands: 'not a list' });
   const e = envOf({ GHORC_ROLE: 'worker' });
-  assert.equal(isDeny(hg(hgInput(cwd, 'hc run x'), e)), true);
+  assert.equal(isDeny(hg(hgInput(cwd, 'hc run x'), e)), !HOOK_BIN, 'ghorc 2 (O16): GHORC_ROLE is not read');
+  assert.equal(isDeny(hg(hgInput(cwd, 'hc run x', { agent_id: 'ag1' }), envOf({}))), true);
+  assert.equal(isDeny(hg(hgInput(cwd, 'hc run x'), envOf(AGENT_ENV))), true);
 });

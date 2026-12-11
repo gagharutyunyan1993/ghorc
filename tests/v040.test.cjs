@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
-const { runScript, isDeny, tmpProject, ctxPath, sid, TEST_TMP, HOOK_BIN, binLacks } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, ctxPath, sid, TEST_TMP, HOOK_BIN, AGENT_ENV, binLacks } = require('./helpers.cjs');
 
 const tmpLib = require('../scripts/lib/tmp.cjs');
 const watch = require('../scripts/lib/watch.cjs');
@@ -189,7 +189,9 @@ test('I4: read-guard keeps working with defaults while the config is invalid', (
 test('G1: GHORC_ROLE=worker is a subagent for the heavy guard', () => {
   const cwd = tmpProject({ heavyCommands: ['^make full'] });
   const w = { GHORC_ROLE: 'worker' };
-  assert.equal(isDeny(hg(bash(cwd, 'make full'), w)), true);
+  // ghorc 2 (O16): GHORC_ROLE is not read; a daemon attempt (GHORC_RUN_ID) is the non-lead session
+  assert.equal(isDeny(hg(bash(cwd, 'make full'), w)), !HOOK_BIN);
+  assert.equal(isDeny(hg(bash(cwd, 'make full'), AGENT_ENV)), true);
   assert.equal(isDeny(hg(bash(cwd, 'make full'), { GHORC_ROLE: 'lead' })), false);
   assert.equal(isDeny(hg(bash(cwd, 'make full'))), false, 'no role: the lead');
 });

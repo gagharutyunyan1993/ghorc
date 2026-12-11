@@ -2,7 +2,7 @@
 'use strict';
 // JS parity of the heavyCommands matching (docs/v2/hooks-plan.md, section 3): every pattern of the vids config and of the heavy
 // tests (heavyCommands arrays and /…/i literals of tests/heavy-*.test.cjs) against every string literal of those tests, with
-// new RegExp(p, 'i') as the truth. Writes the table for the Rust example heavy_parity:
+// new RegExp(p, 'i') as the truth (test, and exec at index 0 as P4 uses it). Writes the table for the Rust example heavy_parity:
 //   node tests/v2/heavy-parity.cjs <vids ghorc.json> <out.json>
 //   cargo run --release --example heavy_parity -- <out.json>
 const fs = require('node:fs');
@@ -36,5 +36,13 @@ const expect = P.map((p) => {
   const re = new RegExp(p, 'i');
   return T.map((t) => (re.test(t) ? 1 : 0)).join('');
 });
-fs.writeFileSync(process.argv[3], JSON.stringify({ patterns: P, texts: T, expect }));
+// P4 asks whether the first match starts at 0 (cmd.cjs:1021-1022)
+const at0 = P.map((p) => {
+  const re = new RegExp(p, 'i');
+  return T.map((t) => {
+    const m = re.exec(t);
+    return m && m.index === 0 ? 1 : 0;
+  }).join('');
+});
+fs.writeFileSync(process.argv[3], JSON.stringify({ patterns: P, texts: T, expect, at0 }));
 console.log(`${P.length} patterns x ${T.length} texts from ${files.length} files`);
