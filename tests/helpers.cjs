@@ -77,6 +77,9 @@ function runScript(name, input, opts = {}) {
     cwd: opts.cwd,
   });
   if (!bin) return { code: r.status, out: r.stdout, err: r.stderr };
+  // the binary must run and end with code 0 on every path: a missing exe or a crash is a failure, not an empty allow
+  if (r.error) throw new Error(`ghorc hook did not run: ${HOOK_BIN}: ${r.error.message}`);
+  if (r.status !== 0) throw new Error(`ghorc hook ${event} exited with ${r.status} (signal ${r.signal}): ${(r.stderr || '').slice(0, 300)}`);
   const t = untag(name, r.stdout || '');
   return { code: r.status, out: t.out, err: (r.stderr || '') + t.err };
 }

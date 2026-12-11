@@ -7,6 +7,7 @@ pub mod config;
 mod rules;
 
 use std::io::{Read, Write};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -143,15 +144,27 @@ pub fn main(args: &[String]) -> i32 {
     let out = Arc::new(Output::new(std::io::stdout()));
     {
         let (out, state) = (Arc::clone(&out), Arc::clone(&state));
+        // At the deadline the process ends with code 0 whoever printed: a winner still writing
+        // `denials.log` on a hung file system is cut, never left running.
         std::thread::spawn(move || {
-            if watchdog(&out, &state, guard, start + DEADLINE) {
-                std::process::exit(0);
-            }
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                watchdog(&out, &state, guard, start + DEADLINE)
+            }));
+            std::process::exit(0);
         });
     }
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let d = decide(&event, &mut std::io::stdin().lock(), &state, &cwd, &var);
-    finish(&out, &state, d);
+    // Nothing past this point turns a deny into an allow or the exit code into one but 0: a panic
+    // anywhere (stdin, lookup, rules, output, the log) is "cannot decide" on PreToolUse.
+    let done = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let d = decide(&event, &mut std::io::stdin().lock(), &state, &cwd, &var);
+        finish(&out, &state, d);
+    }));
+    if done.is_err() && guard {
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            finish(&out, &state, cannot_decide("internal error"))
+        }));
+    }
     0
 }
 
@@ -179,14 +192,29 @@ pub fn decide(
     proc_cwd: &Path,
     var: &dyn Fn(&str) -> Option<String>,
 ) -> Decision {
+    // Before stdin: a stdin that hangs in a project without a config must end empty (plan, section 4).
+    if let Ok(None) = config::find_config(proc_cwd, var("CLAUDE_PROJECT_DIR")) {
+        state.config.store(1, Ordering::Release);
+    }
     let input = read_input(stdin);
     let cwd = match input.as_ref().ok().and_then(|v| v.get("cwd")?.as_str()) {
         Some(c) if !c.is_empty() => config::resolve(proc_cwd, Path::new(c)),
         _ => config::resolve(proc_cwd, Path::new(".")),
     };
-    let Some(file) = config::find_config(&cwd, var("CLAUDE_PROJECT_DIR")) else {
-        state.config.store(1, Ordering::Release);
-        return Decision::Allow;
+    let file = match config::find_config(&cwd, var("CLAUDE_PROJECT_DIR")) {
+        Ok(Some(file)) => file,
+        Ok(None) => {
+            state.config.store(1, Ordering::Release);
+            return Decision::Allow;
+        }
+        Err(e) => {
+            state.config.store(2, Ordering::Release);
+            return if event == "PreToolUse" {
+                cannot_decide(&format!("config lookup: {e}"))
+            } else {
+                Decision::Allow
+            };
+        }
     };
     state.config.store(2, Ordering::Release);
     if let Some(sid) = input
@@ -196,7 +224,7 @@ pub fn decide(
     {
         let _ = state.session.set(sid.to_string());
     }
-    let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let guarded = std::panic::catch_unwind(AssertUnwindSafe(|| {
         let cfg = config::load(&file, Some(&state.tmp));
         match event {
             "PreToolUse" => pre_tool_use(input, &cfg, var),
@@ -421,7 +449,7 @@ fn append_capped(file: &Path, line: &str, cap: u64) -> std::io::Result<()> {
         Ok(m) if !m.is_file() => return Ok(()),
         Ok(m) if m.len() > cap => {
             let buf = std::fs::read(file)?;
-            let cut = buf.len() - (cap / 2) as usize;
+            let cut = buf.len().saturating_sub((cap / 2) as usize);
             let cut = buf[cut..]
                 .iter()
                 .position(|&b| b == b'\n')
@@ -574,6 +602,34 @@ mod tests {
         let bare = std::env::temp_dir().join(format!("ghorc-h1-bare-{}", std::process::id()));
         std::fs::create_dir_all(&bare).unwrap();
         assert_eq!(run("PreToolUse", "###", &bare, &[]), Decision::Allow);
+    }
+
+    /// Review r3: the lookup from the process directory happens before stdin is read, so a stdin
+    /// that hangs in a project without a config ends empty at the deadline, not with a deny.
+    #[test]
+    fn config_is_looked_up_before_stdin() {
+        struct Probe<'a>(&'a State, Option<u8>);
+        impl Read for Probe<'_> {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                self.1.get_or_insert(self.0.config.load(Ordering::Acquire));
+                Ok(0)
+            }
+        }
+        let bare = std::env::temp_dir().join(format!("ghorc-h1-pre-{}", std::process::id()));
+        std::fs::create_dir_all(&bare).unwrap();
+        let none = |_: &str| None;
+        let state = State::default();
+        let mut probe = Probe(&state, None);
+        decide("PreToolUse", &mut probe, &state, &bare, &none);
+        assert_eq!(probe.1, Some(1), "no config: the deadline answer is empty");
+        let out = Output::new(Vec::new());
+        watchdog(&out, &state, true, Instant::now());
+        assert!(out.into_inner().is_empty());
+        let d = project("pre", "{}");
+        let state = State::default();
+        let mut probe = Probe(&state, None);
+        decide("PreToolUse", &mut probe, &state, &d, &none);
+        assert_eq!(probe.1, Some(0), "a config: the deadline answer is a deny");
     }
 
     #[test]

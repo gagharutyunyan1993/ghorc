@@ -11,77 +11,143 @@ const MAX_UP: usize = 64;
 /// Backtracking limit of the `fancy-regex` fallback; past it a match is "cannot decide".
 pub const BACKTRACK_LIMIT: usize = 100_000;
 
-/// Rewrites the escapes whose meaning differs between JS and the Rust crates to their JS meaning
-/// (plan, section 3): `\d \w \b` are ASCII in JS; `\b` in a class is a backspace. `\s` stays the
-/// Unicode class: it differs from JS only on U+0085 and U+FEFF, and an explicit JS list under `i`
-/// costs more to compile than the whole pattern set. Everything else passes through. `ascii_b`: `\b` as `(?-u:\b)` (the `regex` crate;
-/// `fancy-regex` refuses it and keeps the Unicode `\b`, which differs only next to a non-ASCII letter).
-/// than Unicode classes under the `i` flag.
-pub fn js_classes(src: &str, ascii_b: bool) -> String {
+/// Rewrites a JS pattern (no `u` flag) to the syntax of the Rust crates with its JS meaning
+/// (plan, section 3), or names what has no single meaning. `\d \w \b` are ASCII in JS; `\b` in a
+/// class is a backspace; `.` stops at `\n \r U+2028 U+2029`; an escaped punctuation or non-ASCII
+/// character is that character (`\<` is not a word boundary); `{` that is not a quantifier is a
+/// literal; `--` in a class is a range end, not a set difference (as `&&` and `~~`); `\s` is
+/// the Unicode class plus U+FEFF minus U+0085, as in JS. Refused (config error, О19): an escaped
+/// letter that JS reads as itself but Rust as something else (`\a \e \z \A \p{..} \c..`), `\0`
+/// before a digit, a short `\x`/`\u`, and `{,n}` (JS: literal text; Rust: a quantifier).
+/// `ascii_b`: `\b \B` as `(?-u:\b)` (the `regex` crate; `fancy-regex` refuses it and keeps the
+/// Unicode `\b`, which differs only next to a non-ASCII letter, queue Q-H1-1).
+pub fn js_classes(src: &str, ascii_b: bool) -> Result<String, String> {
     let mut out = String::with_capacity(src.len() + 16);
-    let mut chars = src.chars();
+    let mut chars = src.chars().peekable();
     let mut in_class = false;
+    let hex = |s: &str, n: usize| s.len() >= n && s[..n].chars().all(|c| c.is_ascii_hexdigit());
     while let Some(c) = chars.next() {
         match c {
             '\\' => {
                 let Some(e) = chars.next() else {
-                    out.push('\\');
-                    break;
+                    return Err("a trailing backslash".into());
                 };
                 let set = match e {
                     'd' | 'D' => Some("0-9"),
                     'w' | 'W' => Some("A-Za-z0-9_"),
                     _ => None,
                 };
-                match (set, in_class) {
-                    (Some(set), false) => {
-                        let neg = if e.is_ascii_uppercase() { "^" } else { "" };
-                        out.push_str(&format!("[{neg}{set}]"));
+                if let Some(set) = set {
+                    match (in_class, e.is_ascii_lowercase()) {
+                        (false, low) => {
+                            let neg = if low { "" } else { "^" };
+                            out.push_str(&format!("[{neg}{set}]"));
+                        }
+                        (true, true) => out.push_str(set),
+                        (true, false) => out.push_str(&format!("[^{set}]")),
                     }
-                    (Some(set), true) if e.is_ascii_lowercase() => out.push_str(set),
-                    (Some(set), true) => out.push_str(&format!("[^{set}]")),
-                    (None, false) if ascii_b && (e == 'b' || e == 'B') => {
-                        out.push_str(&format!("(?-u:\\{e})"));
-                    }
-                    (None, true) if e == 'b' => out.push_str("\\x08"),
-                    (None, _) => {
+                    continue;
+                }
+                match e {
+                    'b' if in_class => out.push_str("\\x08"),
+                    'B' if in_class => out.push('B'),
+                    'b' | 'B' if ascii_b => out.push_str(&format!("(?-u:\\{e})")),
+                    // JS `\s` is Unicode White_Space with U+FEFF and without U+0085
+                    's' => out.push_str("[\\s\\x{FEFF}--\\x{85}]"),
+                    'S' => out.push_str("[^\\s\\x{FEFF}--\\x{85}]"),
+                    'b' | 'B' | 'f' | 'n' | 'r' | 't' | 'v' => {
                         out.push('\\');
                         out.push(e);
                     }
+                    '0' if !chars.peek().is_some_and(char::is_ascii_digit) => out.push_str("\\x00"),
+                    '1'..='9' | 'k' if !in_class => {
+                        out.push('\\');
+                        out.push(e);
+                    }
+                    'x' | 'u' => {
+                        let n = if e == 'x' { 2 } else { 4 };
+                        let rest: String = chars.clone().take(n).collect();
+                        if !hex(&rest, n) {
+                            return Err(format!("\\{e} without {n} hex digits"));
+                        }
+                        out.push_str(&format!("\\x{{{rest}}}"));
+                        for _ in 0..n {
+                            chars.next();
+                        }
+                    }
+                    e if e.is_ascii_alphanumeric() => {
+                        return Err(format!(
+                            "\\{e}: a letter in JS, another meaning in ghorc 2; write it plainly"
+                        ));
+                    }
+                    e => out.push_str(&regex::escape(e.encode_utf8(&mut [0; 4]))),
                 }
             }
             '[' if !in_class => {
                 // JS: `[]` matches nothing, `[^]` any character; a `]` right after `[` closes the class
-                let rest = chars.as_str();
+                let rest = chars.clone().collect::<String>();
                 if let Some(r) = rest.strip_prefix(']') {
                     out.push_str("[^\\x00-\\x{10FFFF}]");
-                    chars = r.chars();
+                    let skip = rest.len() - r.len();
+                    advance(&mut chars, skip);
                 } else if let Some(r) = rest.strip_prefix("^]") {
                     out.push_str("[\\x00-\\x{10FFFF}]");
-                    chars = r.chars();
+                    let skip = rest.len() - r.len();
+                    advance(&mut chars, skip);
                 } else {
                     in_class = true;
                     out.push(c);
-                    if let Some(r) = rest.strip_prefix('^') {
+                    if chars.peek() == Some(&'^') {
+                        chars.next();
                         out.push('^');
-                        chars = r.chars();
                     }
                 }
             }
-            // Rust class set operators (`&&`, `~~`) and nested classes are plain characters in JS
+            // Rust class set operators (`&&`, `~~`, `--`) and nested classes are plain characters in JS
             '&' | '~' if in_class => {
                 out.push('\\');
                 out.push(c);
+            }
+            '-' if in_class && chars.peek() == Some(&'-') => {
+                chars.next();
+                out.push_str("-\\-");
             }
             '[' => out.push_str("\\["),
             ']' if in_class => {
                 in_class = false;
                 out.push(c);
             }
+            ']' => out.push_str("\\]"),
+            '.' if !in_class => out.push_str("[^\\n\\r\\x{2028}\\x{2029}]"),
+            '{' if !in_class => {
+                let rest: String = chars.clone().take_while(|&c| c != '}').collect();
+                let closed = chars.clone().nth(rest.chars().count()) == Some('}');
+                let (lo, hi) = rest.split_once(',').unwrap_or((&rest, ""));
+                let digits = |s: &str| s.chars().all(|c| c.is_ascii_digit());
+                if closed && !lo.is_empty() && digits(lo) && digits(hi) {
+                    out.push('{');
+                    out.push_str(&rest);
+                    out.push('}');
+                    advance(&mut chars, rest.chars().count() + 1);
+                } else if closed && lo.is_empty() && rest.contains(',') && digits(hi) {
+                    return Err(format!(
+                        "{{{rest}}}: plain text in JS, a quantifier in ghorc 2; write \\{{ for the text"
+                    ));
+                } else {
+                    out.push_str("\\{");
+                }
+            }
+            '}' if !in_class => out.push_str("\\}"),
             _ => out.push(c),
         }
     }
-    out
+    Ok(out)
+}
+
+fn advance(chars: &mut std::iter::Peekable<std::str::Chars>, n: usize) {
+    for _ in 0..n {
+        chars.next();
+    }
 }
 
 /// A compiled `heavyCommands` (or `isolation.allowTools`) pattern: `regex` first, `fancy-regex`
@@ -94,13 +160,13 @@ pub enum Pattern {
 impl Pattern {
     /// `case_insensitive` is the JS `i` flag.
     pub fn compile(src: &str, case_insensitive: bool) -> Result<Pattern, String> {
-        let plain = regex::RegexBuilder::new(&js_classes(src, true))
+        let plain = regex::RegexBuilder::new(&js_classes(src, true)?)
             .case_insensitive(case_insensitive)
             .build();
         match plain {
             Ok(re) => Ok(Pattern::Plain(re)),
             Err(plain_err) => {
-                let js = js_classes(src, false);
+                let js = js_classes(src, false)?;
                 let src = if case_insensitive {
                     format!("(?i){js}")
                 } else {
@@ -203,10 +269,16 @@ pub fn common_root(dot_git: &Path) -> Option<PathBuf> {
 
 /// `findConfig` (`lib/config.cjs:31-59`) without git: `CLAUDE_PROJECT_DIR`, then `cwd` and its
 /// ancestors up to the git root, then (only when `.git` there is a file) the main checkout.
-pub fn find_config(cwd: &Path, project_dir: Option<String>) -> Option<PathBuf> {
+/// `Err` when a place could not be looked at (access denied): the caller cannot decide.
+pub fn find_config(cwd: &Path, project_dir: Option<String>) -> Result<Option<PathBuf>, String> {
     let probe = |d: &Path| {
         let p = d.join(".claude").join("ghorc.json");
-        p.exists().then_some(p)
+        match p.try_exists() {
+            Ok(true) => Ok(Some(p)),
+            Ok(false) => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => Ok(None),
+            Err(e) => Err(format!("{}: {e}", p.display())),
+        }
     };
     let mut dirs = Vec::new();
     if let Some(env) = non_blank(project_dir) {
@@ -218,18 +290,22 @@ pub fn find_config(cwd: &Path, project_dir: Option<String>) -> Option<PathBuf> {
             dirs.push(d.clone());
         }
     }
-    if let Some(hit) = dirs.iter().find_map(|d| probe(d)) {
-        return Some(hit);
+    for d in &dirs {
+        if let Some(hit) = probe(d)? {
+            return Ok(Some(hit));
+        }
     }
-    let dot_git = all.last()?.join(".git");
+    let Some(top) = all.last() else {
+        return Ok(None);
+    };
+    let dot_git = top.join(".git");
     if !dot_git.is_file() {
-        return None;
+        return Ok(None);
     }
-    let common = common_root(&dot_git)?;
-    if dirs.contains(&common) {
-        return None;
+    match common_root(&dot_git) {
+        Some(common) if !dirs.contains(&common) => probe(&common),
+        _ => Ok(None),
     }
-    probe(&common)
 }
 
 fn type_of(v: &Value) -> &'static str {
@@ -473,7 +549,7 @@ pub struct HeavySet {
 }
 
 fn plain(src: &str) -> Option<regex::Regex> {
-    regex::RegexBuilder::new(&js_classes(src, true))
+    regex::RegexBuilder::new(&js_classes(src, true).ok()?)
         .case_insensitive(true)
         .build()
         .ok()
@@ -542,7 +618,7 @@ impl HeavySet {
 }
 
 /// Key of a verdict in the validity cache: the file, its mtime and size, a hash of the bytes that
-/// were checked, and this binary. A verdict is bound to the content, not only to the metadata.
+/// were checked, this version and this build. A verdict is bound to the content, not only to the metadata.
 fn cache_key(file: &Path, bytes: &[u8]) -> Option<Value> {
     use std::hash::{Hash, Hasher};
     let mut h = std::hash::DefaultHasher::new();
@@ -558,8 +634,28 @@ fn cache_key(file: &Path, bytes: &[u8]) -> Option<Value> {
         "m": mtime.to_string(),
         "s": m.len(),
         "h": format!("{:016x}", h.finish()),
-        "v": crate::VERSION
+        "v": crate::VERSION,
+        "b": build_stamp()
     }))
+}
+
+/// This executable's mtime and size: every alpha build is `VERSION` 2.0.0-alpha.0, and a verdict
+/// of one build must not outlive it (a later one may check more).
+fn build_stamp() -> &'static str {
+    static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    STAMP.get_or_init(|| {
+        std::env::current_exe()
+            .and_then(fs::metadata)
+            .map(|m| {
+                let t = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                format!("{t}-{}", m.len())
+            })
+            .unwrap_or_default()
+    })
 }
 
 /// The first fatal problem of the file, from `<tmp>/config-valid-2.json` when the key matches,
@@ -676,6 +772,10 @@ pub fn not_enforced(raw: &Value) -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lookup(cwd: &Path, pd: Option<String>) -> Option<PathBuf> {
+        find_config(cwd, pd).unwrap()
+    }
     use serde_json::json;
 
     fn tmp(name: &str) -> PathBuf {
@@ -699,9 +799,9 @@ mod tests {
         let fa = with_config(&a, "{}");
         let fb = with_config(&b, "{}");
         let pd = Some(a.to_string_lossy().into_owned());
-        assert_eq!(find_config(&b, pd), Some(fa));
-        assert_eq!(find_config(&b, Some("  ".into())), Some(fb.clone()));
-        assert_eq!(find_config(&b, None), Some(fb));
+        assert_eq!(lookup(&b, pd), Some(fa));
+        assert_eq!(lookup(&b, Some("  ".into())), Some(fb.clone()));
+        assert_eq!(lookup(&b, None), Some(fb));
     }
 
     #[test]
@@ -711,11 +811,11 @@ mod tests {
         fs::create_dir_all(root.join(".git")).unwrap();
         let sub = root.join("a").join("b");
         fs::create_dir_all(&sub).unwrap();
-        assert_eq!(find_config(&sub, None), Some(f));
+        assert_eq!(lookup(&sub, None), Some(f));
         // a .git below the config stops the walk
         let inner = root.join("inner");
         fs::create_dir_all(inner.join(".git")).unwrap();
-        assert_eq!(find_config(&inner, None), None);
+        assert_eq!(lookup(&inner, None), None);
     }
 
     #[test]
@@ -733,13 +833,13 @@ mod tests {
         .unwrap();
         let sub = linked.join("src");
         fs::create_dir_all(&sub).unwrap();
-        assert_eq!(find_config(&sub, None), Some(f));
+        assert_eq!(lookup(&sub, None), Some(f));
         // a submodule: gitdir without commondir, not named .git → no main checkout
         let sm_git = main.join(".git").join("modules").join("sm");
         fs::create_dir_all(&sm_git).unwrap();
         let sm = tmp("wt-sm");
         fs::write(sm.join(".git"), format!("gitdir: {}\n", sm_git.display())).unwrap();
-        assert_eq!(find_config(&sm, None), None);
+        assert_eq!(lookup(&sm, None), None);
         // relative gitdir
         let rel = main.join("nested");
         fs::create_dir_all(&rel).unwrap();
@@ -750,7 +850,7 @@ mod tests {
     #[test]
     fn no_config_no_git() {
         let d = tmp("none");
-        assert_eq!(find_config(&d, None), None);
+        assert_eq!(lookup(&d, None), None);
     }
 
     #[test]
@@ -859,20 +959,104 @@ mod tests {
         );
         assert_eq!(strip_lookaround("[(?=]x\\(?!y)").as_deref(), None);
         assert_eq!(strip_lookaround("a(?!b").as_deref(), None);
+        let js = |s: &str, b: bool| js_classes(s, b).unwrap();
         assert_eq!(
-            js_classes("\\d\\W[\\w\\D\\b]\\b\\s", true),
-            "[0-9][^A-Za-z0-9_][A-Za-z0-9_[^0-9]\\x08](?-u:\\b)\\s"
+            js("\\d\\W[\\w\\D\\b]\\b\\s", true),
+            "[0-9][^A-Za-z0-9_][A-Za-z0-9_[^0-9]\\x08](?-u:\\b)[\\s\\x{FEFF}--\\x{85}]"
         );
         assert_eq!(
-            js_classes("[]x[^]\\b", false),
+            js("[]x[^]\\b", false),
             "[^\\x00-\\x{10FFFF}]x[\\x00-\\x{10FFFF}]\\b"
         );
-        assert_eq!(js_classes("[a&&b~~[c]\\/", true), "[a\\&\\&b\\~\\~\\[c]\\/");
+        assert_eq!(js("[a&&b~~[c]\\/", true), "[a\\&\\&b\\~\\~\\[c]/");
         // JS meaning, not Unicode: a Cyrillic letter is not \w, an Arabic-Indic digit is not \d
         let p = Pattern::compile("^\\w+\\d\\b", true).unwrap();
         assert!(p.is_match("ab1 ").unwrap());
         assert!(!p.is_match("я1 ").unwrap());
         assert!(!p.is_match("a\u{0663} ").unwrap());
+    }
+
+    /// Review r3, P1-2 and P2: each pattern against texts with the JS verdict (`new RegExp(p, 'i')`,
+    /// node 22), or the refusal of a pattern whose meaning differs between JS and the Rust crates.
+    #[test]
+    fn js_escapes_braces_dot_and_class_ranges_keep_the_js_meaning() {
+        let cases: &[(&str, &[(&str, bool)])] = &[
+            // identity escapes are literals in JS; `\<` `\>` are word boundaries in `regex`
+            (
+                "npm test \\> out",
+                &[("npm test > out", true), ("npm test  out", false)],
+            ),
+            ("a\\<b", &[("a<b", true), ("ab", false)]),
+            (
+                "a\\=b\\:c\\%d\\@e\\,f\\;g\\!h\\~i\\&j",
+                &[("a=b:c%d@e,f;g!h~i&j", true)],
+            ),
+            ("npm\\ test", &[("npm test", true)]),
+            ("a\\_b", &[("a_b", true)]),
+            ("a\\-b\\/c\\#d\\\"e\\'f", &[("a-b/c#d\"e'f", true)]),
+            ("\\$HOME", &[("$HOME", true), ("HOME", false)]),
+            ("\\u0041b\\x41c", &[("aBac", true), ("ab", false)]),
+            ("a\\0b", &[("a\0b", true)]),
+            ("\\v\\f", &[("\u{b}\u{c}", true)]),
+            ("[\\B]x", &[("bx", true), ("\u{8}x", false)]),
+            // `--` in a class is a range end in JS, a set difference in `regex`
+            ("x[+--9]y", &[("x,y", true), ("x9y", true), ("x.y", false)]),
+            ("[\\d-z]", &[("-", true), ("5", true)]),
+            // `.` stops at line terminators in JS
+            (
+                "live-probes\\.mjs\\b(?!.*--plan\\b)",
+                &[
+                    ("live-probes.mjs\r--plan", true),
+                    ("live-probes.mjs --plan", false),
+                    ("live-probes.mjs x", true),
+                ],
+            ),
+            ("^.$", &[("\u{2028}", false), ("\n", false), ("x", true)]),
+            (
+                "npm.test",
+                &[("npm\u{2029}test", false), ("npm test", true)],
+            ),
+            // a brace that is not a quantifier is text in JS
+            ("x{", &[("x{", true), ("x", false)]),
+            ("x}", &[("x}", true)]),
+            ("a{2}", &[("aa", true), ("a", false)]),
+            ("a{1,}b{0,1}", &[("aab", true), ("b", false)]),
+            ("{foo}", &[("{foo}", true)]),
+            ("]", &[("]", true)]),
+            ("[^]]x", &[("]]x", true), ("ax", false), ("]x", false)]),
+            // JS `\s`: U+FEFF yes, U+0085 no; also inside a class and on the fancy path
+            (
+                "npm\\stest",
+                &[
+                    ("npm\u{feff}test", true),
+                    ("npm\u{85}test", false),
+                    ("npm\u{a0}test", true),
+                ],
+            ),
+            ("\\S\\s\\S", &[("m\u{feff}t", true), ("m\u{85}t", false)]),
+            ("[\\s\\S]x", &[("\u{85}x", true), ("\u{feff}x", true)]),
+            ("[^\\sa]x", &[("\u{85}x", true), ("\u{feff}x", false)]),
+            (
+                "npm\\s(?!x)",
+                &[("npm\u{feff}", true), ("npm\u{85}", false)],
+            ),
+        ];
+        for (src, texts) in cases {
+            let p = Pattern::compile(src, true).unwrap_or_else(|e| panic!("{src}: {e}"));
+            for (t, want) in *texts {
+                assert_eq!(p.is_match(t).unwrap(), *want, "/{src}/i on {t:?}");
+            }
+        }
+        // a letter that JS reads as itself and Rust as something else, and `{,n}`: config errors
+        for src in [
+            "\\a", "a\\e", "foo\\z", "\\Anpm", "\\p{L}", "\\cJ", "a{,3}", "\\x4", "\\u41", "\\q",
+            "[\\1]", "\\01", "x\\",
+        ] {
+            assert!(
+                Pattern::compile(src, true).is_err(),
+                "{src} must be refused"
+            );
+        }
     }
 
     #[test]
