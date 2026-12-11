@@ -2,7 +2,7 @@
 //!
 //! The normative text is `docs/v2/protocol.md`; every type here mirrors a section there.
 //! Rule for optional fields: an absent field means "no value"; `null` is not sent,
-//! except `id` in a response to a request that could not be read.
+//! except `id` in a response to a frame whose `id` could not be read.
 
 use std::collections::BTreeMap;
 
@@ -44,20 +44,58 @@ pub mod defaults {
     pub const EVENTS_LIMIT_MAX: u32 = 5000;
     pub const LOGS_MAX_BYTES: u64 = 64 * 1024;
     pub const LOGS_MAX_BYTES_MAX: u64 = 512 * 1024;
+    /// Longest `cancel.reason`, in characters; it is visible in events and on the board.
+    pub const CANCEL_REASON_MAX_CHARS: usize = 200;
+    /// A full run record is kept at least this long; key and fingerprint are kept forever.
+    pub const RECORD_KEEP_DAYS: u64 = 30;
+    /// A session without any report for this long is shown as `lost` (setting `session_ttl`).
+    pub const SESSION_TTL_S: u64 = 12 * 3600;
+    /// An alarm is notified again this often while its condition holds (`alarm.repeat_min`,
+    /// 0 = once).
+    pub const ALARM_REPEAT_MIN: u64 = 60;
+    /// The machine does not sleep while a stall alarm is raised (`keep_awake_on_alarm`).
+    pub const KEEP_AWAKE_ON_ALARM: bool = true;
 }
+
+/// Environment names every run gets from the daemon, whatever `env` says (base E3).
+pub const ENV_BASE: [&str; 9] = [
+    "SystemRoot",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "PATH",
+];
+/// Names with this prefix (any case) reach a run only with `env.allow_anthropic: true`.
+pub const ENV_ANTHROPIC_PREFIX: &str = "ANTHROPIC";
+/// Names with this prefix (any case) are set by ghorc and cannot be overridden.
+pub const ENV_GHORC_PREFIX: &str = "GHORC_";
 
 // ---------------------------------------------------------------- envelope
 
-/// One request frame.
+/// One request frame, as it travels. The envelope is the same in every protocol version:
+/// the daemon reads `proto`, `id` and `cmd` first, checks the version and only then parses
+/// `args` with [`Command::parse`] (`docs/v2/protocol.md`, section 3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     pub proto: u32,
     pub id: String,
-    #[serde(flatten)]
-    pub command: Command,
+    pub cmd: String,
+    /// Arguments of `cmd`; always an object.
+    pub args: Value,
 }
 
-/// `cmd` and `args` of a request.
+impl Request {
+    /// Typed command of this protocol version.
+    pub fn command(&self) -> Result<Command, CommandError> {
+        Command::parse(&self.cmd, &self.args)
+    }
+}
+
+/// `cmd` and `args` of a request, typed for this protocol version.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", content = "args", rename_all = "snake_case")]
 pub enum Command {
@@ -72,9 +110,48 @@ pub enum Command {
     Drain(DrainArgs),
     Status(StatusArgs),
     Session(SessionArgs),
+    Hold(HoldArgs),
+    Release(ReleaseArgs),
+}
+
+/// Why `cmd` and `args` do not make a command of this version.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommandError {
+    UnknownCommand(String),
+    /// `args` is not an object.
+    ArgsNotObject,
+    /// `args` does not match the command; the text names the field.
+    BadArgs(String),
+}
+
+impl std::fmt::Display for CommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CommandError::UnknownCommand(c) => write!(f, "unknown cmd {c:?}"),
+            CommandError::ArgsNotObject => f.write_str("args must be an object"),
+            CommandError::BadArgs(why) => f.write_str(why),
+        }
+    }
 }
 
 impl Command {
+    /// Wire names of the commands of this version.
+    pub const NAMES: [&'static str; 13] = [
+        "hello",
+        "submit",
+        "get",
+        "list",
+        "cancel",
+        "logs",
+        "events",
+        "heartbeat",
+        "drain",
+        "status",
+        "session",
+        "hold",
+        "release",
+    ];
+
     /// Wire name of the command.
     pub fn name(&self) -> &'static str {
         match self {
@@ -89,7 +166,21 @@ impl Command {
             Command::Drain(_) => "drain",
             Command::Status(_) => "status",
             Command::Session(_) => "session",
+            Command::Hold(_) => "hold",
+            Command::Release(_) => "release",
         }
+    }
+
+    /// Parses `args` for `cmd`. Call only after the version check.
+    pub fn parse(cmd: &str, args: &Value) -> Result<Command, CommandError> {
+        if !Command::NAMES.contains(&cmd) {
+            return Err(CommandError::UnknownCommand(cmd.to_string()));
+        }
+        if !args.is_object() {
+            return Err(CommandError::ArgsNotObject);
+        }
+        let tagged = serde_json::json!({ "cmd": cmd, "args": args });
+        serde_json::from_value(tagged).map_err(|e| CommandError::BadArgs(format!("{cmd}: {e}")))
     }
 }
 
@@ -232,6 +323,8 @@ pub struct HelloResult {
     pub state: DaemonState,
     pub home: String,
     pub pipe: String,
+    /// Identity of the daemon database; a new value means event numbers started over.
+    pub epoch: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,6 +355,9 @@ pub struct RunRequest {
     pub limits: Option<Limits>,
     /// Deadline in seconds, counted from the actual start.
     pub timeout_s: u64,
+    /// The run must start within this many seconds of `submitted_at`, else it ends `expired`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_within_s: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silence_s: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -277,10 +373,11 @@ pub struct StdinRef {
     pub path: String,
 }
 
-/// Environment of the run, built on an empty base.
+/// Environment of the run on top of [`ENV_BASE`]. Names compare without regard to case.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct EnvSpec {
-    /// Names copied from the daemon environment; a trailing `*` matches a prefix.
+    /// Names copied from the daemon environment; a trailing `*` matches a prefix
+    /// (a bare `*` is refused).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inherit: Vec<String>,
     /// Explicit values; stored in the daemon database, so never secrets.
@@ -359,8 +456,10 @@ pub struct RunRecord {
     pub priority: i32,
     pub limits: EffectiveLimits,
     pub timeout_s: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_within_s: Option<u64>,
     pub silence_s: u64,
-    /// Digest of the canonical request; equal digests mean the same request.
+    /// Opaque digest of the request as sent (canonical JSON); equal means the same request.
     pub fingerprint: String,
     pub state: RunState,
     /// Present only while `queued`.
@@ -388,6 +487,15 @@ pub struct RunRecord {
     pub peak_memory_mib: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_processes: Option<u32>,
+    /// Current memory of the tree, while `running`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u64>,
+    /// Current process count of the tree, while `running`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processes: Option<u32>,
+    /// Current CPU of the tree in percent of the machine, while `running`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<u32>,
     pub log: LogInfo,
 }
 
@@ -395,6 +503,9 @@ pub struct RunRecord {
 #[serde(rename_all = "snake_case")]
 pub enum RunState {
     Queued,
+    /// Written to the database before the process is created; a daemon that starts and
+    /// finds it marks the run `interrupted` / `daemon_restart`.
+    Starting,
     Running,
     Finished,
 }
@@ -422,19 +533,37 @@ pub enum Outcome {
     Succeeded,
     /// Non-zero exit code.
     Failed { exit_code: i64 },
-    /// The process could not be created (program missing, cwd or stdin file unreadable).
-    StartFailed { message: String },
+    /// The process could not be created. `message` is short and carries no paths.
+    StartFailed { code: StartFailure, message: String },
+    /// The run did not start within `start_within_s` of `submitted_at`; it never ran.
+    Expired { start_within_s: u64 },
     /// The deadline passed; the tree was killed.
     TimedOut { timeout_s: u64 },
-    /// `cancel` was called.
+    /// `cancel` was called. `reason` is visible in events and on the board.
     Cancelled {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
     /// A hard limit killed the tree; `ceiling` is in the unit of `limit`.
     Killed { limit: KillLimit, ceiling: u64 },
-    /// The run was running when the daemon stopped; its tree is gone.
+    /// The daemon stopped while the run was `starting` or `running`.
     Interrupted { reason: InterruptReason },
+}
+
+/// Why the process of a run could not be created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartFailure {
+    /// `cmd[0]` is neither an existing absolute path nor found on the run's `PATH`.
+    ProgramNotFound,
+    /// `cmd[0]` is a `.cmd` or `.bat` file; call `cmd.exe /c` explicitly.
+    BatchFile,
+    /// `cwd` does not exist or is not a directory.
+    CwdNotFound,
+    /// The `stdin` file is missing or unreadable.
+    StdinUnreadable,
+    /// The system refused to create the process.
+    CreateFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -449,7 +578,10 @@ pub enum KillLimit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InterruptReason {
+    /// The run was `running`; its tree died with the daemon.
     DaemonStopped,
+    /// The run was `starting`; the daemon cannot know whether a process was created.
+    DaemonRestart,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -489,14 +621,17 @@ pub struct ListResult {
     pub runs: Vec<RunRecord>,
     /// The snapshot includes every event up to this `seq`; continue with `events.after = as_of_seq`.
     pub as_of_seq: u64,
-    /// More runs matched than `limit`.
+    /// More runs matched than were returned (`limit`, or the 1 MiB frame).
     pub truncated: bool,
+    /// Database identity; `as_of_seq` belongs to it.
+    pub epoch: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CancelArgs {
     pub project: String,
     pub run_id: String,
+    /// Up to 200 characters; visible in events and on the board, so no secrets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -545,17 +680,23 @@ pub struct LogsResult {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventsArgs {
-    /// Return events with `seq > after`; 0 reads from the oldest stored.
+    /// Return events with `seq > after`; 0 reads from the oldest stored and never expires.
     pub after: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+    /// Epoch the cursor belongs to; another epoch of the daemon is `cursor_expired`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventsResult {
     pub events: Vec<Event>,
+    /// First stored `seq`; `latest_seq + 1` when nothing is stored.
     pub oldest_seq: u64,
+    /// Last issued `seq`; 0 when none was ever issued.
     pub latest_seq: u64,
+    pub epoch: String,
 }
 
 /// One event. Never carries a prompt, environment values or secrets.
@@ -630,6 +771,16 @@ pub struct HeartbeatArgs {
     pub ready: u32,
     /// Work the engine counts as in progress.
     pub running: u32,
+    /// `stopping`: the engine exits on purpose; no `engine_heartbeat_missed` follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<EngineReport>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineReport {
+    Running,
+    Stopping,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -653,12 +804,16 @@ pub struct StatusArgs {}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusResult {
     pub daemon: DaemonInfo,
+    /// CPU and memory of the whole machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineInfo>,
     pub slots: Slots,
     pub runs: RunCounts,
     pub engines: Vec<EngineInfo>,
     pub alerts: Vec<Alert>,
     pub sessions: Vec<SessionInfo>,
     pub latest_seq: u64,
+    pub epoch: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -668,6 +823,15 @@ pub struct DaemonInfo {
     pub pid: u32,
     pub started_at: String,
     pub state: DaemonState,
+    /// Daemon starts during the last 24 hours, this one included.
+    pub restarts_24h: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MachineInfo {
+    pub cpu_percent: u32,
+    pub memory_used_mib: u64,
+    pub memory_total_mib: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -681,11 +845,11 @@ pub struct Slots {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HeavySlot {
     pub total: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub holder: Option<HeavyHolder>,
+    /// Who holds it now; at most `total` entries, empty when free.
+    pub holders: Vec<HeavyHolder>,
 }
 
-/// Who holds the heavy slot: a run (`project` + `run_id`) or a wrapped command (`label`).
+/// A heavy slot holder: a run (`project` + `run_id`) or a lease of `hold` (`label` + `key`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HeavyHolder {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -694,6 +858,8 @@ pub struct HeavyHolder {
     pub run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     pub pid: u32,
     pub since: String,
 }
@@ -701,6 +867,7 @@ pub struct HeavyHolder {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunCounts {
     pub queued: u32,
+    pub starting: u32,
     pub running: u32,
     pub silent: u32,
 }
@@ -722,6 +889,8 @@ pub struct EngineInfo {
 pub enum EngineState {
     Alive,
     Missed,
+    /// The last heartbeat said `stopping`.
+    Stopping,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -734,6 +903,17 @@ pub struct Alert {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
     pub message: String,
+    /// What the alarm command was told so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notified: Option<Notified>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Notified {
+    pub count: u32,
+    pub last_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exit_code: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -743,11 +923,12 @@ pub enum AlertKind {
     RunSilent,
     /// A run reached `processes_warn`.
     RunProcessesHigh,
-    /// Queue ready and a slot free, yet nothing started for 60 s.
+    /// Queue ready and a slot free, yet nothing started for 60 s; not while draining.
     QueueStuck,
-    /// Three heartbeat periods passed without a heartbeat.
+    /// Three heartbeat periods passed without a heartbeat (not after `stopping`).
     EngineHeartbeatMissed,
-    /// Heartbeat reports ready work, nothing running, for 10 min.
+    /// Heartbeat reports ready work, while neither the daemon (queued, starting, running)
+    /// nor the heartbeat (`running`) shows work of the project, for 10 min; not while draining.
     EngineIdle,
 }
 
@@ -776,6 +957,8 @@ pub enum SessionStatus {
     Idle,
     Error,
     Ended,
+    /// Set by the daemon, never by a hook: no report for `session_ttl`.
+    Lost,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -788,7 +971,72 @@ pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     pub status: SessionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_event: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// When `status` last changed.
     pub updated_at: String,
+    /// When the last report of any kind arrived.
+    pub last_seen: String,
+}
+
+// ---------------------------------------------------------------- hold, release
+
+/// Lease of a slot for a process the daemon did not start (a wrapped heavy command).
+/// Repeating `hold` with the same `key` and the same fields is a poll.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HoldArgs {
+    pub class: SlotClass,
+    /// What the board shows, e.g. `cargo test`.
+    pub label: String,
+    /// The wrapper process itself; the lease ends when it dies.
+    pub pid: u32,
+    /// Creation time of `pid`, so that a reused PID is not taken for the wrapper.
+    pub pid_created_at: String,
+    /// Idempotency key of the lease, chosen by the wrapper.
+    pub key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HoldResult {
+    pub lease: Lease,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Lease {
+    pub key: String,
+    pub class: SlotClass,
+    pub label: String,
+    pub pid: u32,
+    pub pid_created_at: String,
+    pub state: LeaseState,
+    /// Present only while `waiting`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_reason: Option<WaitReason>,
+    pub requested_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseState {
+    /// In the queue; ask again with the same key.
+    Waiting,
+    /// The slot is the wrapper's until `release` or its death.
+    Held,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReleaseArgs {
+    pub key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReleaseResult {
+    /// False: there was no lease with this key (already released, or never held).
+    pub released: bool,
 }
 
 // ---------------------------------------------------------------- CLI exit codes

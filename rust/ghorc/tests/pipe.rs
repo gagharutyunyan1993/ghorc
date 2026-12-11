@@ -131,6 +131,17 @@ fn second_listener_on_the_same_name_is_refused() {
 }
 
 #[test]
+fn own_server_is_accepted() {
+    // The server end is owned by this account (`O:` in its SDDL); the client checks it on
+    // every connect and accepts. A server of another account is refused (not testable here).
+    let pipe = start(MockOptions::default());
+    let p = ghorc::pipe::connect(&pipe, Duration::from_secs(2)).expect("own server accepted");
+    ghorc::pipe::check_server_owner(&p).expect("owner is the current account");
+    drop(p);
+    assert_eq!(ask(&pipe, "hello", json!({}))["ok"], true);
+}
+
+#[test]
 fn silent_client_does_not_block_others() {
     let pipe = start(MockOptions::default());
     let _idle = ghorc::pipe::connect(&pipe, Duration::from_secs(2)).unwrap();

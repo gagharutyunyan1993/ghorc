@@ -6,6 +6,38 @@
     "runs": [
       {
         "project": "demo",
+        "run_id": "t52-a1",
+        "task": "t52",
+        "cmd": [
+          "claude",
+          "-p",
+          "--output-format",
+          "stream-json"
+        ],
+        "cwd": "D:/work/demo/wt/t52-a1",
+        "slot": "normal",
+        "priority": 0,
+        "limits": {
+          "memory_mib": 12288,
+          "cpu_max_percent": 60,
+          "processes_warn": 96,
+          "processes_max": 200,
+          "log_max_bytes": 52428800
+        },
+        "timeout_s": 3600,
+        "silence_s": 600,
+        "fingerprint": "0c4d401922750114",
+        "state": "starting",
+        "silent": false,
+        "submitted_at": "2026-12-11T09:51:00.000Z",
+        "log": {
+          "stdout_bytes": 0,
+          "stderr_bytes": 0,
+          "truncated": false
+        }
+      },
+      {
+        "project": "demo",
         "run_id": "t51-a1",
         "task": "t51",
         "cmd": [
@@ -306,7 +338,8 @@
         },
         "outcome": {
           "kind": "start_failed",
-          "message": "stdin file not found: D:/work/demo/.state/inputs/t45-a1.prompt.md"
+          "code": "stdin_unreadable",
+          "message": "stdin file not found"
         },
         "finished_at": "2026-12-11T05:00:00.100Z"
       },
@@ -388,9 +421,85 @@
         "deadline_at": "2026-12-11T04:00:00.000Z",
         "finished_at": "2026-12-11T03:20:00.000Z",
         "peak_memory_mib": 12288
+      },
+      {
+        "project": "demo",
+        "run_id": "t42-a0",
+        "task": "t42",
+        "cmd": [
+          "claude",
+          "-p",
+          "--output-format",
+          "stream-json"
+        ],
+        "cwd": "D:/work/demo/wt/t42-a0",
+        "slot": "normal",
+        "priority": 0,
+        "limits": {
+          "memory_mib": 12288,
+          "cpu_max_percent": 60,
+          "processes_warn": 96,
+          "processes_max": 200,
+          "log_max_bytes": 52428800
+        },
+        "timeout_s": 3600,
+        "start_within_s": 900,
+        "silence_s": 600,
+        "fingerprint": "0c4d118374462509",
+        "state": "finished",
+        "silent": false,
+        "submitted_at": "2026-12-11T02:00:00.000Z",
+        "log": {
+          "stdout_bytes": 0,
+          "stderr_bytes": 0,
+          "truncated": false
+        },
+        "outcome": {
+          "kind": "expired",
+          "start_within_s": 900
+        },
+        "finished_at": "2026-12-11T02:15:00.000Z"
+      },
+      {
+        "project": "demo",
+        "run_id": "t41-a1",
+        "task": "t41",
+        "cmd": [
+          "claude",
+          "-p",
+          "--output-format",
+          "stream-json"
+        ],
+        "cwd": "D:/work/demo/wt/t41-a1",
+        "slot": "normal",
+        "priority": 0,
+        "limits": {
+          "memory_mib": 12288,
+          "cpu_max_percent": 60,
+          "processes_warn": 96,
+          "processes_max": 200,
+          "log_max_bytes": 52428800
+        },
+        "timeout_s": 3600,
+        "silence_s": 600,
+        "fingerprint": "0c4d662109384471",
+        "state": "finished",
+        "silent": false,
+        "submitted_at": "2026-12-11T01:00:00.000Z",
+        "log": {
+          "stdout_bytes": 0,
+          "stderr_bytes": 0,
+          "truncated": false
+        },
+        "outcome": {
+          "kind": "interrupted",
+          "reason": "daemon_restart"
+        },
+        "finished_at": "2026-12-11T08:02:11.004Z"
       }
     ],
     "as_of_seq": 1207,
-    "truncated": true
+    "truncated": false,
+    "epoch": "db-7f3a91c2"
   }
 }

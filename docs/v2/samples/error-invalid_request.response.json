@@ -1,13 +1,13 @@
 {
   "proto": 1,
-  "id": null,
+  "id": "c-0104",
   "ok": false,
   "error": {
     "code": "invalid_request",
-    "message": "args.timeout_s: missing field",
+    "message": "submit: missing field `timeout_s`",
     "retry": "never",
     "details": {
-      "field": "args.timeout_s"
+      "field": "args"
     }
   }
 }

@@ -8,7 +8,8 @@
     "retry": "never",
     "details": {
       "oldest_seq": 402,
-      "latest_seq": 1210
+      "latest_seq": 1210,
+      "epoch": "db-7f3a91c2"
     }
   }
 }

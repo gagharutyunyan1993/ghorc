@@ -1,7 +1,9 @@
 //! Windows named pipe, synchronous API on top of overlapped I/O so that every wait has a deadline.
 //!
-//! The pipe is created for the current account only and refuses remote clients
-//! (`docs/v2/protocol.md`, section 1). Nothing here knows about frames or JSON.
+//! The pipe is created for the current account only, owned by it, and refuses remote clients;
+//! the first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`. The client opens the pipe
+//! at identification level only and refuses a server whose pipe is not owned by the current
+//! account (`docs/v2/protocol.md`, section 1). Nothing here knows about frames or JSON.
 
 use std::io::{self, Read, Write};
 use std::mem::zeroed;
@@ -14,15 +16,16 @@ use windows_sys::Win32::Foundation::{
     GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-    TokenUser,
+    EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, ReadFile,
-    WriteFile,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
@@ -185,7 +188,8 @@ impl Drop for Pipe {
 }
 
 /// Opens the client end. A busy pipe is waited for until `wait` has passed.
-/// `NotFound` means there is no daemon on this name.
+/// `NotFound` means there is no daemon on this name; `PermissionDenied` means the pipe is not
+/// owned by the current account (somebody else took the name) and was closed unused.
 pub fn connect(name: &str, wait: Duration) -> io::Result<Pipe> {
     let name = wide(name);
     let deadline = Instant::now() + wait;
@@ -197,12 +201,15 @@ pub fn connect(name: &str, wait: Duration) -> io::Result<Pipe> {
                 0,
                 null(),
                 OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
+                // The server may identify the client, never act as it.
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                 null_mut(),
             )
         };
         if handle != INVALID_HANDLE_VALUE {
-            return Pipe::from_handle(handle);
+            let pipe = Pipe::from_handle(handle)?;
+            check_server_owner(&pipe)?;
+            return Ok(pipe);
         }
         let code = unsafe { GetLastError() };
         if code == ERROR_FILE_NOT_FOUND {
@@ -220,36 +227,78 @@ pub fn connect(name: &str, wait: Duration) -> io::Result<Pipe> {
     }
 }
 
-/// SDDL that grants everything to the current account and nobody else.
-fn current_account_sddl() -> io::Result<Vec<u16>> {
+/// `TOKEN_USER` of the current process, in a buffer whose u64 elements keep it aligned.
+fn current_user() -> io::Result<Vec<u64>> {
     unsafe {
         let mut token: HANDLE = null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
             return Err(last_error());
         }
-        let result = (|| {
-            let mut len = 0u32;
-            GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
-            // u64 elements keep the TOKEN_USER structure aligned.
-            let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
-            if GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len) == 0 {
-                return Err(last_error());
-            }
-            let user = &*(buf.as_ptr().cast::<TOKEN_USER>());
-            let mut sid_text = null_mut();
-            if ConvertSidToStringSidW(user.User.Sid, &mut sid_text) == 0 {
-                return Err(last_error());
-            }
-            let mut n = 0;
-            while *sid_text.add(n) != 0 {
-                n += 1;
-            }
-            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_text, n));
-            LocalFree(sid_text.cast());
-            Ok(wide(&format!("D:P(A;;GA;;;{sid})")))
-        })();
+        let mut len = 0u32;
+        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
+        let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len);
+        let err = last_error();
         CloseHandle(token);
-        result
+        if ok == 0 {
+            return Err(err);
+        }
+        Ok(buf)
+    }
+}
+
+fn user_sid(token_user: &[u64]) -> PSID {
+    unsafe { (*(token_user.as_ptr().cast::<TOKEN_USER>())).User.Sid }
+}
+
+/// The owner of the server end must be the current account. The server sets the owner
+/// explicitly (`O:` in its SDDL); another account cannot make its pipe owned by this one.
+pub fn check_server_owner(pipe: &Pipe) -> io::Result<()> {
+    let me = current_user()?;
+    unsafe {
+        let mut owner: PSID = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        let code = GetSecurityInfo(
+            pipe.handle,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        );
+        if code != 0 {
+            return Err(os_error(code));
+        }
+        let same = !owner.is_null() && EqualSid(owner, user_sid(&me)) != 0;
+        LocalFree(descriptor.cast());
+        if same {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pipe server is not owned by the current account",
+            ))
+        }
+    }
+}
+
+/// SDDL that makes the current account the owner and grants it everything, nobody else.
+fn current_account_sddl() -> io::Result<Vec<u16>> {
+    let user = current_user()?;
+    unsafe {
+        let mut sid_text = null_mut();
+        if ConvertSidToStringSidW(user_sid(&user), &mut sid_text) == 0 {
+            return Err(last_error());
+        }
+        let mut n = 0;
+        while *sid_text.add(n) != 0 {
+            n += 1;
+        }
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_text, n));
+        LocalFree(sid_text.cast());
+        Ok(wide(&format!("O:{sid}D:P(A;;GA;;;{sid})")))
     }
 }
 

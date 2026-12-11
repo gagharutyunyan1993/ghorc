@@ -28,14 +28,14 @@ test("a run sleeps the asked seconds, then succeeds", async () => {
   assert.equal(took, 1000);
 });
 
-test("CLI: --request file, exit codes 0 / 1 / 2 / 75, one frame on stdout", async () => {
+test("CLI: --args file, exit codes 0 / 1 / 2 / 75, one frame on stdout", async () => {
   mock = await startMock();
   const { pipe } = mock;
   const dir = await mkdtemp(join(tmpdir(), "ghorc-ts-"));
   try {
     const file = join(dir, "run.json");
     await writeFile(file, JSON.stringify(runRequest("f1", 60)));
-    const ok = await runCli(["submit", "--request", file, "--json"], pipe);
+    const ok = await runCli(["submit", "--args", file, "--json"], pipe);
     assert.equal(ok.code, 0);
     assert.equal(ok.stdout.trim().split("\n").length, 1);
     assert.equal(JSON.parse(ok.stdout).result.created, true);

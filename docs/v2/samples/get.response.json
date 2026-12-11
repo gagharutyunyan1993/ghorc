@@ -17,13 +17,14 @@
       "slot": "normal",
       "priority": 0,
       "limits": {
-        "memory_mib": 12288,
+        "memory_mib": 8192,
         "cpu_max_percent": 60,
         "processes_warn": 96,
-        "processes_max": 200,
+        "processes_max": 150,
         "log_max_bytes": 52428800
       },
       "timeout_s": 3600,
+      "start_within_s": 900,
       "silence_s": 600,
       "fingerprint": "9f2c1e0a7b5d4c38",
       "state": "running",
@@ -38,7 +39,10 @@
         "stdout_bytes": 48213,
         "stderr_bytes": 0,
         "truncated": false
-      }
+      },
+      "memory_mib": 388,
+      "processes": 6,
+      "cpu_percent": 21
     }
   }
 }

@@ -29,7 +29,7 @@ test("lost submit reply: retry with the same key finds the same record, no secon
   const started = events.events.filter((e: any) => e.kind === "run_started" && e.run_id === "a1");
   assert.equal(started.length, 1, "the run started once");
   const status = await client.status();
-  assert.deepEqual(status.runs, { queued: 0, running: 1, silent: 0 });
+  assert.deepEqual(status.runs, { queued: 0, starting: 0, running: 1, silent: 0 });
 });
 
 test("without retries the lost reply is `later` / daemon_unavailable, and the repeat is the same record", async () => {

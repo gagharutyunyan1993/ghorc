@@ -1,9 +1,6 @@
 {
   "proto": 2,
   "id": "c-0101",
-  "cmd": "get",
-  "args": {
-    "project": "demo",
-    "run_id": "t42-a1"
-  }
+  "cmd": "hold",
+  "args": {}
 }

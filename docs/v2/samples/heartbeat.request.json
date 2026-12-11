@@ -7,6 +7,7 @@
     "engine": "demo-engine@host1",
     "interval_s": 30,
     "ready": 2,
-    "running": 1
+    "running": 1,
+    "state": "running"
   }
 }

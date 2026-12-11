@@ -25,6 +25,7 @@
         "log_max_bytes": 52428800
       },
       "timeout_s": 3600,
+      "start_within_s": 900,
       "silence_s": 600,
       "fingerprint": "9f2c1e0a7b5d4c38",
       "state": "queued",

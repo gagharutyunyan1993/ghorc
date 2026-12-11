@@ -8,7 +8,13 @@
       "proto": 1,
       "pid": 9120,
       "started_at": "2026-12-11T08:02:11.004Z",
-      "state": "running"
+      "state": "running",
+      "restarts_24h": 1
+    },
+    "machine": {
+      "cpu_percent": 46,
+      "memory_used_mib": 41210,
+      "memory_total_mib": 65307
     },
     "slots": {
       "total": 3,
@@ -16,15 +22,19 @@
       "cpu_budget_percent": 70,
       "heavy": {
         "total": 1,
-        "holder": {
-          "label": "cargo test",
-          "pid": 22100,
-          "since": "2026-12-11T09:31:40.000Z"
-        }
+        "holders": [
+          {
+            "label": "cargo test",
+            "key": "heavy-22100-1",
+            "pid": 22100,
+            "since": "2026-12-11T09:31:40.000Z"
+          }
+        ]
       }
     },
     "runs": {
       "queued": 1,
+      "starting": 1,
       "running": 2,
       "silent": 1
     },
@@ -45,6 +55,15 @@
         "last_heartbeat_at": "2026-12-11T09:10:00.000Z",
         "ready": 0,
         "running": 0
+      },
+      {
+        "project": "tools",
+        "engine": "tools-engine@host1",
+        "state": "stopping",
+        "interval_s": 60,
+        "last_heartbeat_at": "2026-12-11T09:41:00.000Z",
+        "ready": 0,
+        "running": 0
       }
     ],
     "alerts": [
@@ -53,7 +72,12 @@
         "kind": "engine_heartbeat_missed",
         "since": "2026-12-11T09:11:30.000Z",
         "project": "sandbox",
-        "message": "no heartbeat for 3 periods (90 s)"
+        "message": "no heartbeat for 3 periods (90 s)",
+        "notified": {
+          "count": 1,
+          "last_at": "2026-12-11T09:11:30.200Z",
+          "last_exit_code": 0
+        }
       },
       {
         "id": "a-77",
@@ -70,9 +94,20 @@
         "cwd": "D:/work/demo",
         "project": "demo",
         "status": "waiting_permission",
-        "updated_at": "2026-12-11T09:40:00.000Z"
+        "updated_at": "2026-12-11T09:40:00.000Z",
+        "hook_event": "PermissionRequest",
+        "message": "Claude needs your permission to use Bash",
+        "last_seen": "2026-12-11T09:40:00.000Z"
+      },
+      {
+        "session_id": "91d0aa13",
+        "cwd": "D:/work/sandbox",
+        "status": "lost",
+        "updated_at": "2026-12-10T19:02:00.000Z",
+        "last_seen": "2026-12-10T19:05:00.000Z"
       }
     ],
-    "latest_seq": 1210
+    "latest_seq": 1210,
+    "epoch": "db-7f3a91c2"
   }
 }

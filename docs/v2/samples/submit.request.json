@@ -18,11 +18,8 @@
     },
     "env": {
       "inherit": [
-        "PATH",
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "DEMO_*"
+        "DEMO_*",
+        "ComSpec"
       ],
       "set": {
         "DEMO_ROLE": "worker"
@@ -33,6 +30,7 @@
       "processes_max": 150
     },
     "timeout_s": 3600,
+    "start_within_s": 900,
     "silence_s": 600,
     "slot": "normal",
     "priority": 0

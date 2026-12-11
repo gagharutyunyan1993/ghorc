@@ -4,6 +4,6 @@
   "cmd": "list",
   "args": {
     "project": "demo",
-    "limit": 10
+    "limit": 20
   }
 }

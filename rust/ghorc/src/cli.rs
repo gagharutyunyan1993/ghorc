@@ -6,22 +6,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::{Map, Value, json};
 
-use crate::proto::{ErrorBody, ErrorCode, PROTO, exit};
+use crate::proto::{Command, ErrorBody, ErrorCode, PROTO, exit};
 use crate::transport;
-
-const COMMANDS: [&str; 11] = [
-    "hello",
-    "submit",
-    "get",
-    "list",
-    "cancel",
-    "logs",
-    "events",
-    "heartbeat",
-    "drain",
-    "status",
-    "session",
-];
 
 /// Flags that fill one field of `args`: (flag, field, is a number).
 const FIELD_FLAGS: [(&str, &str, bool); 7] = [
@@ -36,8 +22,7 @@ const FIELD_FLAGS: [(&str, &str, bool); 7] = [
 
 const USAGE: &str = "usage: ghorc <cmd> [--json] [--args FILE|-] [--project P] [--run-id R] \
 [--after N] [--limit N] [--stream S] [--offset N] [--tail N]\n\
-cmd: hello submit get list cancel logs events heartbeat drain status session\n\
---request FILE is the same as --args FILE";
+cmd: hello submit get list cancel logs events heartbeat drain status session hold release";
 
 struct Invocation {
     cmd: String,
@@ -146,7 +131,7 @@ fn print(
 
 fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
     let (cmd, rest) = argv.split_first().ok_or("no command")?;
-    if !COMMANDS.contains(&cmd.as_str()) {
+    if !Command::NAMES.contains(&cmd.as_str()) {
         return Err(format!("unknown command {cmd:?}"));
     }
     let mut json = false;
@@ -156,10 +141,10 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
     while let Some(flag) = it.next() {
         if flag == "--json" {
             json = true;
-        } else if flag == "--args" || flag == "--request" {
+        } else if flag == "--args" {
             let path = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
             if source.replace(path.clone()).is_some() {
-                return Err("--args and --request may be given once, together at most once".into());
+                return Err("--args given twice".into());
             }
         } else if let Some((_, field, numeric)) = FIELD_FLAGS.iter().find(|(f, _, _)| f == flag) {
             let text = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -249,6 +234,9 @@ mod tests {
         assert!(parse_err(&["get", "--project"]).contains("needs a value"));
         assert!(parse_err(&["get", "--args", "Z:/nope.json"]).contains("cannot read"));
         assert!(parse_err(&[]).contains("no command"));
+        // One name for the arguments file, as in the protocol: no alias.
+        assert!(parse_err(&["get", "--request", "x.json"]).contains("unknown argument"));
+        assert!(parse_ok(&["hold"]).args.is_empty());
     }
 
     #[test]
@@ -259,7 +247,7 @@ mod tests {
         std::fs::write(&file, r#"{"project":"a"}"#).unwrap();
         let path = file.to_str().unwrap();
         assert!(parse_err(&["get", "--args", path, "--project", "b"]).contains("both"));
-        let inv = parse_ok(&["get", "--request", path, "--run-id", "r"]);
+        let inv = parse_ok(&["get", "--args", path, "--run-id", "r"]);
         assert_eq!(
             Value::Object(inv.args),
             json!({"project": "a", "run_id": "r"})

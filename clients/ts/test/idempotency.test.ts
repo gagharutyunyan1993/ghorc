@@ -20,12 +20,9 @@ test("same key, same content -> same record; other content -> conflict, record u
   if (first.kind !== "ok") return;
   assert.equal(first.result.created, true);
 
-  // Same content, written differently: explicit defaults and another key order.
+  // Same content in another key order: the same canonical JSON.
   const same = await client.submit({
     timeout_s: 3600,
-    priority: 0,
-    slot: "normal",
-    silence_s: 600,
     cwd: "C:/work/demo",
     cmd: ["mock:sleep", "60"],
     run_id: "b1",
@@ -35,6 +32,10 @@ test("same key, same content -> same record; other content -> conflict, record u
   if (same.kind !== "ok") return;
   assert.equal(same.result.created, false);
   assert.deepEqual(same.result.run, first.result.run);
+
+  // An explicit default is another request: the fingerprint takes the request as sent.
+  const explicit = await client.submit(runRequest("b1", 60, { priority: 0 }));
+  assert.equal(explicit.kind === "error" && explicit.error.code, "conflict");
 
   const other = await client.submit(runRequest("b1", 60, { timeout_s: 10 }));
   assert.equal(other.kind, "error", "conflict is final, not `later`");

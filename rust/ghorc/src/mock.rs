@@ -2,8 +2,13 @@
 //!
 //! A run "executes" by sleeping: `cmd = ["mock:sleep", "<seconds>"]` finishes with `succeeded`
 //! after that many seconds (or `timed_out` when `timeout_s` is shorter). `["mock:sleep"]` is
-//! zero seconds. Any other `cmd[0]`, or a seconds value that is not an integer, ends at once
-//! with `start_failed`. Cancel of a running run takes effect at once.
+//! zero seconds. A `.cmd`/`.bat` program ends at once with `start_failed` / `batch_file`, any
+//! other program with `program_not_found`, a seconds value that is not an integer with
+//! `create_failed`. Cancel of a running run takes effect at once. `starting` lasts no time
+//! here: the mock creates no process.
+//!
+//! `hold` leases share the slots and the queue with runs; the mock does not watch the wrapper's
+//! `pid`, a lease ends only with `release`.
 //!
 //! Time is an argument (`now_ms`, Unix milliseconds), so the state machine is testable without
 //! waiting. Runs are finished lazily: every request first brings the state up to its own time,
@@ -12,7 +17,7 @@
 //! Failures for client tests are start options: `drop_reply` (execute a command, then close the
 //! connection without answering, N times) and `proto` (announce another protocol version).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,12 +29,14 @@ use crate::transport::{self, Incoming};
 
 const MOCK_PROGRAM: &str = "mock:sleep";
 const HEAVY_SLOTS: u32 = 1;
+/// Room left in a frame for the envelope, the `id`, the scalar result fields and the newline.
+const RESULT_BUDGET: usize = MAX_FRAME_BYTES - 4096;
 
 #[derive(Debug, Clone)]
 pub struct MockOptions {
     pub pipe: String,
     pub home: String,
-    /// Machine slots: runs that may be `running` at the same time.
+    /// Machine slots: runs and leases that may hold a slot at the same time.
     pub slots: u32,
     /// How many events are kept; older ones fall out of the window.
     pub event_window: usize,
@@ -54,10 +61,24 @@ impl Default for MockOptions {
 
 struct Entry {
     rec: RunRecord,
-    /// Submit order; breaks priority ties.
+    /// Arrival order shared with leases; breaks priority ties.
     order: u64,
+    /// While queued: the moment the run expires (`start_within_s`).
+    expire_at: Option<u64>,
     /// While running: when and how the run ends if nobody cancels it.
     end: Option<(u64, Outcome)>,
+}
+
+struct LeaseEntry {
+    lease: Lease,
+    order: u64,
+}
+
+/// One candidate of the shared queue.
+#[derive(Clone, Copy)]
+enum Item {
+    Run(usize),
+    Lease(usize),
 }
 
 struct Engine {
@@ -66,16 +87,27 @@ struct Engine {
     last_ms: u64,
     ready: u32,
     running: u32,
+    stopping: bool,
+}
+
+struct Session {
+    info: SessionInfo,
+    last_ms: u64,
 }
 
 pub struct Mock {
     opts: MockOptions,
     started_ms: u64,
+    epoch: String,
     runs: Vec<Entry>,
+    leases: Vec<LeaseEntry>,
+    /// Keys closed by `cancel` before any submit arrived: no run may ever take them.
+    closed: BTreeSet<(String, String)>,
+    next_order: u64,
     seq: u64,
     events: VecDeque<Event>,
     engines: BTreeMap<String, Engine>,
-    sessions: BTreeMap<String, SessionInfo>,
+    sessions: BTreeMap<String, Session>,
     draining: bool,
     next_pid: u32,
 }
@@ -90,12 +122,84 @@ fn to_value<T: Serialize>(v: &T) -> Result<Value, ErrorBody> {
     serde_json::to_value(v).map_err(|e| ErrorBody::new(ErrorCode::Internal, e.to_string()))
 }
 
+/// How many leading items fit into one response frame; at least one, so a reader always
+/// moves on (`docs/v2/protocol.md`, section 2).
+fn fitting<T: Serialize>(items: &[T]) -> usize {
+    let mut used = 0;
+    for (n, item) in items.iter().enumerate() {
+        used += serde_json::to_vec(item).map_or(0, |v| v.len()) + 1;
+        if used > RESULT_BUDGET {
+            return n.max(1);
+        }
+    }
+    items.len()
+}
+
+/// Environment rules of section 5.2: names compare without regard to case, a bare `*` is
+/// refused, `GHORC_*` cannot be set, `ANTHROPIC*` needs `allow_anthropic`.
+fn check_env(env: Option<&EnvSpec>) -> Result<(), ErrorBody> {
+    let Some(env) = env else { return Ok(()) };
+    let allow = env.allow_anthropic == Some(true);
+    for name in &env.inherit {
+        let upper = name.to_ascii_uppercase();
+        let stem = upper.strip_suffix('*').unwrap_or(&upper);
+        if stem.is_empty() || stem.contains('*') || stem.contains('=') {
+            return Err(invalid(
+                format!(
+                    "env.inherit: {name:?} is not a name or NAME_* prefix; a bare * is refused"
+                ),
+                "env.inherit",
+            ));
+        }
+        if stem.starts_with(ENV_GHORC_PREFIX) {
+            return Err(invalid(
+                "env.inherit: GHORC_* is set by ghorc",
+                "env.inherit",
+            ));
+        }
+        if !upper.ends_with('*') && upper.starts_with(ENV_ANTHROPIC_PREFIX) && !allow {
+            return Err(invalid(
+                format!("env.inherit: {name} needs env.allow_anthropic"),
+                "env.inherit",
+            ));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for name in env.set.keys() {
+        let upper = name.to_ascii_uppercase();
+        if name.is_empty() || name.contains('=') {
+            return Err(invalid(format!("env.set: bad name {name:?}"), "env.set"));
+        }
+        if !seen.insert(upper.clone()) {
+            return Err(invalid(
+                format!("env.set: {name} given twice (names ignore case)"),
+                "env.set",
+            ));
+        }
+        if upper.starts_with(ENV_GHORC_PREFIX) {
+            return Err(invalid("env.set: GHORC_* is set by ghorc", "env.set"));
+        }
+        if upper.starts_with(ENV_ANTHROPIC_PREFIX) && !allow {
+            return Err(invalid(
+                format!("env.set: {name} needs env.allow_anthropic"),
+                "env.set",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Mock {
     pub fn new(opts: MockOptions, now_ms: u64) -> Mock {
+        let epoch = format!("mock-{now_ms:x}-{:x}", std::process::id());
         Mock {
             opts,
             started_ms: now_ms,
+            epoch,
             runs: Vec::new(),
+            leases: Vec::new(),
+            closed: BTreeSet::new(),
+            next_order: 0,
             seq: 0,
             events: VecDeque::new(),
             engines: BTreeMap::new(),
@@ -115,12 +219,12 @@ impl Mock {
     /// to be closed without an answer (`drop_reply`).
     pub fn handle(&mut self, now_ms: u64, frame: &[u8]) -> Option<Vec<u8>> {
         self.advance(now_ms);
-        let (id, command) = match self.parse(frame) {
+        let (id, command, args) = match self.parse(frame) {
             Ok(parsed) => parsed,
             Err((id, e)) => return Some(self.encode(Response::<Value>::failure(id, e))),
         };
         let name = command.name();
-        let response = match self.execute(now_ms, &id, command) {
+        let response = match self.execute(now_ms, command, &args) {
             Ok(result) => Response::success(id, result),
             Err(e) => Response::failure(Some(id), e),
         };
@@ -138,18 +242,13 @@ impl Mock {
         serde_json::to_vec(&response).expect("response serializes")
     }
 
-    /// Envelope checks of section 2.1, then the typed command.
-    fn parse(&self, frame: &[u8]) -> Result<(String, Command), Failure> {
-        let v: Value = serde_json::from_slice(frame).map_err(|e| {
-            (
-                None,
-                ErrorBody::new(ErrorCode::InvalidRequest, format!("not JSON: {e}")),
-            )
-        })?;
-        let obj = v.as_object().ok_or((
-            None,
-            ErrorBody::new(ErrorCode::InvalidRequest, "frame is not an object"),
-        ))?;
+    /// Raw envelope first (section 2.1), then the version (section 3), then `args`.
+    fn parse(&self, frame: &[u8]) -> Result<(String, Command, Value), Failure> {
+        let v: Value = serde_json::from_slice(frame)
+            .map_err(|e| (None, invalid(format!("not JSON: {e}"), "frame")))?;
+        let obj = v
+            .as_object()
+            .ok_or((None, invalid("frame is not an object", "frame")))?;
         let id = match obj.get("id").and_then(Value::as_str) {
             Some(id) if (1..=64).contains(&id.chars().count()) => id.to_string(),
             _ => {
@@ -168,25 +267,31 @@ impl Mock {
             .get("cmd")
             .and_then(Value::as_str)
             .ok_or_else(|| fail(invalid("cmd must be a string", "cmd")))?;
-        let args = obj
-            .get("args")
-            .filter(|a| a.is_object())
-            .ok_or_else(|| fail(invalid("args must be an object", "args")))?;
-        let command: Command = serde_json::from_value(json!({ "cmd": cmd, "args": args }))
-            .map_err(|e| fail(invalid(format!("{cmd}: {e}"), "args")))?;
-        // `hello` answers any version; everything else is refused untouched (section 3).
-        if proto != u64::from(self.opts.proto) && !matches!(command, Command::Hello(_)) {
+        // The envelope is the same in every version, `cmd` and `args` belong to one: another
+        // version is refused before they are looked at; `hello` answers any version.
+        if proto != u64::from(self.opts.proto) && cmd != "hello" {
             let e = ErrorBody::new(
                 ErrorCode::VersionMismatch,
-                format!("daemon speaks proto {}, client {proto}", self.opts.proto),
+                format!(
+                    "client speaks proto {proto}, daemon speaks proto {}; retry after the update",
+                    self.opts.proto
+                ),
             )
             .with_details(json!({ "client_proto": proto, "daemon_proto": self.opts.proto }));
             return Err(fail(e));
         }
-        Ok((id.clone(), command))
+        let args = obj.get("args").cloned().unwrap_or(Value::Null);
+        let command = Command::parse(cmd, &args).map_err(|e| {
+            let field = match e {
+                CommandError::UnknownCommand(_) => "cmd",
+                CommandError::ArgsNotObject | CommandError::BadArgs(_) => "args",
+            };
+            fail(invalid(e.to_string(), field))
+        })?;
+        Ok((id.clone(), command, args))
     }
 
-    fn execute(&mut self, now: u64, _id: &str, command: Command) -> Result<Value, ErrorBody> {
+    fn execute(&mut self, now: u64, command: Command, args: &Value) -> Result<Value, ErrorBody> {
         match command {
             Command::Hello(_) => to_value(&HelloResult {
                 proto: self.opts.proto,
@@ -196,8 +301,9 @@ impl Mock {
                 state: self.state(),
                 home: self.opts.home.clone(),
                 pipe: self.opts.pipe.clone(),
+                epoch: self.epoch.clone(),
             }),
-            Command::Submit(req) => self.submit(now, req),
+            Command::Submit(req) => self.submit(now, req, args),
             Command::Get(r) => {
                 let i = self.find(&r.project, &r.run_id)?;
                 to_value(&RunResult {
@@ -217,6 +323,7 @@ impl Mock {
                         last_ms: now,
                         ready: a.ready,
                         running: a.running,
+                        stopping: a.state == Some(EngineReport::Stopping),
                     },
                 );
                 to_value(&HeartbeatResult {
@@ -241,29 +348,17 @@ impl Mock {
                 })
             }
             Command::Status(_) => self.status(now),
-            Command::Session(a) => {
-                if a.status == SessionStatus::Ended {
-                    self.sessions.remove(&a.session_id);
-                } else {
-                    self.sessions.insert(
-                        a.session_id.clone(),
-                        SessionInfo {
-                            session_id: a.session_id.clone(),
-                            cwd: a.cwd,
-                            project: a.project,
-                            status: a.status,
-                            updated_at: rfc3339(now),
-                        },
-                    );
+            Command::Session(a) => self.session(now, a),
+            Command::Hold(a) => self.hold(now, a),
+            Command::Release(a) => {
+                let before = self.leases.len();
+                self.leases.retain(|l| l.lease.key != a.key);
+                let released = self.leases.len() < before;
+                if released {
+                    self.schedule(now);
+                    self.advance(now);
                 }
-                self.emit(
-                    now,
-                    EventBody::SessionStatus {
-                        session_id: a.session_id,
-                        status: a.status,
-                    },
-                );
-                to_value(&SessionResult {})
+                to_value(&ReleaseResult { released })
             }
         }
     }
@@ -309,94 +404,176 @@ impl Mock {
         self.events.front().map_or(self.seq + 1, |e| e.seq)
     }
 
+    fn take_order(&mut self) -> u64 {
+        self.next_order += 1;
+        self.next_order
+    }
+
     // ------------------------------------------------------------ scheduling
 
-    /// Finishes every run whose time has come, in time order, starting queued runs as slots free.
+    /// Finishes every run whose time has come and expires every queued run whose
+    /// `start_within_s` passed, in time order, starting queued work as slots free.
     fn advance(&mut self, now: u64) {
         loop {
-            let due = self
+            let ends = self
                 .runs
                 .iter()
                 .enumerate()
-                .filter_map(|(i, e)| e.end.as_ref().map(|(at, _)| (*at, e.order, i)))
-                .filter(|(at, _, _)| *at <= now)
-                .min();
+                .filter_map(|(i, e)| e.end.as_ref().map(|(at, _)| (*at, e.order, i)));
+            let expiries = self.runs.iter().enumerate().filter_map(|(i, e)| {
+                (e.rec.state == RunState::Queued)
+                    .then_some(e.expire_at)
+                    .flatten()
+                    .map(|at| (at, e.order, i))
+            });
+            let due = ends.chain(expiries).filter(|(at, _, _)| *at <= now).min();
             let Some((at, _, i)) = due else { break };
-            let (_, outcome) = self.runs[i].end.take().expect("due run has an end");
+            let outcome = match self.runs[i].end.take() {
+                Some((_, outcome)) => outcome,
+                None => Outcome::Expired {
+                    start_within_s: self.runs[i].rec.start_within_s.unwrap_or(0),
+                },
+            };
             self.finish(i, at, outcome);
             self.schedule(at);
         }
     }
 
-    /// Starts queued runs while slots allow (priority first, then submit order), then records
-    /// why the rest waits.
+    /// Slots in use: runs `starting` or `running`, and held leases. Second value: heavy ones.
+    fn used(&self) -> (u32, u32) {
+        let runs = self
+            .runs
+            .iter()
+            .filter(|e| matches!(e.rec.state, RunState::Starting | RunState::Running))
+            .map(|e| e.rec.slot);
+        let leases = self
+            .leases
+            .iter()
+            .filter(|l| l.lease.state == LeaseState::Held)
+            .map(|l| l.lease.class);
+        let classes: Vec<SlotClass> = runs.chain(leases).collect();
+        let heavy = classes.iter().filter(|c| **c == SlotClass::Heavy).count();
+        (classes.len() as u32, heavy as u32)
+    }
+
+    /// Queued runs and waiting leases in start order: priority first (a lease has 0), then
+    /// arrival.
+    fn queue(&self) -> Vec<Item> {
+        let mut q: Vec<(i32, u64, Item)> = Vec::new();
+        for (i, e) in self.runs.iter().enumerate() {
+            if e.rec.state == RunState::Queued {
+                q.push((e.rec.priority, e.order, Item::Run(i)));
+            }
+        }
+        for (j, l) in self.leases.iter().enumerate() {
+            if l.lease.state == LeaseState::Waiting {
+                q.push((0, l.order, Item::Lease(j)));
+            }
+        }
+        q.sort_by_key(|(priority, order, _)| (std::cmp::Reverse(*priority), *order));
+        q.into_iter().map(|(_, _, item)| item).collect()
+    }
+
+    fn class_of(&self, item: Item) -> SlotClass {
+        match item {
+            Item::Run(i) => self.runs[i].rec.slot,
+            Item::Lease(j) => self.leases[j].lease.class,
+        }
+    }
+
+    /// Starts queued work while slots allow, then records why the rest waits. `run_queued`
+    /// goes out only for a run that is still queued after this pass.
     fn schedule(&mut self, now: u64) {
-        let queue_order = |m: &Mock| {
-            let mut q: Vec<usize> = (0..m.runs.len())
-                .filter(|&i| m.runs[i].rec.state == RunState::Queued)
-                .collect();
-            q.sort_by_key(|&i| (std::cmp::Reverse(m.runs[i].rec.priority), m.runs[i].order));
-            q
-        };
-        while !self.draining && self.count(RunState::Running) < self.opts.slots {
-            let heavy_held = self.heavy_holder().is_some();
-            let pick = queue_order(self)
-                .into_iter()
-                .find(|&i| self.runs[i].rec.slot != SlotClass::Heavy || !heavy_held);
+        while !self.draining {
+            let (used, heavy) = self.used();
+            if used >= self.opts.slots {
+                break;
+            }
+            let pick = self.queue().into_iter().find(|&item| {
+                let heavy_ok = self.class_of(item) != SlotClass::Heavy || heavy < HEAVY_SLOTS;
+                let in_time = match item {
+                    Item::Run(i) => self.runs[i].expire_at.is_none_or(|at| now < at),
+                    Item::Lease(_) => true,
+                };
+                heavy_ok && in_time
+            });
             match pick {
-                Some(i) => self.start(i, now),
+                Some(Item::Run(i)) => self.start(i, now),
+                Some(Item::Lease(j)) => {
+                    let lease = &mut self.leases[j].lease;
+                    lease.state = LeaseState::Held;
+                    lease.wait_reason = None;
+                    lease.granted_at = Some(rfc3339(now));
+                }
                 None => break,
             }
         }
-        let machine_full = self.count(RunState::Running) >= self.opts.slots;
-        let heavy_held = self.heavy_holder().is_some();
-        for i in queue_order(self) {
+        let (used, heavy) = self.used();
+        let machine_full = used >= self.opts.slots;
+        for item in self.queue() {
             let reason = if self.draining {
                 WaitReason::Draining
             } else if machine_full {
                 WaitReason::MachineSlots
-            } else if heavy_held {
+            } else if self.class_of(item) == SlotClass::Heavy && heavy >= HEAVY_SLOTS {
                 WaitReason::HeavySlot
             } else {
                 WaitReason::MachineSlots
             };
-            let first_time = self.runs[i].rec.wait_reason.is_none();
-            self.runs[i].rec.wait_reason = Some(reason);
-            if first_time {
-                let rec = &self.runs[i].rec;
-                let body = EventBody::RunQueued {
-                    project: rec.project.clone(),
-                    run_id: rec.run_id.clone(),
-                    task: rec.task.clone(),
-                    wait_reason: reason,
-                };
-                self.emit(now, body);
+            match item {
+                Item::Lease(j) => self.leases[j].lease.wait_reason = Some(reason),
+                Item::Run(i) => {
+                    let first_time = self.runs[i].rec.wait_reason.is_none();
+                    self.runs[i].rec.wait_reason = Some(reason);
+                    if first_time {
+                        let rec = &self.runs[i].rec;
+                        let body = EventBody::RunQueued {
+                            project: rec.project.clone(),
+                            run_id: rec.run_id.clone(),
+                            task: rec.task.clone(),
+                            wait_reason: reason,
+                        };
+                        self.emit(now, body);
+                    }
+                }
             }
         }
     }
 
-    fn heavy_holder(&self) -> Option<&Entry> {
-        self.runs
-            .iter()
-            .find(|e| e.rec.state == RunState::Running && e.rec.slot == SlotClass::Heavy)
-    }
-
-    /// How a run of this `cmd` behaves: seconds of sleep, or why it cannot start.
-    fn plan(cmd: &[String]) -> Result<u64, String> {
-        if cmd.first().map(String::as_str) != Some(MOCK_PROGRAM) {
-            return Err(format!("the mock server only runs {MOCK_PROGRAM}"));
+    /// How a run of this `cmd` behaves: seconds of sleep, or why it cannot start. Messages
+    /// carry no paths (section 5.4).
+    fn plan(cmd: &[String]) -> Result<u64, (StartFailure, String)> {
+        let program = cmd.first().map(String::as_str).unwrap_or("");
+        let lower = program.to_ascii_lowercase();
+        if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+            return Err((
+                StartFailure::BatchFile,
+                "batch files are not started directly; call cmd.exe /c".to_string(),
+            ));
+        }
+        if program != MOCK_PROGRAM {
+            return Err((
+                StartFailure::ProgramNotFound,
+                format!("program not found (the mock server only runs {MOCK_PROGRAM})"),
+            ));
         }
         match cmd.get(1) {
             None => Ok(0),
-            Some(s) => s
-                .parse::<u64>()
-                .map_err(|_| format!("{MOCK_PROGRAM}: seconds must be an integer, got {s:?}")),
+            Some(s) => s.parse::<u64>().map_err(|_| {
+                (
+                    StartFailure::CreateFailed,
+                    format!("{MOCK_PROGRAM}: seconds must be an integer"),
+                )
+            }),
         }
     }
 
+    /// `queued` -> `starting` -> `running`; the mock creates no process, so `starting` is
+    /// passed in the same instant.
     fn start(&mut self, i: usize, now: u64) {
+        self.runs[i].expire_at = None;
         match Self::plan(&self.runs[i].rec.cmd) {
-            Err(message) => self.finish(i, now, Outcome::StartFailed { message }),
+            Err((code, message)) => self.finish(i, now, Outcome::StartFailed { code, message }),
             Ok(sleep_s) => {
                 self.next_pid += 1;
                 let pid = self.next_pid;
@@ -437,12 +614,13 @@ impl Mock {
             outcome,
         };
         self.runs[i].end = None;
+        self.runs[i].expire_at = None;
         self.emit(at, body);
     }
 
     // ------------------------------------------------------------ commands
 
-    fn submit(&mut self, now: u64, req: RunRequest) -> Result<Value, ErrorBody> {
+    fn submit(&mut self, now: u64, req: RunRequest, raw: &Value) -> Result<Value, ErrorBody> {
         if req.project.is_empty() {
             return Err(invalid("project is empty", "project"));
         }
@@ -455,7 +633,25 @@ impl Mock {
         if !std::path::Path::new(&req.cwd).is_absolute() {
             return Err(invalid("cwd must be an absolute path", "cwd"));
         }
-        let fingerprint = fingerprint(&req);
+        if req.start_within_s == Some(0) {
+            return Err(invalid(
+                "start_within_s must be at least 1",
+                "start_within_s",
+            ));
+        }
+        check_env(req.env.as_ref())?;
+        let fingerprint = fingerprint(raw);
+        let key = (req.project.clone(), req.run_id.clone());
+        if self.closed.contains(&key) {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                format!(
+                    "{}/{} was closed by cancel before it arrived; use a new run_id",
+                    req.project, req.run_id
+                ),
+            )
+            .with_details(json!({ "project": key.0, "run_id": key.1, "closed": true })));
+        }
         // An existing key answers first, also while draining: repeating a submit is safe.
         if let Some(i) = self
             .runs
@@ -500,6 +696,7 @@ impl Mock {
             priority: req.priority.unwrap_or(0),
             limits: req.limits.unwrap_or_default().effective(),
             timeout_s: req.timeout_s,
+            start_within_s: req.start_within_s,
             silence_s: req.silence_s.unwrap_or(defaults::SILENCE_S),
             fingerprint,
             state: RunState::Queued,
@@ -515,27 +712,33 @@ impl Mock {
             pid: None,
             peak_memory_mib: None,
             peak_processes: None,
+            memory_mib: None,
+            processes: None,
+            cpu_percent: None,
             log: LogInfo {
                 stdout_bytes: 0,
                 stderr_bytes: 0,
                 truncated: false,
             },
         };
-        let order = self.runs.len() as u64;
+        let order = self.take_order();
+        let index = self.runs.len();
         self.runs.push(Entry {
             rec,
             order,
+            expire_at: req.start_within_s.map(|s| now + s * 1000),
             end: None,
         });
         self.schedule(now);
         self.advance(now);
         to_value(&SubmitResult {
             created: true,
-            run: self.runs[order as usize].rec.clone(),
+            run: self.runs[index].rec.clone(),
         })
     }
 
     fn list(&self, a: ListArgs) -> Result<Value, ErrorBody> {
+        // Above the maximum is clamped, not refused (section 4.1).
         let limit = a
             .limit
             .unwrap_or(defaults::LIST_LIMIT)
@@ -547,17 +750,36 @@ impl Mock {
             .map(|e| &e.rec)
             .filter(|r| a.project.as_ref().is_none_or(|p| &r.project == p))
             .filter(|r| a.states.as_ref().is_none_or(|s| s.contains(&r.state)));
-        let runs: Vec<RunRecord> = matching.by_ref().take(limit).cloned().collect();
-        let truncated = matching.next().is_some();
+        let mut runs: Vec<RunRecord> = matching.by_ref().take(limit).cloned().collect();
+        let mut truncated = matching.next().is_some();
+        let fit = fitting(&runs);
+        if fit < runs.len() {
+            runs.truncate(fit);
+            truncated = true;
+        }
         to_value(&ListResult {
             runs,
             as_of_seq: self.seq,
             truncated,
+            epoch: self.epoch.clone(),
         })
     }
 
     fn cancel(&mut self, now: u64, a: CancelArgs) -> Result<Value, ErrorBody> {
-        let i = self.find(&a.project, &a.run_id)?;
+        if a.reason
+            .as_ref()
+            .is_some_and(|r| r.chars().count() > defaults::CANCEL_REASON_MAX_CHARS)
+        {
+            return Err(invalid("reason is over 200 characters", "reason"));
+        }
+        let i = match self.find(&a.project, &a.run_id) {
+            Ok(i) => i,
+            Err(e) => {
+                // The key is closed: a submit that arrives later gets `conflict` (section 10).
+                self.closed.insert((a.project, a.run_id));
+                return Err(e);
+            }
+        };
         let outcome = Outcome::Cancelled { reason: a.reason };
         match self.runs[i].rec.state {
             RunState::Finished => {}
@@ -565,7 +787,7 @@ impl Mock {
                 self.finish(i, now, outcome);
                 self.schedule(now);
             }
-            RunState::Running => {
+            RunState::Starting | RunState::Running => {
                 self.runs[i].rec.cancel_requested_at = Some(rfc3339(now));
                 let body = EventBody::RunCancelRequested {
                     project: a.project,
@@ -610,9 +832,10 @@ impl Mock {
 
     fn events(&self, a: EventsArgs) -> Result<Value, ErrorBody> {
         let (oldest, latest) = (self.oldest_seq(), self.seq);
-        // `after: 0` reads from the oldest stored event (section 6); any other cursor must
-        // lie inside the window, or the client has missed events (or the database was reset).
-        if a.after != 0 && (a.after + 1 < oldest || a.after > latest) {
+        // `after: 0` reads from the oldest stored event and never expires (section 6); any
+        // other cursor must lie inside the window of this epoch.
+        let other_epoch = a.epoch.as_ref().is_some_and(|e| *e != self.epoch);
+        if other_epoch || (a.after != 0 && (a.after + 1 < oldest || a.after > latest)) {
             return Err(ErrorBody::new(
                 ErrorCode::CursorExpired,
                 format!(
@@ -620,34 +843,160 @@ impl Mock {
                     a.after
                 ),
             )
-            .with_details(json!({ "oldest_seq": oldest, "latest_seq": latest })));
+            .with_details(json!({ "oldest_seq": oldest, "latest_seq": latest, "epoch": self.epoch })));
         }
         let limit = a
             .limit
             .unwrap_or(defaults::EVENTS_LIMIT)
             .min(defaults::EVENTS_LIMIT_MAX) as usize;
-        let events: Vec<Event> = self
+        let mut events: Vec<Event> = self
             .events
             .iter()
             .filter(|e| e.seq > a.after)
             .take(limit)
             .cloned()
             .collect();
+        events.truncate(fitting(&events));
         to_value(&EventsResult {
             events,
             oldest_seq: oldest,
             latest_seq: latest,
+            epoch: self.epoch.clone(),
         })
     }
 
-    fn status(&self, now: u64) -> Result<Value, ErrorBody> {
-        let holder = self.heavy_holder().map(|e| HeavyHolder {
-            project: Some(e.rec.project.clone()),
-            run_id: Some(e.rec.run_id.clone()),
-            label: None,
-            pid: e.rec.pid.unwrap_or(0),
-            since: e.rec.started_at.clone().unwrap_or_default(),
+    fn session(&mut self, now: u64, a: SessionArgs) -> Result<Value, ErrorBody> {
+        if a.status == SessionStatus::Lost {
+            return Err(invalid("status lost is set by the daemon", "status"));
+        }
+        let changed = self
+            .sessions
+            .get(&a.session_id)
+            .is_none_or(|s| s.info.status != a.status);
+        if a.status == SessionStatus::Ended {
+            self.sessions.remove(&a.session_id);
+        } else {
+            let updated_at = match self.sessions.get(&a.session_id) {
+                Some(s) if !changed => s.info.updated_at.clone(),
+                _ => rfc3339(now),
+            };
+            self.sessions.insert(
+                a.session_id.clone(),
+                Session {
+                    info: SessionInfo {
+                        session_id: a.session_id.clone(),
+                        cwd: a.cwd,
+                        project: a.project,
+                        status: a.status,
+                        hook_event: a.hook_event,
+                        message: a.message,
+                        updated_at,
+                        last_seen: rfc3339(now),
+                    },
+                    last_ms: now,
+                },
+            );
+        }
+        if changed {
+            self.emit(
+                now,
+                EventBody::SessionStatus {
+                    session_id: a.session_id,
+                    status: a.status,
+                },
+            );
+        }
+        to_value(&SessionResult {})
+    }
+
+    fn hold(&mut self, now: u64, a: HoldArgs) -> Result<Value, ErrorBody> {
+        if a.key.is_empty() || a.key.chars().count() > 128 {
+            return Err(invalid("key must be 1-128 characters", "key"));
+        }
+        if a.label.is_empty() {
+            return Err(invalid("label is empty", "label"));
+        }
+        if let Some(l) = self.leases.iter().find(|l| l.lease.key == a.key) {
+            let same = l.lease.class == a.class
+                && l.lease.label == a.label
+                && l.lease.pid == a.pid
+                && l.lease.pid_created_at == a.pid_created_at;
+            if !same {
+                return Err(ErrorBody::new(
+                    ErrorCode::Conflict,
+                    format!("lease {} exists for another holder", a.key),
+                )
+                .with_details(json!({ "key": a.key })));
+            }
+            // Same key, same holder: a poll.
+            return to_value(&HoldResult {
+                lease: l.lease.clone(),
+            });
+        }
+        if self.draining {
+            return Err(
+                ErrorBody::new(ErrorCode::Draining, "daemon is draining").with_details(json!({
+                    "running": self.count(RunState::Running),
+                    "queued": self.count(RunState::Queued),
+                })),
+            );
+        }
+        let order = self.take_order();
+        self.leases.push(LeaseEntry {
+            lease: Lease {
+                key: a.key.clone(),
+                class: a.class,
+                label: a.label,
+                pid: a.pid,
+                pid_created_at: a.pid_created_at,
+                state: LeaseState::Waiting,
+                wait_reason: None,
+                requested_at: rfc3339(now),
+                granted_at: None,
+            },
+            order,
         });
+        self.schedule(now);
+        let lease = self
+            .leases
+            .iter()
+            .find(|l| l.lease.key == a.key)
+            .map(|l| l.lease.clone())
+            .expect("lease was just added");
+        to_value(&HoldResult { lease })
+    }
+
+    fn status(&self, now: u64) -> Result<Value, ErrorBody> {
+        let mut holders: Vec<HeavyHolder> = self
+            .runs
+            .iter()
+            .filter(|e| {
+                e.rec.slot == SlotClass::Heavy
+                    && matches!(e.rec.state, RunState::Starting | RunState::Running)
+            })
+            .map(|e| HeavyHolder {
+                project: Some(e.rec.project.clone()),
+                run_id: Some(e.rec.run_id.clone()),
+                label: None,
+                key: None,
+                pid: e.rec.pid.unwrap_or(0),
+                since: e.rec.started_at.clone().unwrap_or_default(),
+            })
+            .collect();
+        holders.extend(
+            self.leases
+                .iter()
+                .filter(|l| l.lease.class == SlotClass::Heavy && l.lease.state == LeaseState::Held)
+                .map(|l| HeavyHolder {
+                    project: None,
+                    run_id: None,
+                    label: Some(l.lease.label.clone()),
+                    key: Some(l.lease.key.clone()),
+                    pid: l.lease.pid,
+                    since: l.lease.granted_at.clone().unwrap_or_default(),
+                }),
+        );
+        let ttl_ms = defaults::SESSION_TTL_S * 1000;
         to_value(&StatusResult {
             daemon: DaemonInfo {
                 version: crate::VERSION.to_string(),
@@ -655,18 +1004,21 @@ impl Mock {
                 pid: std::process::id(),
                 started_at: rfc3339(self.started_ms),
                 state: self.state(),
+                restarts_24h: 1,
             },
+            machine: None,
             slots: Slots {
                 total: self.opts.slots,
-                used: self.count(RunState::Running),
+                used: self.used().0,
                 cpu_budget_percent: defaults::CPU_BUDGET_PERCENT,
                 heavy: HeavySlot {
                     total: HEAVY_SLOTS,
-                    holder,
+                    holders,
                 },
             },
             runs: RunCounts {
                 queued: self.count(RunState::Queued),
+                starting: self.count(RunState::Starting),
                 running: self.count(RunState::Running),
                 silent: 0,
             },
@@ -676,7 +1028,9 @@ impl Mock {
                 .map(|(project, e)| EngineInfo {
                     project: project.clone(),
                     engine: e.engine.clone(),
-                    state: if now.saturating_sub(e.last_ms) <= 3 * e.interval_s * 1000 {
+                    state: if e.stopping {
+                        EngineState::Stopping
+                    } else if now.saturating_sub(e.last_ms) <= 3 * e.interval_s * 1000 {
                         EngineState::Alive
                     } else {
                         EngineState::Missed
@@ -688,41 +1042,31 @@ impl Mock {
                 })
                 .collect(),
             alerts: Vec::new(),
-            sessions: self.sessions.values().cloned().collect(),
+            sessions: self
+                .sessions
+                .values()
+                .map(|s| {
+                    let mut info = s.info.clone();
+                    if now.saturating_sub(s.last_ms) > ttl_ms {
+                        info.status = SessionStatus::Lost;
+                    }
+                    info
+                })
+                .collect(),
             latest_seq: self.seq,
+            epoch: self.epoch.clone(),
         })
     }
 }
 
 // ---------------------------------------------------------------- fingerprint
 
-/// Digest of the canonical request: defaults filled in, keys sorted (serde_json objects are
-/// ordered maps), element order of `cmd` and `inherit` kept. 64-bit FNV-1a, 16 hex digits.
-pub fn fingerprint(req: &RunRequest) -> String {
-    let env = req.env.clone().unwrap_or_default();
-    let mut canon = json!({
-        "project": req.project,
-        "run_id": req.run_id,
-        "cmd": req.cmd,
-        "cwd": req.cwd,
-        "env": {
-            "inherit": env.inherit,
-            "set": env.set,
-            "allow_anthropic": env.allow_anthropic.unwrap_or(false),
-        },
-        "limits": req.limits.clone().unwrap_or_default().effective(),
-        "timeout_s": req.timeout_s,
-        "silence_s": req.silence_s.unwrap_or(defaults::SILENCE_S),
-        "slot": req.slot.unwrap_or_default(),
-        "priority": req.priority.unwrap_or(0),
-    });
-    if let Some(task) = &req.task {
-        canon["task"] = json!(task);
-    }
-    if let Some(stdin) = &req.stdin {
-        canon["stdin"] = json!({ "path": stdin.path });
-    }
-    let text = serde_json::to_string(&canon).expect("canonical form serializes");
+/// Digest of the request as sent: canonical JSON of `submit.args` (keys sorted at every level,
+/// since `serde_json` maps are ordered; no whitespace), with no defaults filled in. An absent
+/// field and an explicit default are different requests; array order is kept. 64-bit FNV-1a,
+/// 16 hex digits.
+pub fn fingerprint(args: &Value) -> String {
+    let text = serde_json::to_string(args).expect("canonical form serializes");
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in text.bytes() {
         hash ^= u64::from(byte);

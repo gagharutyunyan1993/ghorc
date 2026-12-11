@@ -30,7 +30,9 @@ test("expired cursor -> tracker rebuilds from list and goes on with as_of_seq", 
   if (raw.kind !== "error") return;
   assert.equal(raw.error.code, "cursor_expired");
   assert.equal(raw.error.retry, "never");
-  assert.deepEqual(raw.error.details, { oldest_seq: 6, latest_seq: 8 });
+  const { oldest_seq, latest_seq, epoch } = raw.error.details as Record<string, unknown>;
+  assert.deepEqual({ oldest_seq, latest_seq }, { oldest_seq: 6, latest_seq: 8 });
+  assert.equal(epoch, tracker.epoch, "same database, the cursor fell out of the window");
 
   const polled = await tracker.poll();
   assert.equal(polled.rebuilt, true);
@@ -58,4 +60,23 @@ test("a cursor ahead of the daemon (database recreated) is expired as well", asy
   assert.equal(r.kind, "error");
   if (r.kind !== "error") return;
   assert.equal(r.error.code, "cursor_expired");
+  assert.equal((await mock.client.events(0)).kind, "ok", "after: 0 never expires");
+});
+
+test("a cursor of another database (epoch) is rebuilt even when its number still fits", async () => {
+  mock = await startMock(["--slots", "4"]);
+  const { client } = mock;
+  await client.expect("submit", runRequest("e0", 0));
+  const tracker = new RunTracker(client, "demo");
+  await tracker.poll();
+  assert.equal(tracker.cursor, 2);
+  // Another daemon database with as many events: the number alone would not tell.
+  await mock.stop();
+  mock = await startMock(["--slots", "4"]);
+  tracker.client = mock.client;
+  await mock.client.expect("submit", runRequest("x0", 0));
+  await mock.client.expect("submit", runRequest("x1", 0));
+  const polled = await tracker.poll();
+  assert.equal(polled.rebuilt, true);
+  assert.deepEqual([...tracker.runs.keys()].sort(), ["demo/x0", "demo/x1"]);
 });

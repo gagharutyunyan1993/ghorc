@@ -1,0 +1,17 @@
+{
+  "proto": 1,
+  "id": "c-0012",
+  "ok": true,
+  "result": {
+    "lease": {
+      "key": "heavy-22100-1",
+      "class": "heavy",
+      "label": "cargo test",
+      "pid": 22100,
+      "pid_created_at": "2026-12-11T09:31:39.850Z",
+      "state": "held",
+      "requested_at": "2026-12-11T09:31:40.000Z",
+      "granted_at": "2026-12-11T09:31:40.000Z"
+    }
+  }
+}

@@ -9,6 +9,7 @@
     "started_at": "2026-12-11T08:02:11.004Z",
     "state": "running",
     "home": "C:/Users/Developer/AppData/Local/ghorc",
-    "pipe": "\\\\.\\pipe\\ghorc-Developer"
+    "pipe": "\\\\.\\pipe\\ghorc-Developer",
+    "epoch": "db-7f3a91c2"
   }
 }

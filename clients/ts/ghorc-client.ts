@@ -131,13 +131,14 @@ export class GhorcClient {
     return this.call<{ run: Run }>("cancel", { project, run_id: runId, ...(reason ? { reason } : {}) });
   }
   list(args: { project?: string; states?: string[]; limit?: number } = {}) {
-    return this.call<{ runs: Run[]; as_of_seq: number; truncated: boolean }>("list", args);
+    return this.call<{ runs: Run[]; as_of_seq: number; truncated: boolean; epoch: string }>("list", args);
   }
-  events(after: number, limit?: number) {
-    return this.call<{ events: GhorcEvent[]; oldest_seq: number; latest_seq: number }>("events", {
-      after,
-      ...(limit ? { limit } : {}),
-    });
+  /** `epoch`: the database the cursor belongs to; another one is `cursor_expired`. */
+  events(after: number, limit?: number, epoch?: string) {
+    return this.call<{ events: GhorcEvent[]; oldest_seq: number; latest_seq: number; epoch: string }>(
+      "events",
+      { after, ...(limit ? { limit } : {}), ...(epoch ? { epoch } : {}) },
+    );
   }
 
   /**
@@ -162,14 +163,17 @@ export class GhorcClient {
 }
 
 /**
- * Follows the events of a daemon. State is a map of runs and a cursor. When the daemon no longer
- * stores events after the cursor (`cursor_expired`), the state is rebuilt from `list` and the
- * cursor is set to its `as_of_seq` (protocol, section 6).
+ * Follows the events of a daemon. State is a map of runs and a cursor with its epoch. When the
+ * daemon no longer stores events after the cursor, or its database is another one
+ * (`cursor_expired`), the state is rebuilt from `list` and the cursor is set to its `as_of_seq`
+ * (protocol, section 6). A `list` cut to the frame (`truncated`) cannot rebuild the state.
  */
 export class RunTracker {
   client: GhorcClient;
   project: string | undefined;
   cursor: number | null = null;
+  /** Database identity the cursor belongs to. */
+  epoch: string | undefined;
   runs = new Map<string, Run>();
   /** How many times the state was rebuilt from `list`, the first build included. */
   rebuilds = 0;
@@ -193,6 +197,7 @@ export class RunTracker {
     for (const run of r.result.runs) runs.set(RunTracker.key(run.project, run.run_id), run);
     this.runs = runs;
     this.cursor = r.result.as_of_seq;
+    this.epoch = r.result.epoch;
     this.rebuilds++;
   }
 
@@ -205,7 +210,7 @@ export class RunTracker {
       await this.rebuild();
       return { events: [], rebuilt: true };
     }
-    const r = await this.client.events(this.cursor, limit);
+    const r = await this.client.events(this.cursor, limit, this.epoch);
     if (r.kind === "error" && r.error.code === "cursor_expired") {
       await this.rebuild();
       return { events: [], rebuilt: true };
