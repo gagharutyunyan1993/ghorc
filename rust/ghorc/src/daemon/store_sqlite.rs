@@ -86,6 +86,11 @@ impl SqliteStore {
             return Err(StoreError(format!("journal_mode is {mode}, not wal")));
         }
         db(conn.pragma_update(None, "synchronous", "FULL"))?;
+        // Deleted rows (environments, input paths) are zeroed, not left in free pages (Q-D4-1).
+        db(conn.pragma_update(None, "secure_delete", "ON"))?;
+        // The same for the old page images in the write-ahead log: it is cut to nothing whenever
+        // it is reset (and `checkpoint` empties it), not kept at its largest size.
+        db(conn.pragma_update(None, "journal_size_limit", 0))?;
         crash_point();
         let epoch = Self::migrate(&conn, now_ms)?;
         crash_point();
@@ -155,6 +160,21 @@ impl SqliteStore {
                 Err(e)
             }
         }
+    }
+
+    /// `PRAGMA secure_delete` as the connection reports it.
+    pub fn secure_delete(&self) -> Result<bool> {
+        db(self
+            .conn
+            .query_row("PRAGMA secure_delete", [], |r| r.get(0)))
+    }
+
+    /// Folds the write-ahead log into the database and cuts it to nothing, so that old page
+    /// images (environments, input paths) do not stay in `ghorc.db-wal` after a crash.
+    pub fn checkpoint(&self) -> Result<()> {
+        db(self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())))
     }
 
     /// `PRAGMA journal_mode` as the database reports it.

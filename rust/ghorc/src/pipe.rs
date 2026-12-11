@@ -33,7 +33,8 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, ResetEvent, WaitForSingleObject,
+    CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, ResetEvent, SetEvent,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 
 const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
@@ -56,6 +57,47 @@ pub struct Pipe {
     handle: HANDLE,
     event: HANDLE,
     deadline: Option<Instant>,
+    /// While waiting for a client: the event that cancels the wait (null: none).
+    abort: HANDLE,
+}
+
+/// A manual-reset event that ends the wait for a client (`PipeListener::accept_until`).
+pub struct Stop(HANDLE);
+
+unsafe impl Send for Stop {}
+unsafe impl Sync for Stop {}
+
+impl Stop {
+    pub fn new() -> io::Result<Stop> {
+        let event = unsafe { CreateEventW(null(), 1, 0, null()) };
+        if event.is_null() {
+            return Err(last_error());
+        }
+        Ok(Stop(event))
+    }
+
+    pub fn set(&self) {
+        unsafe { SetEvent(self.0) };
+    }
+
+    pub fn is_set(&self) -> bool {
+        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// What one wait of the listener ended with.
+pub enum Accept {
+    Client(Pipe),
+    Stopped,
+    /// `ConnectNamedPipe` failed for a cause that is not a client leaving: the instance is
+    /// dropped, the caller decides how long to go on.
+    Failed(io::Error),
 }
 
 // The handles are plain kernel objects; a `Pipe` is used by one thread at a time.
@@ -74,6 +116,7 @@ impl Pipe {
             handle,
             event,
             deadline: None,
+            abort: null_mut(),
         })
     }
 
@@ -107,12 +150,21 @@ impl Pipe {
             if code != ERROR_IO_PENDING {
                 return Err(os_error(code));
             }
-            let r = unsafe { WaitForSingleObject(self.event, self.wait_ms()) };
+            let handles = [self.event, self.abort];
+            let r = unsafe {
+                if self.abort.is_null() {
+                    WaitForSingleObject(self.event, self.wait_ms())
+                } else {
+                    WaitForMultipleObjects(2, handles.as_ptr(), 0, self.wait_ms())
+                }
+            };
             if r != WAIT_OBJECT_0 {
                 // Timeout or a failed wait: the I/O is still pending on the caller's buffer and
                 // `ov`. Cancel it and wait until it has landed before either goes away.
                 let err = if r == WAIT_TIMEOUT {
                     io::Error::from(io::ErrorKind::TimedOut)
+                } else if r == WAIT_OBJECT_0 + 1 {
+                    io::Error::from(io::ErrorKind::Interrupted)
                 } else {
                     last_error()
                 };
@@ -290,6 +342,11 @@ pub fn check_server_owner(pipe: &Pipe) -> io::Result<()> {
 
 /// SDDL that makes the current account the owner and grants it everything, nobody else.
 fn current_account_sddl() -> io::Result<Vec<u16>> {
+    Ok(wide(&format!("O:{0}D:P(A;;GA;;;{0})", current_sid_text()?)))
+}
+
+/// The SID of the current account, as text (`S-1-5-21-...`).
+pub fn current_sid_text() -> io::Result<String> {
     let user = current_user()?;
     unsafe {
         let mut sid_text = null_mut();
@@ -302,7 +359,7 @@ fn current_account_sddl() -> io::Result<Vec<u16>> {
         }
         let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_text, n));
         LocalFree(sid_text.cast());
-        Ok(wide(&format!("O:{sid}D:P(A;;GA;;;{sid})")))
+        Ok(sid)
     }
 }
 
@@ -378,28 +435,37 @@ impl PipeListener {
         Pipe::from_handle(handle)
     }
 
-    /// Waits for the next client. Exactly one instance waits for clients at a time; the
-    /// replacement is created as soon as this one is connected (or broken), before it is handed
-    /// out or closed, so the name never disappears (a client would see "no daemon") and a client
-    /// never lands on an instance nobody waits on.
+    /// Waits for the next client, or until `stop` is set. While a client is being served there is
+    /// a replacement instance waiting, so the name never disappears (a client would see "no
+    /// daemon") and a client never lands on an instance nobody waits on. `spare` is asked once a
+    /// client is connected: if it says no, no replacement is made, the pipe is busy for everybody
+    /// else until the next call (the caller holds this client until it can serve it).
     ///
     /// A client that connected and left before the server got to it (`ERROR_NO_DATA`,
     /// `ERROR_BROKEN_PIPE`, `ERROR_PIPE_NOT_CONNECTED`) only costs that instance: it is closed
-    /// and the wait goes on. Errors are returned only when a new instance cannot be created.
-    pub fn accept(&mut self) -> io::Result<Pipe> {
+    /// and the wait goes on. An unknown error is reported, not retried; `Err`: an instance
+    /// cannot be created.
+    pub fn accept_until(&mut self, stop: &Stop, spare: &dyn Fn() -> bool) -> io::Result<Accept> {
         loop {
+            if self.next.is_none() {
+                self.next = Some(self.create(false)?);
+            }
             let pipe = self.next.as_mut().expect("listener has an instance");
+            pipe.abort = stop.0;
             let connected = connect_instance(pipe);
-            let fresh = self.create(false)?;
-            let pipe = self.next.replace(fresh).expect("listener has an instance");
+            pipe.abort = null_mut();
+            if matches!(&connected, Err(e) if e.kind() == io::ErrorKind::Interrupted) {
+                return Ok(Accept::Stopped);
+            }
+            let pipe = self.next.take().expect("listener has an instance");
+            // A client that did not make it takes no place.
+            if connected.is_err() || spare() {
+                self.next = Some(self.create(false)?);
+            }
             match connected {
-                Ok(()) => return Ok(pipe),
+                Ok(()) => return Ok(Accept::Client(pipe)),
                 Err(e) if client_gone(&e) => drop(pipe),
-                Err(_) => {
-                    // Not a known client-side cause: drop the instance, do not spin.
-                    drop(pipe);
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+                Err(e) => return Ok(Accept::Failed(e)),
             }
         }
     }

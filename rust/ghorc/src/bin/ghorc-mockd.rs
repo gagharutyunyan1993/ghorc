@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ghorc::mock::{self, Mock};
-use ghorc::transport;
+use ghorc::pipe::Stop;
+use ghorc::transport::{self, Conns};
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -30,7 +31,15 @@ fn main() {
         std::process::exit(0);
     });
     println!("ready {pipe}");
-    if let Err(e) = transport::serve(listener, handler) {
+    // Nobody sets the stop event: this serves until the lifetime ends the process.
+    let Ok(stop) = Stop::new() else {
+        std::process::exit(1)
+    };
+    let conns = Arc::new(Conns::default());
+    let served = transport::serve_until(listener, handler, &stop, usize::MAX, &conns, &|m| {
+        eprintln!("ghorc-mockd: {m}")
+    });
+    if let Err(e) = served {
         eprintln!("ghorc-mockd: {e}");
         std::process::exit(1);
     }

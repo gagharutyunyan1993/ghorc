@@ -901,6 +901,25 @@ fn a_database_that_is_not_ours_is_refused_untouched() {
 }
 
 #[test]
+fn the_checkpoint_empties_the_write_ahead_log() {
+    let dir = TempDir::new();
+    let path = dir.0.join("s.db");
+    let wal = dir.0.join("s.db-wal");
+    let mut s = SqliteStore::open(&path, 10, 1).unwrap();
+    for n in 0..20 {
+        submit(&mut s, &format!("r{n}"));
+    }
+    assert!(
+        std::fs::metadata(&wal).unwrap().len() > 0,
+        "the log has the frames"
+    );
+    s.checkpoint().unwrap();
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+    submit(&mut s, "after");
+    assert!(s.run("p", "after").unwrap().is_some());
+}
+
+#[test]
 fn a_panic_leaves_no_open_transaction() {
     let dir = TempDir::new();
     let path = dir.0.join("s.db");

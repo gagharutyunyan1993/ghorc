@@ -4,18 +4,20 @@
 
 use std::io::{self, Read, Write};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use crate::pipe::{self, PipeListener};
+use crate::pipe::{self, Accept, Pipe, PipeListener, Stop};
 use crate::proto::{ENV_PIPE, ErrorBody, ErrorCode, MAX_FRAME_BYTES, PIPE_PREFIX, PROTO, Response};
 
 /// Client waits this long for a free pipe instance.
 pub const CONNECT_WAIT: Duration = Duration::from_secs(2);
 /// Client waits this long for the response frame.
 pub const REPLY_WAIT: Duration = Duration::from_secs(10);
-/// Server waits this long for the request frame.
-pub const REQUEST_WAIT: Duration = Duration::from_secs(5);
+/// Server waits this long for the request frame: a client writes it as soon as it is connected,
+/// and a silent one holds a place of the bound while it waits.
+pub const REQUEST_WAIT: Duration = Duration::from_secs(1);
 
 /// Pipe of this account: `GHORC_PIPE`, else `\\.\pipe\ghorc-<USERNAME>`.
 pub fn pipe_name() -> String {
@@ -150,28 +152,88 @@ pub fn bind(pipe_name: &str) -> io::Result<Listener> {
     PipeListener::bind(pipe_name)
 }
 
-/// Serves connections forever, one thread per connection. A client that leaves early costs only
-/// its own connection (see [`PipeListener::accept`]); this returns only when a new pipe instance
-/// cannot be created.
-pub fn serve(mut listener: Listener, handler: Arc<Handler>) -> io::Result<()> {
+fn serve_connection(mut pipe: Pipe, handler: &Handler) {
+    pipe.set_timeout(REQUEST_WAIT);
+    let answer = match read_frame(&mut pipe) {
+        Ok(frame) => handler(Incoming::Frame(&frame)),
+        Err(FrameError::TooLarge) => handler(Incoming::TooLarge),
+        // The client never finished its frame (silent past `REQUEST_WAIT`, or gone): nothing to
+        // answer, the connection is closed.
+        Err(_) => None,
+    };
+    if let Some(answer) = answer {
+        pipe.set_timeout(REQUEST_WAIT);
+        // A client that left meanwhile only loses its own answer.
+        let _ = write_frame(&mut pipe, &fit_answer(answer));
+    }
+}
+
+/// Connections being served now.
+#[derive(Default)]
+pub struct Conns {
+    pub open: AtomicUsize,
+}
+
+/// A place among the open connections, given back when the thread ends, panic included.
+struct Slot(Arc<Conns>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Unknown accept errors in a row after which `serve_until` gives up (Q-S2-1, N2).
+pub const ACCEPT_ERRORS_MAX: u32 = 20;
+
+/// Serves connections, one thread per connection, until `stop` is set (`Ok`) or
+/// `ACCEPT_ERRORS_MAX` accept errors in a row (that error); every accept error goes to `log`. At
+/// most `max` connections at a time. One client over the bound is held (connected, not read)
+/// until a place is free, and while it is held no pipe instance waits, so every further client
+/// sees the pipe busy (`CallError::Busy` after `CONNECT_WAIT`): none is accepted and then left
+/// unanswered, and the name never disappears (the held instance and the served ones keep it).
+pub fn serve_until(
+    mut listener: Listener,
+    handler: Arc<Handler>,
+    stop: &Stop,
+    max: usize,
+    conns: &Arc<Conns>,
+    log: &dyn Fn(&str),
+) -> io::Result<()> {
+    let mut errors = 0;
     loop {
-        let mut pipe = listener.accept()?;
-        let handler = Arc::clone(&handler);
-        thread::spawn(move || {
-            pipe.set_timeout(REQUEST_WAIT);
-            let answer = match read_frame(&mut pipe) {
-                Ok(frame) => handler(Incoming::Frame(&frame)),
-                Err(FrameError::TooLarge) => handler(Incoming::TooLarge),
-                // The client never finished its frame (silent past `REQUEST_WAIT`, or gone):
-                // nothing to answer, the connection is closed.
-                Err(_) => None,
-            };
-            if let Some(answer) = answer {
-                pipe.set_timeout(REQUEST_WAIT);
-                // A client that left meanwhile only loses its own answer.
-                let _ = write_frame(&mut pipe, &fit_answer(answer));
+        // A place is free for this client: serve it and keep an instance waiting for the next.
+        let spare = || conns.open.load(Ordering::SeqCst) < max;
+        let failure = match listener.accept_until(stop, &spare) {
+            Ok(Accept::Client(pipe)) => {
+                errors = 0;
+                while conns.open.load(Ordering::SeqCst) >= max {
+                    if stop.is_set() {
+                        return Ok(());
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                conns.open.fetch_add(1, Ordering::SeqCst);
+                let slot = Slot(Arc::clone(conns));
+                let handler = Arc::clone(&handler);
+                let spawned = thread::Builder::new().spawn(move || {
+                    let _slot = slot;
+                    serve_connection(pipe, &*handler);
+                });
+                if let Err(e) = spawned {
+                    log(&format!("cannot start a connection thread: {e}"));
+                }
+                continue;
             }
-        });
+            Ok(Accept::Stopped) => return Ok(()),
+            Ok(Accept::Failed(e)) | Err(e) => e,
+        };
+        errors += 1;
+        log(&format!("accept failed ({errors} in a row): {failure}"));
+        if errors >= ACCEPT_ERRORS_MAX {
+            return Err(failure);
+        }
+        thread::sleep(Duration::from_millis(50));
     }
 }
 

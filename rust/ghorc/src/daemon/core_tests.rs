@@ -27,6 +27,10 @@ struct Quiet {
     cancelled: Vec<String>,
     /// Ends of virtual-time attempts a test schedules (`peek_due`).
     due: Vec<Due>,
+    /// Behaves as a real executor: nothing starts in a moment already gone.
+    real: bool,
+    /// Attempts with an outcome whose tree is still alive.
+    linger: Vec<SlotClass>,
 }
 
 impl Executor for Quiet {
@@ -35,6 +39,7 @@ impl Executor for Quiet {
         Ok(Launched {
             pid: 1000 + self.started.len() as u32,
             deadline_ms: now_ms + row.rec.timeout_s * 1000,
+            started_ms: None,
         })
     }
 
@@ -50,6 +55,14 @@ impl Executor for Quiet {
     fn forget(&mut self, project: &str, run_id: &str) {
         self.due
             .retain(|d| !(d.project == project && d.run_id == run_id));
+    }
+
+    fn real_time(&self) -> bool {
+        self.real
+    }
+
+    fn lingering(&self) -> Vec<SlotClass> {
+        self.linger.clone()
     }
 }
 
@@ -475,6 +488,48 @@ fn a_late_tick_does_not_start_in_the_past<S: Store>(make: Make<S>) {
     );
 }
 
+/// D4: with a real executor a moment gone starts nothing, whatever the memory: the lease of a
+/// dead wrapper goes, `x` expires at its moment, and `w` starts at `now` (threshold 0, the
+/// case of `c_past_start_threshold_zero`).
+fn a_real_executor_starts_nothing_in_the_past<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    machine.alive.lock().unwrap().insert(4242, 5000);
+    let mut c = boot(make(), &machine, opts(1), T0);
+    c.exec.real = true;
+    call(&mut c, 0, "hold", hold_args("w1", 4242, 5000));
+    let mut x = run_args("p", "x");
+    x["start_within_s"] = json!(10);
+    call(&mut c, 1, "submit", x);
+    call(&mut c, 2, "submit", run_args("p", "w"));
+    machine.alive.lock().unwrap().remove(&4242);
+    call(&mut c, 3600, "status", json!({}));
+    let x = state_of(&c, "p", "x");
+    assert_eq!(x.finished_at, Some(rfc3339(T0 + 11_000)), "{x:?}");
+    let w = state_of(&c, "p", "w");
+    assert_eq!(w.state, RunState::Running);
+    assert_eq!(w.started_at, Some(rfc3339(T0 + 3_600_000)), "{w:?}");
+}
+
+/// D4: the slot of an attempt is taken until its tree is gone, not until its outcome.
+fn a_slot_stays_taken_while_the_tree_lives<S: Store>(make: Make<S>) {
+    let mut c = boot(make(), &Machine::default(), opts(4), T0);
+    let mut first = run_args("p", "h1");
+    first["slot"] = json!("heavy");
+    call(&mut c, 0, "submit", first);
+    c.exec.linger.push(SlotClass::Heavy);
+    c.finish("p", "h1", T0 + 1000, Outcome::Succeeded).unwrap();
+    let mut second = run_args("p", "h2");
+    second["slot"] = json!("heavy");
+    call(&mut c, 2, "submit", second);
+    assert_eq!(
+        state_of(&c, "p", "h2").wait_reason,
+        Some(WaitReason::HeavySlot)
+    );
+    c.exec.linger.clear();
+    c.tick(T0 + 3000).unwrap();
+    assert_eq!(state_of(&c, "p", "h2").state, RunState::Running);
+}
+
 fn a_threshold_over_half_of_the_memory_is_halved<S: Store>(make: Make<S>) {
     let machine = Machine::default();
     *machine.free_mib.lock().unwrap() = Some(10 * 1024);
@@ -855,6 +910,8 @@ both!(
     memory_waits_for_the_limit_of_the_attempt,
     memory_default_limit_starts_two_of_three,
     a_late_tick_does_not_start_in_the_past,
+    a_real_executor_starts_nothing_in_the_past,
+    a_slot_stays_taken_while_the_tree_lives,
     a_threshold_over_half_of_the_memory_is_halved,
     lease_ends_with_its_wrapper,
     restart_sweeps_leases,

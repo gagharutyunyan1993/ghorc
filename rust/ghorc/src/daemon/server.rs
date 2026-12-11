@@ -1,0 +1,380 @@
+//! The service: `ghorc daemon` and `ghorcd.exe` (plan 1.2, 1.3, 1.5-1.7). One instance per state
+//! directory (a named mutex, taken before the database is opened), the restart pass before the
+//! first request, the pipe served with a bound on connections, a clock thread that drives the
+//! core and the executor together, and the exit with code 0 once a `drain` has run dry.
+
+use std::path::PathBuf;
+use std::ptr::null;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::Value;
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows_sys::Win32::System::Threading::CreateMutexW;
+
+use super::check::now_ms;
+use super::core::{Core, CoreOptions, Host};
+use super::exec;
+use super::host::SystemHost;
+use super::real::{self, RealExec};
+use super::store_sqlite::SqliteStore;
+use super::svclog::ServiceLog;
+use crate::pipe::Stop;
+use crate::proto::ENV_HOME;
+use crate::transport::{self, Conns, Handler, Incoming};
+
+/// How often the core and the executor are driven by the clock.
+const CLOCK: Duration = Duration::from_millis(250);
+/// Events kept in the database.
+const EVENT_WINDOW: usize = 10_000;
+/// Connections served at the same time; another client waits for a place (the pipe is busy).
+pub const MAX_CONNECTIONS: usize = 32;
+/// After the last outcome of a `drain` the trees get this long to leave their Job; then the
+/// service leaves anyway (the Job kills what is left when it closes).
+const DRAIN_TREES_WAIT: Duration = Duration::from_secs(60);
+/// The write-ahead log is folded into the database and emptied this often.
+const CHECKPOINT_EVERY: Duration = Duration::from_secs(300);
+const LOG_MAX_BYTES: u64 = 1 << 20;
+const USAGE: &str = "usage: ghorc daemon [--home DIR] [--pipe NAME] [--slots N] [--max-connections N] [--min-free-memory-mib N]";
+
+#[derive(Debug, Clone)]
+pub struct ServerOptions {
+    pub home: PathBuf,
+    pub pipe: String,
+    pub slots: u32,
+    pub max_connections: usize,
+    /// Free memory below which nothing starts; `None`: the default of the core.
+    pub min_free_memory_mib: Option<u64>,
+}
+
+impl ServerOptions {
+    /// `GHORC_HOME`, else `%LOCALAPPDATA%\ghorc`; the pipe as for the CLI.
+    pub fn from_env() -> ServerOptions {
+        let home = (std::env::var_os(ENV_HOME)
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from))
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("ghorc")))
+        .unwrap_or_else(|| PathBuf::from("ghorc-state"));
+        ServerOptions {
+            home,
+            pipe: transport::pipe_name(),
+            slots: CoreOptions::default().slots,
+            max_connections: MAX_CONNECTIONS,
+            min_free_memory_mib: None,
+        }
+    }
+
+    pub fn parse(args: &[String]) -> Result<ServerOptions, String> {
+        let mut o = ServerOptions::from_env();
+        let mut it = args.iter();
+        while let Some(flag) = it.next() {
+            let value = it
+                .next()
+                .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
+            let number = || value.parse::<usize>().ok().filter(|n| *n > 0);
+            match flag.as_str() {
+                "--home" => o.home = PathBuf::from(value),
+                "--pipe" => o.pipe = value.clone(),
+                "--slots" => o.slots = number().ok_or("--slots: not a positive number")? as u32,
+                "--max-connections" => {
+                    o.max_connections =
+                        number().ok_or("--max-connections: not a positive number")?
+                }
+                "--min-free-memory-mib" => {
+                    let n = value.parse::<u64>();
+                    o.min_free_memory_mib =
+                        Some(n.map_err(|_| "--min-free-memory-mib: not a number")?);
+                }
+                other => return Err(format!("unknown option {other}\n{USAGE}")),
+            }
+        }
+        Ok(o)
+    }
+}
+
+/// How `run` ended without an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    /// A `drain` was asked and the last attempt is done; the queue is in the database.
+    Drained,
+    /// The stop event was set from outside.
+    Stopped,
+}
+
+/// `ghorc daemon` and `ghorcd.exe`: the exit code.
+pub fn main(args: &[String]) -> i32 {
+    let options = match ServerOptions::parse(args) {
+        Ok(o) => o,
+        Err(m) => {
+            eprintln!("ghorc daemon: {m}");
+            return 2;
+        }
+    };
+    let Ok(stop) = Stop::new() else { return 1 };
+    match run(&options, &Arc::new(stop), &Arc::new(Conns::default())) {
+        Ok(_) => 0,
+        Err(m) => {
+            eprintln!("ghorc daemon: {m}");
+            1
+        }
+    }
+}
+
+/// Wall clock that never goes back: the core reserves memory for 60 s after a start.
+#[derive(Default)]
+struct Clock(AtomicU64);
+
+impl Clock {
+    fn now(&self) -> u64 {
+        let wall = now_ms();
+        self.0.fetch_max(wall, Ordering::SeqCst).max(wall)
+    }
+}
+
+/// One instance per state directory: a named mutex of this logon session (`Local\`, with the
+/// account in its name, so that nobody else can squat on it), and a lock file inside the
+/// protected directory for the other sessions, opened without sharing.
+struct Instance(HANDLE, Option<std::fs::File>);
+
+impl Instance {
+    const TAKEN: &str = "another daemon already runs on this state directory";
+
+    fn take(home: &std::path::Path) -> Result<Instance, String> {
+        let sid = crate::pipe::current_sid_text().unwrap_or_default();
+        let key = format!("{sid}{}", home.to_string_lossy().to_lowercase());
+        let hash = (key.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        let name: Vec<u16> = format!("Local\\ghorc-daemon-{hash:016x}\0")
+            .encode_utf16()
+            .collect();
+        // SAFETY: `name` is NUL-terminated; no security attributes.
+        let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
+        let taken = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        if handle.is_null() || taken {
+            if !handle.is_null() {
+                unsafe { CloseHandle(handle) };
+            }
+            return Err(Self::TAKEN.into());
+        }
+        Ok(Instance(handle, None))
+    }
+
+    /// The file lock, taken once the directory is protected and before the database is opened.
+    fn lock_file(&mut self, home: &std::path::Path) -> Result<(), String> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .share_mode(0)
+            .open(home.join("ghorc.lock"))
+            .map_err(|_| Self::TAKEN.to_string())?;
+        self.1 = Some(file);
+        Ok(())
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn word(v: &Value) -> String {
+    let text = v.as_str().unwrap_or("-");
+    text.chars().take(64).collect()
+}
+
+/// One line per request: `id`, `cmd`, the key and the code of the answer; nothing of `args`
+/// besides the key (no `env`, `stdin` or paths).
+fn log_request(log: &ServiceLog, frame: &[u8], name: Option<&str>, answer: &[u8]) {
+    let req: Value = serde_json::from_slice(frame).unwrap_or(Value::Null);
+    let args = &req["args"];
+    let key = match (args["project"].as_str(), args["run_id"].as_str()) {
+        (Some(p), Some(r)) => format!("{p}/{r}"),
+        _ => word(&args["key"]),
+    };
+    let reply: Value = serde_json::from_slice(answer).unwrap_or(Value::Null);
+    let code = match reply["ok"].as_bool() {
+        Some(true) => "ok".to_string(),
+        _ => word(&reply["error"]["code"]),
+    };
+    let (id, cmd) = (word(&req["id"]), name.unwrap_or("?"));
+    log.line(&format!("req id={id} cmd={cmd} key={key} -> {code}"));
+}
+
+type Shared = Arc<Mutex<Core<SqliteStore, RealExec>>>;
+
+fn lock(core: &Shared) -> std::sync::MutexGuard<'_, Core<SqliteStore, RealExec>> {
+    core.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether a `drain` is over, and with how many trees still alive: `None` while attempts run or
+/// queue or trees have not had `DRAIN_TREES_WAIT` yet since the last outcome. `since` is the
+/// moment the last outcome was seen.
+fn drain_over(
+    drained: bool,
+    trees: usize,
+    since: &mut Option<Instant>,
+    now: Instant,
+) -> Option<usize> {
+    if !drained {
+        return None;
+    }
+    let first = *since.get_or_insert(now);
+    (trees == 0 || now.duration_since(first) >= DRAIN_TREES_WAIT).then_some(trees)
+}
+
+/// Runs the service until `stop` is set or a `drain` runs dry. Everything that goes wrong
+/// before the first request is an `Err` with one line; the database is not opened if another
+/// instance holds the directory.
+pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Exit, String> {
+    let created = !o.home.exists();
+    std::fs::create_dir_all(&o.home)
+        .map_err(|e| format!("cannot create the state directory: {e}"))?;
+    // The lock comes first: an instance that loses writes nothing and changes no access.
+    let mut instance = Instance::take(&o.home)?;
+    instance.lock_file(&o.home)?;
+    super::acl::secure_dir(&o.home, created)?;
+    let log = Arc::new(ServiceLog::new(o.home.join("service.log"), LOG_MAX_BYTES));
+    let fail = |m: String| {
+        log.line(&format!("start failed: {m}"));
+        m
+    };
+    let clock = Arc::new(Clock::default());
+    let db = o.home.join("ghorc.db");
+    let store = SqliteStore::open(&db, EVENT_WINDOW, clock.now())
+        .map_err(|e| fail(format!("database: {e}")))?;
+    let real = RealExec::new(exec::Config::new(o.home.join("runs")));
+    let exec = Arc::clone(&real.exec);
+    let host = SystemHost;
+    let opts = CoreOptions {
+        pipe: o.pipe.clone(),
+        home: o.home.to_string_lossy().into_owned(),
+        slots: o.slots,
+        memory_ceiling_mib: host.total_memory_mib().unwrap_or(u64::MAX),
+        min_free_memory_mib: o
+            .min_free_memory_mib
+            .unwrap_or(CoreOptions::default().min_free_memory_mib),
+        ..CoreOptions::default()
+    };
+    // The restart pass (plan 1.7) runs inside `Core::new`, before the pipe exists.
+    let core = Core::new(store, real, Box::new(host), opts, clock.now())
+        .map_err(|e| fail(format!("start: {e}")))?;
+    for w in &core.warnings {
+        log.line(&format!("warning: {w}"));
+    }
+    log.line(&format!("start pid={} {:?}", std::process::id(), core.boot));
+    let listener =
+        transport::bind(&o.pipe).map_err(|e| fail(format!("cannot bind the pipe: {e}")))?;
+    let core: Shared = Arc::new(Mutex::new(core));
+    let drained = Arc::new(AtomicBool::new(false));
+    let quit = Arc::new(AtomicBool::new(false));
+    let clockwork = {
+        let (core, stop, log, clock) = (core.clone(), stop.clone(), log.clone(), clock.clone());
+        let (drained, quit) = (drained.clone(), quit.clone());
+        std::thread::spawn(move || {
+            let (mut since, mut checkpointed) = (None, Instant::now());
+            while !quit.load(Ordering::SeqCst) {
+                std::thread::sleep(CLOCK);
+                exec.tick(SystemTime::now());
+                let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut c = lock(&core);
+                    let now = clock.now();
+                    let say = |m: &str| log.line(m);
+                    let mut result = c.tick(now).map_err(|e| e.to_string());
+                    if let Ok(true) =
+                        real::settle(&mut c, now, &say).inspect_err(|e| say(&e.to_string()))
+                    {
+                        result = c.tick(clock.now()).map_err(|e| e.to_string());
+                    }
+                    if let Err(e) = result {
+                        say(&format!("tick failed: {e}"));
+                    }
+                    if checkpointed.elapsed() >= CHECKPOINT_EVERY {
+                        checkpointed = Instant::now();
+                        if let Err(e) = c.store.checkpoint() {
+                            say(&format!("checkpoint failed: {e}"));
+                        }
+                    }
+                    drain_over(
+                        c.drained().unwrap_or(false),
+                        exec.live_count(),
+                        &mut since,
+                        Instant::now(),
+                    )
+                }));
+                match step {
+                    Ok(Some(trees)) => {
+                        if trees > 0 {
+                            log.line(&format!("drain: {trees} tree(s) still alive; leaving"));
+                        }
+                        drained.store(true, Ordering::SeqCst);
+                        stop.set();
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(_) => log.line("the clock step panicked; going on"),
+                }
+            }
+        })
+    };
+    let handler: Arc<Handler> = {
+        let (core, log, clock) = (core.clone(), log.clone(), clock.clone());
+        Arc::new(move |incoming| {
+            let mut c = lock(&core);
+            match incoming {
+                Incoming::Frame(frame) => {
+                    let (name, answer) = c.handle_named(clock.now(), frame);
+                    log_request(&log, frame, name, &answer);
+                    Some(answer)
+                }
+                Incoming::TooLarge => Some(c.too_large()),
+            }
+        })
+    };
+    let served = transport::serve_until(listener, handler, stop, o.max_connections, conns, &|m| {
+        log.line(m)
+    });
+    quit.store(true, Ordering::SeqCst);
+    // A client that asked for `drain` is still being answered: give it a moment.
+    let end = Instant::now() + Duration::from_secs(3);
+    while conns.open.load(Ordering::SeqCst) > 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = clockwork.join();
+    let how = if drained.load(Ordering::SeqCst) {
+        Exit::Drained
+    } else {
+        Exit::Stopped
+    };
+    log.line(&format!("stop {how:?}"));
+    served
+        .map(|()| how)
+        .map_err(|e| format!("the pipe failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_drain_waits_for_the_trees_for_a_minute_at_most() {
+        let t0 = Instant::now();
+        let mut since = None;
+        // Attempts still run or queue: not over, and the wait has not begun.
+        assert_eq!(drain_over(false, 2, &mut since, t0), None);
+        assert!(since.is_none());
+        // The last outcome, trees still alive: wait.
+        assert_eq!(drain_over(true, 2, &mut since, t0), None);
+        let late = t0 + DRAIN_TREES_WAIT - Duration::from_secs(1);
+        assert_eq!(drain_over(true, 2, &mut since, late), None);
+        // Trees gone in time: over, clean.
+        assert_eq!(drain_over(true, 0, &mut since, late), Some(0));
+        // A tree that never leaves: over after the minute, with the count.
+        let end = t0 + DRAIN_TREES_WAIT;
+        assert_eq!(drain_over(true, 1, &mut since, end), Some(1));
+    }
+}

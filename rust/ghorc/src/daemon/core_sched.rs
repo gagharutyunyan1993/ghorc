@@ -117,6 +117,10 @@ impl<S: Store, E: Executor> Core<S, E> {
                 u.heavy += u32::from(l.lease.class == SlotClass::Heavy);
             }
         }
+        for class in self.exec.lingering() {
+            u.used += 1;
+            u.heavy += u32::from(class == SlotClass::Heavy);
+        }
         if self.min_free_mib > 0 {
             let free = self.host.free_memory_mib();
             u.free_mib = free.map(|free| {
@@ -177,6 +181,8 @@ impl<S: Store, E: Executor> Core<S, E> {
         queued: Vec<QueuedRun>,
     ) -> Result<()> {
         let mut usage = self.usage(now, past)?;
+        // A moment gone: only ends and expiries are brought up to date, nothing starts in it.
+        let frozen = past && self.exec.real_time();
         for item in self.queue(queued)? {
             let reason = if self.draining {
                 Some(WaitReason::Draining)
@@ -187,6 +193,9 @@ impl<S: Store, E: Executor> Core<S, E> {
                 self.block(&item, &usage).or(Some(WaitReason::MachineSlots))
             };
             let Some(reason) = reason else {
+                if frozen {
+                    continue;
+                }
                 let started = match &item {
                     Item::Run(r) => self.start_run(r, now)?,
                     Item::Lease(l) => self.grant(l.clone(), now)?,
@@ -239,8 +248,9 @@ impl<S: Store, E: Executor> Core<S, E> {
             Ok(launched) => {
                 let deadline = rfc3339(launched.deadline_ms);
                 let pid = launched.pid;
+                let at = launched.started_ms.unwrap_or(now);
                 self.store
-                    .mark_running(&project, &run_id, now, pid, &deadline)?;
+                    .mark_running(&project, &run_id, at, pid, &deadline)?;
                 Ok(true)
             }
         }

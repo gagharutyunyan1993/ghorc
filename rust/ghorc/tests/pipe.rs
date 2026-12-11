@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ghorc::mock::{self, Mock, MockOptions};
+use ghorc::pipe::Stop;
 use ghorc::proto::MAX_FRAME_BYTES;
-use ghorc::transport::{self, CallError};
+use ghorc::transport::{self, CallError, Conns};
 use serde_json::{Value, json};
 
 static N: AtomicU32 = AtomicU32::new(0);
@@ -19,6 +20,19 @@ fn unique_pipe() -> String {
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+/// Serves until the test process ends: the stop event is never set.
+fn serve_forever(listener: transport::Listener, handler: Arc<transport::Handler>) {
+    let stop = Stop::new().expect("stop event");
+    let _ = transport::serve_until(
+        listener,
+        handler,
+        &stop,
+        usize::MAX,
+        &Arc::new(Conns::default()),
+        &|_| {},
+    );
 }
 
 /// Starts a mock server thread on a fresh pipe; the thread lives until the test process ends.
@@ -32,9 +46,7 @@ fn start(opts: MockOptions) -> String {
         },
         mock::now_ms(),
     ))));
-    std::thread::spawn(move || {
-        let _ = transport::serve(listener, handler);
-    });
+    std::thread::spawn(move || serve_forever(listener, handler));
     pipe
 }
 
@@ -195,9 +207,7 @@ fn start_raw(answer: fn(&str) -> Vec<u8>) -> String {
         }
         transport::Incoming::TooLarge => None,
     });
-    std::thread::spawn(move || {
-        let _ = transport::serve(listener, handler);
-    });
+    std::thread::spawn(move || serve_forever(listener, handler));
     pipe
 }
 
