@@ -427,15 +427,20 @@ fn odd_and_huge_input() {
             .map(|i| format!("FOO=1 timeout 5 nice npm{i} test | "))
             .collect::<String>(),
     ];
+    // The limit catches superlinear blowup; debug builds under parallel tests are several times slower.
+    const LIMIT_MS: u128 = if cfg!(debug_assertions) { 8000 } else { 2000 };
+    let mut worst = 0;
     for c in &huge {
         for ps in [false, true] {
             let t = Instant::now();
             let _ = hit(c, &heavy, ps);
             let ms = t.elapsed().as_millis();
+            worst = worst.max(ms);
             eprintln!("huge {} bytes {:?}.. ps={ps}: {ms} ms", c.len(), &c[..20]);
-            assert!(ms < 2000, "{} bytes {:?}..: {ms} ms", c.len(), &c[..20]);
+            assert!(ms < LIMIT_MS, "{} bytes {:?}..: {ms} ms", c.len(), &c[..20]);
         }
     }
+    eprintln!("huge worst: {worst} ms (limit {LIMIT_MS} ms)");
 }
 
 #[test]
