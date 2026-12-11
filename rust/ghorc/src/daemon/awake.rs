@@ -103,4 +103,30 @@ mod tests {
         let want = [held, ES_CONTINUOUS, held, ES_CONTINUOUS];
         assert_eq!(*calls.lock().unwrap(), want);
     }
+
+    /// The real call returns the state the thread had before: so the kernel itself says that
+    /// the holder thread held `ES_SYSTEM_REQUIRED` until the release took it back.
+    #[test]
+    fn the_kernel_sees_the_hold_and_the_release() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut awake = {
+            let seen = seen.clone();
+            // SAFETY: a plain state change of the calling thread.
+            KeepAwake::new(move |f| {
+                seen.lock()
+                    .unwrap()
+                    .push(unsafe { SetThreadExecutionState(f) })
+            })
+        };
+        awake.set(true);
+        awake.set(false);
+        drop(awake);
+        let before: Vec<u32> = seen.lock().unwrap().clone();
+        // Hold: the thread had nothing. Release: it had the hold. The last release: it had only
+        // `ES_CONTINUOUS`.
+        assert_eq!(before.len(), 3, "{before:?}");
+        assert_eq!(before[0] & ES_SYSTEM_REQUIRED, 0);
+        assert_eq!(before[1], ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+        assert_eq!(before[2] & ES_SYSTEM_REQUIRED, 0);
+    }
 }

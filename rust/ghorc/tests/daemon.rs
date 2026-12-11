@@ -588,3 +588,69 @@ fn the_stop_event_ends_the_accept_loop() {
         Err(CallError::NoDaemon)
     ));
 }
+
+/// D5 on the real service: a silent engine raises `engine_heartbeat_missed` with every window
+/// closed, the alarm command (`ghorc notify telegram`, against a local receiver) is called, called
+/// again after `--alarm-repeat-s`, and never again once a heartbeat clears the alert. The invented
+/// token is nowhere on disk afterwards.
+#[test]
+fn a_silent_engine_is_told_to_the_alarm_command_and_the_token_stays_out() {
+    const TOKEN: &str = "T0KEN-5544:BBQz_secret-part";
+    let home = dir("svc-alarm");
+    let profile = profile("svc-alarm-profile", TOKEN, "-100555");
+    let api = Receiver::start(200, Duration::ZERO);
+    let cmd = json!([GHORC, "notify", "telegram", "--api", api.url]).to_string();
+    let pipe = pipe_of("alarm");
+    let extra = ["--alarm-cmd", &cmd, "--alarm-repeat-s", "5"];
+    let env = [("USERPROFILE", profile.to_string_lossy().into_owned())];
+    let svc = start_at(&home, &pipe, &extra, &env);
+    let beat = |ready: u32| {
+        let args = json!({"project": "p", "interval_s": 1, "ready": ready, "running": 0});
+        rpc(&pipe, "heartbeat", args)
+    };
+    assert_eq!(beat(0)["ok"], true);
+    // Three periods pass without a heartbeat: the alert burns and the command is called.
+    assert!(api.wait_for(1, 20), "no alarm in time\n{}", log_of(&home));
+    let status = rpc(&pipe, "status", json!({}));
+    let alert = &status["result"]["alerts"][0];
+    assert_eq!(alert["kind"], "engine_heartbeat_missed", "{status}");
+    assert!(alert["notified"]["count"].as_u64().unwrap() >= 1, "{alert}");
+    // Still burning: the second call comes after the repeat time, not before.
+    assert_eq!(api.count(), 1);
+    assert!(api.wait_for(2, 20), "no repeat\n{}", log_of(&home));
+    // The command is reaped a moment after the receiver has answered: wait for its exit code.
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut n = json!(null);
+    while Instant::now() < end && n["last_exit_code"] != 0 {
+        std::thread::sleep(Duration::from_millis(100));
+        n = rpc(&pipe, "status", json!({}))["result"]["alerts"][0]["notified"].clone();
+    }
+    assert!(
+        n["count"].as_u64().unwrap() >= 2 && n["last_exit_code"] == 0,
+        "{n}"
+    );
+    // The engine is back: the alert goes, and the command stays quiet.
+    let end = Instant::now() + Duration::from_secs(12);
+    let calls = api.count();
+    while Instant::now() < end {
+        assert_eq!(beat(0)["ok"], true);
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    let status = rpc(&pipe, "status", json!({}));
+    assert_eq!(status["result"]["alerts"], json!([]), "{status}");
+    assert!(
+        api.count() <= calls + 1,
+        "calls after the alert went: {} > {calls}",
+        api.count()
+    );
+    let events = rpc(&pipe, "events", json!({"after": 0}))["result"]["events"].to_string();
+    assert!(events.contains("alert_raised") && events.contains("alert_cleared"));
+    drop(svc);
+    // No trace of the token in the database, the logs of the service and of the commands.
+    for text in [all_text(&home), log_of(&home)] {
+        assert!(
+            !text.contains(TOKEN) && !text.contains("T0KEN"),
+            "the token was written"
+        );
+    }
+}
