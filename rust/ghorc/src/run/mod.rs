@@ -11,9 +11,10 @@ mod output;
 mod win;
 
 use std::fs::File;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::proto::{EffectiveLimits, KillLimit, Outcome, StartFailure, command_line};
@@ -21,7 +22,7 @@ use crate::proto::{EffectiveLimits, KillLimit, Outcome, StartFailure, command_li
 pub use cmd::{EnvVars, build_env, resolve_program};
 pub use win::{creation_time, is_alive};
 
-use output::Stream;
+use output::{Reader, Stream};
 use win::{Child, Job, Message};
 use windows_sys::Win32::System::SystemServices::{
     JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT, JOB_OBJECT_MSG_JOB_MEMORY_LIMIT,
@@ -32,8 +33,13 @@ use windows_sys::Win32::System::SystemServices::{
 pub const KILL_EXIT_CODE: u32 = 0xC0DE_0001;
 /// How often the tree is measured (memory, processes, CPU).
 const SAMPLE: Duration = Duration::from_millis(250);
-/// How long a finished run waits for its killed tree to leave the job, and for its log readers.
+/// How long a killed tree may take to leave the job before the snapshot says `tree_stuck`.
 const SETTLE_WAIT: Duration = Duration::from_secs(10);
+/// How often the kill is repeated while the tree has not left the job.
+const KILL_RETRY: Duration = Duration::from_millis(100);
+/// How long the log readers may take to reach the end of their pipes once the tree is gone;
+/// a reader still blocked then (a writer leaked out of the job) is cut.
+const READER_WAIT: Duration = Duration::from_secs(2);
 
 /// What to run (section 5.1), with everything resolved by the caller: the complete
 /// environment ([`build_env`]), the limits in force, the log files.
@@ -58,17 +64,23 @@ pub struct Started {
     pub at: SystemTime,
 }
 
-/// See [`Hooks::on_outcome`].
-pub type OnOutcome = Box<dyn FnOnce(&Outcome) + Send>;
+/// See [`Hooks::on_outcome`]; `Err` carries why the outcome could not be recorded.
+pub type OnOutcome = Box<dyn FnOnce(&Outcome) -> Result<(), String> + Send>;
 
 /// Seams for the owner of the run. Both run once at most.
 #[derive(Default)]
 pub struct Hooks {
     /// Called after the process is created and before its first thread runs; the deadline
-    /// counts from `Started::at`.
+    /// counts from `Started::at`. Every resource of the run already exists when it is called,
+    /// so `start` returns `Ok` after it: if the process then cannot be resumed, the run
+    /// ends with `failed { exit_code: KILL_EXIT_CODE }` (its tree is killed without having
+    /// run), never with `start_failed`.
     pub before_resume: Option<Box<dyn FnOnce(Started) + Send>>,
-    /// Called with the winning outcome at the moment it is decided, under the run's lock:
-    /// no other outcome can be decided before it returns. It must not call back into the run.
+    /// Called with the winning outcome once it is decided and before it is visible in the
+    /// snapshot. No other outcome can be decided while it runs, but the run's lock is not
+    /// held: the hook may take its own locks while other threads call [`Run::snapshot`] under
+    /// them. An `Err` or a panic of the hook is kept in [`Snapshot::outcome_hook_error`]; the
+    /// run goes on to kill the tree either way.
     pub on_outcome: Option<OnOutcome>,
 }
 
@@ -117,12 +129,21 @@ pub struct Snapshot {
     pub stderr_bytes: u64,
     /// A stream reached `log_max_bytes`; further output was dropped.
     pub truncated: bool,
+    /// Output was lost for another reason: a log could not be written (disk full), or a
+    /// reader was cut off because a writer of its pipe outlived the tree.
+    pub log_failed: bool,
     /// Last output on either stream, for the silence flag.
     pub last_output: Option<SystemTime>,
     /// The recorded outcome; the tree may still be dying while `finished` is false.
     pub outcome: Option<Outcome>,
-    /// The tree is gone and the logs are closed.
+    /// The tree is gone and the logs are closed. Never set while a process of the tree is
+    /// alive.
     pub finished: bool,
+    /// The tree had not left the job `SETTLE_WAIT` (10 s) after the kill; the kill is
+    /// repeated and `finished` waits until it does. Stays set once set.
+    pub tree_stuck: bool,
+    /// [`Hooks::on_outcome`] returned an error or panicked (the message).
+    pub outcome_hook_error: Option<String>,
     /// Exit code of the main process, if it ended by itself.
     pub exit_code: Option<u32>,
     pub finished_at: Option<SystemTime>,
@@ -131,6 +152,8 @@ pub struct Snapshot {
 struct State {
     snap: Snapshot,
     on_outcome: Option<OnOutcome>,
+    /// An outcome won and its hook runs; no other outcome may win.
+    deciding: bool,
 }
 
 struct Shared {
@@ -147,16 +170,33 @@ impl Shared {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Records `outcome` unless one is recorded already; true if this one won.
+    /// Records `outcome` unless one is recorded or being recorded already; true if this one
+    /// won. The hook runs outside the lock.
     fn settle(&self, outcome: Outcome) -> bool {
+        let hook = {
+            let mut st = self.lock();
+            if st.snap.outcome.is_some() || st.deciding {
+                return false;
+            }
+            st.deciding = true;
+            st.on_outcome.take()
+        };
+        let error = hook.and_then(|h| match catch_unwind(AssertUnwindSafe(|| h(&outcome))) {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e),
+            Err(panic) => Some(format!(
+                "on_outcome panicked: {}",
+                panic
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("non-string payload")
+            )),
+        });
         let mut st = self.lock();
-        if st.snap.outcome.is_some() {
-            return false;
-        }
-        if let Some(hook) = st.on_outcome.take() {
-            hook(&outcome);
-        }
         st.snap.outcome = Some(outcome);
+        st.snap.outcome_hook_error = error;
+        st.deciding = false;
         drop(st);
         self.job.wake();
         true
@@ -170,6 +210,7 @@ impl Shared {
         let mut snap = self.lock().snap.clone();
         (snap.stdout_bytes, snap.stderr_bytes) = (self.out.bytes(), self.err.bytes());
         snap.truncated = self.out.truncated() || self.err.truncated();
+        snap.log_failed = self.out.failed() || self.err.failed();
         snap.last_output = self.out.last().max(self.err.last());
         snap
     }
@@ -239,9 +280,11 @@ pub fn start(spec: &Spec, mut hooks: Hooks) -> Result<Run, StartError> {
         Arc::new(Stream::new(l.log_max_bytes)),
         Arc::new(Stream::new(l.log_max_bytes)),
     );
+    // From here on an early return or a panic drops the last owner of the job: the
+    // suspended process dies with it, the pipes break and the readers end.
     let readers = [
-        output::spawn(out_r, out_log, out.clone()),
-        output::spawn(err_r, err_log, err.clone()),
+        output::spawn(out_r, out_log, out.clone()).map_err(fail("cannot start a log reader"))?,
+        output::spawn(err_r, err_log, err.clone()).map_err(fail("cannot start a log reader"))?,
     ];
     let shared = Arc::new(Shared {
         job,
@@ -249,24 +292,37 @@ pub fn start(spec: &Spec, mut hooks: Hooks) -> Result<Run, StartError> {
         state: Mutex::new(State {
             snap: Snapshot::default(),
             on_outcome: hooks.on_outcome.take(),
+            deciding: false,
         }),
         done: Condvar::new(),
         out,
         err,
     });
-    // From here on a failure or a panic leaves `shared.job` to its last owner: when it closes,
-    // the suspended process dies with the job.
-    if let Some(hook) = hooks.before_resume.take() {
-        hook(started);
-    }
-    child.resume().map_err(fail("cannot resume the process"))?;
+    // The monitor exists before `before_resume`, so nothing can fail after the hook; it
+    // starts once it receives the resumed child, and ends at once if `start` gives up.
     let deadline = start.checked_add(Duration::from_secs(spec.timeout_s));
     let timeout_s = spec.timeout_s;
+    let (go, gate) = mpsc::sync_channel::<Child>(1);
     let sh = shared.clone();
     std::thread::Builder::new()
         .name(format!("run-{}", child.pid))
-        .spawn(move || monitor(&sh, &child, (deadline, timeout_s), readers))
+        .spawn(move || {
+            if let Ok(child) = gate.recv() {
+                monitor(&sh, &child, (deadline, timeout_s), readers);
+            }
+        })
         .map_err(fail("cannot start the monitor thread"))?;
+    if let Some(hook) = hooks.before_resume.take() {
+        hook(started);
+    }
+    if child.resume().is_err() {
+        // The process never ran; the monitor kills it and ends the run.
+        shared.settle(Outcome::Failed {
+            exit_code: i64::from(KILL_EXIT_CODE),
+        });
+    }
+    // The receiver lives until it gets the child: the send cannot fail.
+    let _ = go.send(child);
     Ok(Run {
         shared,
         pid: started.pid,
@@ -336,9 +392,14 @@ impl Sampler {
     fn processes(sh: &Shared) {
         let active = sh.job.accounting().active;
         let mut st = sh.lock();
-        st.snap.processes = active;
-        st.snap.peak_processes = st.snap.peak_processes.max(active);
-        st.snap.processes_high = active >= sh.limits.processes_warn;
+        Sampler::count(sh, &mut st.snap, active);
+    }
+
+    /// The job counts a refused process for a moment, so it may show `processes_max + 1`.
+    fn count(sh: &Shared, s: &mut Snapshot, active: u32) {
+        s.processes = active;
+        s.peak_processes = s.peak_processes.max(active).min(sh.limits.processes_max);
+        s.processes_high = active >= sh.limits.processes_warn;
     }
 
     fn sample(&mut self, sh: &Shared) {
@@ -354,9 +415,7 @@ impl Sampler {
         let (memory, peak) = (sh.job.memory() >> 20, sh.job.peak_memory() >> 20);
         let mut st = sh.lock();
         let s = &mut st.snap;
-        s.processes = acc.active;
-        s.peak_processes = s.peak_processes.max(acc.active);
-        s.processes_high = acc.active >= sh.limits.processes_warn;
+        Sampler::count(sh, s, acc.active);
         s.memory_mib = memory;
         s.peak_memory_mib = s.peak_memory_mib.max(peak).max(memory);
         s.cpu_percent = u32::try_from(cpu.min(100)).unwrap_or(100);
@@ -398,7 +457,7 @@ fn monitor(
     sh: &Shared,
     child: &Child,
     (deadline, timeout_s): (Option<Instant>, u64),
-    readers: [JoinHandle<()>; 2],
+    readers: [Reader; 2],
 ) {
     let mut sampler = Sampler {
         last: None,
@@ -438,16 +497,22 @@ fn monitor(
         }
     }
     sampler.sample(sh);
-    sh.job.terminate(KILL_EXIT_CODE);
-    let end = Instant::now() + SETTLE_WAIT;
-    while sh.job.accounting().active > 0 && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    reap(
+        || sh.job.terminate(KILL_EXIT_CODE),
+        // A job that cannot be queried counts as not empty.
+        || sh.job.active().unwrap_or(u32::MAX),
+        (SETTLE_WAIT, KILL_RETRY),
+        || sh.lock().snap.tree_stuck = true,
+    );
     let peak = sh.job.peak_memory() >> 20;
-    for r in readers {
+    let end = Instant::now() + READER_WAIT;
+    for r in &readers {
         while !r.is_finished() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+    for r in readers {
+        r.cut();
     }
     let mut st = sh.lock();
     st.snap.peak_memory_mib = st.snap.peak_memory_mib.max(peak);
@@ -462,4 +527,64 @@ fn monitor(
     st.snap.finished_at = Some(SystemTime::now());
     drop(st);
     sh.done.notify_all();
+}
+
+/// Kills the tree until no process of it is left: `terminate` again every `retry`, as long as
+/// `active` is above zero; `on_stuck` once if that lasts `stuck_after`. Returns only when the
+/// tree is gone.
+fn reap(
+    terminate: impl Fn(),
+    active: impl Fn() -> u32,
+    (stuck_after, retry): (Duration, Duration),
+    on_stuck: impl FnOnce(),
+) {
+    let begin = Instant::now();
+    let mut on_stuck = Some(on_stuck);
+    loop {
+        terminate();
+        let next = Instant::now() + retry;
+        while active() > 0 && Instant::now() < next {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if active() == 0 {
+            return;
+        }
+        if begin.elapsed() >= stuck_after
+            && let Some(f) = on_stuck.take()
+        {
+            f();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn reap_returns_only_once_the_tree_is_gone() {
+        let (kills, stuck) = (Cell::new(0u32), Cell::new(0u32));
+        // A tree that survives the first 30 kills.
+        reap(
+            || kills.set(kills.get() + 1),
+            || u32::from(kills.get() <= 30),
+            (Duration::from_millis(20), Duration::from_millis(1)),
+            || stuck.set(stuck.get() + 1),
+        );
+        assert_eq!(kills.get(), 31);
+        assert_eq!(stuck.get(), 1, "stuck flag must be raised exactly once");
+    }
+
+    #[test]
+    fn reap_of_a_quick_tree_is_not_stuck() {
+        let (kills, stuck) = (Cell::new(0u32), Cell::new(false));
+        reap(
+            || kills.set(kills.get() + 1),
+            || 0,
+            (Duration::from_secs(10), Duration::from_millis(100)),
+            || stuck.set(true),
+        );
+        assert_eq!((kills.get(), stuck.get()), (1, false));
+    }
 }

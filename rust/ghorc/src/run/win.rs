@@ -17,8 +17,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_MORE_DATA, FILETIME, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
-    SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, FILETIME, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::IO::{
     CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED, PostQueuedCompletionStatus,
@@ -166,11 +166,20 @@ impl Job {
     }
 
     pub fn accounting(&self) -> Accounting {
+        self.query_accounting().unwrap_or_default()
+    }
+
+    /// Processes of the tree still alive; `None` if the job cannot be queried.
+    pub fn active(&self) -> Option<u32> {
+        self.query_accounting().map(|a| a.active)
+    }
+
+    fn query_accounting(&self) -> Option<Accounting> {
         query_job::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(
             raw(&self.handle),
             JobObjectBasicAccountingInformation,
         )
-        .map_or_else(Accounting::default, |a| Accounting {
+        .map(|a| Accounting {
             active: a.ActiveProcesses,
             cpu_100ns: (a.TotalUserTime + a.TotalKernelTime).max(0) as u64,
         })
@@ -265,7 +274,11 @@ fn open_in_job(pid: u32, job: &Job) -> Option<OwnedHandle> {
 }
 
 fn open(pid: u32) -> Option<OwnedHandle> {
-    // SAFETY: plain OpenProcess; a failure means the process is gone or not ours to see.
+    open_checked(pid).ok()
+}
+
+fn open_checked(pid: u32) -> io::Result<OwnedHandle> {
+    // SAFETY: plain OpenProcess; the error says why the process cannot be opened.
     owned(unsafe {
         OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
@@ -273,7 +286,6 @@ fn open(pid: u32) -> Option<OwnedHandle> {
             pid,
         )
     })
-    .ok()
 }
 
 fn creation_of(h: &impl AsRawHandle) -> Option<u64> {
@@ -294,13 +306,34 @@ pub fn creation_time(pid: u32) -> Option<u64> {
     creation_of(&open(pid)?)
 }
 
-/// True while the process `pid` created at `created` (see [`creation_time`]) is alive.
-pub fn is_alive(pid: u32, created: u64) -> bool {
-    open(pid).is_some_and(|h| {
-        // SAFETY: valid process handle with SYNCHRONIZE.
-        creation_of(&h) == Some(created)
-            && unsafe { WaitForSingleObject(raw(&h), 0) } == WAIT_TIMEOUT
-    })
+/// Whether the process `pid` created at `created` (see [`creation_time`]) is alive.
+///
+/// `Ok(false)` only on proof that it is gone: no process has this PID
+/// (`ERROR_INVALID_PARAMETER`), its handle is signalled, or the PID now names a process with
+/// another creation time. Anything else (access denied, an unreadable creation time,
+/// `created == 0`) is an error, never a "dead".
+pub fn is_alive(pid: u32, created: u64) -> io::Result<bool> {
+    if created == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no creation time recorded",
+        ));
+    }
+    let h = match open_checked(pid) {
+        Ok(h) => h,
+        Err(e) if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    // SAFETY: valid process handle with SYNCHRONIZE.
+    match unsafe { WaitForSingleObject(raw(&h), 0) } {
+        WAIT_OBJECT_0 => return Ok(false),
+        WAIT_TIMEOUT => {}
+        _ => return Err(io::Error::last_os_error()),
+    }
+    match creation_of(&h) {
+        Some(c) => Ok(c == created),
+        None => Err(io::Error::last_os_error()),
+    }
 }
 
 /// Logical processors of the machine, all groups.

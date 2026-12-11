@@ -118,16 +118,20 @@ pub fn count(lines: &[String], role: &str) -> usize {
         .count()
 }
 
+/// Whether the recorded process is alive. A record without a creation time, or a process
+/// whose state cannot be read, fails the test: only a proof of death counts as dead.
+pub fn alive(r: &Record) -> bool {
+    assert_ne!(r.created, 0, "record without a creation time: {r:?}");
+    run::is_alive(r.pid, r.created).unwrap_or_else(|e| panic!("cannot tell if {r:?} lives: {e}"))
+}
+
 /// Every process the pid file names is dead within 2 s of `t0`, checked by PID and creation
 /// time; then, after a pause, again (a late record would name a process that escaped).
 /// Returns the number of distinct processes checked.
 pub fn assert_dead_within_2s(pidfile: &std::path::Path, t0: Instant, min: usize) -> usize {
     let deadline = t0 + Duration::from_secs(2);
     loop {
-        let alive: Vec<Record> = records(pidfile)
-            .into_iter()
-            .filter(|r| run::is_alive(r.pid, r.created))
-            .collect();
+        let alive: Vec<Record> = records(pidfile).into_iter().filter(alive).collect();
         if alive.is_empty() {
             break;
         }
@@ -140,10 +144,7 @@ pub fn assert_dead_within_2s(pidfile: &std::path::Path, t0: Instant, min: usize)
     }
     std::thread::sleep(Duration::from_millis(300));
     let all = records(pidfile);
-    let alive: Vec<&Record> = all
-        .iter()
-        .filter(|r| run::is_alive(r.pid, r.created))
-        .collect();
+    let alive: Vec<&Record> = all.iter().filter(|r| alive(r)).collect();
     assert!(alive.is_empty(), "alive after the recheck: {alive:?}");
     let mut distinct: Vec<(u32, u64)> = all.iter().map(|r| (r.pid, r.created)).collect();
     distinct.sort_unstable();

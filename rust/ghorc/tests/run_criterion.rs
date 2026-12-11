@@ -159,7 +159,7 @@ fn memory_limit_is_named() {
 fn process_limit_is_named() {
     let mut s = spec("procs", &["procs", "--n", "20", "--linger-ms", "20000"]);
     s.limits.processes_max = 8;
-    // The job counter may show one more for a moment: the refused process is counted and dies.
+    // The job counter may show one more for a moment (the refused process); the peak is capped.
     let r = run::start(&s, Hooks::default()).expect("start");
     let snap = r.wait_timeout(LONG).expect("finished");
     assert_eq!(
@@ -170,7 +170,7 @@ fn process_limit_is_named() {
         }),
         "{snap:?}"
     );
-    assert!(snap.peak_processes >= 8, "{snap:?}");
+    assert_eq!(snap.peak_processes, 8, "{snap:?}");
     assert_dead_within_2s(&pids_of(&s), Instant::now(), 2);
 }
 
@@ -192,10 +192,7 @@ fn neighbour_survives_the_cancel_of_the_first() {
     let theirs = records(&pids_of(&b));
     assert!(theirs.len() >= 3);
     for rec in &theirs {
-        assert!(
-            run::is_alive(rec.pid, rec.created),
-            "neighbour process died: {rec:?}"
-        );
+        assert!(alive(rec), "neighbour process died: {rec:?}");
     }
     let snap = rb.snapshot();
     assert_eq!(snap.outcome, None);

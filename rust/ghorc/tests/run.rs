@@ -172,7 +172,8 @@ fn first_recorded_outcome_wins() {
         let seen = seen.clone();
         Hooks {
             on_outcome: Some(Box::new(move |o: &Outcome| {
-                seen.lock().unwrap().push(o.clone())
+                seen.lock().unwrap().push(o.clone());
+                Ok(())
             })),
             ..Default::default()
         }
@@ -219,7 +220,8 @@ fn before_resume_sees_the_suspended_process() {
         before_resume: Some(Box::new(move |st: run::Started| {
             std::thread::sleep(Duration::from_millis(300));
             // Suspended: alive, and no code of it has run (it records itself first thing).
-            let alive = run::is_alive(st.pid, run::creation_time(st.pid).unwrap_or(0));
+            let created = run::creation_time(st.pid).expect("creation time");
+            let alive = run::is_alive(st.pid, created).expect("liveness");
             *g.lock().unwrap() = Some((st.pid, alive, lines(&pids2).len()));
         })),
         ..Default::default()
@@ -342,4 +344,107 @@ fn cpu_ceiling_holds_and_changes_while_running() {
     );
     r.cancel(None);
     r.wait();
+}
+
+#[test]
+fn liveness_needs_a_proof_of_death() {
+    let s = spec("liveness", &["sleep", "--ms", "60000"]);
+    let r = run::start(&s, Hooks::default()).expect("start");
+    let created = run::creation_time(r.pid()).expect("creation time");
+    assert!(run::is_alive(r.pid(), created).expect("alive"));
+    // No creation time: not a proof of anything.
+    assert!(run::is_alive(r.pid(), 0).is_err());
+    // The same PID with another creation time names another process.
+    assert!(!run::is_alive(r.pid(), created + 1).expect("other process"));
+    assert!(r.cancel(None));
+    r.wait_timeout(LONG).expect("finished");
+    assert!(!run::is_alive(r.pid(), created).expect("dead"));
+    // A PID no process has (PIDs are multiples of 4).
+    assert!(!run::is_alive(0xFFFF_FFF3, 1).expect("no such pid"));
+}
+
+#[test]
+#[should_panic(expected = "record without a creation time")]
+fn a_record_without_creation_time_fails_the_check() {
+    let d = dir("zero-created");
+    std::fs::write(pidfile(&d), format!("main {} 0\n", std::process::id())).unwrap();
+    assert_dead_within_2s(&pidfile(&d), Instant::now(), 0);
+}
+
+/// Stage 2 records the outcome under its database lock and reads snapshots under the same
+/// lock: the hook must not run under the run's lock.
+#[test]
+fn the_outcome_hook_runs_outside_the_run_lock() {
+    let db = Arc::new(Mutex::new(()));
+    let d2 = db.clone();
+    let hooks = Hooks {
+        on_outcome: Some(Box::new(move |_: &Outcome| {
+            let _db = d2.lock().unwrap();
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let r = Arc::new(
+        run::start(&spec("hook-lock", &["sleep", "--ms", "60000"]), hooks).expect("start"),
+    );
+    let guard = db.lock().unwrap();
+    let rc = r.clone();
+    let canceller = std::thread::spawn(move || rc.cancel(Some("db".into())));
+    // Let the cancel reach the hook, which now waits for the database.
+    std::thread::sleep(Duration::from_millis(300));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rs = r.clone();
+    std::thread::spawn(move || tx.send(rs.snapshot()).unwrap());
+    let snap = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("snapshot blocked while the hook waits");
+    // Decided but not yet recorded: invisible until the hook returns.
+    assert_eq!(snap.outcome, None);
+    assert!(!r.cancel(None), "a second outcome won while the hook ran");
+    drop(guard);
+    assert!(canceller.join().unwrap());
+    let snap = r.wait_timeout(LONG).expect("finished");
+    assert_eq!(
+        snap.outcome,
+        Some(Outcome::Cancelled {
+            reason: Some("db".into())
+        })
+    );
+    assert_eq!(snap.outcome_hook_error, None);
+}
+
+#[test]
+fn a_failing_or_panicking_outcome_hook_does_not_stop_the_run() {
+    let failing = Hooks {
+        on_outcome: Some(Box::new(|_: &Outcome| Err("disk full".to_string()))),
+        ..Default::default()
+    };
+    let r = run::start(&spec("hook-err", &["exit", "--code", "0"]), failing).expect("start");
+    let snap = r.wait_timeout(LONG).expect("finished");
+    assert_eq!(snap.outcome, Some(Outcome::Succeeded));
+    assert_eq!(snap.outcome_hook_error.as_deref(), Some("disk full"));
+
+    let s = spec(
+        "hook-panic",
+        &["tree", "--parent-ms", "60000", "--linger-ms", "60000"],
+    );
+    let panicking = Hooks {
+        on_outcome: Some(Box::new(|_: &Outcome| panic!("hook bug"))),
+        ..Default::default()
+    };
+    let r = run::start(&s, panicking).expect("start");
+    assert!(
+        wait_lines(&pids_of(&s), LONG, |l| count(l, "sleep") >= 1),
+        "tree did not grow"
+    );
+    let t0 = Instant::now();
+    assert!(r.cancel(None));
+    let snap = r.wait_timeout(LONG).expect("finished despite the panic");
+    assert_eq!(snap.outcome, Some(Outcome::Cancelled { reason: None }));
+    assert_eq!(
+        snap.outcome_hook_error.as_deref(),
+        Some("on_outcome panicked: hook bug")
+    );
+    assert!(snap.finished && !snap.tree_stuck);
+    assert_dead_within_2s(&pids_of(&s), t0, 3);
 }
