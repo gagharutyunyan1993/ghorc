@@ -1,0 +1,13 @@
+{
+  "proto": 1,
+  "id": "c-0011",
+  "cmd": "session",
+  "args": {
+    "session_id": "5b1e7c2a",
+    "cwd": "D:/work/demo",
+    "project": "demo",
+    "status": "waiting_permission",
+    "hook_event": "PermissionRequest",
+    "message": "Claude needs your permission to use Bash"
+  }
+}

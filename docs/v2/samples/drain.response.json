@@ -1,0 +1,10 @@
+{
+  "proto": 1,
+  "id": "c-0009",
+  "ok": true,
+  "result": {
+    "state": "draining",
+    "running": 2,
+    "queued": 1
+  }
+}

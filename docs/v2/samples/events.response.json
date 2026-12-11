@@ -1,0 +1,95 @@
+{
+  "proto": 1,
+  "id": "c-0007",
+  "ok": true,
+  "result": {
+    "events": [
+      {
+        "seq": 1201,
+        "at": "2026-12-11T09:30:00.120Z",
+        "kind": "run_queued",
+        "project": "demo",
+        "run_id": "t42-a1",
+        "task": "t42",
+        "wait_reason": "machine_slots"
+      },
+      {
+        "seq": 1202,
+        "at": "2026-12-11T09:30:00.480Z",
+        "kind": "run_started",
+        "project": "demo",
+        "run_id": "t42-a1",
+        "pid": 18324,
+        "deadline_at": "2026-12-11T10:30:00.480Z"
+      },
+      {
+        "seq": 1203,
+        "at": "2026-12-11T09:38:02.000Z",
+        "kind": "run_silent",
+        "project": "demo",
+        "run_id": "t50-a1",
+        "silent_since": "2026-12-11T09:28:02.000Z"
+      },
+      {
+        "seq": 1204,
+        "at": "2026-12-11T09:38:02.001Z",
+        "kind": "alert_raised",
+        "alert": {
+          "id": "a-77",
+          "kind": "run_silent",
+          "since": "2026-12-11T09:38:02.000Z",
+          "project": "demo",
+          "run_id": "t50-a1",
+          "message": "no output for 10 min"
+        }
+      },
+      {
+        "seq": 1205,
+        "at": "2026-12-11T09:39:10.000Z",
+        "kind": "run_output_resumed",
+        "project": "demo",
+        "run_id": "t50-a1"
+      },
+      {
+        "seq": 1206,
+        "at": "2026-12-11T09:39:10.001Z",
+        "kind": "alert_cleared",
+        "alert_id": "a-77"
+      },
+      {
+        "seq": 1207,
+        "at": "2026-12-11T09:40:00.000Z",
+        "kind": "session_status",
+        "session_id": "5b1e7c2a",
+        "status": "waiting_permission"
+      },
+      {
+        "seq": 1208,
+        "at": "2026-12-11T09:41:12.003Z",
+        "kind": "run_cancel_requested",
+        "project": "demo",
+        "run_id": "t42-a1"
+      },
+      {
+        "seq": 1209,
+        "at": "2026-12-11T09:41:13.200Z",
+        "kind": "run_finished",
+        "project": "demo",
+        "run_id": "t42-a1",
+        "outcome": {
+          "kind": "cancelled",
+          "reason": "superseded by t42-a2"
+        }
+      },
+      {
+        "seq": 1210,
+        "at": "2026-12-11T09:45:00.000Z",
+        "kind": "daemon_state",
+        "state": "draining"
+      }
+    ],
+    "oldest_seq": 402,
+    "latest_seq": 1210,
+    "epoch": "db-7f3a91c2"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "proto": 1,
+  "id": "c-0012",
+  "cmd": "hold",
+  "args": {
+    "class": "heavy",
+    "label": "cargo test",
+    "pid": 22100,
+    "pid_created_at": 1796981499850,
+    "key": "heavy-22100-1"
+  }
+}

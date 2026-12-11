@@ -1,0 +1,48 @@
+{
+  "proto": 1,
+  "id": "c-0003",
+  "ok": true,
+  "result": {
+    "run": {
+      "project": "demo",
+      "run_id": "t42-a1",
+      "task": "t42",
+      "cmd": [
+        "claude",
+        "-p",
+        "--output-format",
+        "stream-json"
+      ],
+      "cwd": "D:/work/demo/wt/t42-a1",
+      "slot": "normal",
+      "priority": 0,
+      "limits": {
+        "memory_mib": 8192,
+        "cpu_max_percent": 60,
+        "processes_warn": 96,
+        "processes_max": 150,
+        "log_max_bytes": 52428800
+      },
+      "timeout_s": 3600,
+      "start_within_s": 900,
+      "silence_s": 600,
+      "fingerprint": "9f2c1e0a7b5d4c38",
+      "state": "running",
+      "silent": false,
+      "submitted_at": "2026-12-11T09:30:00.120Z",
+      "started_at": "2026-12-11T09:30:00.480Z",
+      "deadline_at": "2026-12-11T10:30:00.480Z",
+      "pid": 18324,
+      "peak_memory_mib": 412,
+      "peak_processes": 7,
+      "log": {
+        "stdout_bytes": 48213,
+        "stderr_bytes": 0,
+        "truncated": false
+      },
+      "memory_mib": 388,
+      "processes": 6,
+      "cpu_percent": 21
+    }
+  }
+}

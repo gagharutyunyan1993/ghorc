@@ -1,0 +1,14 @@
+{
+  "proto": 1,
+  "id": "c-0102",
+  "ok": false,
+  "error": {
+    "code": "draining",
+    "message": "daemon is draining; no new runs until it restarts",
+    "retry": "later",
+    "details": {
+      "running": 2,
+      "queued": 1
+    }
+  }
+}

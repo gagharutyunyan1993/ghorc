@@ -1,0 +1,15 @@
+{
+  "proto": 1,
+  "id": "c-0006",
+  "ok": true,
+  "result": {
+    "stream": "stdout",
+    "path": "C:/Users/Developer/AppData/Local/ghorc/runs/demo/t42-a1/stdout.log",
+    "offset": 48000,
+    "next_offset": 48213,
+    "size": 48213,
+    "data": "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Tests pass.\"}]}}\n{\"type\":\"result\",\"subtype\":\"success\"}\n",
+    "truncated": false,
+    "complete": false
+  }
+}

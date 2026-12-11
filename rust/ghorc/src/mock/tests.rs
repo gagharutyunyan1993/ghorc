@@ -1,0 +1,885 @@
+//! State of the mock server, driven by an explicit clock: no pipe, no waiting.
+
+use super::*;
+
+const T0: u64 = 1_000_000_000_000; // 2001-09-09T01:46:40Z
+
+fn mock(slots: u32) -> Mock {
+    Mock::new(
+        MockOptions {
+            slots,
+            ..MockOptions::default()
+        },
+        T0,
+    )
+}
+
+fn frame(proto: u32, cmd: &str, args: Value) -> Vec<u8> {
+    serde_json::to_vec(&json!({"proto": proto, "id": "t-1", "cmd": cmd, "args": args})).unwrap()
+}
+
+/// Sends a request at `T0 + at_s` seconds; returns the parsed response.
+fn call(m: &mut Mock, at_s: u64, cmd: &str, args: Value) -> Value {
+    let out = m
+        .handle(T0 + at_s * 1000, &frame(PROTO, cmd, args))
+        .expect("answered");
+    serde_json::from_slice(&out).unwrap()
+}
+
+fn run_args(id: &str, sleep_s: &str) -> Value {
+    json!({
+        "project": "demo", "run_id": id, "cmd": ["mock:sleep", sleep_s],
+        "cwd": "C:/work", "timeout_s": 3600,
+    })
+}
+
+fn submit(m: &mut Mock, at_s: u64, args: Value) -> Value {
+    let r = call(m, at_s, "submit", args);
+    assert_eq!(r["ok"], true, "{r}");
+    r["result"].clone()
+}
+
+fn get(m: &mut Mock, at_s: u64, id: &str) -> Value {
+    let r = call(m, at_s, "get", json!({"project": "demo", "run_id": id}));
+    assert_eq!(r["ok"], true, "{r}");
+    r["result"]["run"].clone()
+}
+
+fn kinds(m: &mut Mock, at_s: u64) -> Vec<(u64, String, String)> {
+    let r = call(m, at_s, "events", json!({"after": 0}));
+    r["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["seq"].as_u64().unwrap(),
+                e["kind"].as_str().unwrap().to_string(),
+                e["run_id"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect()
+}
+
+fn error_code(r: &Value) -> &str {
+    assert_eq!(r["ok"], false, "{r}");
+    r["error"]["code"].as_str().unwrap()
+}
+
+#[test]
+fn time_format_matches_the_contract() {
+    assert_eq!(rfc3339(T0 + 123), "2001-09-09T01:46:40.123Z");
+    assert_eq!(rfc3339(0), "1970-01-01T00:00:00.000Z");
+    // 2026-12-11T09:30:00.120Z
+    assert_eq!(rfc3339(1_796_981_400_120), "2026-12-11T09:30:00.120Z");
+    assert_eq!(rfc3339(951_782_400_000), "2000-02-29T00:00:00.000Z");
+}
+
+#[test]
+fn run_sleeps_the_asked_seconds_then_succeeds() {
+    let mut m = mock(2);
+    let r = submit(&mut m, 0, run_args("a", "5"));
+    assert_eq!(r["created"], true);
+    assert_eq!(r["run"]["state"], "running");
+    assert_eq!(r["run"]["started_at"], rfc3339(T0));
+    assert_eq!(r["run"]["deadline_at"], rfc3339(T0 + 3_600_000));
+    assert_eq!(get(&mut m, 4, "a")["state"], "running");
+    let done = get(&mut m, 6, "a");
+    assert_eq!(done["state"], "finished");
+    assert_eq!(done["outcome"], json!({"kind": "succeeded"}));
+    // Stamped with the moment it was due, not the moment somebody looked.
+    assert_eq!(done["finished_at"], rfc3339(T0 + 5_000));
+}
+
+#[test]
+fn sleep_past_the_timeout_is_timed_out_and_foreign_programs_fail_to_start() {
+    let mut m = mock(2);
+    let mut slow = run_args("slow", "100");
+    slow["timeout_s"] = json!(10);
+    submit(&mut m, 0, slow);
+    let done = get(&mut m, 11, "slow");
+    assert_eq!(
+        done["outcome"],
+        json!({"kind": "timed_out", "timeout_s": 10})
+    );
+    assert_eq!(done["finished_at"], rfc3339(T0 + 10_000));
+
+    let mut other = run_args("other", "1");
+    other["cmd"] = json!(["cargo", "test"]);
+    let r = submit(&mut m, 12, other);
+    assert_eq!(r["run"]["state"], "finished");
+    assert_eq!(r["run"]["outcome"]["kind"], "start_failed");
+    assert!(r["run"].get("started_at").is_none());
+}
+
+#[test]
+fn same_key_same_request_is_the_same_record() {
+    let mut m = mock(2);
+    let first = submit(&mut m, 0, run_args("a", "30"));
+    let again = submit(&mut m, 1, run_args("a", "30"));
+    assert_eq!(again["created"], false);
+    assert_eq!(again["run"], first["run"]);
+    let list = call(&mut m, 2, "list", json!({}));
+    assert_eq!(list["result"]["runs"].as_array().unwrap().len(), 1);
+    // Starts once: one run_started event.
+    let started = kinds(&mut m, 2)
+        .iter()
+        .filter(|k| k.1 == "run_started")
+        .count();
+    assert_eq!(started, 1);
+}
+
+#[test]
+fn fingerprint_is_the_request_as_sent_without_defaults() {
+    let mut m = mock(2);
+    let plain = submit(&mut m, 0, run_args("a", "30"));
+    // Another key order is the same canonical JSON.
+    let raw = br#"{"proto":1,"id":"t-2","cmd":"submit","args":{"timeout_s":3600,"cwd":"C:/work","cmd":["mock:sleep","30"],"run_id":"a","project":"demo"}}"#;
+    let r: Value = serde_json::from_slice(&m.handle(T0 + 1000, raw).unwrap()).unwrap();
+    assert_eq!(r["result"]["created"], false, "{r}");
+    // An explicit default is not filled in for the absent field: another request.
+    let mut explicit = run_args("a", "30");
+    explicit["priority"] = json!(0);
+    assert_eq!(error_code(&call(&mut m, 1, "submit", explicit)), "conflict");
+
+    let mut other = run_args("a", "30");
+    other["timeout_s"] = json!(60);
+    let r = call(&mut m, 2, "submit", other);
+    assert_eq!(error_code(&r), "conflict");
+    assert_eq!(r["error"]["retry"], "never");
+    assert_eq!(
+        r["error"]["details"],
+        json!({"project": "demo", "run_id": "a", "fingerprint": plain["run"]["fingerprint"]})
+    );
+    // The stored record did not change.
+    assert_eq!(get(&mut m, 3, "a")["timeout_s"], 3600);
+    // cmd order matters.
+    let mut swapped = run_args("a", "30");
+    swapped["cmd"] = json!(["30", "mock:sleep"]);
+    assert_eq!(error_code(&call(&mut m, 4, "submit", swapped)), "conflict");
+}
+
+#[test]
+fn queue_waits_for_a_slot_then_starts_in_priority_order() {
+    let mut m = mock(1);
+    submit(&mut m, 0, run_args("a", "10"));
+    let b = submit(&mut m, 1, run_args("b", "10"));
+    assert_eq!(b["run"]["state"], "queued");
+    assert_eq!(b["run"]["wait_reason"], "machine_slots");
+    let mut urgent = run_args("c", "10");
+    urgent["priority"] = json!(5);
+    submit(&mut m, 2, urgent);
+    // a ends at 10; c (priority) starts before b at that very moment.
+    assert_eq!(get(&mut m, 11, "c")["started_at"], rfc3339(T0 + 10_000));
+    assert_eq!(get(&mut m, 11, "b")["state"], "queued");
+    assert_eq!(get(&mut m, 21, "b")["started_at"], rfc3339(T0 + 20_000));
+    let status = call(&mut m, 21, "status", json!({}));
+    assert_eq!(status["result"]["slots"]["total"], 1);
+    assert_eq!(status["result"]["slots"]["used"], 1);
+}
+
+#[test]
+fn heavy_run_waits_for_the_heavy_slot_while_normal_runs_pass() {
+    let mut m = mock(3);
+    let mut h1 = run_args("h1", "50");
+    h1["slot"] = json!("heavy");
+    let mut h2 = run_args("h2", "50");
+    h2["slot"] = json!("heavy");
+    submit(&mut m, 0, h1);
+    let r = submit(&mut m, 1, h2);
+    assert_eq!(r["run"]["wait_reason"], "heavy_slot");
+    assert_eq!(
+        submit(&mut m, 2, run_args("n", "50"))["run"]["state"],
+        "running"
+    );
+    let status = call(&mut m, 3, "status", json!({}));
+    assert_eq!(
+        status["result"]["slots"]["heavy"]["holders"],
+        json!([{"project": "demo", "run_id": "h1", "pid": 40001, "since": rfc3339(T0)}])
+    );
+}
+
+#[test]
+fn cancelling_a_queued_run_never_starts_it_and_the_neighbour_keeps_running() {
+    let mut m = mock(1);
+    submit(&mut m, 0, run_args("a", "60"));
+    submit(&mut m, 1, run_args("b", "60"));
+    submit(&mut m, 2, run_args("c", "60"));
+    let r = call(
+        &mut m,
+        3,
+        "cancel",
+        json!({"project": "demo", "run_id": "b", "reason": "dup"}),
+    );
+    let b = &r["result"]["run"];
+    assert_eq!(b["state"], "finished");
+    assert_eq!(b["outcome"], json!({"kind": "cancelled", "reason": "dup"}));
+    assert!(b.get("started_at").is_none());
+    assert_eq!(get(&mut m, 4, "a")["state"], "running");
+    assert_eq!(get(&mut m, 4, "c")["state"], "queued");
+    // Idempotent: the second cancel returns the record as it is.
+    let again = call(
+        &mut m,
+        5,
+        "cancel",
+        json!({"project": "demo", "run_id": "b"}),
+    );
+    assert_eq!(again["result"]["run"], *b);
+    // b has no run_started event; cancelling the running a hands the slot to c.
+    let r = call(
+        &mut m,
+        6,
+        "cancel",
+        json!({"project": "demo", "run_id": "a"}),
+    );
+    assert_eq!(r["result"]["run"]["state"], "finished");
+    assert!(r["result"]["run"]["cancel_requested_at"].is_string());
+    assert_eq!(get(&mut m, 6, "c")["state"], "running");
+    let ev = kinds(&mut m, 6);
+    assert!(!ev.iter().any(|(_, k, id)| k == "run_started" && id == "b"));
+    assert!(
+        ev.iter()
+            .any(|(_, k, id)| k == "run_cancel_requested" && id == "a")
+    );
+    // Unknown key.
+    let r = call(
+        &mut m,
+        7,
+        "cancel",
+        json!({"project": "demo", "run_id": "zz"}),
+    );
+    assert_eq!(error_code(&r), "not_found");
+}
+
+#[test]
+fn other_protocol_version_is_refused_without_effect_except_hello() {
+    let mut m = Mock::new(
+        MockOptions {
+            proto: 2,
+            ..MockOptions::default()
+        },
+        T0,
+    );
+    let out = m
+        .handle(T0, &frame(1, "submit", run_args("a", "5")))
+        .unwrap();
+    let r: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(error_code(&r), "version_mismatch");
+    assert_eq!(r["error"]["retry"], "later");
+    assert_eq!(
+        r["error"]["details"],
+        json!({"client_proto": 1, "daemon_proto": 2})
+    );
+    assert_eq!(r["proto"], 2);
+    // Hello answers any version and tells the daemon's.
+    let out = m.handle(T0, &frame(1, "hello", json!({}))).unwrap();
+    let r: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["result"]["proto"], 2);
+    // A client of the daemon's own version gets through, and sees nothing was created.
+    let out = m.handle(T0, &frame(2, "list", json!({}))).unwrap();
+    let r: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(r["result"]["runs"], json!([]));
+    assert_eq!(r["result"]["as_of_seq"], 0);
+}
+
+#[test]
+fn events_window_cursor_and_expiry() {
+    let mut m = Mock::new(
+        MockOptions {
+            slots: 4,
+            event_window: 3,
+            ..MockOptions::default()
+        },
+        T0,
+    );
+    // Each instant run makes two events (run_started, run_finished).
+    for i in 0..4 {
+        submit(&mut m, 0, run_args(&format!("r{i}"), "0"));
+    }
+    let r = call(&mut m, 1, "events", json!({"after": 7}));
+    assert_eq!(r["result"]["events"].as_array().unwrap().len(), 1);
+    assert_eq!(r["result"]["latest_seq"], 8);
+    assert_eq!(r["result"]["oldest_seq"], 6);
+    // after = oldest - 1 is the first cursor still valid; below it events were lost.
+    assert_eq!(call(&mut m, 1, "events", json!({"after": 5}))["ok"], true);
+    let r = call(&mut m, 1, "events", json!({"after": 2}));
+    assert_eq!(error_code(&r), "cursor_expired");
+    assert_eq!(r["error"]["retry"], "never");
+    assert_eq!(
+        r["error"]["details"],
+        json!({"oldest_seq": 6, "latest_seq": 8, "epoch": m.epoch})
+    );
+    // A cursor ahead of the daemon means its database was recreated.
+    assert_eq!(
+        error_code(&call(&mut m, 1, "events", json!({"after": 99}))),
+        "cursor_expired"
+    );
+    // after = 0 reads from the oldest stored event and never expires.
+    let r = call(&mut m, 1, "events", json!({"after": 0}));
+    assert_eq!(r["result"]["events"][0]["seq"], 6);
+    assert_eq!(r["result"]["epoch"], m.epoch.as_str());
+    // A cursor of another epoch (another database) is expired even inside the window.
+    let r = call(&mut m, 1, "events", json!({"after": 7, "epoch": "other"}));
+    assert_eq!(error_code(&r), "cursor_expired");
+    let same = json!({"after": 7, "epoch": m.epoch});
+    assert_eq!(call(&mut m, 1, "events", same)["ok"], true);
+    // list tells where to continue.
+    let list = call(&mut m, 1, "list", json!({}));
+    assert_eq!(list["result"]["as_of_seq"], 8);
+    assert_eq!(list["result"]["epoch"], m.epoch.as_str());
+    assert_eq!(list["result"]["runs"][0]["run_id"], "r3");
+    // limit
+    let r = call(&mut m, 1, "events", json!({"after": 5, "limit": 2}));
+    assert_eq!(r["result"]["events"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn dropped_reply_still_executes_and_counts_down() {
+    let mut m = Mock::new(
+        MockOptions {
+            drop_reply: BTreeMap::from([("submit".to_string(), 1)]),
+            ..MockOptions::default()
+        },
+        T0,
+    );
+    let first = m.handle(T0, &frame(PROTO, "submit", run_args("a", "30")));
+    assert!(first.is_none(), "reply must be swallowed");
+    // The run exists nevertheless.
+    assert_eq!(get(&mut m, 1, "a")["state"], "running");
+    // The repeat is answered and is the same record.
+    let again = submit(&mut m, 2, run_args("a", "30"));
+    assert_eq!(again["created"], false);
+    let list = call(&mut m, 3, "list", json!({}));
+    assert_eq!(list["result"]["runs"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn drain_refuses_new_runs_and_keeps_the_queue() {
+    let mut m = mock(1);
+    submit(&mut m, 0, run_args("a", "5"));
+    submit(&mut m, 0, run_args("b", "5"));
+    let r = call(&mut m, 1, "drain", json!({}));
+    assert_eq!(
+        r["result"],
+        json!({"state": "draining", "running": 1, "queued": 1})
+    );
+    assert_eq!(
+        call(&mut m, 1, "drain", json!({}))["result"]["state"],
+        "draining"
+    );
+    let r = call(&mut m, 1, "submit", run_args("c", "5"));
+    assert_eq!(error_code(&r), "draining");
+    assert_eq!(r["error"]["details"], json!({"running": 1, "queued": 1}));
+    // A repeat of an existing key is still answered.
+    assert_eq!(submit(&mut m, 1, run_args("a", "5"))["created"], false);
+    // a finishes; b does not start.
+    let b = get(&mut m, 10, "b");
+    assert_eq!(b["state"], "queued");
+    assert_eq!(b["wait_reason"], "draining");
+    assert_eq!(get(&mut m, 10, "a")["state"], "finished");
+    // One daemon_state event even after two drains.
+    let n = kinds(&mut m, 10)
+        .iter()
+        .filter(|k| k.1 == "daemon_state")
+        .count();
+    assert_eq!(n, 1);
+}
+
+#[test]
+fn bad_frames_are_invalid_request_with_the_id_when_there_is_one() {
+    let mut m = mock(1);
+    let bad = |m: &mut Mock, raw: &str| -> Value {
+        serde_json::from_slice(&m.handle(T0, raw.as_bytes()).unwrap()).unwrap()
+    };
+    let r = bad(&mut m, "not json");
+    assert_eq!(error_code(&r), "invalid_request");
+    assert!(r["id"].is_null());
+    let r = bad(
+        &mut m,
+        r#"{"proto":1,"id":"x","cmd":"frobnicate","args":{}}"#,
+    );
+    assert_eq!(error_code(&r), "invalid_request");
+    assert_eq!(r["id"], "x");
+    let r = bad(&mut m, r#"{"proto":1,"id":"x","cmd":"get","args":[]}"#);
+    assert_eq!(r["error"]["details"], json!({"field": "args"}));
+    let r = bad(
+        &mut m,
+        r#"{"proto":1,"id":"x","cmd":"get","args":{"project":"p"}}"#,
+    );
+    assert_eq!(error_code(&r), "invalid_request");
+    let r = bad(
+        &mut m,
+        &format!(
+            r#"{{"proto":1,"id":"{}","cmd":"status","args":{{}}}}"#,
+            "i".repeat(65)
+        ),
+    );
+    assert_eq!(error_code(&r), "invalid_request");
+    let mut args = run_args("a", "1");
+    args["cwd"] = json!("relative/dir");
+    assert_eq!(
+        error_code(&call(&mut m, 0, "submit", args)),
+        "invalid_request"
+    );
+    let r: Value = serde_json::from_slice(&m.too_large()).unwrap();
+    assert_eq!(error_code(&r), "invalid_request");
+    assert!(r["id"].is_null());
+    assert_eq!(
+        error_code(&call(
+            &mut m,
+            0,
+            "get",
+            json!({"project": "demo", "run_id": "no"})
+        )),
+        "not_found"
+    );
+    let r = call(
+        &mut m,
+        0,
+        "logs",
+        json!({"project": "d", "run_id": "r", "offset": 1, "tail_bytes": 1}),
+    );
+    assert_eq!(error_code(&r), "invalid_request");
+}
+
+#[test]
+fn heartbeat_session_status_and_logs() {
+    let mut m = mock(2);
+    let r = call(
+        &mut m,
+        5,
+        "heartbeat",
+        json!({"project": "demo", "interval_s": 10, "ready": 2, "running": 1}),
+    );
+    assert_eq!(r["result"]["received_at"], rfc3339(T0 + 5000));
+    let st = call(&mut m, 20, "status", json!({}));
+    assert_eq!(st["result"]["engines"][0]["state"], "alive");
+    let st = call(&mut m, 40, "status", json!({}));
+    assert_eq!(st["result"]["engines"][0]["state"], "missed");
+    let s = json!({"session_id": "s1", "cwd": "C:/w", "status": "working"});
+    assert_eq!(call(&mut m, 6, "session", s)["ok"], true);
+    assert_eq!(
+        call(&mut m, 6, "status", json!({}))["result"]["sessions"][0]["session_id"],
+        "s1"
+    );
+    let ended = json!({"session_id": "s1", "cwd": "C:/w", "status": "ended"});
+    call(&mut m, 7, "session", ended);
+    assert_eq!(
+        call(&mut m, 7, "status", json!({}))["result"]["sessions"],
+        json!([])
+    );
+    submit(&mut m, 8, run_args("a", "1"));
+    let l = call(&mut m, 8, "logs", json!({"project": "demo", "run_id": "a"}));
+    assert_eq!(l["result"]["complete"], false);
+    assert_eq!(l["result"]["stream"], "stdout");
+}
+
+#[test]
+fn options_parse() {
+    let args: Vec<String> = "--pipe X --slots 3 --event-window 7 --proto 2 --drop-reply submit:2 --drop-reply get --lifetime-s 9"
+        .split(' ')
+        .map(String::from)
+        .collect();
+    let (o, life) = parse_options(&args).unwrap();
+    assert_eq!(
+        (o.pipe.as_str(), o.slots, o.event_window, o.proto, life),
+        ("X", 3, 7, 2, 9)
+    );
+    assert_eq!(o.drop_reply["submit"], 2);
+    assert_eq!(o.drop_reply["get"], 1);
+    assert!(parse_options(&["--nope".to_string()]).is_err());
+    assert!(parse_options(&["--slots".to_string()]).is_err());
+}
+
+#[test]
+fn empty_window_and_after_zero() {
+    let mut m = mock(1);
+    let r = call(&mut m, 0, "events", json!({"after": 0}));
+    assert_eq!(r["result"]["events"], json!([]));
+    assert_eq!(
+        (
+            r["result"]["oldest_seq"].clone(),
+            r["result"]["latest_seq"].clone()
+        ),
+        (json!(1), json!(0))
+    );
+}
+
+#[test]
+fn other_version_is_refused_before_its_args_are_read() {
+    // Finding 3: unknown command and args of version 2 -> version_mismatch, not invalid_request.
+    let mut m = mock(1);
+    let out = m
+        .handle(T0, br#"{"proto":2,"id":"x","cmd":"hold","args":{}}"#)
+        .unwrap();
+    let r: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(error_code(&r), "version_mismatch");
+    assert_eq!(r["id"], "x");
+    assert_eq!(r["error"]["retry"], "later");
+    assert_eq!(Retry::Later.exit_code(), 75);
+    let out = m
+        .handle(T0, br#"{"proto":2,"id":"y","cmd":"frobnicate","args":[1]}"#)
+        .unwrap();
+    let r: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(error_code(&r), "version_mismatch");
+    // hello answers any version, also with args it does not know.
+    let out = m
+        .handle(
+            T0,
+            br#"{"proto":7,"id":"h","cmd":"hello","args":{"new":1}}"#,
+        )
+        .unwrap();
+    let r: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(r["ok"], true);
+    // Same version, bad args: invalid_request that still echoes the id.
+    let out = m
+        .handle(T0, br#"{"proto":1,"id":"z","cmd":"hold","args":{}}"#)
+        .unwrap();
+    let r: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(error_code(&r), "invalid_request");
+    assert_eq!(r["id"], "z");
+    // Nothing was executed.
+    assert_eq!(kinds(&mut m, 0), vec![]);
+}
+
+#[test]
+fn a_run_that_cannot_start_in_time_expires_and_never_starts() {
+    let mut m = mock(1);
+    submit(&mut m, 0, run_args("a", "100"));
+    let mut late = run_args("b", "5");
+    late["start_within_s"] = json!(30);
+    let b = submit(&mut m, 1, late);
+    assert_eq!(b["run"]["state"], "queued");
+    assert_eq!(b["run"]["start_within_s"], 30);
+    let b = get(&mut m, 40, "b");
+    assert_eq!(b["state"], "finished");
+    assert_eq!(
+        b["outcome"],
+        json!({"kind": "expired", "start_within_s": 30})
+    );
+    assert_eq!(b["finished_at"], rfc3339(T0 + 31_000));
+    assert!(b.get("started_at").is_none());
+    assert!(
+        !kinds(&mut m, 40)
+            .iter()
+            .any(|(_, k, id)| k == "run_started" && id == "b")
+    );
+    // In time: it starts when the slot frees.
+    let mut ok = run_args("c", "5");
+    ok["start_within_s"] = json!(120);
+    submit(&mut m, 41, ok);
+    assert_eq!(get(&mut m, 101, "c")["started_at"], rfc3339(T0 + 100_000));
+    let mut zero = run_args("d", "5");
+    zero["start_within_s"] = json!(0);
+    assert_eq!(
+        error_code(&call(&mut m, 102, "submit", zero)),
+        "invalid_request"
+    );
+}
+
+#[test]
+fn cancel_of_an_unknown_key_closes_it_for_a_late_submit() {
+    let mut m = mock(1);
+    let r = call(
+        &mut m,
+        0,
+        "cancel",
+        json!({"project": "demo", "run_id": "lost"}),
+    );
+    assert_eq!(error_code(&r), "not_found");
+    let r = call(&mut m, 1, "submit", run_args("lost", "5"));
+    assert_eq!(error_code(&r), "conflict");
+    assert_eq!(r["error"]["details"]["closed"], true);
+    assert_eq!(kinds(&mut m, 1), vec![]);
+    let long = "x".repeat(201);
+    let r = call(
+        &mut m,
+        2,
+        "cancel",
+        json!({"project": "demo", "run_id": "a", "reason": long}),
+    );
+    assert_eq!(error_code(&r), "invalid_request");
+}
+
+#[test]
+fn env_names_ignore_case_and_anthropic_needs_consent() {
+    let mut m = mock(1);
+    let bad = [
+        json!({"inherit": ["*"]}),
+        json!({"inherit": ["anthropic_api_key"]}),
+        json!({"set": {"Anthropic_Api_Key": "x"}}),
+        json!({"set": {"ghorc_run_id": "x"}}),
+        json!({"set": {"Path": "a", "PATH": "b"}}),
+        // Not ASCII: Windows would fold the dotless i (U+0131) into I and let the key through.
+        json!({"set": {"ANTHROP\u{131}C_API_KEY": "x"}}),
+        json!({"inherit": ["ANTHROP\u{131}C_API_KEY"]}),
+        json!({"set": {"A=B": "x"}}),
+        json!({"set": {"NAME\n": "x"}}),
+        json!({"set": {"BIG": "v".repeat(32 * 1024)}}),
+    ];
+    for (n, env) in bad.into_iter().enumerate() {
+        let mut args = run_args(&format!("e{n}"), "1");
+        args["env"] = env.clone();
+        assert_eq!(
+            error_code(&call(&mut m, 0, "submit", args)),
+            "invalid_request",
+            "{env}"
+        );
+    }
+    let mut args = run_args("ok", "1");
+    args["env"] = json!({"inherit": ["DEMO_*", "anthropic*"], "set": {"Anthropic_X": "1"}, "allow_anthropic": true});
+    submit(&mut m, 0, args);
+}
+
+#[test]
+fn hold_shares_the_heavy_slot_with_runs_in_one_order() {
+    let mut m = mock(3);
+    let hold = |key: &str, pid: u32| {
+        json!({"class": "heavy", "label": "cargo test", "pid": pid,
+               "pid_created_at": 1_796_981_499_850_u64, "key": key})
+    };
+    let mut h1 = run_args("h1", "50");
+    h1["slot"] = json!("heavy");
+    submit(&mut m, 0, h1);
+    // The heavy run holds the slot: the lease waits.
+    let r = call(&mut m, 1, "hold", hold("k1", 100));
+    assert_eq!(r["result"]["lease"]["state"], "waiting", "{r}");
+    assert_eq!(r["result"]["lease"]["wait_reason"], "heavy_slot");
+    // A heavy run submitted later queues behind the lease.
+    let mut h2 = run_args("h2", "50");
+    h2["slot"] = json!("heavy");
+    submit(&mut m, 2, h2);
+    // Repeating with the same key is a poll; another holder under it is a conflict.
+    assert_eq!(
+        call(&mut m, 3, "hold", hold("k1", 100))["result"]["lease"]["state"],
+        "waiting"
+    );
+    assert_eq!(
+        error_code(&call(&mut m, 3, "hold", hold("k1", 101))),
+        "conflict"
+    );
+    // h1 ends at 50: the lease gets the slot, h2 keeps waiting.
+    let r = call(&mut m, 51, "hold", hold("k1", 100));
+    assert_eq!(r["result"]["lease"]["state"], "held");
+    assert_eq!(r["result"]["lease"]["granted_at"], rfc3339(T0 + 50_000));
+    assert_eq!(get(&mut m, 51, "h2")["wait_reason"], "heavy_slot");
+    let st = call(&mut m, 51, "status", json!({}));
+    assert_eq!(st["result"]["slots"]["heavy"]["holders"][0]["key"], "k1");
+    assert_eq!(st["result"]["slots"]["used"], 1);
+    // Unhold hands the slot to h2; a second unhold finds nothing.
+    assert_eq!(
+        call(&mut m, 60, "unhold", json!({"key": "k1"}))["result"]["unheld"],
+        true
+    );
+    assert_eq!(get(&mut m, 60, "h2")["started_at"], rfc3339(T0 + 60_000));
+    assert_eq!(
+        call(&mut m, 61, "unhold", json!({"key": "k1"}))["result"]["unheld"],
+        false
+    );
+    // Drain: a new lease is refused, the queue stays.
+    call(&mut m, 62, "drain", json!({}));
+    assert_eq!(
+        error_code(&call(&mut m, 62, "hold", hold("k2", 100))),
+        "draining"
+    );
+}
+
+/// The largest request `submit` takes: every capped field at its cap, filled with control
+/// characters, which JSON escapes to six bytes each.
+fn largest_run_args(n: usize) -> Value {
+    let ctl = |units: usize| "\u{1}".repeat(units);
+    let id = format!("{n:0>128}");
+    // One argument without spaces: the command line is the argument itself.
+    let line = defaults::CMD_LINE_MAX_UNITS - 1 - "mock:sleep 9".len() - 1;
+    json!({
+        "project": "p".repeat(defaults::PROJECT_MAX_BYTES), "run_id": id,
+        "task": ctl(defaults::TASK_MAX_BYTES),
+        "cmd": ["mock:sleep", "9", ctl(line)],
+        "cwd": format!("C:/{}", ctl(defaults::CWD_MAX_UNITS - 3)),
+        "timeout_s": 3600, "start_within_s": 10_000_000_000_000_u64, "silence_s": u64::MAX / 2,
+        "priority": i32::MIN,
+        "limits": {"memory_mib": u64::MAX, "cpu_max_percent": u32::MAX,
+                   "processes_warn": u32::MAX, "processes_max": u32::MAX,
+                   "log_max_bytes": u64::MAX},
+    })
+}
+
+#[test]
+fn records_at_the_caps_fit_and_a_big_list_is_cut_to_the_frame() {
+    let mut m = mock(1);
+    for n in 0..12 {
+        let r = submit(&mut m, 0, largest_run_args(n));
+        assert_eq!(r["created"], true);
+    }
+    // Cancel with the longest reason: the largest outcome a record can carry.
+    let reason = "\u{1}".repeat(defaults::CANCEL_REASON_MAX_CHARS);
+    let first = largest_run_args(0);
+    let r = call(
+        &mut m,
+        1,
+        "cancel",
+        json!({"project": first["project"], "run_id": first["run_id"], "reason": reason}),
+    );
+    assert_eq!(r["ok"], true);
+    let one = m
+        .handle(
+            T0 + 1000,
+            &frame(
+                PROTO,
+                "get",
+                json!({"project": first["project"], "run_id": first["run_id"]}),
+            ),
+        )
+        .unwrap();
+    // The bound of protocol.md section 5.1: a record at the caps stays far below the frame.
+    assert!(
+        one.len() < MAX_FRAME_BYTES / 2,
+        "record of {} bytes",
+        one.len()
+    );
+    let frame = m
+        .handle(T0 + 1000, &frame(PROTO, "list", json!({"limit": 1000})))
+        .unwrap();
+    assert!(
+        frame.len() < MAX_FRAME_BYTES,
+        "list of {} bytes",
+        frame.len()
+    );
+    let r: Value = serde_json::from_slice(&frame).unwrap();
+    let runs = r["result"]["runs"].as_array().unwrap().len();
+    assert!((1..12).contains(&runs), "{runs} runs");
+    assert_eq!(r["result"]["truncated"], true);
+    // Events always move on: at least one per call.
+    let r = call(&mut m, 1, "events", json!({"after": 0, "limit": 5000}));
+    assert!(!r["result"]["events"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn submit_over_a_cap_is_invalid_request_naming_the_field() {
+    let mut m = mock(1);
+    let cases = [
+        ("task", json!("t".repeat(defaults::TASK_MAX_BYTES + 1))),
+        // 129 bytes of UTF-8 in 65 characters
+        ("project", json!("\u{e9}".repeat(64) + "x")),
+        ("run_id", json!("r".repeat(defaults::RUN_ID_MAX_BYTES + 1))),
+        (
+            "cwd",
+            json!(format!("C:/{}", "d".repeat(defaults::CWD_MAX_UNITS))),
+        ),
+        // Quotes double in the command line: 16 384 quotes are 32 768 units with escapes.
+        ("cmd", json!(["mock:sleep", "\"".repeat(16_384)])),
+    ];
+    for (field, value) in cases {
+        let mut args = run_args("cap", "1");
+        args[field] = value;
+        let r = call(&mut m, 0, "submit", args);
+        assert_eq!(error_code(&r), "invalid_request", "{field}");
+        assert_eq!(r["error"]["details"]["field"], field);
+    }
+    // At the cap passes.
+    let mut args = run_args("cap", "1");
+    args["task"] = json!("\u{e9}".repeat(defaults::TASK_MAX_BYTES / 2));
+    submit(&mut m, 0, args);
+    assert_eq!(
+        command_line(&[
+            "a b".into(),
+            String::new(),
+            r#"c\"d"#.into(),
+            r"e\".into(),
+            r"f g\".into()
+        ]),
+        r#""a b" "" c\\\"d e\ "f g\\""#
+    );
+}
+
+#[test]
+fn a_stored_key_answers_before_the_machine_ceilings() {
+    let mut m = mock(1);
+    let mut args = run_args("c1", "100");
+    args["limits"] = json!({"memory_mib": 4096});
+    m.opts.memory_ceiling_mib = 8192;
+    let first = submit(&mut m, 0, args.clone());
+    // The ceiling is lowered between a lost answer and its repeat: the repeat finds its key.
+    m.opts.memory_ceiling_mib = 2048;
+    let again = submit(&mut m, 1, args.clone());
+    assert_eq!(again["created"], false);
+    assert_eq!(again["run"], get(&mut m, 1, "c1"));
+    assert_eq!(first["run"]["fingerprint"], again["run"]["fingerprint"]);
+    // A new key above the ceiling is refused.
+    args["run_id"] = json!("c2");
+    let r = call(&mut m, 2, "submit", args);
+    assert_eq!(error_code(&r), "invalid_request");
+    assert_eq!(r["error"]["details"]["field"], "limits.memory_mib");
+}
+
+#[test]
+fn hold_without_pid_created_at_takes_the_daemon_time_and_compares_exactly() {
+    let mut m = mock(2);
+    let hold = json!({"class": "normal", "label": "build", "pid": 7, "key": "k"});
+    let r = call(&mut m, 5, "hold", hold.clone());
+    assert_eq!(r["result"]["lease"]["pid_created_at"], T0 + 5000);
+    // A poll without the field, or with the same value, is the same lease.
+    assert_eq!(call(&mut m, 6, "hold", hold.clone())["ok"], true);
+    let mut same = hold.clone();
+    same["pid_created_at"] = json!(T0 + 5000);
+    assert_eq!(call(&mut m, 6, "hold", same)["ok"], true);
+    // One millisecond off is another process.
+    let mut other = hold;
+    other["pid_created_at"] = json!(T0 + 5001);
+    assert_eq!(error_code(&call(&mut m, 6, "hold", other)), "conflict");
+}
+
+#[test]
+fn sessions_keep_message_and_last_seen_and_get_lost() {
+    let mut m = mock(1);
+    let s = json!({"session_id": "s1", "cwd": "C:/w", "status": "waiting_permission",
+                   "hook_event": "PermissionRequest", "message": "needs Bash"});
+    call(&mut m, 0, "session", s.clone());
+    call(&mut m, 5, "session", s);
+    let st = call(&mut m, 6, "status", json!({}));
+    let info = &st["result"]["sessions"][0];
+    assert_eq!(info["message"], "needs Bash");
+    assert_eq!(info["updated_at"], rfc3339(T0));
+    assert_eq!(info["last_seen"], rfc3339(T0 + 5_000));
+    // One status change, one event.
+    assert_eq!(kinds(&mut m, 6).len(), 1);
+    let st = call(&mut m, 5 + 12 * 3600 + 1, "status", json!({}));
+    assert_eq!(st["result"]["sessions"][0]["status"], "lost");
+    let bad = json!({"session_id": "s2", "cwd": "C:/w", "status": "lost"});
+    assert_eq!(
+        error_code(&call(&mut m, 7, "session", bad)),
+        "invalid_request"
+    );
+}
+
+#[test]
+fn stopping_engine_is_not_missed() {
+    let mut m = mock(1);
+    let hb =
+        json!({"project": "demo", "interval_s": 10, "ready": 0, "running": 0, "state": "stopping"});
+    call(&mut m, 0, "heartbeat", hb);
+    let st = call(&mut m, 100, "status", json!({}));
+    assert_eq!(st["result"]["engines"][0]["state"], "stopping");
+    assert_eq!(st["result"]["runs"]["starting"], 0);
+    assert_eq!(st["result"]["daemon"]["restarts_24h"], 1);
+}
+
+#[test]
+fn batch_files_and_unknown_programs_fail_to_start_without_paths() {
+    let mut m = mock(1);
+    let mut args = run_args("b", "1");
+    args["cmd"] = json!(["C:/tools/build.CMD"]);
+    let r = submit(&mut m, 0, args);
+    assert_eq!(r["run"]["outcome"]["code"], "batch_file");
+    let mut args = run_args("p", "1");
+    args["cmd"] = json!(["C:/tools/nope.exe"]);
+    let r = submit(&mut m, 0, args);
+    assert_eq!(r["run"]["outcome"]["code"], "program_not_found");
+    assert!(
+        !r["run"]["outcome"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("C:/")
+    );
+}

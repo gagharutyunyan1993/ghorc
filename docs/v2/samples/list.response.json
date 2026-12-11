@@ -1,0 +1,505 @@
+{
+  "proto": 1,
+  "id": "c-0004",
+  "ok": true,
+  "result": {
+    "runs": [
+      {
+        "project": "demo",
+        "run_id": "t52-a1",
+        "task": "t52",
+        "cmd": [
+          "claude",
+          "-p",
+          "--output-format",
+          "stream-json"
+        ],
+        "cwd": "D:/work/demo/wt/t52-a1",
+        "slot": "normal",
+        "priority": 0,
+        "limits": {
+          "memory_mib": 12288,
+          "cpu_max_percent": 60,
+          "processes_warn": 96,
+          "processes_max": 200,
+          "log_max_bytes": 52428800
+        },
+        "timeout_s": 3600,
+        "silence_s": 600,
+        "fingerprint": "0c4d401922750114",
+        "state": "starting",
+        "silent": false,
+        "submitted_at": "2026-12-11T09:51:00.000Z",
+        "log": {
+          "stdout_bytes": 0,
+          "stderr_bytes": 0,
+          "truncated": false
+        }
+      },
+      {
+        "project": "demo",
+        "run_id": "t51-a1",
+        "task": "t51",
+        "cmd": [
+          "claude",
+          "-p",
+          "--output-format",
+          "stream-json"
+        ],
+        "cwd": "D:/work/demo/wt/t51-a1",
+        "slot": "heavy",
+        "priority": 0,
+        "limits": {
+          "memory_mib": 12288,
+          "cpu_max_percent": 60,
+          "processes_warn": 96,
+          "processes_max": 200,
+          "log_max_bytes": 52428800
+        },
+        "timeout_s": 3600,
+        "silence_s": 600,
+        "fingerprint": "0c4d766146717943",
+        "state": "queued",
+        "silent": false,
+        "submitted_at": "2026-12-11T09:50:00.000Z",
+        "log": {
+          "stdout_bytes": 0,
+          "stderr_bytes": 0,
+          "truncated": false
+        },
+        "wait_reason": "heavy_slot"
+      },
+      {
+        "project": "demo",
+        "run_id": "t50-a1",
+        "task": "t50",
+        "cmd": [
+          "claude",
+          "-p",
+          "--output-format",
+          "stream-json"
+        ],
+        "cwd": "D:/work/demo/wt/t50-a1",
+        "slot": "normal",
+        "priority": 0,
+        "limits": {
+          "memory_mib": 12288,
+          "cpu_max_percent": 60,
+          "processes_warn": 96,
+          "processes_max": 200,
+          "log_max_bytes": 52428800
+        },
+        "timeout_s": 3600,
+        "silence_s": 600,
+        "fingerprint": "0c4d186680630823",
+        "state": "running",
+        "silent": true,
+        "submitted_at": "2026-12-11T09:00:00.000Z",
+        "log": {
+          "stdout_bytes": 20480,
+          "stderr_bytes": 0,
+          "truncated": false
+        },
+        "silent_since": "2026-12-11T09:38:02.000Z",
+        "started_at": "2026-12-11T09:00:01.000Z",
+        "deadline_at": "2026-12-11T10:00:01.000Z",
+        "pid": 20480,
+        "peak_memory_mib": 900,
+        "peak_processes": 14
+      },
+      {
+        "project": "demo",
+        "run_id": "t49-a1",
+        "task": "t49",
+        "cmd": [
+          "claude",
+          "-p",
+          "--output-format",
+          "stream-json"
+        ],
+        "cwd": "D:/work/demo/wt/t49-a1",
+        "slot": "normal",
+        "priority": 0,
+        "limits": {
+          "memory_mib": 12288,
+          "cpu_max_percent": 60,
+          "processes_warn": 96,
+          "processes_max": 200,
+          "log_max_bytes": 52428800
+        },
+        "timeout_s": 3600,
+        "silence_s": 600,
+        "fingerprint": "0c4d766938888434",
+        "state": "finished",
+        "silent": false,
+        "submitted_at": "2026-12-11T09:00:00.000Z",
+        "log": {
+          "stdout_bytes": 301233,
+          "stderr_bytes": 0,
+          "truncated": false
+        },
+        "outcome": {
+          "kind": "succeeded"
+        },
+        "started_at": "2026-12-11T09:00:01.000Z",
+        "deadline_at": "2026-12-11T10:00:01.000Z",
+        "finished_at": "2026-12-11T09:21:40.000Z",
+        "peak_memory_mib": 1100,
+        "peak_processes": 11
+      },
+      {
+        "project": "demo",
+        "run_id": "t48-a2",
+        "task": "t48",
+        "cmd": [
+          "claude",
+          "-p",
+          "--output-format",
+          "stream-json"
+        ],
+        "cwd": "D:/work/demo/wt/t48-a2",
+        "slot": "normal",
+        "priority": 0,
+        "limits": {
+          "memory_mib": 12288,
+          "cpu_max_percent": 60,
+          "processes_warn": 96,
+          "processes_max": 200,
+          "log_max_bytes": 52428800
+        },
+        "timeout_s": 3600,
+        "silence_s": 600,
+        "fingerprint": "0c4d936315992746",
+        "state": "finished",
+        "silent": false,
+        "submitted_at": "2026-12-11T09:00:00.000Z",
+        "log": {
+          "stdout_bytes": 5120,
+          "stderr_bytes": 812,
+          "truncated": false
+        },
+        "outcome": {
+          "kind": "failed",
+          "exit_code": 1
+        },
+        "started_at": "2026-12-11T09:00:01.000Z",
+        "deadline_at": "2026-12-11T10:00:01.000Z",
+        "finished_at": "2026-12-11T09:10:02.000Z"
+      },
+      {
+        "project": "demo",
+        "run_id": "t48-a1",
+        "task": "t48",
+        "cmd": [
+          "claude",
+          "-p",
+          "--output-format",
+          "stream-json"
+        ],
+        "cwd": "D:/work/demo/wt/t48-a1",
+        "slot": "normal",
+        "priority": 0,
+        "limits": {
+          "memory_mib": 12288,
+          "cpu_max_percent": 60,
+          "processes_warn": 96,
+          "processes_max": 200,
+          "log_max_bytes": 52428800
+        },
+        "timeout_s": 3600,
+        "silence_s": 600,
+        "fingerprint": "0c4d520442880389",
+        "state": "finished",
+        "silent": false,
+        "submitted_at": "2026-12-11T09:00:00.000Z",
+        "log": {
+          "stdout_bytes": 7000,
+          "stderr_bytes": 0,
+          "truncated": false
+        },
+        "outcome": {
+          "kind": "killed",
+          "limit": "processes",
+          "ceiling": 200
+        },
+        "started_at": "2026-12-11T09:00:01.000Z",
+        "deadline_at": "2026-12-11T10:00:01.000Z",
+        "finished_at": "2026-12-11T09:05:00.000Z",
+        "peak_processes": 200
+      },
+      {
+        "project": "demo",
+        "run_id": "t47-a1",
+        "task": "t47",
+        "cmd": [
+          "claude",
+          "-p",
+          "--output-format",
+          "stream-json"
+        ],
+        "cwd": "D:/work/demo/wt/t47-a1",
+        "slot": "normal",
+        "priority": 0,
+        "limits": {
+          "memory_mib": 12288,
+          "cpu_max_percent": 60,
+          "processes_warn": 96,
+          "processes_max": 200,
+          "log_max_bytes": 52428800
+        },
+        "timeout_s": 3600,
+        "silence_s": 600,
+        "fingerprint": "0c4d115411978329",
+        "state": "finished",
+        "silent": false,
+        "submitted_at": "2026-12-11T06:59:59.000Z",
+        "log": {
+          "stdout_bytes": 52428800,
+          "stderr_bytes": 0,
+          "truncated": true
+        },
+        "outcome": {
+          "kind": "timed_out",
+          "timeout_s": 3600
+        },
+        "started_at": "2026-12-11T07:00:00.000Z",
+        "deadline_at": "2026-12-11T08:00:00.000Z",
+        "finished_at": "2026-12-11T08:00:00.400Z"
+      },
+      {
+        "project": "demo",
+        "run_id": "t46-a1",
+        "task": "t46",
+        "cmd": [
+          "claude",
+          "-p",
+          "--output-format",
+          "stream-json"
+        ],
+        "cwd": "D:/work/demo/wt/t46-a1",
+        "slot": "normal",
+        "priority": 0,
+        "limits": {
+          "memory_mib": 12288,
+          "cpu_max_percent": 60,
+          "processes_warn": 96,
+          "processes_max": 200,
+          "log_max_bytes": 52428800
+        },
+        "timeout_s": 3600,
+        "silence_s": 600,
+        "fingerprint": "0c4d723404218168",
+        "state": "finished",
+        "silent": false,
+        "submitted_at": "2026-12-11T05:59:00.000Z",
+        "log": {
+          "stdout_bytes": 0,
+          "stderr_bytes": 0,
+          "truncated": false
+        },
+        "outcome": {
+          "kind": "interrupted",
+          "reason": "daemon_stopped"
+        },
+        "started_at": "2026-12-11T06:00:00.000Z",
+        "deadline_at": "2026-12-11T07:00:00.000Z",
+        "finished_at": "2026-12-11T06:30:05.000Z"
+      },
+      {
+        "project": "demo",
+        "run_id": "t45-a1",
+        "task": "t45",
+        "cmd": [
+          "claude",
+          "-p",
+          "--output-format",
+          "stream-json"
+        ],
+        "cwd": "D:/work/demo/wt/t45-a1",
+        "slot": "normal",
+        "priority": 0,
+        "limits": {
+          "memory_mib": 12288,
+          "cpu_max_percent": 60,
+          "processes_warn": 96,
+          "processes_max": 200,
+          "log_max_bytes": 52428800
+        },
+        "timeout_s": 3600,
+        "silence_s": 600,
+        "fingerprint": "0c4d525333138791",
+        "state": "finished",
+        "silent": false,
+        "submitted_at": "2026-12-11T05:00:00.000Z",
+        "log": {
+          "stdout_bytes": 0,
+          "stderr_bytes": 0,
+          "truncated": false
+        },
+        "outcome": {
+          "kind": "start_failed",
+          "code": "stdin_unreadable",
+          "message": "stdin file not found"
+        },
+        "finished_at": "2026-12-11T05:00:00.100Z"
+      },
+      {
+        "project": "demo",
+        "run_id": "t44-a1",
+        "task": "t44",
+        "cmd": [
+          "claude",
+          "-p",
+          "--output-format",
+          "stream-json"
+        ],
+        "cwd": "D:/work/demo/wt/t44-a1",
+        "slot": "normal",
+        "priority": 0,
+        "limits": {
+          "memory_mib": 12288,
+          "cpu_max_percent": 60,
+          "processes_warn": 96,
+          "processes_max": 200,
+          "log_max_bytes": 52428800
+        },
+        "timeout_s": 3600,
+        "silence_s": 600,
+        "fingerprint": "0c4d345919087713",
+        "state": "finished",
+        "silent": false,
+        "submitted_at": "2026-12-11T04:00:00.000Z",
+        "log": {
+          "stdout_bytes": 0,
+          "stderr_bytes": 0,
+          "truncated": false
+        },
+        "outcome": {
+          "kind": "cancelled",
+          "reason": "superseded by t44-a2"
+        },
+        "cancel_requested_at": "2026-12-11T04:10:00.000Z",
+        "finished_at": "2026-12-11T04:10:00.050Z"
+      },
+      {
+        "project": "demo",
+        "run_id": "t43-a1",
+        "task": "t43",
+        "cmd": [
+          "claude",
+          "-p",
+          "--output-format",
+          "stream-json"
+        ],
+        "cwd": "D:/work/demo/wt/t43-a1",
+        "slot": "normal",
+        "priority": 0,
+        "limits": {
+          "memory_mib": 12288,
+          "cpu_max_percent": 60,
+          "processes_warn": 96,
+          "processes_max": 200,
+          "log_max_bytes": 52428800
+        },
+        "timeout_s": 3600,
+        "silence_s": 600,
+        "fingerprint": "0c4d327517560301",
+        "state": "finished",
+        "silent": false,
+        "submitted_at": "2026-12-11T03:00:00.000Z",
+        "log": {
+          "stdout_bytes": 0,
+          "stderr_bytes": 0,
+          "truncated": false
+        },
+        "outcome": {
+          "kind": "killed",
+          "limit": "memory",
+          "ceiling": 12288
+        },
+        "started_at": "2026-12-11T03:00:00.000Z",
+        "deadline_at": "2026-12-11T04:00:00.000Z",
+        "finished_at": "2026-12-11T03:20:00.000Z",
+        "peak_memory_mib": 12288
+      },
+      {
+        "project": "demo",
+        "run_id": "t42-a0",
+        "task": "t42",
+        "cmd": [
+          "claude",
+          "-p",
+          "--output-format",
+          "stream-json"
+        ],
+        "cwd": "D:/work/demo/wt/t42-a0",
+        "slot": "normal",
+        "priority": 0,
+        "limits": {
+          "memory_mib": 12288,
+          "cpu_max_percent": 60,
+          "processes_warn": 96,
+          "processes_max": 200,
+          "log_max_bytes": 52428800
+        },
+        "timeout_s": 3600,
+        "start_within_s": 900,
+        "silence_s": 600,
+        "fingerprint": "0c4d118374462509",
+        "state": "finished",
+        "silent": false,
+        "submitted_at": "2026-12-11T02:00:00.000Z",
+        "log": {
+          "stdout_bytes": 0,
+          "stderr_bytes": 0,
+          "truncated": false
+        },
+        "outcome": {
+          "kind": "expired",
+          "start_within_s": 900
+        },
+        "finished_at": "2026-12-11T02:15:00.000Z"
+      },
+      {
+        "project": "demo",
+        "run_id": "t41-a1",
+        "task": "t41",
+        "cmd": [
+          "claude",
+          "-p",
+          "--output-format",
+          "stream-json"
+        ],
+        "cwd": "D:/work/demo/wt/t41-a1",
+        "slot": "normal",
+        "priority": 0,
+        "limits": {
+          "memory_mib": 12288,
+          "cpu_max_percent": 60,
+          "processes_warn": 96,
+          "processes_max": 200,
+          "log_max_bytes": 52428800
+        },
+        "timeout_s": 3600,
+        "silence_s": 600,
+        "fingerprint": "0c4d662109384471",
+        "state": "finished",
+        "silent": false,
+        "submitted_at": "2026-12-11T01:00:00.000Z",
+        "log": {
+          "stdout_bytes": 0,
+          "stderr_bytes": 0,
+          "truncated": false
+        },
+        "outcome": {
+          "kind": "interrupted",
+          "reason": "daemon_restart"
+        },
+        "finished_at": "2026-12-11T08:02:11.004Z"
+      }
+    ],
+    "as_of_seq": 1207,
+    "truncated": false,
+    "epoch": "db-7f3a91c2"
+  }
+}

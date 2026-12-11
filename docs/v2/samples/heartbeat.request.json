@@ -1,0 +1,13 @@
+{
+  "proto": 1,
+  "id": "c-0008",
+  "cmd": "heartbeat",
+  "args": {
+    "project": "demo",
+    "engine": "demo-engine@host1",
+    "interval_s": 30,
+    "ready": 2,
+    "running": 1,
+    "state": "running"
+  }
+}

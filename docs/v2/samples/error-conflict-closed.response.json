@@ -1,0 +1,15 @@
+{
+  "proto": 1,
+  "id": "c-0107",
+  "ok": false,
+  "error": {
+    "code": "conflict",
+    "message": "demo/t53-a1 was closed by cancel before it arrived; use a new run_id",
+    "retry": "never",
+    "details": {
+      "project": "demo",
+      "run_id": "t53-a1",
+      "closed": true
+    }
+  }
+}

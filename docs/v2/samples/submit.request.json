@@ -1,0 +1,38 @@
+{
+  "proto": 1,
+  "id": "c-0002",
+  "cmd": "submit",
+  "args": {
+    "project": "demo",
+    "run_id": "t42-a1",
+    "task": "t42",
+    "cmd": [
+      "claude",
+      "-p",
+      "--output-format",
+      "stream-json"
+    ],
+    "cwd": "D:/work/demo/wt/t42-a1",
+    "stdin": {
+      "path": "D:/work/demo/.state/inputs/t42-a1.prompt.md"
+    },
+    "env": {
+      "inherit": [
+        "DEMO_*",
+        "ComSpec"
+      ],
+      "set": {
+        "DEMO_ROLE": "worker"
+      }
+    },
+    "limits": {
+      "memory_mib": 8192,
+      "processes_max": 150
+    },
+    "timeout_s": 3600,
+    "start_within_s": 900,
+    "silence_s": 600,
+    "slot": "normal",
+    "priority": 0
+  }
+}

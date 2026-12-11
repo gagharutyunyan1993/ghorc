@@ -1,0 +1,14 @@
+{
+  "proto": 1,
+  "id": "c-0101",
+  "ok": false,
+  "error": {
+    "code": "version_mismatch",
+    "message": "client speaks proto 2, daemon speaks proto 1; retry after the daemon is updated",
+    "retry": "later",
+    "details": {
+      "client_proto": 2,
+      "daemon_proto": 1
+    }
+  }
+}

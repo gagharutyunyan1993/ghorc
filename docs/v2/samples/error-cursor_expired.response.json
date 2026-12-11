@@ -1,0 +1,15 @@
+{
+  "proto": 1,
+  "id": "c-0107",
+  "ok": false,
+  "error": {
+    "code": "cursor_expired",
+    "message": "events after 100 are no longer stored; rebuild with list, then read events from as_of_seq",
+    "retry": "never",
+    "details": {
+      "oldest_seq": 402,
+      "latest_seq": 1210,
+      "epoch": "db-7f3a91c2"
+    }
+  }
+}
