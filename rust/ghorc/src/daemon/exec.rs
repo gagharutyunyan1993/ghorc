@@ -8,11 +8,15 @@
 //! arrives inside `launch`, before the executor owns the `Run`), then `finished` once the
 //! tree is gone and the logs are closed. From the core it receives the spec of the attempt,
 //! [`Executor::cancel`], and the clock: [`Executor::tick`] (silence, process count, reaping
-//! of finished attempts) every few hundred milliseconds. The deadline is `run/`'s: it counts
-//! from the start of the process and ends the attempt with `timed_out`.
+//! of finished attempts, the CPU shares) every few hundred milliseconds. The deadline is
+//! `run/`'s: it counts from the start of the process and ends the attempt with `timed_out`.
 //!
 //! Sink methods are never called with the executor's lock held, so a sink may call back.
-//! `outcome` and `finished` run on `run/`'s threads (or inside `launch`).
+//! `outcome` and `finished` run on `run/`'s threads (or inside `launch`). The key is in the
+//! executor's table from the first moment of `launch` (state "starting"), so a `cancel` that
+//! comes while the process is still being created (from `Sink::running`, say) is not lost: it
+//! is remembered, answered `Won`, and carried out the moment `run::start` returns. One key,
+//! one `launch`: a second `launch` of a key the table holds is refused.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -117,7 +121,9 @@ pub fn check_deadlines(
     Ok(())
 }
 
-/// The CPU an attempt may use when `running` attempts share `budget` percent equally.
+/// The CPU an attempt may use when `running` attempts share `budget` percent equally. Every
+/// attempt gets at least 1 %, so with more attempts than `budget` the shares add up to more
+/// than the budget (the slots of a machine are fewer than that).
 pub fn cpu_share(budget: u32, running: usize) -> u32 {
     (budget / u32::try_from(running.max(1)).unwrap_or(u32::MAX)).clamp(1, 100)
 }
@@ -129,12 +135,15 @@ pub enum Cancelled {
     Won,
     /// An outcome was recorded first.
     Lost,
-    /// No such attempt is running here (not started yet, or already finished and reaped).
+    /// No such attempt is held here (never launched, or already finished and reaped).
     Unknown,
 }
 
 struct Live {
-    run: Arc<Run>,
+    /// `None` while the process is being created (`launch` is inside `run::start`).
+    run: Option<Arc<Run>>,
+    /// A `cancel` came while `run` was `None`: the first reason, carried out after the start.
+    cancel_requested: Option<Option<String>>,
     silence_s: u64,
     /// The attempt's own CPU ceiling (`limits.cpu_max_percent`), the share cannot exceed it.
     own_cpu: u32,
@@ -173,10 +182,39 @@ impl Executor {
     }
 
     /// Starts the attempt; `starting` is recorded already. `Err`: the process could not be
-    /// created, and `Sink::outcome` got `start_failed` for it.
+    /// created, and `Sink::outcome` got `start_failed` for it; except when the key is already
+    /// held (one key, one `launch`): that is refused with no outcome, nothing of the first
+    /// attempt is touched. A `cancel` that came during the start is carried out before `launch`
+    /// returns `Ok`; if the process could not be created, `start_failed` is the outcome.
     pub fn launch(&self, a: Launch) -> Result<(), StartError> {
         let dir = self.dir(&a.key);
+        // The key enters the table first: `cancel` finds it, `prune_logs` spares its directory.
+        let mut limits = a.limits.clone();
+        {
+            let mut live = self.live();
+            if live.contains_key(&a.key) {
+                return Err(StartError {
+                    code: StartFailure::CreateFailed,
+                    message: "the attempt is already launched".into(),
+                });
+            }
+            let share = cpu_share(self.cfg.cpu_budget_percent, live.len() + 1);
+            limits.cpu_max_percent = limits.cpu_max_percent.min(share);
+            live.insert(
+                a.key.clone(),
+                Live {
+                    run: None,
+                    cancel_requested: None,
+                    silence_s: a.silence_s,
+                    own_cpu: a.limits.cpu_max_percent,
+                    cpu_applied: limits.cpu_max_percent,
+                    silent: false,
+                    high: false,
+                },
+            );
+        }
         if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.live().remove(&a.key);
             let err = StartError {
                 code: StartFailure::CreateFailed,
                 message: format!(
@@ -187,11 +225,6 @@ impl Executor {
             let _ = self.sink.outcome(&a.key, &err.outcome());
             return Err(err);
         }
-        let mut limits = a.limits.clone();
-        limits.cpu_max_percent = limits.cpu_max_percent.min(cpu_share(
-            self.cfg.cpu_budget_percent,
-            self.live().len() + 1,
-        ));
         let spec = Spec {
             cmd: a.cmd,
             cwd: a.cwd,
@@ -215,34 +248,41 @@ impl Executor {
         };
         match (self.start)(&spec, hooks) {
             Err(e) => {
+                self.live().remove(&a.key);
                 let _ = self.sink.outcome(&a.key, &e.outcome());
                 Err(e)
             }
             Ok(run) => {
-                let mut live = self.live();
-                live.insert(
-                    a.key,
-                    Live {
-                        run: Arc::new(run),
-                        silence_s: a.silence_s,
-                        own_cpu: a.limits.cpu_max_percent,
-                        cpu_applied: spec.limits.cpu_max_percent,
-                        silent: false,
-                        high: false,
-                    },
-                );
-                self.rebalance(&mut live);
+                let run = Arc::new(run);
+                let deferred = {
+                    let mut live = self.live();
+                    let l = live
+                        .get_mut(&a.key)
+                        .expect("held since the start of launch");
+                    l.run = Some(run.clone());
+                    let deferred = l.cancel_requested.take();
+                    self.rebalance(&mut live);
+                    deferred
+                };
+                if let Some(reason) = deferred {
+                    // Lost if an outcome (the deadline, an exit) was recorded first.
+                    let _ = run.cancel(reason);
+                }
                 Ok(())
             }
         }
     }
 
-    /// Re-divides the CPU budget among the live attempts that are not already ending.
+    /// Re-divides the CPU budget among the held attempts: those that already have a process and
+    /// those being started, and also the ended ones that `tick` has not reaped yet (the share
+    /// grows once it has). A failed `set_cpu_percent` leaves `cpu_applied` as it was, so the
+    /// next call (every `tick`) tries again.
     fn rebalance(&self, live: &mut HashMap<Key, Live>) {
         let share = cpu_share(self.cfg.cpu_budget_percent, live.len());
         for l in live.values_mut() {
             let cap = l.own_cpu.min(share);
-            if cap != l.cpu_applied && l.run.set_cpu_percent(cap).is_ok() {
+            let Some(run) = &l.run else { continue };
+            if cap != l.cpu_applied && run.set_cpu_percent(cap).is_ok() {
                 l.cpu_applied = cap;
             }
         }
@@ -253,29 +293,47 @@ impl Executor {
         self.live().get(key).map(|l| l.cpu_applied)
     }
 
-    /// Cancels the attempt; its tree is killed at once.
+    /// Cancels the attempt; its tree is killed at once. While the process is still being
+    /// created the cancel is remembered and answered `Won`: it is carried out when the start
+    /// returns (and lost then if the attempt had an outcome by that time, or if no process
+    /// could be created).
     pub fn cancel(&self, key: &Key, reason: Option<String>) -> Cancelled {
-        let run = self.live().get(key).map(|l| l.run.clone());
-        match run {
-            None => Cancelled::Unknown,
-            Some(r) if r.cancel(reason) => Cancelled::Won,
-            Some(_) => Cancelled::Lost,
+        let run = {
+            let mut live = self.live();
+            match live.get_mut(key) {
+                None => return Cancelled::Unknown,
+                Some(l) => match &l.run {
+                    Some(r) => r.clone(),
+                    None => {
+                        l.cancel_requested.get_or_insert(reason);
+                        return Cancelled::Won;
+                    }
+                },
+            }
+        };
+        if run.cancel(reason) {
+            Cancelled::Won
+        } else {
+            Cancelled::Lost
         }
     }
 
-    /// Number of attempts the executor holds (running, or ending and not yet reaped).
+    /// Number of attempts the executor holds (starting, running, or ending and not yet reaped).
     pub fn live_count(&self) -> usize {
         self.live().len()
     }
 
     /// The log state of a live attempt, for [`logs::read`]; `None` once it is reaped.
     pub fn log_state(&self, key: &Key) -> Option<LogState> {
-        self.live().get(key).map(|l| {
-            let s = l.run.snapshot();
-            LogState {
-                finished: s.finished,
-                truncated: s.truncated,
+        self.live().get(key).map(|l| match &l.run {
+            Some(run) => {
+                let s = run.snapshot();
+                LogState {
+                    finished: s.finished,
+                    truncated: s.truncated,
+                }
             }
+            None => LogState::default(),
         })
     }
 
@@ -307,7 +365,8 @@ impl Executor {
         {
             let mut live = self.live();
             for (key, l) in live.iter_mut() {
-                let snap = l.run.snapshot();
+                let Some(run) = &l.run else { continue };
+                let snap = run.snapshot();
                 if snap.finished {
                     done.push((key.clone(), snap));
                     continue;
@@ -315,7 +374,7 @@ impl Executor {
                 if snap.outcome.is_some() {
                     continue;
                 }
-                let last = snap.last_output.unwrap_or(l.run.started().at);
+                let last = snap.last_output.unwrap_or(run.started().at);
                 let quiet_since = last.checked_add(Duration::from_secs(l.silence_s));
                 let silent = l.silence_s > 0 && quiet_since.is_some_and(|q| now >= q);
                 if let (true, false, Some(since)) = (silent, l.silent, quiet_since) {
@@ -341,9 +400,7 @@ impl Executor {
             for (key, _) in &done {
                 live.remove(key);
             }
-            if !done.is_empty() {
-                self.rebalance(&mut live);
-            }
+            self.rebalance(&mut live);
         }
         for (key, change) in changes {
             self.sink.watch(&key, change);

@@ -72,7 +72,11 @@ fn whole_chars(bytes: &[u8]) -> usize {
 }
 
 /// Reads one stream of the attempt in `dir` (protocol 4.2). `args` keys were checked by the
-/// caller. A missing file is an empty log (the attempt never ran, or its logs were cleaned).
+/// caller. A missing file is an empty log (the attempt never ran, or its logs were cleaned):
+/// the answer keeps the requested `offset` (0 for `tail_bytes`), has `next_offset == offset`,
+/// `size` 0 and no data, and `complete` is whether the attempt is finished. A `tail_bytes`
+/// start inside a UTF-8 sequence moves forward (by at most 3 bytes) to the next character; the
+/// `offset` of the answer is where the data really begins.
 /// The answer, as JSON, fits a frame together with its envelope; it holds at least one byte
 /// while `offset < size`, and the bytes of `offset..next_offset` as they are in the file.
 pub fn read(dir: &Path, args: &LogsArgs, state: LogState) -> Result<LogsResult, ErrorBody> {
@@ -94,15 +98,27 @@ pub fn read(dir: &Path, args: &LogsArgs, state: LogState) -> Result<LogsResult, 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, None),
         Err(e) => return Err(internal(e)),
     };
-    let offset = match args.tail_bytes {
-        Some(tail) => size.saturating_sub(tail),
-        None => args.offset.unwrap_or(0).min(size),
+    let missing = file.is_none();
+    let mut offset = match (args.tail_bytes, missing) {
+        (Some(tail), _) => size.saturating_sub(tail),
+        (None, false) => args.offset.unwrap_or(0).min(size),
+        (None, true) => args.offset.unwrap_or(0),
     };
     let mut bytes = Vec::new();
     if let Some(f) = file.as_mut() {
         f.seek(SeekFrom::Start(offset)).map_err(internal)?;
         // The file may grow while it is read: what was read is the truth.
         f.take(max).read_to_end(&mut bytes).map_err(internal)?;
+        if args.tail_bytes.is_some() && offset > 0 {
+            // The start fell inside a character: begin at the next one.
+            let skip = bytes
+                .iter()
+                .take(3)
+                .take_while(|b| **b & 0xC0 == 0x80)
+                .count();
+            bytes.drain(..skip);
+            offset += skip as u64;
+        }
         size = size.max(offset + bytes.len() as u64);
     }
     let build = |n: usize| LogsResult {
@@ -113,7 +129,7 @@ pub fn read(dir: &Path, args: &LogsArgs, state: LogState) -> Result<LogsResult, 
         size,
         data: String::from_utf8_lossy(&bytes[..n]).into_owned(),
         truncated: state.truncated,
-        complete: state.finished && offset + n as u64 == size,
+        complete: state.finished && (missing || offset + n as u64 == size),
     };
     let mut n = bytes.len();
     loop {
@@ -263,10 +279,11 @@ mod tests {
             );
         }
         let r = read(&d, &args(None, Some(10), 100), DONE).unwrap();
-        assert_eq!(
-            (r.offset, r.size),
-            (text.len() as u64 - 10, text.len() as u64)
-        );
+        // The start moves on to a character boundary (by at most 3 bytes).
+        let want = text.len() as u64 - 10;
+        assert!((want..=want + 3).contains(&r.offset), "{}", r.offset);
+        assert_eq!(r.size, text.len() as u64);
+        assert!(text.is_char_boundary(r.offset as usize));
         assert!(r.complete && !r.truncated);
         assert!(read(&d, &args(Some(1), Some(1), 1), DONE).is_err());
     }
@@ -303,6 +320,42 @@ mod tests {
             (none.size, none.next_offset, none.data.len(), none.complete),
             (0, 0, 0, true)
         );
+    }
+
+    /// A cleaned log answers at the requested offset, empty; `complete` follows the attempt.
+    #[test]
+    fn a_missing_log_keeps_the_requested_offset() {
+        let d = temp("missing");
+        let live = LogState::default();
+        for (state, complete) in [(DONE, true), (live, false)] {
+            let r = read(&d, &args(Some(5000), None, 10), state).unwrap();
+            assert_eq!(
+                (r.offset, r.next_offset, r.size, r.data.as_str(), r.complete),
+                (5000, 5000, 0, "", complete)
+            );
+        }
+        let r = read(&d, &args(None, Some(7), 10), DONE).unwrap();
+        assert_eq!((r.offset, r.next_offset, r.size), (0, 0, 0));
+    }
+
+    /// `tail_bytes` never starts inside a character: the start moves on, `offset` says where.
+    #[test]
+    fn a_tail_starts_at_a_character() {
+        let d = temp("tail");
+        let text = "a\u{e9}".repeat(10);
+        std::fs::write(d.join("stdout.log"), &text).unwrap();
+        let size = text.len() as u64;
+        assert_eq!(size, 30);
+        for tail in 1..=size {
+            let r = read(&d, &args(None, Some(tail), 100), DONE).unwrap();
+            assert!(!r.data.contains('\u{fffd}'), "tail {tail}: {:?}", r.data);
+            assert!(r.offset >= size - tail && r.offset - (size - tail) <= 3);
+            assert_eq!(r.data.as_bytes(), &text.as_bytes()[r.offset as usize..]);
+            assert_eq!((r.next_offset, r.size, r.complete), (size, size, true));
+        }
+        // Byte 26 is the second byte of an e-acute: the start moves to 27.
+        let r = read(&d, &args(None, Some(4), 100), DONE).unwrap();
+        assert_eq!((r.offset, r.data.as_str()), (27, "a\u{e9}"));
     }
 
     #[test]

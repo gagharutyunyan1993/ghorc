@@ -390,3 +390,113 @@ fn old_logs_are_pruned_but_not_those_of_a_live_attempt() {
     rig.ex.cancel(&key("keep"), None);
     rig.finished("keep");
 }
+
+/// A sink that calls `cancel` from `running`, as the doc of `Sink` allows.
+struct CancelInRunning {
+    inner: Rec,
+    ex: std::sync::OnceLock<std::sync::Weak<Executor>>,
+    answers: Mutex<Vec<Cancelled>>,
+}
+
+impl Sink for CancelInRunning {
+    fn running(&self, key: &Key, started: Started, deadline: SystemTime) {
+        self.inner.running(key, started, deadline);
+        let ex = self.ex.get().and_then(|w| w.upgrade()).expect("executor");
+        let got = ex.cancel(key, Some("early".into()));
+        self.answers.lock().unwrap().push(got);
+    }
+    fn outcome(&self, key: &Key, o: &Outcome) -> Result<(), String> {
+        self.inner.outcome(key, o)
+    }
+    fn watch(&self, key: &Key, w: Watch) {
+        self.inner.watch(key, w);
+    }
+    fn finished(&self, key: &Key, s: &Snapshot) {
+        self.inner.finished(key, s);
+    }
+}
+
+/// P1-1: a `cancel` from `Sink::running`, before `run::start` has returned, is answered `Won`
+/// (not `Unknown`) and carried out the moment the start returns: the tree is dead within 2 s
+/// and the outcome is `cancelled`. Twenty times over.
+#[test]
+fn a_cancel_from_running_is_not_lost() {
+    let root = dir("exec-early");
+    let sink = Arc::new(CancelInRunning {
+        inner: Rec::default(),
+        ex: std::sync::OnceLock::new(),
+        answers: Mutex::new(Vec::new()),
+    });
+    let ex = Arc::new(Executor::new(Config::new(root.join("runs")), sink.clone()));
+    sink.ex.set(Arc::downgrade(&ex)).unwrap();
+    for i in 0..20 {
+        let id = format!("e{i}");
+        let rig = Rig {
+            ex: ex.clone(),
+            rec: Arc::new(Rec::default()),
+            root: root.clone(),
+        };
+        let mut a = tree_args("60000").to_vec();
+        a.push("1");
+        let t0 = Instant::now();
+        ex.launch(launch(&rig, &id, &a)).expect("launch");
+        assert_eq!(
+            sink.answers.lock().unwrap().last(),
+            Some(&Cancelled::Won),
+            "{id}"
+        );
+        let k = key(&id);
+        let end = Instant::now() + LONG;
+        while sink.inner.of(&k, "finished").is_empty() {
+            assert!(Instant::now() < end, "{id}: {:?}", sink.inner.log.lock());
+            ex.tick(SystemTime::now());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "{id}");
+        let outcomes = sink.inner.of(&k, "outcome");
+        assert_eq!(outcomes.len(), 1, "{id}: {outcomes:?}");
+        assert!(
+            outcomes[0].0.contains("Cancelled") && outcomes[0].0.contains("early"),
+            "{id}: {outcomes:?}"
+        );
+        assert!(
+            outcomes[0].1.duration_since(t0) < Duration::from_secs(2),
+            "{id}"
+        );
+        assert_dead_within_2s(&pids(&rig, &id), outcomes[0].1, 0);
+        // The slot is free and the key is unknown again.
+        assert_eq!(ex.cancel(&k, None), Cancelled::Unknown);
+    }
+    assert_eq!(ex.live_count(), 0);
+}
+
+/// P2-1: a second `launch` of a key the executor holds is refused; the first attempt, its
+/// slot and its log are untouched, and the sink hears nothing of the refusal.
+#[test]
+fn a_key_is_launched_once() {
+    let rig = rig("exec-twice");
+    rig.ex
+        .launch(launch(
+            &rig,
+            "dup",
+            &["print", "--every-ms", "20", "--count", "30"],
+        ))
+        .expect("launch");
+    rig.ex
+        .launch(launch(&rig, "dup", &["sleep", "--ms", "60000"]))
+        .expect_err("refused");
+    assert_eq!(rig.ex.live_count(), 1);
+    assert_eq!(rig.rec.of(&key("dup"), "running").len(), 1);
+    rig.finished("dup");
+    let outcomes = rig.rec.of(&key("dup"), "outcome");
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert!(outcomes[0].0.contains("Succeeded"), "{outcomes:?}");
+    assert_eq!(rig.rec.of(&key("dup"), "finished").len(), 1);
+    assert_eq!(rig.ex.live_count(), 0);
+    // The log was not truncated by the refused launch: it begins with the first tick.
+    let log = rig.logs("dup", LogStream::Stdout, 0, 1000).data;
+    assert!(
+        log.starts_with("tick 0\n") && log.contains("tick 29\n"),
+        "{log}"
+    );
+}
