@@ -178,7 +178,7 @@ export interface TrackerOptions {
  * A poll does not throw on `later`: the call is repeated after `retryAfterMs`; when it still
  * answers `later`, the poll returns `later` and leaves the cursor where it was, so the next poll
  * reads the same events again. A run whose `get` is `not_found` (its record was removed) is
- * skipped.
+ * skipped and dropped from `runs`.
  */
 export class RunTracker {
   client: GhorcClient;
@@ -254,15 +254,20 @@ export class RunTracker {
       }
     }
     const fresh = new Map<string, Run>();
+    const gone = new Set<string>();
     for (const [key, [project, runId]] of touched) {
       const g = await this.patient(() => this.client.get(project, runId));
       if (g.kind === "later") return { events: [], rebuilt: false, later: g.error };
-      if (g.kind === "error" && g.error.code === "not_found") continue;
+      if (g.kind === "error" && g.error.code === "not_found") {
+        gone.add(key);
+        continue;
+      }
       if (g.kind !== "ok") throw new GhorcReplyError(`get ${key}`, g);
       fresh.set(key, g.result.run);
     }
     // Only a complete step moves the cursor: after `later` the same events are read again.
     for (const [key, run] of fresh) this.runs.set(key, run);
+    for (const key of gone) this.runs.delete(key);
     const last = r.result.events.at(-1);
     if (last) this.cursor = last.seq;
     return { events: r.result.events, rebuilt: false };

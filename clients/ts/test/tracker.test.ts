@@ -42,6 +42,25 @@ test("poll: a run whose get is not_found is skipped, the others are refreshed", 
   assert.equal(tracker.cursor, 2);
 });
 
+test("poll: a tracked run whose get turns not_found is dropped from runs", async () => {
+  mock = await startMock(["--slots", "4"]);
+  const { client } = mock;
+  await client.expect("submit", runRequest("gone", 60));
+  const tracker = new RunTracker(client, "demo", { retryAfterMs: 10 });
+  await tracker.poll();
+  assert.equal(tracker.runs.get("demo/gone")?.state, "running", "known after the rebuild");
+  await client.expect("cancel", { project: "demo", run_id: "gone" });
+  const realGet = client.get.bind(client);
+  client.get = async (project: string, runId: string) =>
+    runId === "gone"
+      ? { kind: "error", error: { code: "not_found", message: "no run", retry: "never" } }
+      : realGet(project, runId);
+  const polled = await tracker.poll();
+  assert.equal(polled.later, undefined);
+  assert.ok(polled.events.some((e) => e.run_id === "gone"));
+  assert.equal(tracker.runs.has("demo/gone"), false, "stale record removed");
+});
+
 test("poll: get answering later is repeated after retryAfterMs, then the poll goes on", async () => {
   mock = await startMock(["--slots", "4"]);
   const { client } = mock;

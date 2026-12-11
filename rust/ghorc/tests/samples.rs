@@ -307,6 +307,28 @@ fn defaults_match_the_contract() {
     assert_eq!(defaults::CANCEL_REASON_MAX_CHARS, 200);
     assert_eq!(defaults::RECORD_KEEP_DAYS, 30);
     assert_eq!(defaults::SESSION_TTL_S, 12 * 3600);
+    assert_eq!(defaults::SESSION_LOST_KEEP_S, 24 * 3600);
+    // Size caps of section 4 and the caps of `status` (section 4.4).
+    assert_eq!(
+        [
+            defaults::SESSION_ID_MAX_BYTES,
+            defaults::SESSION_CWD_MAX_BYTES,
+            defaults::HOOK_EVENT_MAX_BYTES,
+            defaults::SESSION_MESSAGE_MAX_BYTES,
+            defaults::HOLD_LABEL_MAX_BYTES,
+            defaults::ENGINE_MAX_BYTES,
+        ],
+        [128, 1024, 128, 2048, 256, 128]
+    );
+    assert_eq!(
+        [
+            defaults::STATUS_SESSIONS_MAX,
+            defaults::STATUS_ENGINES_MAX,
+            defaults::STATUS_ALERTS_MAX,
+            defaults::STATUS_HOLDERS_MAX,
+        ],
+        [32, 64, 32, 16]
+    );
     assert_eq!(defaults::ALARM_REPEAT_MIN, 60);
     assert_eq!(
         ENV_BASE,

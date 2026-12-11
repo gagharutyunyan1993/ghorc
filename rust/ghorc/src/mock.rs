@@ -241,6 +241,46 @@ fn check_sizes(req: &RunRequest) -> Result<(), ErrorBody> {
     Ok(())
 }
 
+/// A string cap in UTF-8 bytes (section 4): over it is `invalid_request` naming the field.
+fn check_bytes(field: &str, text: &str, max: usize) -> Result<(), ErrorBody> {
+    if text.len() > max {
+        return Err(invalid(
+            format!("{field} is {} bytes, at most {max}", text.len()),
+            field,
+        ));
+    }
+    Ok(())
+}
+
+/// A key over the `submit` caps cannot exist: `get`, `cancel` and `logs` refuse it before the
+/// lookup, so `cancel` never closes it.
+fn check_key(project: &str, run_id: &str) -> Result<(), ErrorBody> {
+    check_bytes("project", project, defaults::PROJECT_MAX_BYTES)?;
+    check_bytes("run_id", run_id, defaults::RUN_ID_MAX_BYTES)
+}
+
+fn check_session(a: &SessionArgs) -> Result<(), ErrorBody> {
+    check_bytes("session_id", &a.session_id, defaults::SESSION_ID_MAX_BYTES)?;
+    check_bytes("cwd", &a.cwd, defaults::SESSION_CWD_MAX_BYTES)?;
+    if let Some(project) = &a.project {
+        check_bytes("project", project, defaults::PROJECT_MAX_BYTES)?;
+    }
+    if let Some(hook_event) = &a.hook_event {
+        check_bytes("hook_event", hook_event, defaults::HOOK_EVENT_MAX_BYTES)?;
+    }
+    if let Some(message) = &a.message {
+        check_bytes("message", message, defaults::SESSION_MESSAGE_MAX_BYTES)?;
+    }
+    Ok(())
+}
+
+/// The first `max` items; `true` when some were left out.
+fn capped<T>(mut items: Vec<T>, max: usize) -> (Vec<T>, bool) {
+    let cut = items.len() > max;
+    items.truncate(max);
+    (items, cut)
+}
+
 impl Mock {
     pub fn new(opts: MockOptions, now_ms: u64) -> Mock {
         let epoch = format!("mock-{now_ms:x}-{:x}", std::process::id());
@@ -357,6 +397,7 @@ impl Mock {
             }),
             Command::Submit(req) => self.submit(now, req, args),
             Command::Get(r) => {
+                check_key(&r.project, &r.run_id)?;
                 let i = self.find(&r.project, &r.run_id)?;
                 to_value(&RunResult {
                     run: self.runs[i].rec.clone(),
@@ -367,6 +408,10 @@ impl Mock {
             Command::Logs(a) => self.logs(a),
             Command::Events(a) => self.events(a),
             Command::Heartbeat(a) => {
+                check_bytes("project", &a.project, defaults::PROJECT_MAX_BYTES)?;
+                if let Some(engine) = &a.engine {
+                    check_bytes("engine", engine, defaults::ENGINE_MAX_BYTES)?;
+                }
                 self.engines.insert(
                     a.project,
                     Engine {
@@ -466,6 +511,10 @@ impl Mock {
     /// Finishes every run whose time has come and expires every queued run whose
     /// `start_within_s` passed, in time order, starting queued work as slots free.
     fn advance(&mut self, now: u64) {
+        // A session `lost` for SESSION_LOST_KEEP_S is gone (section 4.5).
+        let keep_ms = (defaults::SESSION_TTL_S + defaults::SESSION_LOST_KEEP_S) * 1000;
+        self.sessions
+            .retain(|_, s| now.saturating_sub(s.last_ms) <= keep_ms);
         loop {
             let ends = self
                 .runs
@@ -832,6 +881,7 @@ impl Mock {
     }
 
     fn cancel(&mut self, now: u64, a: CancelArgs) -> Result<Value, ErrorBody> {
+        check_key(&a.project, &a.run_id)?;
         if a.reason
             .as_ref()
             .is_some_and(|r| r.chars().count() > defaults::CANCEL_REASON_MAX_CHARS)
@@ -877,6 +927,7 @@ impl Mock {
                 "tail_bytes",
             ));
         }
+        check_key(&a.project, &a.run_id)?;
         let i = self.find(&a.project, &a.run_id)?;
         let stream = a.stream.unwrap_or_default();
         let name = match stream {
@@ -935,6 +986,7 @@ impl Mock {
         if a.status == SessionStatus::Lost {
             return Err(invalid("status lost is set by the daemon", "status"));
         }
+        check_session(&a)?;
         let changed = self
             .sessions
             .get(&a.session_id)
@@ -982,6 +1034,7 @@ impl Mock {
         if a.label.is_empty() {
             return Err(invalid("label is empty", "label"));
         }
+        check_bytes("label", &a.label, defaults::HOLD_LABEL_MAX_BYTES)?;
         if let Some(l) = self.leases.iter().find(|l| l.lease.key == a.key) {
             // A repeat without `pid_created_at` means the time the daemon read at the first hold.
             let same = l.lease.class == a.class
@@ -1064,6 +1117,15 @@ impl Mock {
                 }),
         );
         let ttl_ms = defaults::SESSION_TTL_S * 1000;
+        // Caps of section 4.4, the most recent first: the largest `status` fits into a frame.
+        let (holders, cut_holders) = capped(holders, defaults::STATUS_HOLDERS_MAX);
+        let mut engines: Vec<(&String, &Engine)> = self.engines.iter().collect();
+        engines.sort_by_key(|(project, e)| (std::cmp::Reverse(e.last_ms), *project));
+        let (engines, cut_engines) = capped(engines, defaults::STATUS_ENGINES_MAX);
+        let mut sessions: Vec<&Session> = self.sessions.values().collect();
+        sessions.sort_by_key(|s| (std::cmp::Reverse(s.last_ms), &s.info.session_id));
+        let (sessions, cut_sessions) = capped(sessions, defaults::STATUS_SESSIONS_MAX);
+        let truncated = (cut_holders || cut_engines || cut_sessions).then_some(true);
         to_value(&StatusResult {
             daemon: DaemonInfo {
                 version: crate::VERSION.to_string(),
@@ -1089,9 +1151,8 @@ impl Mock {
                 running: self.count(RunState::Running),
                 silent: 0,
             },
-            engines: self
-                .engines
-                .iter()
+            engines: engines
+                .into_iter()
                 .map(|(project, e)| EngineInfo {
                     project: project.clone(),
                     engine: e.engine.clone(),
@@ -1109,9 +1170,8 @@ impl Mock {
                 })
                 .collect(),
             alerts: Vec::new(),
-            sessions: self
-                .sessions
-                .values()
+            sessions: sessions
+                .into_iter()
                 .map(|s| {
                     let mut info = s.info.clone();
                     if now.saturating_sub(s.last_ms) > ttl_ms {
@@ -1122,6 +1182,7 @@ impl Mock {
                 .collect(),
             latest_seq: self.seq,
             epoch: self.epoch.clone(),
+            truncated,
         })
     }
 }
