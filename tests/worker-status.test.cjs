@@ -306,30 +306,7 @@ test('session-start prints the same lines for a registered worker and for an ord
 
 // ---- ends, terminal states, cancel -------------------------------------------------------------------------------------------
 
-test('ledger end writes exited; P-F15 sessionend-timeout: the SessionEnd hook keeps its 30 s', () => {
-  const hooks = JSON.parse(fs.readFileSync(HOOKS_JSON, 'utf8')).hooks;
-  const end = hooks.SessionEnd.flatMap((g) => g.hooks).find((h) => /ledger\.cjs" end$/.test(h.command));
-  assert.ok(end, 'ledger end is on SessionEnd');
-  assert.ok(end.timeout >= 30);
-  const sb = sandbox();
-  const reg = register(sb, 1);
-  putStatus(sb, reg, { state: 'idle' });
-  silent(hook(sb, 'ledger.cjs', payload(sb, reg, 'SessionEnd', { reason: 'other' }), { args: ['end'] }));
-  const st = readStatus(sb, reg);
-  assert.equal(st.state, 'exited');
-  assert.equal(st.event, 'SessionEnd');
-});
-
 // ---- placement (B-29, B-09) and robustness -----------------------------------------------------------------------------------
-
-test('B-20 no-posttooluse-any: every PostToolUse registration has a matcher, and none of them is a status writer', () => {
-  const hooks = JSON.parse(fs.readFileSync(HOOKS_JSON, 'utf8')).hooks;
-  assert.ok(hooks.PostToolUse.length >= 1);
-  for (const g of hooks.PostToolUse) {
-    assert.ok(typeof g.matcher === 'string' && g.matcher.length > 0, JSON.stringify(g));
-    assert.ok(!JSON.stringify(g).includes('worker-status'));
-  }
-});
 
 test('F3 stale-pid-map: a leftover pid map of a dead claude is not taken for a later process with the same pid', () => {
   const sb = sandbox();

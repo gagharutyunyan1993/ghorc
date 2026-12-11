@@ -86,14 +86,15 @@ test('StopFailure reports error with the error type as the message', { skip }, (
   assert.equal(one(pipe, b).message, 'unknown');
 }));
 
-test('SessionEnd reports ended and removes the session directory', { skip }, () => withMock((pipe, tmp) => {
+test('SessionEnd reports ended and removes only the status file', { skip }, () => withMock((pipe, tmp) => {
   const cwd = tmpProject({});
   const id = sid();
   hook('SessionStart', { session_id: id, cwd }, { pipe, tmp });
-  assert.ok(fs.existsSync(path.join(tmp, id)));
+  fs.writeFileSync(path.join(tmp, id, 'confine-on.json'), '{}');
   hook('SessionEnd', { session_id: id, cwd }, { pipe, tmp });
   assert.equal(one(pipe, id), undefined, 'an ended session leaves the board');
-  assert.ok(!fs.existsSync(path.join(tmp, id)));
+  assert.ok(!fs.existsSync(path.join(tmp, id, 'status')));
+  assert.ok(fs.existsSync(path.join(tmp, id, 'confine-on.json')), 'the sticky confinement record stays for a resumed session');
 }));
 
 test('a subagent and a daemon attempt send nothing', { skip }, () => withMock((pipe, tmp) => {
@@ -206,11 +207,13 @@ test('garbage on stdin: empty, exit 0, nothing sent', { skip }, () => withMock((
   assert.deepEqual(sessions(pipe), []);
 }));
 
-test('a session_id of dots never deletes the parent directory', { skip }, () => withMock((pipe, tmp) => {
+test('a session_id of dots never reaches the parent directory', { skip }, () => withMock((pipe, tmp) => {
   const inner = path.join(tmp, 'inner');
   fs.mkdirSync(inner);
   fs.writeFileSync(path.join(tmp, 'keep.txt'), 'x');
   const cwd = tmpProject({});
   hook('SessionEnd', { session_id: '..', cwd }, { pipe, tmp: inner });
+  hook('Stop', { session_id: '..', cwd }, { pipe, tmp: inner });
   assert.ok(fs.existsSync(path.join(tmp, 'keep.txt')) && fs.existsSync(inner));
+  assert.ok(!fs.existsSync(path.join(tmp, 'status')), 'nothing written beside the temporary directory');
 }));

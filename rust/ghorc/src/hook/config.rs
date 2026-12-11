@@ -86,7 +86,8 @@ fn check_backrefs(src: &str) -> Result<(), String> {
         i += 1;
     }
     // a group: open, the (level, branch) pairs around it, under an optional or negative part
-    let mut groups: Vec<(bool, Vec<(usize, usize)>, bool)> = Vec::new();
+    type Ctx = Vec<(usize, usize)>;
+    let mut groups: Vec<(bool, Ctx, bool)> = Vec::new();
     // an open level: id, branch, first group inside, capturing, negative
     let mut stack = vec![(0, 0, 0, false, false)];
     let mut alts = vec![false];
@@ -737,6 +738,39 @@ enum Lazy {
 pub struct HeavySet {
     src: Vec<String>,
     lazy: Vec<std::cell::OnceCell<Option<Lazy>>>,
+    /// Q-H2-1: the literal every match at the start of a text begins with (ASCII, no `k`/`s`: the
+    /// Unicode folding of those two letters needs a non-ASCII text, which skips the filter).
+    prefix: Vec<Option<String>>,
+}
+
+/// The leading literal of a pattern: after an optional `^`, letters and digits up to a character
+/// that is not literal; none when the pattern has `|` outside a group, or when a quantifier
+/// follows the run (the last character is optional then).
+fn leading_literal(src: &str) -> Option<String> {
+    let body = src.strip_prefix('^').unwrap_or(src);
+    let mut depth = 0;
+    let mut esc = false;
+    for c in body.chars() {
+        match c {
+            _ if esc => esc = false,
+            '\\' => esc = true,
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            '|' if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    let run: String = body
+        .chars()
+        .take_while(char::is_ascii_alphanumeric)
+        .collect();
+    let next = body[run.len()..].chars().next();
+    let lit = if matches!(next, Some('?' | '*' | '{')) {
+        &run[..run.len().saturating_sub(1)]
+    } else {
+        &run
+    };
+    (lit.len() >= 2 && !lit.contains(['k', 'K', 's', 'S'])).then(|| lit.to_ascii_lowercase())
 }
 
 fn plain(src: &str) -> Option<regex::Regex> {
@@ -758,7 +792,8 @@ impl HeavySet {
             .map(String::from)
             .collect();
         let lazy = src.iter().map(|_| std::cell::OnceCell::new()).collect();
-        HeavySet { src, lazy }
+        let prefix = src.iter().map(|s| leading_literal(s)).collect();
+        HeavySet { src, lazy, prefix }
     }
 
     pub fn len(&self) -> usize {
@@ -780,6 +815,15 @@ impl HeavySet {
     }
 
     fn check(&self, i: usize, text: &str, anchored: bool) -> Result<bool, String> {
+        if anchored
+            && text.is_ascii()
+            && let Some(pre) = &self.prefix[i]
+            && !text
+                .get(..pre.len())
+                .is_some_and(|t| t.eq_ignore_ascii_case(pre))
+        {
+            return Ok(false);
+        }
         let lazy = self.lazy[i].get_or_init(|| {
             let src = &self.src[i];
             Some(match plain(src) {
@@ -1360,6 +1404,41 @@ mod tests {
                 Pattern::compile(src, true).is_err(),
                 "{src} must be refused"
             );
+        }
+    }
+
+    /// Q-H2-1: the literal prefilter changes no answer.
+    #[test]
+    fn leading_literal_prefilter_keeps_the_answers() {
+        for (src, lit) in [
+            ("^cargo\\s+test\\b", Some("cargo")),
+            ("npm run", Some("npm")),
+            ("live-probes\\.mjs\\b(?!.*--plan\\b)", Some("live")),
+            ("^abc?d", Some("ab")),
+            ("^make full", None),
+            ("^(?:npm|yarn) test", None),
+            ("^npm|^yarn", None),
+            ("\\bnpm test", None),
+            ("^n", None),
+        ] {
+            assert_eq!(leading_literal(src).as_deref(), lit, "{src}");
+        }
+        let set =
+            HeavySet::new(&json!({"heavyCommands": ["^cargo\\s+test\\b", "^npm|^yarn", "^abc?d"]}));
+        for (text, hits) in [
+            ("cargo test", [true, false, false]),
+            ("CARGO  Test x", [true, false, false]),
+            ("cargo build", [false, false, false]),
+            ("npm x", [false, true, false]),
+            ("yarn x", [false, true, false]),
+            ("ad", [false, false, false]),
+            ("abcd", [false, false, true]),
+            ("abd", [false, false, true]),
+            ("ls", [false, false, false]),
+        ] {
+            for (i, want) in hits.iter().enumerate() {
+                assert_eq!(set.at_start(i, text).unwrap(), *want, "{i} {text}");
+            }
         }
     }
 

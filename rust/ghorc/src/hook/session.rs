@@ -117,8 +117,10 @@ pub fn send(r: &Report, tmp: &Path) {
     if marked || !hot {
         transmit(&r.args, if hot { TOTAL_HOT } else { TOTAL });
     }
-    if r.event == "SessionEnd" && std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-        let _ = std::fs::remove_dir_all(&dir);
+    // only the file of this module: the other records of the session (`confine-on.json`, read counters)
+    // keep working if the session is resumed
+    if r.event == "SessionEnd" {
+        let _ = std::fs::remove_file(&file);
     }
 }
 

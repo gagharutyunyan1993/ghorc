@@ -49,6 +49,8 @@ pub(super) struct Word {
     pub raw: String,
     /// The first word of a command: the start of the text, or after `; | & (`, a newline or a backtick.
     pub first: bool,
+    /// The target of a redirection (`< .env`): a file, never a pattern.
+    pub redir: bool,
 }
 
 impl Word {
@@ -72,7 +74,7 @@ fn read_words(text: &str, ps: bool, quoted_bs: bool) -> Vec<Word> {
         Word::default(),
         None,
     );
-    let (mut open, mut at_cmd) = (false, true);
+    let (mut open, mut at_cmd, mut redir) = (false, true, false);
     let mut it = text.chars().peekable();
     while let Some(c) = it.next() {
         if c == '\\' && !ps {
@@ -106,18 +108,19 @@ fn read_words(text: &str, ps: bool, quoted_bs: bool) -> Vec<Word> {
             None if c == '\'' || c == '"' => (quote, open) = (Some(c), true),
             None if c.is_whitespace() || ";|&()<>".contains(c) || (!ps && c == '`') => {
                 if open || !cur.chars.is_empty() {
-                    cur.first = at_cmd;
+                    (cur.first, cur.redir) = (at_cmd, redir);
                     out.push(std::mem::take(&mut cur));
-                    at_cmd = false;
+                    (at_cmd, redir) = (false, false);
                 }
                 at_cmd |= ";|&(`\n".contains(c);
+                redir = matches!(c, '<' | '>') || (redir && c.is_whitespace());
                 open = false;
             }
             None => cur.chars.push((c, "*?[".contains(c) || (!ps && c == '{'))),
         }
     }
     if open || !cur.chars.is_empty() {
-        cur.first = at_cmd;
+        (cur.first, cur.redir) = (at_cmd, redir);
         out.push(cur);
     }
     out
@@ -218,10 +221,18 @@ fn pattern_words(ws: &[Word], ps: bool) -> Vec<usize> {
             }
             j += 1;
         }
+        // never a redirect target, and never a word that names a secret (`sed 'r .env'`, `grep -e < .env`)
+        let free = |k: &usize| {
+            !ws[*k].redir
+                && !ws[*k]
+                    .text()
+                    .split(|c: char| c.is_whitespace() || ";{}".contains(c))
+                    .any(|t| secret_name(t) && !t.contains(['/', '\\']))
+        };
         if !explicit.is_empty() {
-            out.extend(explicit);
+            out.extend(explicit.into_iter().filter(free));
         } else if !stopped {
-            out.extend(first_pos);
+            out.extend(first_pos.filter(free));
         }
         i = end;
     }
@@ -621,6 +632,11 @@ mod tests {
             "grep .env a.txt; cat .env",
             "cat .env | grep x",
             "grep -- -x .env",
+            // the review: a redirect target is no pattern, a pattern that is exactly a secret name stays a path
+            "grep < .env x",
+            "grep <.env x",
+            "grep -e < .env x",
+            "rg .env src",
         ] {
             assert!(command_secret(c, false).is_some(), "{c}");
         }
