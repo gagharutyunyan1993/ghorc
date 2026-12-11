@@ -197,6 +197,9 @@ pub fn decide(
         state.config.store(1, Ordering::Release);
     }
     let input = read_input(stdin);
+    // the early "no config" held for the process directory only: the input's cwd is looked up anew,
+    // and until that lookup ends the deadline answer is a deny
+    state.config.store(0, Ordering::Release);
     let cwd = match input.as_ref().ok().and_then(|v| v.get("cwd")?.as_str()) {
         Some(c) if !c.is_empty() => config::resolve(proc_cwd, Path::new(c)),
         _ => config::resolve(proc_cwd, Path::new(".")),

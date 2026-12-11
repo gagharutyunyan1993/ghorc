@@ -25,8 +25,11 @@ pub fn js_classes(src: &str, ascii_b: bool) -> Result<String, String> {
     let mut out = String::with_capacity(src.len() + 16);
     let mut chars = src.chars().peekable();
     let mut in_class = false;
+    // in a class: 0 nothing yet, 1 a single atom (may start a range), 2 a range end or a set
+    let (mut prev, mut range_op) = (0u8, false);
     let hex = |s: &str, n: usize| s.len() >= n && s[..n].chars().all(|c| c.is_ascii_hexdigit());
     while let Some(c) = chars.next() {
+        let class_atom = in_class;
         match c {
             '\\' => {
                 let Some(e) = chars.next() else {
@@ -46,6 +49,7 @@ pub fn js_classes(src: &str, ascii_b: bool) -> Result<String, String> {
                         (true, true) => out.push_str(set),
                         (true, false) => out.push_str(&format!("[^{set}]")),
                     }
+                    (prev, range_op) = (2, false);
                     continue;
                 }
                 match e {
@@ -96,6 +100,7 @@ pub fn js_classes(src: &str, ascii_b: bool) -> Result<String, String> {
                     advance(&mut chars, skip);
                 } else {
                     in_class = true;
+                    (prev, range_op) = (0, false);
                     out.push(c);
                     if chars.peek() == Some(&'^') {
                         chars.next();
@@ -108,9 +113,22 @@ pub fn js_classes(src: &str, ascii_b: bool) -> Result<String, String> {
                 out.push('\\');
                 out.push(c);
             }
-            '-' if in_class && chars.peek() == Some(&'-') => {
-                chars.next();
-                out.push_str("-\\-");
+            // JS `--` in a class: a range to `-` after a single atom (`[+--9]`), a literal `-` that
+            // starts a range at the class start (`[--x]`); after a range it has no single reading here
+            '-' if in_class && chars.peek() == Some(&'-') => match prev {
+                0 => out.push_str("\\-"),
+                1 if !range_op => {
+                    chars.next();
+                    out.push_str("-\\-");
+                    (prev, range_op) = (2, false);
+                    continue;
+                }
+                _ => return Err("`--` after a range in a class: write the `-` as \\-".into()),
+            },
+            '-' if in_class && prev == 1 && !range_op && chars.peek() != Some(&']') => {
+                out.push('-');
+                range_op = true;
+                continue;
             }
             '[' => out.push_str("\\["),
             ']' if in_class => {
@@ -139,6 +157,9 @@ pub fn js_classes(src: &str, ascii_b: bool) -> Result<String, String> {
             }
             '}' if !in_class => out.push_str("\\}"),
             _ => out.push(c),
+        }
+        if class_atom && in_class {
+            prev = if std::mem::take(&mut range_op) { 2 } else { 1 };
         }
     }
     Ok(out)
@@ -1001,6 +1022,9 @@ mod tests {
             ("[\\B]x", &[("bx", true), ("\u{8}x", false)]),
             // `--` in a class is a range end in JS, a set difference in `regex`
             ("x[+--9]y", &[("x,y", true), ("x9y", true), ("x.y", false)]),
+            ("[--x]", &[("a", true), ("-", true), ("~", false)]),
+            ("[^--x]", &[("a", false), ("~", true)]),
+            ("[a-c-]", &[("-", true), ("b", true), ("d", false)]),
             ("[\\d-z]", &[("-", true), ("5", true)]),
             // `.` stops at line terminators in JS
             (
@@ -1050,7 +1074,7 @@ mod tests {
         // a letter that JS reads as itself and Rust as something else, and `{,n}`: config errors
         for src in [
             "\\a", "a\\e", "foo\\z", "\\Anpm", "\\p{L}", "\\cJ", "a{,3}", "\\x4", "\\u41", "\\q",
-            "[\\1]", "\\01", "x\\",
+            "[\\1]", "\\01", "x\\", "[a-c--x]",
         ] {
             assert!(
                 Pattern::compile(src, true).is_err(),
