@@ -567,6 +567,7 @@ fn the_stop_event_ends_the_accept_loop() {
         slots: 2,
         max_connections: 4,
         min_free_memory_mib: Some(0),
+        ..ServerOptions::from_env()
     };
     let (stop, conns) = (Arc::new(Stop::new().unwrap()), Arc::new(Conns::default()));
     let serving = {

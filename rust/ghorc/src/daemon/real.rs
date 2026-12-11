@@ -266,6 +266,12 @@ pub fn settle<S: Store>(
     };
     for (key, change) in watches {
         let at = now;
+        let id = (key.project.clone(), key.run_id.clone());
+        match &change {
+            Watch::ProcessesHigh { processes } => drop(core.watch.high.insert(id, *processes)),
+            Watch::ProcessesNormal => drop(core.watch.high.remove(&id)),
+            _ => {}
+        }
         let (project, run_id) = (key.project.clone(), key.run_id.clone());
         core.store.edit_run(&key.project, &key.run_id, |s, row| {
             let rec = &mut row.rec;
@@ -287,7 +293,7 @@ pub fn settle<S: Store>(
                     rec.silent_since = None;
                     EventBody::RunOutputResumed { project, run_id }
                 }
-                // Alerts are the watchers' (D5).
+                // The alert is the watchers' (`core_watch.rs`), who read what is kept here.
                 Watch::ProcessesHigh { .. } | Watch::ProcessesNormal => return Ok(None),
             };
             s.emit(at, body)?;

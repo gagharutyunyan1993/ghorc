@@ -8,6 +8,7 @@ pub mod cli;
 pub mod daemon;
 pub mod hook;
 pub mod mock;
+pub mod notify;
 pub mod pipe;
 pub mod proto;
 pub mod run;

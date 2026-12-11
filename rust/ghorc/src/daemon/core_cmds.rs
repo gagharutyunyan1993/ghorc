@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use super::check::*;
 use super::core::{Core, Executor};
+use super::core_watch::MISSED_PERIODS;
 use super::logs::LogState;
 use super::store::*;
 use crate::proto::*;
@@ -486,7 +487,9 @@ impl<S: Store, E: Executor> Core<S, E> {
                     state: if e.stopping {
                         EngineState::Stopping
                     } else if now.saturating_sub(e.last_ms)
-                        <= e.interval_s.saturating_mul(3).saturating_mul(1000)
+                        <= e.interval_s
+                            .saturating_mul(MISSED_PERIODS)
+                            .saturating_mul(1000)
                     {
                         EngineState::Alive
                     } else {

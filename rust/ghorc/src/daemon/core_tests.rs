@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
+use super::alarm::Alarm;
 use super::check::rfc3339;
 use super::core::*;
 use super::store::*;
@@ -876,6 +877,333 @@ fn the_core_does_not_call_write_primitives() {
     }
 }
 
+// ---------------------------------------------------------------- watchers and the alarm command
+
+fn alert_ids<S: Store>(c: &Core<S, Quiet>) -> Vec<String> {
+    c.store
+        .alerts()
+        .unwrap()
+        .into_iter()
+        .map(|a| a.id)
+        .collect()
+}
+
+fn count_kind<S: Store>(c: &Core<S, Quiet>, kind: &str) -> usize {
+    kinds(c).iter().filter(|k| k.starts_with(kind)).count()
+}
+
+fn beat<S: Store>(c: &mut Core<S, Quiet>, at_s: u64, ready: u32, running: u32) {
+    let args = json!({"project": "p", "interval_s": 10, "ready": ready, "running": running});
+    assert_eq!(call(c, at_s, "heartbeat", args)["ok"], true);
+}
+
+fn missed_heartbeat_burns_and_goes<S: Store>(make: Make<S>) {
+    let mut c = boot(make(), &Machine::default(), opts(4), T0);
+    beat(&mut c, 0, 0, 0);
+    c.tick(T0 + 30_000).unwrap();
+    assert!(alert_ids(&c).is_empty(), "three periods are not over yet");
+    c.tick(T0 + 31_000).unwrap();
+    assert_eq!(alert_ids(&c), ["engine_heartbeat_missed:p"]);
+    let a = c.store.alerts().unwrap().remove(0);
+    assert_eq!((a.since, a.notified), (rfc3339(T0 + 30_000), None));
+    // Burning for a long time is one alert, one event.
+    c.tick(T0 + 900_000).unwrap();
+    assert_eq!(count_kind(&c, "alert_raised"), 1);
+    // The restart does not raise it again, and does not clear it.
+    let mut c = Core::new(
+        c.store,
+        Quiet::default(),
+        Box::new(Machine::default()),
+        opts(4),
+        T0 + 901_000,
+    )
+    .unwrap();
+    assert_eq!(alert_ids(&c), ["engine_heartbeat_missed:p"]);
+    assert_eq!(
+        (
+            count_kind(&c, "alert_raised"),
+            count_kind(&c, "alert_cleared")
+        ),
+        (1, 0)
+    );
+    // A heartbeat takes it away; a planned stop is not a miss.
+    beat(&mut c, 1000, 0, 0);
+    c.tick(T0 + 1_001_000).unwrap();
+    assert!(alert_ids(&c).is_empty());
+    assert_eq!(count_kind(&c, "alert_cleared"), 1);
+    let stop =
+        json!({"project": "p", "interval_s": 10, "ready": 0, "running": 0, "state": "stopping"});
+    call(&mut c, 2000, "heartbeat", stop);
+    c.tick(T0 + 9_000_000).unwrap();
+    assert!(alert_ids(&c).is_empty(), "a stopping engine is not watched");
+}
+
+fn a_restart_counts_a_heartbeat_from_the_saved_one<S: Store>(make: Make<S>) {
+    let mut c = boot(make(), &Machine::default(), opts(4), T0);
+    beat(&mut c, 0, 0, 0);
+    let c = Core::new(
+        c.store,
+        Quiet::default(),
+        Box::new(Machine::default()),
+        opts(4),
+        T0 + 40_000,
+    )
+    .unwrap();
+    assert_eq!(
+        alert_ids(&c),
+        ["engine_heartbeat_missed:p"],
+        "40 s after the saved 0 s"
+    );
+}
+
+fn a_stuck_queue_burns_after_its_time<S: Store>(make: Make<S>) {
+    let (mut c, machine) = memory_boot(make, 10);
+    call(&mut c, 0, "submit", run_args("p", "a"));
+    assert_eq!(state_of(&c, "p", "a").wait_reason, Some(WaitReason::Memory));
+    c.tick(T0 + 1000).unwrap();
+    c.tick(T0 + 59_000).unwrap();
+    assert!(
+        alert_ids(&c).is_empty(),
+        "60 s from the first tick that saw it: not yet"
+    );
+    c.tick(T0 + 61_000).unwrap();
+    assert_eq!(alert_ids(&c), ["queue_stuck"]);
+    // A restart keeps it at once, with no new wait.
+    let mut c = Core::new(
+        c.store,
+        Quiet::default(),
+        Box::new(machine.clone()),
+        CoreOptions {
+            min_free_memory_mib: 24 * 1024,
+            ..opts(32)
+        },
+        T0 + 62_000,
+    )
+    .unwrap();
+    assert_eq!(
+        (alert_ids(&c), count_kind(&c, "alert_raised")),
+        (vec!["queue_stuck".to_string()], 1)
+    );
+    // Memory comes back, the run starts, the alert goes.
+    *machine.free_mib.lock().unwrap() = Some(64 * 1024);
+    c.tick(T0 + 63_000).unwrap();
+    assert!(alert_ids(&c).is_empty());
+    assert_eq!(count_kind(&c, "alert_cleared"), 1);
+}
+
+fn a_drain_is_not_a_stall<S: Store>(make: Make<S>) {
+    let (mut c, _machine) = memory_boot(make, 10);
+    call(&mut c, 0, "submit", run_args("p", "a"));
+    beat(&mut c, 0, 3, 0);
+    call(&mut c, 1, "drain", json!({}));
+    c.tick(T0 + 5_000_000).unwrap();
+    // The engine is silent by now, but no stall alert burns while draining.
+    assert_eq!(alert_ids(&c), ["engine_heartbeat_missed:p"]);
+}
+
+fn an_idle_engine_burns_after_ten_minutes<S: Store>(make: Make<S>) {
+    let mut c = boot(make(), &Machine::default(), opts(4), T0);
+    for s in (0..=700).step_by(5) {
+        beat(&mut c, s, 2, 0);
+    }
+    assert_eq!(
+        alert_ids(&c),
+        ["engine_idle:p"],
+        "ready work, nothing of the project, 10 min"
+    );
+    // Work of the project in the daemon ends it.
+    call(&mut c, 701, "submit", run_args("p", "a"));
+    beat(&mut c, 702, 2, 0);
+    assert!(alert_ids(&c).is_empty());
+    // The engine counting work as running is not idle either.
+    c.finish("p", "a", T0 + 703_000, Outcome::Succeeded)
+        .unwrap();
+    for s in (703..=1400).step_by(5) {
+        beat(&mut c, s, 2, 1);
+    }
+    assert!(alert_ids(&c).is_empty());
+}
+
+fn silent_and_busy_runs_burn_while_they_run<S: Store>(make: Make<S>) {
+    let mut c = boot(make(), &Machine::default(), opts(4), T0);
+    call(&mut c, 0, "submit", run_args("p", "a"));
+    let key = ("p".to_string(), "a".to_string());
+    c.watch.high.insert(key, 120);
+    c.store
+        .edit_run("p", "a", |_, row| {
+            row.rec.silent = true;
+            row.rec.silent_since = Some(rfc3339(T0 + 500));
+            Ok(Some(()))
+        })
+        .unwrap();
+    c.tick(T0 + 1000).unwrap();
+    assert_eq!(alert_ids(&c), ["run_processes_high:p:a", "run_silent:p:a"]);
+    c.finish("p", "a", T0 + 2000, Outcome::Succeeded).unwrap();
+    c.tick(T0 + 3000).unwrap();
+    assert!(alert_ids(&c).is_empty(), "a run that ended burns nothing");
+    assert!(c.watch.high.is_empty());
+}
+
+fn alarm_over<S: Store>(
+    make: Make<S>,
+    dir: &TempDir,
+    program: &[&str],
+    repeat_ms: u64,
+) -> (Core<S, Quiet>, Alarm) {
+    let mut c = boot(make(), &Machine::default(), opts(4), T0);
+    beat(&mut c, 0, 0, 0);
+    let cmd = program.iter().map(|s| s.to_string()).collect();
+    (c, Alarm::new(cmd, dir.0.join("alarm"), repeat_ms))
+}
+
+/// Steps the alarm at the fake moment `at_ms` until no command is in flight.
+fn settle_alarm<S: Store>(c: &mut Core<S, Quiet>, alarm: &mut Alarm, at_ms: u64) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    c.tick(at_ms).unwrap();
+    loop {
+        alarm.step(c, at_ms, &|m| eprintln!("{m}")).unwrap();
+        if alarm.in_flight() == 0 {
+            return;
+        }
+        assert!(std::time::Instant::now() < end, "the command never ended");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn the_alarm_command_repeats_while_the_alert_burns<S: Store>(make: Make<S>) {
+    let dir = TempDir::new();
+    let calls = dir.0.join("calls.txt").to_string_lossy().into_owned();
+    let (mut c, mut alarm) = alarm_over(
+        make,
+        &dir,
+        &["cmd.exe", "/c", "more", ">>", &calls],
+        3_600_000,
+    );
+    let t = |min: u64| T0 + 31_000 + min * 60_000;
+    let said = || {
+        std::fs::read_to_string(&calls)
+            .unwrap_or_default()
+            .matches("engine_heartbeat_missed")
+            .count()
+    };
+    settle_alarm(&mut c, &mut alarm, t(0));
+    let a = c.store.alerts().unwrap().remove(0);
+    let n = a.notified.unwrap();
+    assert_eq!(
+        (n.count, n.last_at, n.last_exit_code),
+        (1, rfc3339(t(0)), Some(0))
+    );
+    assert_eq!(said(), 1);
+    // A restart of the daemon does not call it again at once.
+    let store = c.store;
+    c = Core::new(
+        store,
+        Quiet::default(),
+        Box::new(Machine::default()),
+        opts(4),
+        t(10),
+    )
+    .unwrap();
+    alarm = Alarm::new(
+        vec![
+            "cmd.exe".into(),
+            "/c".into(),
+            "more".into(),
+            ">>".into(),
+            calls.clone(),
+        ],
+        dir.0.join("alarm"),
+        3_600_000,
+    );
+    settle_alarm(&mut c, &mut alarm, t(10));
+    settle_alarm(&mut c, &mut alarm, t(59));
+    assert_eq!(said(), 1, "not before the hour");
+    settle_alarm(&mut c, &mut alarm, t(60));
+    assert_eq!(said(), 2);
+    assert!(
+        std::fs::read_to_string(&calls)
+            .unwrap()
+            .contains("\"count\":2")
+    );
+    assert_eq!(
+        c.store.alerts().unwrap()[0]
+            .notified
+            .as_ref()
+            .unwrap()
+            .count,
+        2
+    );
+    // The condition goes: the alert is cleared and the command is never called again.
+    beat(&mut c, 61 * 60 + 31, 0, 0);
+    settle_alarm(&mut c, &mut alarm, t(61));
+    assert!(alert_ids(&c).is_empty());
+    // The engine keeps beating for two more hours: nothing burns, the command is not called.
+    for sec in (0..7200).step_by(20) {
+        beat(&mut c, 61 * 60 + 31 + sec, 0, 0);
+        settle_alarm(&mut c, &mut alarm, t(61) + sec * 1000);
+    }
+    assert_eq!(said(), 2);
+    assert_eq!(
+        (
+            count_kind(&c, "alert_raised"),
+            count_kind(&c, "alert_cleared")
+        ),
+        (1, 1)
+    );
+}
+
+fn a_hung_command_is_killed_and_does_not_hold_the_next<S: Store>(make: Make<S>) {
+    let dir = TempDir::new();
+    let (mut c, mut alarm) = alarm_over(
+        make,
+        &dir,
+        &["cmd.exe", "/c", "ping", "-n", "60", "127.0.0.1"],
+        3_600_000,
+    );
+    alarm.timeout_s = 2;
+    let t0 = std::time::Instant::now();
+    settle_alarm(&mut c, &mut alarm, T0 + 31_000);
+    let took = t0.elapsed();
+    assert!(
+        took > std::time::Duration::from_secs(1) && took < std::time::Duration::from_secs(10),
+        "{took:?}"
+    );
+    let n = c.store.alerts().unwrap()[0].notified.clone().unwrap();
+    assert_eq!(
+        (n.count, n.last_exit_code),
+        (1, Some(-1)),
+        "killed by its time: no exit code"
+    );
+    // The next one is not held: an hour later it is called again.
+    settle_alarm(&mut c, &mut alarm, T0 + 31_000 + 3_600_000);
+    assert_eq!(
+        c.store.alerts().unwrap()[0]
+            .notified
+            .as_ref()
+            .unwrap()
+            .count,
+        2
+    );
+}
+
+fn a_failing_command_is_written_down<S: Store>(make: Make<S>) {
+    let dir = TempDir::new();
+    let (mut c, mut alarm) = alarm_over(make, &dir, &["cmd.exe", "/c", "exit", "7"], 0);
+    settle_alarm(&mut c, &mut alarm, T0 + 31_000);
+    let n = c.store.alerts().unwrap()[0].notified.clone().unwrap();
+    assert_eq!((n.count, n.last_exit_code), (1, Some(7)));
+    // `repeat_min` 0: once.
+    settle_alarm(&mut c, &mut alarm, T0 + 31_000 + 86_400_000);
+    assert_eq!(
+        c.store.alerts().unwrap()[0]
+            .notified
+            .as_ref()
+            .unwrap()
+            .count,
+        1
+    );
+}
+
 macro_rules! both {
     ($($name:ident),* $(,)?) => {
         mod memory {
@@ -918,4 +1246,13 @@ both!(
     drain_stops_the_queue,
     deadlines_have_a_ceiling,
     writes_need_atomic,
+    missed_heartbeat_burns_and_goes,
+    a_restart_counts_a_heartbeat_from_the_saved_one,
+    a_stuck_queue_burns_after_its_time,
+    a_drain_is_not_a_stall,
+    an_idle_engine_burns_after_ten_minutes,
+    silent_and_busy_runs_burn_while_they_run,
+    the_alarm_command_repeats_while_the_alert_burns,
+    a_hung_command_is_killed_and_does_not_hold_the_next,
+    a_failing_command_is_written_down,
 );
