@@ -10,6 +10,8 @@ ghorc installs Claude Code hooks, so here is exactly what they do and do not do.
 - `heavy-check-guard.cjs` (PreToolUse on `Bash|PowerShell`): denies commands that match `heavyCommands` patterns, and
   a few built-in ones for subagents (`claude -p`, `herdr agent start|prompt|send-keys`,
   `herdr pane run|send-keys|send-text`, `hc run|exec|keys|interrupt`, `hc send` except to the own parent).
+  A session the owner started with `GHORC_ROLE=interlocutor` is a worker that may also run one
+  `herdr pane run|send-keys|send-text` command: it can type any text into another pane, the lead's prompt included.
 - `session-start.cjs` (SessionStart): prints a short reminder and may start the transcript watchdog in the background.
 - `tabs-guard.cjs` (PreToolUse on `Bash|PowerShell`, UserPromptSubmit, Stop, SessionStart; lead only): denies a tab or
   worker start that breaks the naming, model, effort, permission or limit rules, lists the lead's worker tabs, blocks

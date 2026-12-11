@@ -361,3 +361,13 @@ test('F6: a subagent or a worker may not Write/Edit/MultiEdit/NotebookEdit into 
   }
   assert.ok(!isDeny(call(pre(cwd, s, 'Write', { file_path: inside }))), 'the lead is not a worker');
 });
+
+test('hooks.json: every context-guard entry has a 10 s timeout', () => {
+  const doc = JSON.parse(require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'hooks', 'hooks.json'), 'utf8'));
+  const timeouts = Object.values(doc.hooks)
+    .flat()
+    .flatMap((g) => g.hooks)
+    .filter((h) => h.command.includes('context-guard.cjs'))
+    .map((h) => h.timeout);
+  assert.deepEqual(timeouts, [10, 10, 10, 10]);
+});

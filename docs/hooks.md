@@ -18,6 +18,12 @@ an unreadable file still counts). Without one every hook is silent: nothing is d
 optional for the lead; `GHORC_ROLE=lead` only switches on the strict mode (`readGuard.leadNoMedia`,
 `heavyGuard.requireLeadEnv`).
 
+**The interlocutor.** `GHORC_ROLE=interlocutor` marks a second session of the owner that talks to the lead through its
+terminal pane. Every hook treats it as a worker (never a lead). The one difference is in the heavy guard
+([below](#heavy-check-guardcjs)). The owner sets the variable when starting the session by hand, for example
+`herdr tab create --env GHORC_ROLE=interlocutor ...`; the tabs guard does not let a lead create such a tab, and a
+registered worker stays a worker whatever the variable says.
+
 **Failure behavior.** A hook that fails internally (bad stdin, unreadable state, an exception) allows the call. The
 only deliberate deny on an error is the "config invalid" one of the heavy guard, and the opt-in isolation checks
 ([isolation.md](isolation.md)): an invalid config or an internal error of subagent confinement while
@@ -28,7 +34,7 @@ that cannot load or throws, an invalid config with `isolation.workerProfile` on,
 the profile on has vanished, and the start states and start rules of the worker profile. The tabs guard and the heavy guard also deny on
 purpose an `hc` or `herdr` command they cannot parse, a `herdr tab create` of the wrong shape, and an `hc send` whose
 target cannot be read. Confinement still fails open when node cannot start the hook, when `context-guard.cjs` cannot load
-(except in a profiled worker) and at Claude Code's 5 s hook timeout.
+(except in a profiled worker) and at Claude Code's 10 s hook timeout.
 
 ## read-guard.cjs
 
@@ -80,6 +86,12 @@ plugin (`claude plugin disable ghorc@ghorc`).
   handoff ACTIVATE with `herdr pane run` or `hc send`). An env prefix, `env`, `bash -c`, a path to the binary and herdr's bare or `=` global options
   (`--no-color`, `--session=x`) do not get around the deny. For `heavyCommands` the same shell wrappers are looked
   through, and so is the command after `--` of `heavy-slot.cjs run`.
+- `GHORC_ROLE=interlocutor` is a worker with one exception: a call that is one `herdr pane run|send-keys|send-text`
+  command is allowed. The check is strict and reads the quoting of the tool's shell: outside quotes there is no
+  `; & | < > ( ) { } #`, backtick or line break (a quoted message may hold them), and double quotes hold no command
+  substitution. Nothing may stand in front of `herdr`, a path or an env assignment included. Its subagents get no
+  exception, `hc send` is denied to it, and heavy commands are denied as to any worker. What is typed into the other
+  pane is not judged.
 - With `heavySlots.slots` above 0 ([configuration.md](configuration.md#heavyslots)): the lead too is denied a command
   matching `heavyCommands` while every slot holds a live claim of another session. The text names the holder, its
   label and age. A claim of the lead's own session does not block it. Claims that cannot be read fail open. This is an
@@ -307,7 +319,7 @@ while the key is on, and always in a profiled worker, an internal error, an inva
 end in 3 s deny the call (fail-closed); with the key off or absent, and outside a profiled worker, nothing is checked
 (except the kept record above). In a profiled worker a hook that cannot load, or that throws, also denies the PreToolUse
 call (`the ghorc hook could not run`). Everywhere else it still fails open when node cannot start the hook, when
-`context-guard.cjs` cannot load and at Claude Code's 5 s timeout. Test seams: `GHORC_CONFINE_TEST_THROW=1`,
+`context-guard.cjs` cannot load and at Claude Code's 10 s timeout. Test seams: `GHORC_CONFINE_TEST_THROW=1`,
 `GHORC_TEST_CONFINE_DELAY_MS`, `GHORC_TEST_GUARD_THROW=1`.
 
 ## capacity-guard.cjs

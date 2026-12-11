@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.1.1 - 2026-12-11
+
+### Changed
+- The hook timeout of `context-guard.cjs` is 10 seconds in all four entries of `hooks/hooks.json` (was 5): under load
+  the hook ran out of time and the call went through unchecked.
+
+### Added
+- The role `GHORC_ROLE=interlocutor`: a second session of the owner that talks to the lead. Every hook treats it as a
+  worker, never as a lead.
+
+### Security-relevant
+- `heavy-check-guard.cjs` allows the interlocutor one thing a worker is denied: a call that is a single
+  `herdr pane run|send-keys|send-text` command, with no second command, redirection or command substitution. Its
+  subagents get no exception and it may not `hc send`. Nothing changes for the lead, workers and subagents.
+
 ## 1.1.0 - 2026-12-03
 
 ### Changed
