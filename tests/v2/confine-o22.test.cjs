@@ -164,3 +164,27 @@ test('O22 N3: a drive prefix `X:` on a word is a path from the current directory
   denied(run(p, 'PowerShell', 'git log -1 --output=D:.git\\config'), /\.git directory/);
   for (const c of ['git log -1 --output=D:out.txt', 'git show HEAD:x']) allowed(run(p, 'Bash', c), c);
 });
+
+// P2 for command words, narrowed after the second review round (s3-h3p-implementer.md): R1, R2 and the false denial.
+test('O12 R1: a word part longer than 255 characters with a glob character is refused without a match', { skip }, () => {
+  const p = tmpProject({});
+  for (const c of [`cat .e${'*'.repeat(254)}`, `cat .env${'*'.repeat(300)}`]) assert.match(bin(p, 'Bash', c), /^secret paths:/, c.slice(0, 20));
+  assert.match(bin(p, 'PowerShell', `gc .e${'*'.repeat(300)}`), /^secret paths:/);
+  assert.match(binIn(p, 'Glob', { pattern: `.e${'*'.repeat(298)}` }), /^secret paths:/);
+  const t0 = Date.now();
+  assert.equal(bin(p, 'Bash', `echo ${'a'.repeat(300000)}`), '');
+  assert.ok(Date.now() - t0 < 200, `${Date.now() - t0} ms`);
+});
+
+test('O12 R2: bash brace expansion of a part that starts with a dot is refused', { skip }, () => {
+  const p = tmpProject({});
+  for (const c of ['cat .en{v,}', 'cat .e{nv,x}', 'cat .{env,foo}', 'cat a/.en{v,}']) assert.match(bin(p, 'Bash', c), /^secret paths:/, c);
+  for (const c of ['ls *.{ts,tsx}', 'cat src/{a,b}.rs', 'cat ".en{v,}"', "cat '.en{v,}'"]) assert.equal(bin(p, 'Bash', c), '', c);
+});
+
+test('O12 false denial: bash takes a backslash off only where bash does', { skip }, () => {
+  const p = tmpProject({});
+  for (const c of ["rg '\\.env' docs", 'rg "\\.env" docs']) assert.equal(bin(p, 'Bash', c), '', c);
+  assert.match(bin(p, 'Bash', 'cat \\.env'), /^secret paths:/);
+  assert.match(bin(p, 'Bash', 'cat ..\\.env'), /^secret paths:/);
+});

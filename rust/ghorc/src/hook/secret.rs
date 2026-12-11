@@ -34,8 +34,12 @@ fn t_tmp(p: &str) -> String {
     )
 }
 
+/// Stands for a `\` that bash keeps inside quotes (`rg '\.env'`, a regex): it is no path separator.
+const QUOTED_BS: char = '\u{29F5}';
+
 /// A shell word as the program gets it: each character with whether the shell or the cmdlet
-/// expands it as a glob character (bash: unquoted; PowerShell: any); `backslash` when bash saw a `\`.
+/// expands it as a glob character (bash: unquoted `* ? [ {`; PowerShell: any `* ? [`);
+/// `backslash` when bash saw a `\`.
 #[derive(Default)]
 pub(super) struct Word {
     pub chars: Vec<(char, bool)>,
@@ -65,16 +69,21 @@ pub(super) fn words(text: &str, ps: bool) -> Vec<Word> {
         if c == '\\' && !ps {
             cur.backslash = true;
         }
-        if quote.is_some_and(|q| c != q) || (quote.is_none() && !"'\"".contains(c)) {
-            cur.raw.push(c);
-        }
         let escaped = c == esc
             && match quote {
                 None => true,
-                Some(q) => q == '"' && it.peek().is_some_and(|n| ps || "\"\\$`".contains(*n)),
+                Some(q) => q == '"' && it.peek().is_some_and(|n| ps || "\"\\$`\n".contains(*n)),
             };
+        let shown = if !ps && c == '\\' && !escaped && quote.is_some() {
+            QUOTED_BS
+        } else {
+            c
+        };
+        if quote.is_some_and(|q| c != q) || (quote.is_none() && !"'\"".contains(c)) {
+            cur.raw.push(shown);
+        }
         if escaped {
-            if let Some(n) = it.next() {
+            if let Some(n) = it.next().filter(|n| ps || *n != '\n') {
                 cur.raw.push(n);
                 cur.chars.push((n, false));
             }
@@ -82,8 +91,7 @@ pub(super) fn words(text: &str, ps: bool) -> Vec<Word> {
         }
         match quote {
             Some(q) if c == q => quote = None,
-            Some('\'') => cur.chars.push((c, ps)),
-            Some(_) => cur.chars.push((c, ps)),
+            Some(_) => cur.chars.push((shown, ps)),
             None if c == '\'' || c == '"' => (quote, open) = (Some(c), true),
             None if c.is_whitespace() || ";|&()<>".contains(c) || (!ps && c == '`') => {
                 if open || !cur.chars.is_empty() {
@@ -91,7 +99,7 @@ pub(super) fn words(text: &str, ps: bool) -> Vec<Word> {
                 }
                 open = false;
             }
-            None => cur.chars.push((c, "*?[".contains(c))),
+            None => cur.chars.push((c, "*?[".contains(c) || (!ps && c == '{'))),
         }
     }
     if open || !cur.chars.is_empty() {
@@ -111,7 +119,9 @@ enum Tok {
 /// `.env` or `.env.<x>`; a name that starts with no literal `.` matches no dot file.
 fn glob_secret(name: &[(char, bool)]) -> bool {
     if name.len() > 255 {
-        return false; // no file name is that long; the exact `.env` forms are judged by `secret_name`
+        // no file name is that long: judged without a match, in one pass (the exact `.env` forms
+        // are judged by `secret_name`)
+        return name[0].0 == '.' && name.iter().any(|c| c.1 && "*?[".contains(c.0));
     }
     let mut t = Vec::new();
     let mut i = 0;
@@ -193,17 +203,69 @@ fn piece_secret(piece: &[(char, bool)], glob: bool, ps: bool) -> bool {
     secret_name(&text) || (glob && glob_secret(&piece[cut..]))
 }
 
+/// bash: a `\` kept inside quotes around a word with no blanks (`rg '\.env'`) becomes `QUOTED_BS`,
+/// so the readings of `cmd.rs`, which drop the quotes, do not take it for an escape. A quoted
+/// piece with blanks may be a wrapped command (`bash -c "cat \.env"`): its `\` stays.
+fn shield(text: &str) -> String {
+    let cs: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if c != '\'' && c != '"' {
+            out.push(c);
+            if c == '\\' && i + 1 < cs.len() {
+                out.push(cs[i + 1]);
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < cs.len() && cs[j] != c {
+            j += if c == '"' && cs[j] == '\\' { 2 } else { 1 };
+        }
+        if j >= cs.len() {
+            out.extend(&cs[i..]);
+            break;
+        }
+        let inner = &cs[i + 1..j];
+        let plain = !inner
+            .iter()
+            .any(|x| x.is_whitespace() || ";|&".contains(*x));
+        out.push(c);
+        let mut k = 0;
+        while k < inner.len() {
+            let x = inner[k];
+            if x == '\\' && c == '"' && inner.get(k + 1).is_some_and(|n| "\"\\$`\n".contains(*n)) {
+                out.push(x);
+                out.push(inner[k + 1]);
+                k += 2;
+                continue;
+            }
+            out.push(if plain && x == '\\' { QUOTED_BS } else { x });
+            k += 1;
+        }
+        out.push(c);
+        i = j + 1;
+    }
+    out
+}
+
 /// The words of a command, each also cut at `= : @ { } ,` (`--env-file=.env`, `-Path:.env`,
 /// `@.env`, `-v .env:/x`), as a secret path; a glob that can reach one counts (`.e*`, `.[e]nv`).
 /// The words of the whole text keep a quoted piece with blanks whole (`cat "a b/.env"`); those of
 /// each segment of `cmd.rs` also reach a wrapped command (`cmd /c "type .env"`).
 fn command_secret(text: &str, ps: bool) -> Option<String> {
-    let segs = super::cmd::segments(text, ps);
+    let segs = super::cmd::segments(&if ps { text.to_string() } else { shield(text) }, ps);
     let all = words(text, ps)
         .into_iter()
         .chain(segs.iter().flat_map(|s| words(s, ps)));
     let cut = |c: char| "=:@{},".contains(c);
     for w in all {
+        if let Some(p) = brace_secret(&w) {
+            return Some(p);
+        }
         if let Some(p) = w
             .chars
             .split(|c| cut(c.0))
@@ -216,6 +278,16 @@ fn command_secret(text: &str, ps: bool) -> Option<String> {
         }
     }
     None
+}
+
+/// bash: a part of a path that starts with `.` and holds a `{` outside quotes (`.en{v,}`) can
+/// expand to `.env`; `*.{ts,tsx}` and `src/{a,b}.rs` start with no `.`.
+fn brace_secret(w: &Word) -> Option<String> {
+    let part = w
+        .chars
+        .split(|c| "=:@/".contains(c.0))
+        .find(|p| p.first().is_some_and(|c| c.0 == '.') && p.iter().any(|c| c.0 == '{' && c.1));
+    part.map(|p| p.iter().map(|c| c.0).collect())
 }
 
 /// The tools whose input is paths: a deep input of any other tool (an MCP one) is no refusal.
@@ -335,6 +407,10 @@ mod tests {
             "cat ..\\.env",
             "cmd /c \"type .env\"",
             "bash -c \"cat .e*\"",
+            "cat .en{v,}",
+            "cat .{env,foo}",
+            "cat \\.env",
+            "bash -c \"cat \\.env\"",
         ] {
             assert!(command_secret(c, false).is_some(), "{c}");
         }
@@ -359,10 +435,23 @@ mod tests {
             "cat environment.ts .environment",
             "git commit -m \"add .env to .gitignore\"",
             "npm run test:unit",
+            "rg '\\.env' docs",
+            "rg \"\\.env\" docs",
+            "ls *.{ts,tsx}",
+            "cat src/{a,b}.rs",
+            "cat \".en{v,}\"",
         ] {
             assert!(command_secret(c, false).is_none(), "{c}");
         }
         assert!(command_secret("Get-Content .env", true).is_some());
+        for c in [
+            format!("cat .e{}", "*".repeat(254)),
+            format!("cat .env{}", "*".repeat(300)),
+        ] {
+            assert!(command_secret(&c, false).is_some());
+        }
+        assert!(command_secret(&format!("gc .e{}", "*".repeat(300)), true).is_some());
+        assert!(command_secret(&format!("echo {}", "a".repeat(300_000)), false).is_none());
     }
 
     #[test]
