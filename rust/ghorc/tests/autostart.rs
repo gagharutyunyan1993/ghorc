@@ -225,16 +225,20 @@ fn a_starting_service_and_a_drained_one_are_not_told_dead() {
 }
 
 #[test]
-fn a_broken_state_directory_or_command_does_not_keep_the_alarm_quiet_or_leave_files() {
-    let rig = Rig::new("broken");
-    // The state directory cannot be made (its parent is a file): the alarm is called, no stamp.
+fn a_state_directory_that_cannot_be_made_still_gets_the_alarm_without_a_stamp() {
+    let rig = Rig::new("nodir");
+    // Its parent is a file.
     let file = rig.home.join("afile");
     std::fs::write(&file, "x").unwrap();
     let out = doctor_alarm(&file.join("state"), &rig.pipe, &rig.alarm, &rig.profile);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(rig.api.count(), 1);
     assert!(!file.join("state").exists());
-    // A command that does not start: an error, and its input is not left behind.
+}
+
+#[test]
+fn a_command_that_does_not_start_leaves_no_input_behind() {
+    let rig = Rig::new("nocmd");
     let missing = json!([rig.home.join("no-such-program.exe")]).to_string();
     let out = doctor_alarm(&rig.home, &rig.pipe, &missing, &rig.profile);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
