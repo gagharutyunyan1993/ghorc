@@ -1,0 +1,8 @@
+{
+  "proto": 1,
+  "id": "c-0001",
+  "cmd": "hello",
+  "args": {
+    "client": "demo-engine/0.3"
+  }
+}

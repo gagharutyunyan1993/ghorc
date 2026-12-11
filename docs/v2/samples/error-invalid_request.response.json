@@ -1,0 +1,13 @@
+{
+  "proto": 1,
+  "id": null,
+  "ok": false,
+  "error": {
+    "code": "invalid_request",
+    "message": "args.timeout_s: missing field",
+    "retry": "never",
+    "details": {
+      "field": "args.timeout_s"
+    }
+  }
+}

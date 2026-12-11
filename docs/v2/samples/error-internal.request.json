@@ -1,0 +1,11 @@
+{
+  "proto": 1,
+  "id": "c-0108",
+  "cmd": "heartbeat",
+  "args": {
+    "project": "demo",
+    "interval_s": 30,
+    "ready": 0,
+    "running": 0
+  }
+}

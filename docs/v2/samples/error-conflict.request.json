@@ -1,0 +1,19 @@
+{
+  "proto": 1,
+  "id": "c-0106",
+  "cmd": "submit",
+  "args": {
+    "project": "demo",
+    "run_id": "t52-a1",
+    "task": "t52",
+    "cmd": [
+      "claude",
+      "-p"
+    ],
+    "cwd": "D:/work/demo/wt/t52-a1",
+    "stdin": {
+      "path": "D:/work/demo/.state/inputs/t52-a1.prompt.md"
+    },
+    "timeout_s": 3600
+  }
+}

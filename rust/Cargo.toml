@@ -1,0 +1,12 @@
+[workspace]
+resolver = "3"
+members = ["ghorc"]
+
+[workspace.package]
+edition = "2024"
+version = "2.0.0-alpha.0"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

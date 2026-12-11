@@ -1,0 +1,9 @@
+{
+  "proto": 1,
+  "id": "c-0004",
+  "cmd": "list",
+  "args": {
+    "project": "demo",
+    "limit": 10
+  }
+}

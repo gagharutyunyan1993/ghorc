@@ -1,0 +1,10 @@
+{
+  "proto": 1,
+  "id": "c-0108",
+  "ok": false,
+  "error": {
+    "code": "internal",
+    "message": "database is busy",
+    "retry": "later"
+  }
+}

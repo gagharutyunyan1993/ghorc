@@ -1,0 +1,9 @@
+{
+  "proto": 1,
+  "id": "c-0007",
+  "cmd": "events",
+  "args": {
+    "after": 1200,
+    "limit": 500
+  }
+}

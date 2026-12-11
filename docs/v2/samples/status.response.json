@@ -1,0 +1,78 @@
+{
+  "proto": 1,
+  "id": "c-0010",
+  "ok": true,
+  "result": {
+    "daemon": {
+      "version": "2.0.0",
+      "proto": 1,
+      "pid": 9120,
+      "started_at": "2026-12-11T08:02:11.004Z",
+      "state": "running"
+    },
+    "slots": {
+      "total": 3,
+      "used": 2,
+      "cpu_budget_percent": 70,
+      "heavy": {
+        "total": 1,
+        "holder": {
+          "label": "cargo test",
+          "pid": 22100,
+          "since": "2026-12-11T09:31:40.000Z"
+        }
+      }
+    },
+    "runs": {
+      "queued": 1,
+      "running": 2,
+      "silent": 1
+    },
+    "engines": [
+      {
+        "project": "demo",
+        "engine": "demo-engine@host1",
+        "state": "alive",
+        "interval_s": 30,
+        "last_heartbeat_at": "2026-12-11T09:42:00.010Z",
+        "ready": 2,
+        "running": 1
+      },
+      {
+        "project": "sandbox",
+        "state": "missed",
+        "interval_s": 30,
+        "last_heartbeat_at": "2026-12-11T09:10:00.000Z",
+        "ready": 0,
+        "running": 0
+      }
+    ],
+    "alerts": [
+      {
+        "id": "a-78",
+        "kind": "engine_heartbeat_missed",
+        "since": "2026-12-11T09:11:30.000Z",
+        "project": "sandbox",
+        "message": "no heartbeat for 3 periods (90 s)"
+      },
+      {
+        "id": "a-77",
+        "kind": "run_silent",
+        "since": "2026-12-11T09:38:02.000Z",
+        "project": "demo",
+        "run_id": "t50-a1",
+        "message": "no output for 10 min"
+      }
+    ],
+    "sessions": [
+      {
+        "session_id": "5b1e7c2a",
+        "cwd": "D:/work/demo",
+        "project": "demo",
+        "status": "waiting_permission",
+        "updated_at": "2026-12-11T09:40:00.000Z"
+      }
+    ],
+    "latest_seq": 1210
+  }
+}

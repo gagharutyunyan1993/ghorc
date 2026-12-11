@@ -1,0 +1,15 @@
+{
+  "proto": 1,
+  "id": "c-0106",
+  "ok": false,
+  "error": {
+    "code": "conflict",
+    "message": "demo/t52-a1 exists with a different request; use a new run_id",
+    "retry": "never",
+    "details": {
+      "project": "demo",
+      "run_id": "t52-a1",
+      "fingerprint": "77ab03e19c2d5f60"
+    }
+  }
+}

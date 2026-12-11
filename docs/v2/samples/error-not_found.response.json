@@ -1,0 +1,14 @@
+{
+  "proto": 1,
+  "id": "c-0105",
+  "ok": false,
+  "error": {
+    "code": "not_found",
+    "message": "no run demo/t99-a1",
+    "retry": "never",
+    "details": {
+      "project": "demo",
+      "run_id": "t99-a1"
+    }
+  }
+}

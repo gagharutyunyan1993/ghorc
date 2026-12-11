@@ -1,0 +1,10 @@
+{
+  "proto": 1,
+  "id": "c-0005",
+  "cmd": "cancel",
+  "args": {
+    "project": "demo",
+    "run_id": "t42-a1",
+    "reason": "superseded by t42-a2"
+  }
+}

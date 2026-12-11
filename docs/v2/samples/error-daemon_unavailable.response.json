@@ -1,0 +1,13 @@
+{
+  "proto": 1,
+  "id": "c-0103",
+  "ok": false,
+  "error": {
+    "code": "daemon_unavailable",
+    "message": "no daemon at \\\\.\\pipe\\ghorc-Developer",
+    "retry": "later",
+    "details": {
+      "pipe": "\\\\.\\pipe\\ghorc-Developer"
+    }
+  }
+}
