@@ -13,7 +13,8 @@ use super::rules::truthy;
 
 const IMAGE_EXT: [&str; 6] = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"];
 
-fn safe(s: &str, max: usize) -> String {
+/// A file name part: letters, digits, `_`, `.` and `-` kept, the rest `_`; at most `max` characters.
+pub(super) fn safe(s: &str, max: usize) -> String {
     s.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
@@ -161,10 +162,7 @@ pub fn p7(input: &Value, cfg: &Value, tmp: &Path, proc_cwd: &str) -> Option<Stri
             .collect(),
         None => vec!["ghorc:media".into(), "media".into()],
     };
-    let cwd = match input.get("cwd").and_then(Value::as_str) {
-        Some(c) if !c.is_empty() => paths::resolve(proc_cwd, c),
-        _ => proc_cwd.to_string(),
-    };
+    let cwd = paths::cwd_of(input, proc_cwd);
     let resolved = paths::resolve(&cwd, file);
     let abs = paths::lower(&resolved);
     let ext = ext_of(&abs);

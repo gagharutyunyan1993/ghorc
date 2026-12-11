@@ -9,7 +9,7 @@
 use serde_json::Value;
 
 use super::cmd::segments;
-use super::confine::{Roots, iso};
+use super::confine::{Roots, iso, t_b2c, t_b2g};
 use super::paths;
 
 const P: &str = "isolation.subagents: ";
@@ -48,11 +48,10 @@ fn t_b4(seg: &str, hint: bool) -> String {
     )
 }
 
-fn t_b5(what: &str) -> String {
-    format!(
-        "{P}a subagent command may not use {what} while confinement is on (they hide paths and commands): write the values out, one plain command per line segment; a commit message goes into plain -m \"...\" words."
-    )
-}
+const T_B5: &str = concat!(
+    "isolation.subagents: a subagent command may not use variables, substitutions or backticks while confinement is on (they hide paths): write ",
+    "the values out. Write the command without variables, substitutions and here-documents; a commit message goes into one or more plain -m \"...\" words."
+);
 
 fn t_b18(what: &str) -> String {
     format!(
@@ -104,7 +103,8 @@ fn typographic(c: char) -> bool {
     matches!(c, '\u{2013}'..='\u{2015}' | '\u{2018}'..='\u{201e}')
 }
 
-/// `N>&M` (a descriptor copy such as `2>&1`) is no file redirection.
+/// `N>&M` (a descriptor copy such as `2>&1`) is no file redirection when a blank, a separator
+/// or the end follows it; `>&2.txt` and `>&2/../x` write a file.
 fn without_fd_copies(text: &str) -> String {
     let b: Vec<char> = text.chars().collect();
     let mut out = String::new();
@@ -120,7 +120,10 @@ fn without_fd_copies(text: &str) -> String {
             while k < b.len() && b[k].is_ascii_digit() {
                 k += 1;
             }
-            if k > j + 2 {
+            if k > j + 2
+                && b.get(k)
+                    .is_none_or(|c| c.is_whitespace() || ";|&()<>".contains(*c))
+            {
                 out.push(' ');
                 i = k;
                 continue;
@@ -179,10 +182,10 @@ pub fn command_reason(
         .replace(['\r', '\u{85}', '\u{2028}', '\u{2029}'], "\n");
     if text.contains(['$', '`']) || (!ps && text.contains("\\'")) || (!ps && text.contains("\\\""))
     {
-        return Ok(Some(t_b5("variables, substitutions or backticks")));
+        return Ok(Some(T_B5.into()));
     }
     if ps && text.chars().any(typographic) {
-        return Ok(Some(t_b5("typographic quotes or dashes")));
+        return Ok(Some(T_B5.into()));
     }
     if ps && text.contains("--%") {
         return Ok(Some(t_b18("the stop-parsing token --%")));
@@ -203,7 +206,26 @@ pub fn command_reason(
             return Ok(Some(t_b4(&seg, hint)));
         }
     }
-    Ok(None)
+    Ok(protected_word(&plain, ps))
+}
+
+/// O22, narrowed: a word of a listed command (or its value after `=` or `-o`) that names a `.git`
+/// segment, the protected part of `.claude` or `.mcp.json` (`git mv x .claude/settings.json`,
+/// `git log --output=.git/config`): the same places the tool paths are guarded from.
+fn protected_word(text: &str, ps: bool) -> Option<String> {
+    super::secret::words(text, ps).iter().find_map(|w| {
+        let w = w.text();
+        let mut parts = std::iter::once(w.as_str())
+            .chain(w.split('=').skip(1))
+            .chain(w.strip_prefix("-o"));
+        parts.find_map(|p| {
+            if paths::in_git_dir(p) {
+                Some(t_b2g(p))
+            } else {
+                paths::protected_claude(p).then(|| t_b2c(p))
+            }
+        })
+    })
 }
 
 #[cfg(test)]
@@ -220,6 +242,13 @@ mod tests {
         assert_eq!(l2, vec!["make".to_string()]);
         assert!(listed(&l, "npm test --silent") && !listed(&l, "npm testing"));
         assert!(!without_fd_copies("ls 2>&1 >&2 a").contains('>'));
+        for c in ["ls >&2.txt", "ls >&2/../x", "ls >&12abc", "ls 2>&1x"] {
+            assert!(without_fd_copies(c).contains('>'), "{c}");
+        }
+        assert!(protected_word("git mv a .claude/settings.json", false).is_some());
+        assert!(protected_word("git log --output=.git/config", false).is_some());
+        assert!(protected_word("git show HEAD:x -o.mcp.json", false).is_some());
+        assert!(protected_word("cat .gitignore .claude/ghorc-out/r.md .github/x", false).is_none());
         assert!(unquoted_form("echo 'a > b' \"c # d\"", false).is_none());
         assert!(unquoted_form("echo a > b", false).is_some());
         assert!(unquoted_form("ls #'", false).is_some());

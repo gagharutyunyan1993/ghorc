@@ -177,29 +177,17 @@ fn private_existing(d: &Path) -> bool {
 /// The main checkout of a linked worktree: a session in `<root>/.claude/worktrees/<w>` is read from
 /// its path; another linked worktree (a `.git` file) when `CLAUDE_PROJECT_DIR` is set, without git.
 fn main_root_of(project: &str, env_project: bool) -> Option<String> {
-    let low = if WIN {
-        project.to_ascii_lowercase()
-    } else {
-        project.to_string()
-    };
-    let seps: &[char] = if WIN { &['\\', '/'] } else { &['/'] };
-    let mut at = 0;
-    while let Some(i) = low[at..].find(".claude") {
-        let s = at + i;
-        let before_ok = s > 0 && low[..s].ends_with(seps);
-        let rest = &low[s + 7..];
-        if before_ok && rest.starts_with(seps) && rest[1..].starts_with("worktrees") {
-            let w = &rest[10..];
-            if w.starts_with(seps) && w.len() > 1 && !w[1..].starts_with(seps) {
-                let m = &project[..s - 1];
-                return Some(if m.is_empty() {
-                    paths::root_of(project).to_string()
-                } else {
-                    m.to_string()
-                });
-            }
-        }
-        at = s + 7;
+    let segs: Vec<&str> = project.split(|c| c == '/' || (WIN && c == '\\')).collect();
+    let is = |s: &str, name: &str| s == name || (WIN && s.eq_ignore_ascii_case(name));
+    let at = (1..segs.len().saturating_sub(2)).find(|&i| {
+        is(segs[i], ".claude") && is(segs[i + 1], "worktrees") && !segs[i + 2].is_empty()
+    });
+    if let Some(i) = at {
+        let end = segs[..i].iter().map(|s| s.len() + 1).sum::<usize>() - 1;
+        return Some(match &project[..end] {
+            "" => paths::root_of(project).to_string(),
+            m => m.to_string(),
+        });
     }
     if !env_project {
         return None;
@@ -217,14 +205,7 @@ fn outbox_root(env: &Env, canon: &Canon) -> Result<Option<String>, CanonError> {
     let Some(raw) = (env.var)("GHORC_OUTBOX") else {
         return Ok(None);
     };
-    let abs = if WIN {
-        let b = raw.as_bytes();
-        (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
-            || raw.starts_with("\\\\")
-    } else {
-        raw.starts_with('/')
-    };
-    if !abs {
+    if !paths::is_absolute(&raw) {
         return Ok(None);
     }
     match std::fs::symlink_metadata(&raw) {
@@ -244,7 +225,7 @@ pub fn roots_of(
     env: &Env,
     profiled: bool,
 ) -> Result<Roots, CanonError> {
-    let cwd = cwd_of(input, env);
+    let cwd = paths::cwd_of(input, env.proc_cwd);
     let env_project = (env.var)("CLAUDE_PROJECT_DIR");
     let project = match &env_project {
         Some(p) => paths::resolve(env.proc_cwd, p),
@@ -332,13 +313,6 @@ pub fn roots_of(
         trees,
         canon,
     })
-}
-
-fn cwd_of(input: &Value, env: &Env) -> String {
-    match input.get("cwd").and_then(Value::as_str) {
-        Some(c) if !c.is_empty() => paths::resolve(env.proc_cwd, c),
-        _ => env.proc_cwd.to_string(),
-    }
 }
 
 fn ro_text(vars: &[String], shown: &str, roots: &Roots) -> String {
@@ -496,7 +470,7 @@ fn path_reason(tool: &str, ti: &Value, cwd: &str, roots: &Roots) -> Result<Optio
         let vars = roots.canon.readings(&value, cwd).map_err(|e| e.0)?;
         let mut all = vec![shown.clone()];
         all.extend(vars.iter().cloned());
-        if need_write && paths::in_git_dir(&all) {
+        if need_write && all.iter().any(|x| paths::in_git_dir(x)) {
             return Ok(Some(t_b2g(&shown)));
         }
         if !paths::within(
@@ -543,7 +517,7 @@ pub fn check(
             tool
         })));
     }
-    let cwd = cwd_of(input, env);
+    let cwd = paths::cwd_of(input, env.proc_cwd);
     let empty = json!({});
     let ti = input
         .get("tool_input")
@@ -632,18 +606,7 @@ fn read_key(cfg: &Config) -> (bool, Option<String>) {
 }
 
 fn record_file(tmp: &Path, sid: &str) -> std::path::PathBuf {
-    let safe: String = sid
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(80)
-        .collect();
-    tmp.join(safe).join(RECORD)
+    tmp.join(super::read_guard::safe(sid, 80)).join(RECORD)
 }
 
 /// The sticky record of a session (F3): read back only when it is an object with an isolation object.

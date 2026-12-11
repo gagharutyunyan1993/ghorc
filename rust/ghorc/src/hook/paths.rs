@@ -125,11 +125,6 @@ pub fn resolve(base: &str, p: &str) -> String {
             normalize(&format!("{r}\\{rest}"))
         };
     }
-    if !r.is_empty() {
-        // \x: the root of the working directory's drive
-        let br = root_of(base).trim_end_matches(['\\', '/']);
-        return normalize(&format!("{br}{p}"));
-    }
     normalize(&format!("{base}\\{p}"))
 }
 
@@ -375,38 +370,55 @@ pub fn never_inside(p: &str) -> bool {
             && !p[2..].starts_with(|c: char| c == '\\' || c == '/' || c.is_whitespace()))
 }
 
-/// Any segment `.git`, any case.
-pub fn in_git_dir(list: &[String]) -> bool {
-    list.iter()
-        .any(|x| x.split(['\\', '/']).any(|s| s.eq_ignore_ascii_case(".git")))
+/// The segments of a path, lower case, as the OS reads them (Windows: trailing dots and blanks off).
+fn low_segments(p: &str) -> Vec<String> {
+    p.split(['\\', '/'])
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let s = s.to_lowercase();
+            if WIN && win_segment(&s).is_some() {
+                s.trim_end_matches(['.', ' ']).to_string()
+            } else {
+                s
+            }
+        })
+        .collect()
 }
 
-/// The protected part of `.claude`, relative to the longest root `p` is inside: the last `.claude`
-/// segment must be followed by `ghorc-out` or `worktrees`; `.mcp.json` anywhere.
-pub fn in_protected_claude(p: &str, roots: &[String]) -> bool {
-    let Some(best) = roots
-        .iter()
-        .filter(|r| inside(p, r))
-        .max_by_key(|r| r.len())
-    else {
-        return false;
-    };
-    let rel: Vec<String> = p
-        .get(best.len()..)
-        .unwrap_or("")
-        .split(['\\', '/'])
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase)
-        .collect();
+/// Any segment `.git`, any case.
+pub fn in_git_dir(p: &str) -> bool {
+    low_segments(p).iter().any(|s| s == ".git")
+}
+
+/// The protected part of `.claude` in a relative path (or a command word): the last `.claude`
+/// segment not followed by `ghorc-out` or `worktrees`; `.mcp.json` anywhere.
+pub fn protected_claude(rel: &str) -> bool {
+    let rel = low_segments(rel);
     if rel.iter().any(|s| s == ".mcp.json") {
         return true;
     }
-    match rel.iter().rposition(|s| s == ".claude") {
-        Some(i) => !matches!(
+    rel.iter().rposition(|s| s == ".claude").is_some_and(|i| {
+        !matches!(
             rel.get(i + 1).map(String::as_str),
             Some("ghorc-out" | "worktrees")
-        ),
-        None => false,
+        )
+    })
+}
+
+/// [`protected_claude`] relative to the longest root `p` is inside.
+pub fn in_protected_claude(p: &str, roots: &[String]) -> bool {
+    roots
+        .iter()
+        .filter(|r| inside(p, r))
+        .max_by_key(|r| r.len())
+        .is_some_and(|best| protected_claude(p.get(best.len()..).unwrap_or("")))
+}
+
+/// The working directory of a hook input: its `cwd` against the process one.
+pub fn cwd_of(input: &serde_json::Value, proc_cwd: &str) -> String {
+    match input.get("cwd").and_then(serde_json::Value::as_str) {
+        Some(c) if !c.is_empty() => resolve(proc_cwd, c),
+        _ => proc_cwd.to_string(),
     }
 }
 
@@ -475,44 +487,6 @@ pub fn project_root(cwd: &str) -> String {
     cwd.to_string()
 }
 
-/// Windows only: the word with every segment cut at its first `:` after the drive (the file the
-/// OS opens for `.mcp.json:x`); `None` when nothing is cut.
-pub fn colon_cut(w: &str) -> Option<String> {
-    if !WIN {
-        return None;
-    }
-    let dev = w.len() - strip_device(w).len();
-    let head = dev + (strip_device(w).len() - strip_drive(strip_device(w)).len());
-    let rest = &w[head..];
-    if !rest.contains(':') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut seg = String::new();
-    let flush = |seg: &mut String, out: &mut String| {
-        match seg.find(':') {
-            Some(i) if i > 0 => out.push_str(&seg[..i]),
-            _ => out.push_str(seg),
-        }
-        seg.clear();
-    };
-    for c in rest.chars() {
-        if c == '\\' || c == '/' {
-            flush(&mut seg, &mut out);
-            out.push(c);
-        } else {
-            seg.push(c);
-        }
-    }
-    flush(&mut seg, &mut out);
-    (out != rest).then(|| format!("{}{out}", &w[..head]))
-}
-
-/// A secret name once the stream part is cut (`.env::$DATA`, `.env:x`).
-pub fn colon_cut_secret(w: &str) -> bool {
-    colon_cut(w).is_some_and(|c| super::secret::secret_name(&c))
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -560,7 +534,9 @@ pub(crate) mod tests {
         let s = |x: &str| format!("{root}{SEP}{x}");
         assert!(inside(root, root) && inside(&s("a"), root));
         assert!(!inside(&format!("{root}x"), root) && !inside(INVALID, root));
-        assert!(in_git_dir(&[s(".GIT/config")]) && !in_git_dir(&[s(".gitignore")]));
+        assert!(in_git_dir(&s(".GIT/config")) && !in_git_dir(&s(".gitignore")));
+        assert!(protected_claude(".claude") && protected_claude("a/.MCP.json"));
+        assert!(!protected_claude(".claude/ghorc-out/r.md") && !protected_claude(".github/x"));
         let roots = vec![root.to_string()];
         assert!(in_protected_claude(&s(".claude/settings.json"), &roots));
         assert!(!in_protected_claude(&s(".claude/ghorc-out/x"), &roots));

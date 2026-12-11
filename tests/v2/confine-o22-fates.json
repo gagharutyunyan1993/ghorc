@@ -1,5 +1,5 @@
 {
- "note": "fates of the confine.test.cjs cases that judged command words and paths (O22): R rewritten in confine-o22.test.cjs, X removed with the 1.1.x scripts in H4; both skipped through the binary",
+ "note": "fates of the confine.test.cjs cases that judged command words and paths (O22): R rewritten in confine-o22.test.cjs, X removed with the 1.1.x scripts in H4; both skipped through the binary. The tool parts of 14 X cases are R in confine-o22-tools.test.cjs (one test per case); k15 stays X whole (in-process only)",
  "R": [
   "confine on: shell commands",
   "confine on: command separators and the entry boundary",
@@ -89,7 +89,6 @@
   "confine on: the texts of the false denies: the -m hint in T-B5, git --no-pager, cd and git -C (item 7)",
   "confine on: the two odd texts of the git path rule name the right reason (L-7)",
   "confine on: with a revision a directory operand is refused, existing or not (T-B10) (b8 step 4)",
-  "failing tests:",
   "round five: the not-on-the-list text quotes the command as written; the .git text covers reads",
   "worker profile: GHORC_OUTBOX is a writable root when it is an absolute existing real directory",
   "worker profile: a missing, unreadable or invalid config is confined with the default lists; the key does not matter",
