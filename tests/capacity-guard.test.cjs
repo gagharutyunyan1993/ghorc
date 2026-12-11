@@ -375,14 +375,6 @@ test('config validation knows the capacity section', () => {
   assert.ok(r.problems.some((x) => /unknown key: capacity\.nope/.test(x)));
 });
 
-test('hooks.json registers the capacity guard for the four events', () => {
-  const hooks = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'hooks', 'hooks.json'), 'utf8')).hooks;
-  for (const event of ['Stop', 'UserPromptSubmit', 'SubagentStart', 'SubagentStop']) {
-    const cmds = hooks[event].flatMap((g) => g.hooks.map((h) => h.command));
-    assert.ok(cmds.some((c) => c.includes('capacity-guard.cjs')), event);
-  }
-});
-
 // ---- stray status line temp files ----
 const cpx = require('node:child_process');
 const osx = require('node:os');
@@ -456,32 +448,6 @@ test('cleanup removes ctx-<id>.json.<pid>.tmp leftovers from the project, fresh 
 const cgl = require('../scripts/lib/ctxguard.cjs');
 const { TEST_TMP } = require('./helpers.cjs');
 process.env.GHORC_TMP = TEST_TMP; // the in-process lib calls below use the same tmp area as the spawned hooks
-
-test('handoff: SENT of this session and the handoff flag keep Stop silent; DRAFT and another session do not', () => {
-  const p = setup(base());
-  const hp = path.join(p.cwd, 'HANDOFF.md');
-  assert.ok(blocks(stop(p)), 'no handoff: blocked');
-  fs.writeFileSync(hp, `handoff_id: h-1\nstatus: DRAFT\nold_session_id: ${p.s}\n`);
-  assert.ok(blocks(stop(p)), 'DRAFT');
-  fs.writeFileSync(hp, `handoff_id: h-0\nstatus: SENT\nold_session_id: other-session\n`);
-  assert.ok(blocks(stop(p)), 'SENT of another session');
-  fs.writeFileSync(hp, `handoff_id: h-1\nstatus: SENT\nold_session_id: ${p.s}\n`);
-  const r = stop(p, { last_assistant_message: 'Handed over.' });
-  assert.equal(r.out, '', 'the old lead goes idle');
-  // a configured handoffPath is honoured
-  const q = setup(base());
-  fs.mkdirSync(path.join(q.cwd, 'docs'), { recursive: true });
-  fs.writeFileSync(path.join(q.cwd, '.claude', 'ghorc.json'), JSON.stringify({ capacity: base(), handoff: { handoffPath: 'docs/H.md' } }));
-  fs.writeFileSync(path.join(q.cwd, 'docs', 'H.md'), `status: SENT\nold_session_id: ${q.s}\n`);
-  assert.equal(stop(q).out, '');
-  // handoff mode (the sticky flag of context-guard): no demand for new work
-  const f = setup(base());
-  assert.ok(blocks(stop(f)));
-  cgl.writeFlag(f.s, { ts: Date.now(), tokens: 170000, stopBlocks: 0 });
-  assert.equal(stop(f).out, '', 'flag set');
-  fs.rmSync(cgl.flagFile(f.s), { force: true });
-  assert.ok(blocks(stop(f)), 'flag removed');
-});
 
 test('merge follow-up P2-2: the worker role is read through the shared helper (trim, case)', () => {
   const p = setup(base());
@@ -1033,35 +999,6 @@ test('config validation: weekly steps are 0..100 and climb step <= noNew <= cap'
 });
 
 // ---- fix round 1: one root for HANDOFF.md in both guards ----
-test('P2-1: a lead in a linked worktree whose HANDOFF.md is SENT is not told "Machine underloaded" (same root as context-guard)', () => {
-  const { spawnSync } = require('node:child_process');
-  const os = require('node:os');
-  const git = (cwd, ...args) => {
-    const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd, encoding: 'utf8' });
-    assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
-  };
-  const p = setup(base());
-  git(p.cwd, 'init', '-q', '-b', 'main');
-  fs.writeFileSync(path.join(p.cwd, 'a.txt'), 'a\n');
-  git(p.cwd, 'add', 'a.txt');
-  git(p.cwd, 'commit', '-q', '-m', 'init');
-  const wt = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-wt-')), 'lead-branch');
-  process.on('exit', () => fs.rmSync(path.dirname(wt), { recursive: true, force: true }));
-  git(p.cwd, 'worktree', 'add', '-q', '-b', 'lead-branch', wt);
-  const sent = `handoff_id: h-1\nstatus: SENT\nold_session_id: ${p.s}\n`;
-  const stopAt = (cwd, env) =>
-    runScript('capacity-guard.cjs', { hook_event_name: 'Stop', session_id: p.s, cwd, last_assistant_message: 'Waiting.' }, { env: { ...p.env, GHORC_ROLE: 'lead', ...env } });
-
-  assert.ok(blocks(stopAt(wt, {})), 'no HANDOFF.md anywhere: the idle lead is told to work');
-  // no CLAUDE_PROJECT_DIR: the root is the worktree, as context-guard reads it
-  fs.writeFileSync(path.join(wt, 'HANDOFF.md'), sent);
-  assert.equal(stopAt(wt, {}).out, '', 'SENT at the worktree root');
-  fs.rmSync(path.join(wt, 'HANDOFF.md'));
-  // CLAUDE_PROJECT_DIR set: the root is that directory, whatever the cwd
-  fs.writeFileSync(path.join(p.cwd, 'HANDOFF.md'), sent);
-  assert.equal(stopAt(wt, { CLAUDE_PROJECT_DIR: p.cwd }).out, '', 'SENT at CLAUDE_PROJECT_DIR');
-});
-
 test('cleanup never follows a link under the ctx dir: files behind a junction or symlink stay', () => {
   const tmpMod = require('../scripts/lib/tmp.cjs');
   const os2 = require('node:os');

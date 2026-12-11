@@ -11,6 +11,7 @@ pub mod paths;
 mod read_guard;
 mod rules;
 mod secret;
+mod session;
 pub mod shell;
 
 use std::io::{Read, Write};
@@ -90,6 +91,8 @@ pub struct State {
     /// 0 not looked up yet, 1 no config (allow), 2 config found.
     config: AtomicU8,
     session: OnceLock<String>,
+    /// What `session` tells the daemon after the decision is printed (plan, section 5).
+    report: OnceLock<session::Report>,
     /// `GHORC_HOOK_RULE_TAG=1`: reasons start with `[P<n>] ` (tests only, F5).
     tag: bool,
     tmp: PathBuf,
@@ -169,6 +172,10 @@ pub fn main(args: &[String]) -> i32 {
         let cwd = std::env::current_dir().unwrap_or_default();
         let d = decide(&event, &mut std::io::stdin().lock(), &state, &cwd, &var);
         finish(&out, &state, d);
+        // after the decision is printed and flushed; no error here changes the answer or the exit code
+        if let Some(r) = state.report.get() {
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| session::send(r, &state.tmp)));
+        }
     }));
     if done.is_err() && guard {
         let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -250,6 +257,11 @@ pub fn decide(
     }
     let guarded = std::panic::catch_unwind(AssertUnwindSafe(|| {
         let cfg = config::load(&file, Some(&state.tmp));
+        if let Ok(v) = &input
+            && let Some(r) = session::plan(event, v, &cfg.root, &cwd.to_string_lossy(), var)
+        {
+            let _ = state.report.set(r);
+        }
         match event {
             "PreToolUse" => pre_tool_use(input, &cfg, var, &state.tmp, proc_cwd),
             "SessionStart" => session_start(&cfg),

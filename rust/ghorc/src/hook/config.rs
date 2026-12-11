@@ -11,6 +11,141 @@ const MAX_UP: usize = 64;
 /// Backtracking limit of the `fancy-regex` fallback; past it a match is "cannot decide".
 pub const BACKTRACK_LIMIT: usize = 100_000;
 
+/// One piece of a pattern that matters to backreferences.
+enum Ev {
+    Open { capturing: bool, neg: bool },
+    Close { optional: bool },
+    Alt,
+    Back(usize),
+}
+
+/// Q-H2-3: JS reads a backreference to a group that did not take part as an empty match, and
+/// `fancy-regex` fails it. Refused with a reason: a forward reference, the group's own text, a
+/// group in another alternative or in one already left, under `?`, `*` or `{0,`, or in a
+/// negative look. A reference to a number above the group count is not a reference.
+fn check_backrefs(src: &str) -> Result<(), String> {
+    let c: Vec<char> = src.chars().collect();
+    let (mut ev, mut i, mut in_class) = (Vec::new(), 0, false);
+    let mut names: Vec<(String, usize)> = Vec::new();
+    let mut count = 0;
+    while i < c.len() {
+        match c[i] {
+            '\\' if !in_class && c.get(i + 1).is_some_and(|d| ('1'..='9').contains(d)) => {
+                let j = (i + 1..c.len())
+                    .find(|&j| !c[j].is_ascii_digit())
+                    .unwrap_or(c.len());
+                ev.push(Ev::Back(
+                    c[i + 1..j]
+                        .iter()
+                        .collect::<String>()
+                        .parse()
+                        .unwrap_or(usize::MAX),
+                ));
+                i = j;
+                continue;
+            }
+            '\\' if !in_class && c.get(i + 1) == Some(&'k') && c.get(i + 2) == Some(&'<') => {
+                let end = (i + 3..c.len()).find(|&j| c[j] == '>').unwrap_or(c.len());
+                let name: String = c[(i + 3).min(end)..end].iter().collect();
+                ev.push(Ev::Back(
+                    names
+                        .iter()
+                        .find(|n| n.0 == name)
+                        .map_or(usize::MAX, |n| n.1),
+                ));
+            }
+            '\\' => i += 1,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '(' if !in_class => {
+                let look = |k: usize| c.get(i + k).copied();
+                let (capturing, neg) = match (look(1), look(2), look(3)) {
+                    (Some('?'), Some('!'), _) | (Some('?'), Some('<'), Some('!')) => (false, true),
+                    (Some('?'), Some(':' | '='), _) | (Some('?'), Some('<'), Some('=')) => {
+                        (false, false)
+                    }
+                    _ => (true, false),
+                };
+                if capturing {
+                    count += 1;
+                    if look(1) == Some('?') {
+                        let end = (i + 3..c.len()).find(|&j| c[j] == '>').unwrap_or(c.len());
+                        names.push((c[(i + 3).min(end)..end].iter().collect(), count));
+                    }
+                }
+                ev.push(Ev::Open { capturing, neg });
+            }
+            ')' if !in_class => {
+                let optional = matches!(c.get(i + 1), Some('?' | '*'))
+                    || (c.get(i + 1) == Some(&'{') && c.get(i + 2) == Some(&'0'));
+                ev.push(Ev::Close { optional });
+            }
+            '|' if !in_class => ev.push(Ev::Alt),
+            _ => {}
+        }
+        i += 1;
+    }
+    // a group: open, the (level, branch) pairs around it, under an optional or negative part
+    let mut groups: Vec<(bool, Vec<(usize, usize)>, bool)> = Vec::new();
+    // an open level: id, branch, first group inside, capturing, negative
+    let mut stack = vec![(0, 0, 0, false, false)];
+    let mut alts = vec![false];
+    for e in ev {
+        match e {
+            Ev::Open { capturing, neg } => {
+                let ctx = stack.iter().map(|f| (f.0, f.1)).collect();
+                stack.push((alts.len(), 0, groups.len(), capturing, neg));
+                alts.push(false);
+                if capturing {
+                    groups.push((true, ctx, false));
+                }
+            }
+            Ev::Alt => {
+                if let Some(f) = stack.last_mut() {
+                    f.1 += 1;
+                    alts[f.0] = true;
+                }
+            }
+            Ev::Close { optional } if stack.len() > 1 => {
+                let f = stack.pop().unwrap_or_default();
+                if optional || f.4 {
+                    groups[f.2..].iter_mut().for_each(|g| g.2 = true);
+                }
+                if f.3 {
+                    groups[f.2].0 = false;
+                }
+            }
+            Ev::Close { .. } => {}
+            Ev::Back(n) if n <= count => {
+                let why = match groups.get(n - 1) {
+                    None => Some("a forward reference"),
+                    Some(g) if g.0 => Some("inside its own group"),
+                    Some(g) if g.2 => {
+                        Some("the group is under `?`, `*`, `{0,` or in a negative look")
+                    }
+                    Some(g) => {
+                        g.1.iter()
+                            .find_map(|&(lvl, br)| match stack.iter().find(|f| f.0 == lvl) {
+                                Some(f) if f.1 != br => Some("the group is in another alternative"),
+                                None if alts[lvl] => {
+                                    Some("the group is in an alternative that was left")
+                                }
+                                _ => None,
+                            })
+                    }
+                };
+                if let Some(why) = why {
+                    return Err(format!(
+                        "backreference \\{n}: {why}; JS reads it as an empty match, Rust cannot"
+                    ));
+                }
+            }
+            Ev::Back(_) => {}
+        }
+    }
+    Ok(())
+}
+
 /// Rewrites a JS pattern (no `u` flag) to the syntax of the Rust crates with its JS meaning
 /// (plan, section 3), or names what has no single meaning. `\d \w \b` are ASCII in JS; `\b` in a
 /// class is a backspace; `.` stops at `\n \r U+2028 U+2029`; an escaped punctuation or non-ASCII
@@ -25,6 +160,7 @@ pub const BACKTRACK_LIMIT: usize = 100_000;
 /// `u` does not). A class escape that ends a range (`[+-\d]`) is refused: JS reads it as three
 /// literals, Rust as a range. The rewrite is linear in the pattern length.
 pub fn js_classes(src: &str, ascii_b: bool) -> Result<String, String> {
+    check_backrefs(src)?;
     let mut out = String::with_capacity(src.len() + 16);
     let mut chars = src.chars().peekable();
     let mut in_class = false;
@@ -1174,6 +1310,17 @@ mod tests {
                 &[("npm\u{feff}", true), ("npm\u{85}", false)],
             ),
         ];
+        for ok in [
+            "(a)\\1",
+            "(a|b)\\1",
+            "(a)|(b)\\2",
+            "(?:(a)|b)(c)\\2",
+            "(?<n>a)\\k<n>",
+            "(a)+\\1",
+            "(a){1,2}\\1",
+        ] {
+            assert!(Pattern::compile(ok, true).is_ok(), "{ok} stays valid");
+        }
         for (src, texts) in cases {
             let p = Pattern::compile(src, true).unwrap_or_else(|e| panic!("{src}: {e}"));
             for (t, want) in *texts {
@@ -1182,8 +1329,32 @@ mod tests {
         }
         // a letter that JS reads as itself and Rust as something else, and `{,n}`: config errors
         for src in [
-            "\\a", "a\\e", "foo\\z", "\\Anpm", "\\p{L}", "\\cJ", "a{,3}", "\\x4", "\\u41", "\\q",
-            "[\\1]", "\\01", "x\\", "[a-c--x]",
+            "\\a",
+            "a\\e",
+            "foo\\z",
+            "\\Anpm",
+            "\\p{L}",
+            "\\cJ",
+            "a{,3}",
+            "\\x4",
+            "\\u41",
+            "\\q",
+            "[\\1]",
+            "\\01",
+            "x\\",
+            "[a-c--x]",
+            // Q-H2-3: a backreference to a group that cannot have taken part
+            "(a)|\\1b",
+            "(a)?\\1",
+            "(a)*\\1",
+            "(a){0,2}\\1",
+            "\\1(a)",
+            "(a\\1)",
+            "(?:(a)|b)\\1",
+            "(?!(a))\\1",
+            "(?<n>a)?\\k<n>",
+            "(?:(a)?)\\1",
+            "\\k<n>(?<n>a)",
         ] {
             assert!(
                 Pattern::compile(src, true).is_err(),

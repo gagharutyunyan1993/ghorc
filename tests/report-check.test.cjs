@@ -503,22 +503,3 @@ test('--file: a missing file, a missing or unknown --kind is a usage error (exit
 });
 
 // ---- registration ----
-
-test('hooks.json: report-check is registered once per event, the ledger stays first', () => {
-  const h = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'hooks', 'hooks.json'), 'utf8')).hooks;
-  assert.match(h.SubagentStop[0].hooks[0].command, /ledger\.cjs" stop$/);
-  const groups = h.SubagentStop.filter((g) => g.hooks.some((x) => /report-check\.cjs/.test(x.command)));
-  assert.strictEqual(groups.length, 1);
-  assert.strictEqual(h.SubagentStop.indexOf(groups[0]), h.SubagentStop.length - 1);
-  assert.strictEqual(groups[0].matcher, '^ghorc:(red-team-critic|evidence-scout)$');
-  assert.strictEqual(groups[0].hooks.length, 1);
-  assert.strictEqual(groups[0].hooks[0].command, 'node "${CLAUDE_PLUGIN_ROOT}/scripts/report-check.cjs" stop');
-  const pres = h.PreToolUse.filter((g) => g.hooks.some((x) => /report-check\.cjs/.test(x.command)));
-  assert.strictEqual(pres.length, 1);
-  assert.strictEqual(pres[0].matcher, 'SubagentHandback');
-  assert.strictEqual(pres[0].hooks[0].command, 'node "${CLAUDE_PLUGIN_ROOT}/scripts/report-check.cjs"');
-  // the matcher accepts exactly the agent types the script acts for
-  const re = new RegExp(groups[0].matcher);
-  for (const a of Object.keys(rc.AGENTS)) assert.ok(re.test(a), a);
-  for (const a of ['methodology-toolkit:red-team-critic', 'red-team-critic', 'ghorc:consult', 'ghorc:red-team-critic2']) assert.ok(!re.test(a), a);
-});

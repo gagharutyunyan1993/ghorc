@@ -47,6 +47,8 @@ pub(super) struct Word {
     pub backslash: bool,
     /// As written, quotes dropped, escapes kept (`..\.env` in bash).
     pub raw: String,
+    /// The first word of a command: the start of the text, or after `; | & (`, a newline or a backtick.
+    pub first: bool,
 }
 
 impl Word {
@@ -70,7 +72,7 @@ fn read_words(text: &str, ps: bool, quoted_bs: bool) -> Vec<Word> {
         Word::default(),
         None,
     );
-    let mut open = false;
+    let (mut open, mut at_cmd) = (false, true);
     let mut it = text.chars().peekable();
     while let Some(c) = it.next() {
         if c == '\\' && !ps {
@@ -104,15 +106,124 @@ fn read_words(text: &str, ps: bool, quoted_bs: bool) -> Vec<Word> {
             None if c == '\'' || c == '"' => (quote, open) = (Some(c), true),
             None if c.is_whitespace() || ";|&()<>".contains(c) || (!ps && c == '`') => {
                 if open || !cur.chars.is_empty() {
+                    cur.first = at_cmd;
                     out.push(std::mem::take(&mut cur));
+                    at_cmd = false;
                 }
+                at_cmd |= ";|&(`\n".contains(c);
                 open = false;
             }
             None => cur.chars.push((c, "*?[".contains(c) || (!ps && c == '{'))),
         }
     }
     if open || !cur.chars.is_empty() {
+        cur.first = at_cmd;
         out.push(cur);
+    }
+    out
+}
+
+/// Q-H3-9: the words of `rg`, `grep`, `egrep`, `fgrep`, `sed` and `Select-String` that are a
+/// pattern or a script, not a path: the value of `-e` / `--regexp` / `-Pattern`, else the first
+/// positional word. Only when every option of the command is a known switch, so that `-f .env`
+/// (patterns from a file) and `-A 3` (a value that is no pattern) never move the pattern.
+fn pattern_words(ws: &[Word], ps: bool) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < ws.len() {
+        if !ws[i].first {
+            i += 1;
+            continue;
+        }
+        let end = (i + 1..ws.len()).find(|&j| ws[j].first).unwrap_or(ws.len());
+        let prog = ws[i].text().to_lowercase();
+        let prog = prog.rsplit(['/', '\\']).next().unwrap_or("");
+        let prog = prog.strip_suffix(".exe").unwrap_or(prog);
+        let (mut explicit, mut first_pos, mut stopped) = (Vec::new(), None, false);
+        let ok = if ps {
+            prog == "select-string" || prog == "sls"
+        } else {
+            matches!(prog, "rg" | "grep" | "egrep" | "fgrep" | "sed")
+        };
+        let mut j = i + 1;
+        while ok && j < end {
+            let t = ws[j].text();
+            let low = t.to_lowercase();
+            if ps
+                && let Some(v) = ["-pattern:", "-pattern="]
+                    .iter()
+                    .find_map(|k| low.strip_prefix(k).map(|_| k.len()))
+            {
+                if t.len() > v {
+                    explicit.push(j);
+                }
+            } else if (ps && low == "-pattern") || (!ps && (t == "-e" || t == "--regexp")) {
+                explicit.extend((j + 1 < end).then_some(j + 1));
+                j += 1;
+            } else if !ps && t.starts_with("--regexp=") {
+                explicit.push(j);
+            } else if t == "--" {
+                first_pos = first_pos.or((j + 1 < end).then_some(j + 1));
+                break;
+            } else if t.starts_with('-') && t.len() > 1 {
+                let switch = if ps {
+                    matches!(
+                        low.as_str(),
+                        "-casesensitive"
+                            | "-simplematch"
+                            | "-list"
+                            | "-quiet"
+                            | "-notmatch"
+                            | "-allmatches"
+                    )
+                } else if t.starts_with("--") {
+                    matches!(
+                        t.as_str(),
+                        "--ignore-case"
+                            | "--invert-match"
+                            | "--word-regexp"
+                            | "--line-regexp"
+                            | "--recursive"
+                            | "--line-number"
+                            | "--count"
+                            | "--quiet"
+                            | "--no-filename"
+                            | "--files-with-matches"
+                            | "--only-matching"
+                            | "--fixed-strings"
+                            | "--extended-regexp"
+                            | "--smart-case"
+                            | "--hidden"
+                            | "--no-ignore"
+                    )
+                } else {
+                    t[1..]
+                        .chars()
+                        .all(|c| "ivwxEFGPrRnlLcoqshHIazUSuN".contains(c))
+                };
+                let e_last = !ps
+                    && !t.starts_with("--")
+                    && t.ends_with('e')
+                    && t[1..t.len() - 1]
+                        .chars()
+                        .all(|c| "ivwxEFGPrRnlLcoqshHIazUSuN".contains(c));
+                if e_last {
+                    explicit.extend((j + 1 < end).then_some(j + 1));
+                    j += 1;
+                } else if !switch {
+                    stopped = true;
+                }
+            } else if first_pos.is_none() {
+                first_pos = Some(j);
+            }
+            j += 1;
+        }
+        if !explicit.is_empty() {
+            out.extend(explicit);
+        } else if !stopped {
+            out.extend(first_pos);
+        }
+        i = end;
     }
     out
 }
@@ -275,26 +386,38 @@ fn shield(text: &str) -> String {
 /// each segment of `cmd.rs` also reach a wrapped command (`cmd /c "type .env"`).
 fn command_secret(text: &str, ps: bool) -> Option<String> {
     let segs = super::cmd::segments(&if ps { text.to_string() } else { shield(text) }, ps);
-    let all = read_words(text, ps, true)
-        .into_iter()
-        .chain(segs.iter().flat_map(|s| read_words(s, ps, true)));
+    let all = std::iter::once(read_words(text, ps, true))
+        .chain(segs.iter().map(|s| read_words(s, ps, true)));
     let cut = |c: char| "=:@{},".contains(c);
-    for w in all {
-        if let Some(p) = brace_secret(&w) {
-            return Some(p);
-        }
-        if let Some(p) = w
-            .chars
-            .split(|c| cut(c.0))
-            .find(|p| piece_secret(p, !w.backslash, ps))
-        {
-            return Some(p.iter().map(|c| c.0).collect());
-        }
-        if let Some(p) = w.raw.split(cut).find(|p| secret_name(p)) {
-            return Some(p.to_string());
+    for list in all {
+        let skip = pattern_words(&list, ps);
+        for (n, w) in list.iter().enumerate() {
+            if skip.contains(&n) {
+                continue;
+            }
+            if let Some(p) = word_secret(w, ps, cut) {
+                return Some(p);
+            }
         }
     }
     None
+}
+
+fn word_secret(w: &Word, ps: bool, cut: impl Fn(char) -> bool) -> Option<String> {
+    if let Some(p) = brace_secret(w) {
+        return Some(p);
+    }
+    if let Some(p) = w
+        .chars
+        .split(|c| cut(c.0))
+        .find(|p| piece_secret(p, !w.backslash, ps))
+    {
+        return Some(p.iter().map(|c| c.0).collect());
+    }
+    w.raw
+        .split(cut)
+        .find(|p| secret_name(p))
+        .map(str::to_string)
 }
 
 /// bash: a part of a path that starts with `.` and holds a `{` outside quotes (`.en{v,}`) can
@@ -374,9 +497,14 @@ pub fn p2(input: &Value, tmp: &Path, proc_cwd: &str) -> Result<Option<String>, S
             .filter(|_| tool == name)
         {
             let marked: Vec<(char, bool)> = g.chars().map(|c| (c, true)).collect();
-            if marked
-                .split(|c| "{},".contains(c.0))
-                .any(|p| piece_secret(p, true, true))
+            // Q-H3-8: as in bash, a part that starts with `.` and holds a `{` can expand to `.env`
+            let brace = g
+                .split(['/', '\\'])
+                .any(|p| p.starts_with('.') && p.contains('{'));
+            if brace
+                || marked
+                    .split(|c| "{},".contains(c.0))
+                    .any(|p| piece_secret(p, true, true))
             {
                 return Ok(Some(t_secret(g)));
             }
@@ -458,8 +586,50 @@ mod tests {
             "ls *.{ts,tsx}",
             "cat src/{a,b}.rs",
             "cat \".en{v,}\"",
+            // Q-H3-9: the pattern or script of a search is no path
+            "rg 'process\\.env' src",
+            "rg 'import\\.meta\\.env'",
+            "grep -E '^\\.env' .gitignore",
+            "grep -rn 'process\\.env' src; sed -n 's/\\.env/x/p' a.txt",
+            "sed 's/\\.env/ENV/' a.txt | egrep -e 'x\\.env' -e y b.txt",
+            "grep -ie '\\.env' a.txt",
+            "rg --regexp 'a\\.env' src",
+            "rg --regexp='a\\.env' src",
         ] {
             assert!(command_secret(c, false).is_none(), "{c}");
+        }
+        for c in [
+            "Select-String -Pattern 'process\\.env' -Path src",
+            "sls 'import\\.meta\\.env' src",
+            "Select-String -Pattern:'x\\.env' src",
+        ] {
+            assert!(command_secret(c, true).is_none(), "{c}");
+        }
+        // a path stays a path: the second positional, a pattern file, a value of an unknown option
+        for c in [
+            "grep x .env",
+            "rg x \"app\\.env\"",
+            "grep -f .env a.txt",
+            "grep a.txt -f .env",
+            "grep -A 3 x .env",
+            "grep -e x .env",
+            "grep x -e y .env",
+            "grep .env -e x a.txt",
+            "rg --file .env x",
+            "sed -f .env a.txt",
+            "grep x a.txt; cat .env",
+            "grep .env a.txt; cat .env",
+            "cat .env | grep x",
+            "grep -- -x .env",
+        ] {
+            assert!(command_secret(c, false).is_some(), "{c}");
+        }
+        for c in [
+            "Select-String x .env",
+            "Select-String -Path .env -Pattern x",
+            "sls -Path:.env x",
+        ] {
+            assert!(command_secret(c, true).is_some(), "{c}");
         }
         assert!(command_secret("Get-Content .env", true).is_some());
         for c in [
@@ -506,6 +676,28 @@ mod tests {
         assert!(call("Glob", json!({"pattern": "{a,.env.local}"})).is_some());
         assert!(call("Glob", json!({"pattern": "**/*.js"})).is_none());
         assert!(call("Glob", json!({"pattern": ".env.example"})).is_none());
+        // Q-H3-8: braces as in bash: a part that starts with `.` and holds `{` is refused
+        for (tool, field, g) in [
+            ("Glob", "pattern", ".{env,foo}"),
+            ("Glob", "pattern", "**/.en{v,}"),
+            ("Grep", "glob", "a/.{e,x}nv"),
+            ("Grep", "glob", ".env.{a,b}"),
+        ] {
+            assert!(
+                call(tool, json!({"pattern": "K", field: g})).is_some(),
+                "{g}"
+            );
+        }
+        for (tool, field, g) in [
+            ("Glob", "pattern", "**/*.{ts,tsx}"),
+            ("Glob", "pattern", "src/{a,b}.rs"),
+            ("Grep", "glob", "*.{js,cjs}"),
+        ] {
+            assert!(
+                call(tool, json!({"pattern": "K", field: g})).is_none(),
+                "{g}"
+            );
+        }
         let mut deep = json!("x");
         for _ in 0..20 {
             deep = json!({ "a": deep });

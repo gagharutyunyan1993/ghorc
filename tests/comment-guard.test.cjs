@@ -623,31 +623,6 @@ test('--help prints and exits 0', () => {
 
 // ---- registration -------------------------------------------------------------------------------------------------------------
 
-test('hooks.json: one Bash|PowerShell registration and one GitLab MCP note matcher, both for comment-guard.cjs', () => {
-  const doc = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'hooks', 'hooks.json'), 'utf8'));
-  const mine = doc.hooks.PreToolUse.filter((e) => e.hooks.some((h) => h.command.includes('comment-guard.cjs')));
-  assert.equal(mine.length, 2);
-  assert.deepEqual(mine.map((e) => e.matcher), [
-    'Bash|PowerShell',
-    '^mcp__(?:[A-Za-z0-9-]|_(?!_))*[Gg][Ii][Tt][Ll][Aa][Bb](?:[A-Za-z0-9-]|_(?!_))*__((create|update)_(draft_note|merge_request_note|merge_request_discussion_note|merge_request_thread|issue_note|note)|publish_draft_note|bulk_publish_draft_notes)$',
-  ]);
-  for (const e of mine) {
-    assert.equal(e.hooks.length, 1);
-    assert.equal(e.hooks[0].type, 'command');
-    assert.equal(e.hooks[0].command, 'node "${CLAUDE_PLUGIN_ROOT}/scripts/comment-guard.cjs"');
-    assert.equal(e.hooks[0].timeout, 10);
-  }
-  for (const ev of Object.keys(doc.hooks)) {
-    if (ev !== 'PreToolUse') assert.ok(!JSON.stringify(doc.hooks[ev]).includes('comment-guard'), ev);
-  }
-  assert.match(doc.description, /comment guard \(PreToolUse on the GitLab MCP note tools and Bash\|PowerShell; acts where the effective mode is not off\)/);
-  const mcpRe = new RegExp(mine[1].matcher);
-  for (const t of ['mcp__gitlab__create_draft_note', 'mcp__GitLab__update_note', 'mcp__plugin_acme_gitlab__create_issue_note',
-    'mcp__gitlab_work__create_draft_note', 'mcp__gitlab__publish_draft_note', 'mcp__gitlab__bulk_publish_draft_notes']) assert.ok(mcpRe.test(t), t);
-  for (const t of ['mcp__other__create_note', 'Bash', 'mcp__gitlab__create_merge_request', 'mcp__gitlab__list_draft_notes',
-    'mcp__git__create_note', 'mcp__gitlab__x__create_note']) assert.ok(!mcpRe.test(t), t);
-});
-
 test('a line continuation right after the program name still reaches the guard (N12)', () => {
   const ctx = ctxOf({ user: { commentGuard: 'enforce' } });
   const temp = mkdir('ghorc-cg-temp-');

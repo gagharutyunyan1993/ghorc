@@ -191,7 +191,7 @@ fn p4_invalid_config_denies_everyone_the_valid_and_builtin_patterns() {
 
 #[test]
 fn p4_backtracking_limit_cannot_decide() {
-    let c = cfg(json!({"heavyCommands": ["^(?:(a|a)*)*\\1(?=c)"]}), None);
+    let c = cfg(json!({"heavyCommands": ["^(?:(a|a)+)+\\1(?=c)"]}), None);
     let v = heavy(&read(&"a".repeat(40), false), &c, true);
     assert!(matches!(v, Verdict::Undecided(_)));
 }

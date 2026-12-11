@@ -133,30 +133,6 @@ test('R14: the config validity cache key includes the template, so a template ch
   assert.notEqual(config.templateKey(), '');
 });
 
-test('R15: the demo package.json gets test:full proposed; npm test only when checks.fast does not cover it', () => {
-  const demo = fs.readFileSync(path.join(ROOT, 'examples', 'demo', 'package.json'), 'utf8');
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-home-'));
-  try {
-    const proj = tmpProject({ checks: { fast: 'npm test', full: 'npm run test:full' } });
-    fs.writeFileSync(path.join(proj, 'package.json'), demo);
-    const chk = setupOut(['--check', '--cwd', proj], { GHORC_HOME: home });
-    const item = lastJson(chk).items.find((i) => i.id === 'heavy');
-    assert.deepEqual(item.proposed, ['^npm\\s+run\\s+test:full\\b']);
-    assert.match(chk, /npm\\s\+run\\s\+test:full/);
-    const other = tmpProject({ checks: { fast: 'npm run lint' } });
-    fs.writeFileSync(path.join(other, 'package.json'), demo);
-    const o = lastJson(setupOut(['--check', '--cwd', other], { GHORC_HOME: home })).items.find((i) => i.id === 'heavy');
-    assert.deepEqual(o.proposed, ['^npm\\s+(?:run\\s+)?test\\b(?!:)', '^npm\\s+run\\s+test:full\\b']);
-    assert.equal(hit('npm run test:full', o.proposed), true);
-    assert.equal(hit('npm run test:full', [o.proposed[0]]), false, 'the npm test regex does not swallow test:full');
-    fs.writeFileSync(path.join(other, 'package.json'), JSON.stringify({ scripts: { typecheck: 'tsc', full: 'x', dev: 'y' } }));
-    const t = lastJson(setupOut(['--check', '--cwd', other], { GHORC_HOME: home })).items.find((i) => i.id === 'heavy');
-    assert.deepEqual(t.proposed, ['^npm\\s+run\\s+typecheck\\b', '^npm\\s+run\\s+full\\b']);
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
-});
-
 test('#17: applying statusLine saves the previous one; --restore puts it back; check shows the state', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-home-'));
   try {

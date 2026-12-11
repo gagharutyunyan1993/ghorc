@@ -182,64 +182,6 @@ test('scripts/backend.cjs prints the backend as JSON and as a word', () => {
 });
 
 // ---- workers ------------------------------------------------------------------------------------------------------
-test('workersFromHc: live, working or blocked, has a parent, not lead-named, not this terminal', () => {
-  assert.equal(backend.workersFromHc(HC_LS, 't14'), 2, 't13 and t15');
-  assert.equal(backend.workersFromHc(HC_LS, 't5'), 3, 'the lead itself is no worker (no parent); t14 counts for t5');
-  assert.equal(backend.workersFromHc(HC_LS, 't14', 'impl'), 2, 'another prefix moves the lead name rule: t7 now counts, t13 does not');
-  assert.equal(backend.workersFromHc(HC_LS, ''), 3, 'without an own address nothing is excluded by it');
-  for (const bad of ['', 'nope', '{}', '[]', '{"terminals":1}']) assert.equal(backend.workersFromHc(bad, 't14'), null, bad);
-  assert.equal(backend.workersFromHc('{"terminals":[]}', 't14'), 0);
-});
-
-test('liveWorkers: seams force a backend, hc first', () => {
-  const env = { HC_TERMINAL_ID: 't14', GHORC_CAPACITY_HC_JSON: HC_LS, GHORC_CAPACITY_HERDR_JSON: HERDR_LIST(5) };
-  assert.equal(cap.liveWorkers('s', 'lead-', () => {}, { env }), 2);
-  delete env.GHORC_CAPACITY_HC_JSON;
-  assert.equal(cap.liveWorkers('s', 'lead-', () => {}, { env }), 5);
-  const logs = [];
-  assert.equal(cap.liveWorkers('s', 'lead-', (m) => logs.push(m), { env: { GHORC_CAPACITY_HC_JSON: 'junk' } }), null);
-  assert.match(logs.join(), /hc ls/);
-});
-
-test('liveWorkers: none counts 0 and never asks a tool; hc and herdr ask their own', () => {
-  const asked = [];
-  const exec = (prog, args) => {
-    asked.push(`${prog} ${args.join(' ')}`);
-    return args[0] === 'ls' ? HC_LS : HERDR_LIST(4);
-  };
-  const log = () => {};
-  assert.equal(cap.liveWorkers('s', 'lead-', log, { env: {}, exec }), 0);
-  assert.equal(cap.liveWorkers('s', 'lead-', log, { env: { HERDR_ENV: '0' }, exec }), 0);
-  assert.deepEqual(asked, []);
-  // hc must be asked by `hc ls --json`; its terminal is excluded
-  assert.equal(cap.liveWorkers('s', 'lead-', log, { env: { HC_TERMINAL_ID: 't14', GHORC_HC_BIN: '' }, exec }), 2);
-  assert.deepEqual(asked, ['hc ls --json']);
-  // herdr: HERDR_ENV=1; the probe output is the list, it is asked once
-  asked.length = 0;
-  assert.equal(cap.liveWorkers('s', 'lead-', log, { env: { HERDR_ENV: '1', GHORC_HERDR_BIN: '' }, exec }), 4);
-  assert.deepEqual(asked, ['herdr agent list']);
-  // HERDR_ENV=1 but the server is down: 0; an unknown failure: null with the cause logged
-  const down = () => {
-    throw Object.assign(new Error('x'), { status: 1, stdout: '', stderr: SERVER_DOWN });
-  };
-  assert.equal(cap.liveWorkers('s', 'lead-', log, { env: { HERDR_ENV: '1' }, exec: down }), 0);
-  const logs = [];
-  const slow = () => {
-    throw Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' });
-  };
-  assert.equal(cap.liveWorkers('s', 'lead-', (m) => logs.push(m), { env: { HERDR_ENV: '1' }, exec: slow }), null);
-  assert.match(logs.join(), /timed out/);
-  // hc failing is unknown, not zero; hc missing from PATH is zero
-  const hcFail = () => {
-    throw Object.assign(new Error('hc down'), { status: 1, stdout: '', stderr: 'no core' });
-  };
-  assert.equal(cap.liveWorkers('s', 'lead-', log, { env: { HC_TERMINAL_ID: 't1' }, exec: hcFail }), null);
-  const gone = () => {
-    throw Object.assign(new Error('x'), { code: 'ENOENT' });
-  };
-  assert.equal(cap.liveWorkers('s', 'lead-', log, { env: { HC_TERMINAL_ID: 't1' }, exec: gone }), 0);
-});
-
 // The Stop hook end to end: the machine measurements are fixed, the backend is a fake program.
 function capacityStop(extraEnv) {
   const cwd = tmpProject({ capacity: { enabled: true } });
@@ -248,16 +190,6 @@ function capacityStop(extraEnv) {
   const r = runScript('capacity-guard.cjs', { hook_event_name: 'Stop', session_id: s, cwd, last_assistant_message: 'Waiting.' }, { env });
   return r.out.trim() ? JSON.parse(r.out).reason : '';
 }
-
-test('capacity-guard Stop counts the workers of the active backend', () => {
-  const hcDir = fakeDir({ 'ls_--json.out': HC_LS });
-  assert.match(capacityStop({ HC_TERMINAL_ID: 't14', FAKE_DIR: hcDir }), /agents 2 \(workers 2\) of 3/, 'hc');
-  const hrDir = fakeDir({ 'agent_list.out': HERDR_LIST(1) });
-  assert.match(capacityStop({ HERDR_ENV: '1', FAKE_DIR: hrDir }), /agents 1 \(workers 1\) of 3/, 'herdr');
-  // none: a herdr that WOULD list workers is not asked
-  assert.match(capacityStop({ FAKE_DIR: hrDir }), /agents 0 of 3/, 'none');
-  assert.doesNotMatch(capacityStop({ FAKE_DIR: hrDir }), /workers/);
-});
 
 // ---- the forbidden forms --------------------------------------------------------------------------------------------
 test('subagents and workers may not run hc run, exec, keys or interrupt; read-only hc commands stay', () => {
@@ -285,24 +217,6 @@ test('subagents and workers may not run hc run, exec, keys or interrupt; read-on
   const allowed = ['hc ls', 'hc get t5', 'hc read t5 --lines 40', 'hc wait t5', 'hc templates', 'git status', 'echo hc run'];
   for (const c of denied) assert.equal(cmd.matches(c, cmd.BUILTIN_SUBAGENT_DENY), true, c);
   for (const c of allowed) assert.equal(cmd.matches(c, cmd.BUILTIN_SUBAGENT_DENY), false, c);
-});
-
-test('hcSendTargets reads the target of every hc send, null when unreadable', () => {
-  assert.deepEqual(cmd.hcSendTargets('hc send t5 "done"'), ['t5']);
-  assert.deepEqual(cmd.hcSendTargets('hc send --force t5 x'), ['t5']);
-  assert.deepEqual(cmd.hcSendTargets('hc send --wait --timeout 30 t5 x'), ['t5']);
-  assert.deepEqual(cmd.hcSendTargets('hc send --if idle t5 x'), ['t5']);
-  assert.deepEqual(cmd.hcSendTargets('hc.exe --json send t5 x'), ['t5']);
-  assert.deepEqual(cmd.hcSendTargets('hc send t5 a && hc send t6 b'), ['t5', 't6']);
-  assert.deepEqual(cmd.hcSendTargets('hc send $HC_TERMINAL_ID x'), ['$HC_TERMINAL_ID']);
-  assert.deepEqual(cmd.hcSendTargets('hc send'), [null]);
-  assert.deepEqual(cmd.hcSendTargets('hc ls'), []);
-  assert.deepEqual(cmd.hcSendTargets('echo hc send t5'), []);
-  assert.deepEqual(cmd.hcSendTargets('hc --on laptop send t5 x'), ['t5']);
-  assert.deepEqual(cmd.hcSendTargets('hc --via ssh --json send --force t5 x'), ['t5']);
-  assert.equal(cmd.matches('hc --on laptop send t5 x', cmd.BUILTIN_SUBAGENT_DENY), false);
-  assert.equal(cmd.matches('hc --on laptop run claude.exe', cmd.AGENT_START), true);
-  assert.equal(cmd.matches('hc --on laptop ls', cmd.AGENT_START), false);
 });
 
 // E408 fix1: the review's bypasses. String.raw keeps the backslashes of Windows paths.

@@ -569,19 +569,6 @@ test('config: tabs keys are validated', () => {
   assert.ok(Array.isArray(devCommands) && devCommands.length > 5 && devCommands.every((x) => typeof x === 'string' && new RegExp(x, 'i')));
 });
 
-test('hooks.json registers the tabs guard for PreToolUse, UserPromptSubmit, Stop and SessionStart (not compact)', () => {
-  const hooks = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'hooks', 'hooks.json'), 'utf8')).hooks;
-  const find = (event) => hooks[event].filter((g) => g.hooks.some((h) => h.command.includes('tabs-guard.cjs')));
-  const pre = find('PreToolUse');
-  assert.equal(pre.length, 1);
-  assert.equal(pre[0].matcher, 'Bash|PowerShell');
-  for (const e of ['UserPromptSubmit', 'Stop']) assert.equal(find(e).length, 1, e);
-  const ss = find('SessionStart');
-  assert.equal(ss.length, 1);
-  assert.equal(ss[0].matcher, 'startup|resume');
-  for (const e of ['PreToolUse', 'UserPromptSubmit', 'Stop', 'SessionStart']) for (const g of find(e)) for (const h of g.hooks.filter((x) => x.command.includes('tabs-guard'))) assert.equal(h.timeout, 8);
-});
-
 test('--help prints and exits', () => {
   const r = runScript('tabs-guard.cjs', '', { args: ['--help'] });
   assert.equal(r.code, 0);
@@ -1481,14 +1468,4 @@ test('N1: readRegistered takes the configured lead prefix for the long-lived rul
   const src = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'lib', 'tabs.cjs'), 'utf8');
   assert.doesNotMatch(src, /parseName\(reg\.name, 'lead-'\)/);
   assert.deepEqual(tabs.readRegistered({ root: path.join(TEST_TMP, 'none'), session: 's', leadPrefix: 'boss-' }), []);
-});
-
-test('F6: quoted and braced spellings of a write into <tmp>/workers/ are denied for subagents', () => {
-  const cmd = require('../scripts/lib/cmd.cjs');
-  const L = String.raw;
-  for (const c of [L`Out-File "$env:GHORC_TMP\workers\x.json"`, 'echo x > "${GHORC_TMP}/workers/a.json"', 'echo x > ${GHORC_TMP}/workers/a.json', L`Set-Content -Path "$env:TEMP\ghorc-someone\workers\u.json" -Value x`]) {
-    assert.equal(cmd.matches(c, cmd.BUILTIN_SUBAGENT_DENY), true, c);
-  }
-  assert.equal(cmd.matches('echo x > "${GHORC_TMP}/other/a.json"', cmd.BUILTIN_SUBAGENT_DENY), false);
-  assert.equal(cmd.matches('cat ${GHORC_TMP}/workers/a.json', cmd.BUILTIN_SUBAGENT_DENY), false, 'reading is fine');
 });

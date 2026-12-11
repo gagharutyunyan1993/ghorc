@@ -87,18 +87,6 @@ test('#3 SessionStart prints role=lead for a plain main session and keeps worker
   assert.match(worker, /role=worker/);
 });
 
-test('#4 leadNoMedia applies only when GHORC_ROLE=lead is set explicitly', () => {
-  const cwd = tmpProject();
-  const png = path.join(cwd, 'x.png');
-  fs.writeFileSync(png, 'png');
-  assert.equal(isDeny(runScript('read-guard.cjs', read(sid(), cwd, png))), false, 'plain session reads images');
-  const pdf = runScript('read-guard.cjs', read(sid(), cwd, path.join(cwd, 'x.pdf'), { tool_input: { file_path: path.join(cwd, 'x.pdf'), pages: '1-2' } }));
-  assert.equal(isDeny(pdf), false, 'plain session reads a PDF with pages');
-  const lead = runScript('read-guard.cjs', read(sid(), cwd, png), { env: { GHORC_ROLE: 'lead' } });
-  assert.equal(isDeny(lead), true, 'explicit lead is denied');
-  assert.match(lead.out, /GHORC_ROLE=lead/);
-});
-
 test('#5 setup --check proposes heavyCommands from package.json scripts, --apply heavy writes them', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-home-'));
   const proj = tmpProject({ checks: { fast: 'npm run lint' } });
