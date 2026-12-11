@@ -19,7 +19,7 @@
 //! is matched as written, as in 1.1.x (`hooks.md:239`).
 //!
 //! Left out of the port, by the approved differences: the `<tmp>/workers/` and `worker.cjs` forms
-//! (О13), `hcSendTargets` (О5), `isPaneSend` and the interlocutor (О6).
+//! (O13), `hcSendTargets` (O5), `isPaneSend` and the interlocutor (O6).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashSet};
@@ -295,7 +295,7 @@ re!(
     )
 );
 // The slot wrapper up to `run`; its options are read word by word (peel_slot). v2: `ghorc
-// run [options] -- cmd` (О4); the 1.1.x `node heavy-slot.cjs run` stays readable until H4.
+// run [options] -- cmd` (O4); the 1.1.x `node heavy-slot.cjs run` stays readable until H4.
 re!(
     SLOT_START,
     true,
