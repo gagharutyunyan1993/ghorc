@@ -1,10 +1,11 @@
-//! PreToolUse rules. H1: P6 (the port of `agent-guard.cjs`, with O16 and O17); P1–P5, P7 come
-//! in H2 and H3.
+//! PreToolUse rules. P3–P5 (`shell.rs`, H2), P6 (the port of `agent-guard.cjs`, with O16 and
+//! O17); P1, P2 and P7 come in H3.
 
 use serde_json::Value;
 
-use super::Decision;
 use super::config::Config;
+use super::shell::{self, Command, Verdict};
+use super::{Decision, cannot_decide};
 
 /// The rules in plan order; the first deny is the answer.
 pub fn pre_tool_use(input: &Value, cfg: &Config, var: &dyn Fn(&str) -> Option<String>) -> Decision {
@@ -12,11 +13,45 @@ pub fn pre_tool_use(input: &Value, cfg: &Config, var: &dyn Fn(&str) -> Option<St
     if var("GHORC_TEST_GUARD_THROW").is_some() {
         panic!("GHORC_TEST_GUARD_THROW");
     }
-    let _ = var;
+    if let Some(d) = command_rules(input, cfg, var) {
+        return d;
+    }
     match agent_guard(input, cfg) {
         Some(reason) => Decision::Deny(6, "agent-guard", reason),
         None => Decision::Allow,
     }
+}
+
+/// P3–P5 on a Bash or PowerShell command; the command is read at most once.
+fn command_rules(
+    input: &Value,
+    cfg: &Config,
+    var: &dyn Fn(&str) -> Option<String>,
+) -> Option<Decision> {
+    let tool = input.get("tool_name").and_then(Value::as_str)?;
+    if tool != "Bash" && tool != "PowerShell" {
+        return None;
+    }
+    let text = input
+        .pointer("/tool_input/command")
+        .and_then(Value::as_str)?;
+    // O16: a subagent (agent_id) or a daemon attempt (GHORC_RUN_ID); GHORC_ROLE is not read
+    let sub = truthy(input.get("agent_id")) || var("GHORC_RUN_ID").is_some_and(|v| !v.is_empty());
+    let git = shell::git_guard(cfg);
+    if !sub && cfg.invalid.is_none() && !(git.is_some() && shell::may_be_git(text)) {
+        return None;
+    }
+    let c = Command::read(text, tool == "PowerShell");
+    if sub && let Some(why) = shell::agent_start(&c) {
+        return Some(Decision::Deny(3, "heavy-check-guard", why));
+    }
+    match shell::heavy(&c, cfg, sub) {
+        Verdict::Pass => {}
+        Verdict::Deny(why) => return Some(Decision::Deny(4, "heavy-check-guard", why)),
+        Verdict::Undecided(what) => return Some(cannot_decide(&what)),
+    }
+    let why = shell::git(&c, git.as_deref()?)?;
+    Some(Decision::Deny(5, "git-guard", why))
 }
 
 /// JS truthiness of an input field.

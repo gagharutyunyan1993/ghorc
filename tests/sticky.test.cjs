@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { runScript, isDeny, tmpProject, ctxPath, bareProject, sid, TEST_TMP } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, ctxPath, bareProject, sid, TEST_TMP, HOOK_BIN, AGENT_ENV } = require('./helpers.cjs');
 
 process.env.GHORC_TMP = TEST_TMP;
 const cg = require('../scripts/lib/ctxguard.cjs');
@@ -414,8 +414,13 @@ test('GHORC_ROLE is trimmed and lowercased: worker, Worker and "worker " are all
   }
   const cwd = tmpProject({ heavyCommands: [] });
   const hv = (env) => runScript('heavy-check-guard.cjs', { hook_event_name: 'PreToolUse', session_id: sid(), cwd, tool_name: 'Bash', tool_input: { command: 'herdr agent start w1 --kind claude' } }, { env });
-  for (const v of ['worker ', 'Worker', 'WORKER']) assert.equal(isDeny(hv({ GHORC_ROLE: v })), true, `heavy guard: ${JSON.stringify(v)}`);
+  for (const v of ['worker ', 'Worker', 'WORKER']) assert.equal(isDeny(hv({ GHORC_ROLE: v })), !HOOK_BIN, `heavy guard: ${JSON.stringify(v)}`);
   assert.equal(isDeny(hv({ GHORC_ROLE: 'lead' })), false);
+  if (HOOK_BIN) {
+    // ghorc 2 (O16): GHORC_ROLE means nothing to P3, a daemon attempt is denied; the context-guard half goes with sticky (O3)
+    assert.equal(isDeny(hv(AGENT_ENV)), true);
+    return;
+  }
   // the context guard: a padded "worker " gets the worker reminder, not the lead's deny
   const { cwd: c2, s } = project(9000);
   const env = { GHORC_ROLE: 'Worker ' };

@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { runScript, isDeny, tmpProject, TEST_TMP } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, TEST_TMP, HOOK_BIN, AGENT_ENV } = require('./helpers.cjs');
 process.env.GHORC_TMP = TEST_TMP; // the cache and state files of this process equal the ones of the hook processes
 const backend = require('../scripts/lib/backend.cjs');
 const cap = require('../scripts/lib/capacity.cjs');
@@ -699,8 +699,10 @@ test('tabs-guard: worker-spawn: heavy-check-guard denies a subagent and a worker
   const run = (command, extra = {}) =>
     runScript('heavy-check-guard.cjs', { hook_event_name: 'PreToolUse', session_id: 's-x14', cwd, tool_name: 'Bash', tool_input: { command }, ...extra }, { cwd, env: { CLAUDE_PROJECT_DIR: cwd, ...(extra.env || {}) } });
   const asSub = (command) => run(command, { agent_id: 'sub1' });
-  const asWorker = (command) => runScript('heavy-check-guard.cjs', { hook_event_name: 'PreToolUse', session_id: 's-x14', cwd, tool_name: 'Bash', tool_input: { command } }, { cwd, env: { CLAUDE_PROJECT_DIR: cwd, GHORC_ROLE: 'worker' } });
-  for (const c of ['herdr tab create --label a1-implementer --cwd .', 'tmux new-window claude', 'wezterm cli spawn -- claude', 'wtcli new-tab claude', 'node scripts/worker.cjs spawn --name a1-implementer', 'node scripts/worker.cjs send a1-implementer hi']) {
+  const asWorker = (command) => runScript('heavy-check-guard.cjs', { hook_event_name: 'PreToolUse', session_id: 's-x14', cwd, tool_name: 'Bash', tool_input: { command } }, { cwd, env: { CLAUDE_PROJECT_DIR: cwd, ...AGENT_ENV } });
+  // ghorc 2: the worker.cjs verbs go with the tabs (O13); the worker is a daemon attempt (O16)
+  const workerCjs = HOOK_BIN ? [] : ['node scripts/worker.cjs spawn --name a1-implementer', 'node scripts/worker.cjs send a1-implementer hi'];
+  for (const c of ['herdr tab create --label a1-implementer --cwd .', 'tmux new-window claude', 'wezterm cli spawn -- claude', 'wtcli new-tab claude', ...workerCjs]) {
     assert.ok(isDeny(asSub(c)), `subagent: ${c}`);
     assert.ok(isDeny(asWorker(c)), `worker: ${c}`);
   }

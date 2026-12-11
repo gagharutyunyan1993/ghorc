@@ -374,6 +374,11 @@ test('P2.2: the slot wrapper with options is looked through', () => {
   ]) {
     assert.equal(sh(c), true, c);
   }
+  if (HOOK_BIN) {
+    // ghorc 2 (O4): the v2 wrapper with options is looked through, and --slot heavy among them hides the command
+    for (const c of ['ghorc run --label=x -- make full', 'ghorc run --label "a b" --minutes 5 -- make full']) assert.equal(sh(c), true, c);
+    for (const c of ['ghorc run --label "a b" --slot heavy -- make full', 'ghorc run --minutes=5 --slot=heavy -- make full']) assert.equal(sh(c), false, c);
+  }
 });
 
 test('P2.3: only a quoted path to heavy-slot.cjs counts as the slot wrapper', () => {
@@ -383,6 +388,12 @@ test('P2.3: only a quoted path to heavy-slot.cjs counts as the slot wrapper', ()
   assert.equal(sub('node "x y.js" run --label a -- make full'), false);
   assert.equal(sub('echo "node heavy-slot.cjs run -- make full"'), false, 'text that mentions it');
   assert.equal(sub('node "C:\\Program Files\\ghorc\\scripts\\heavy-slot.cjs" run -- make full'), true);
+  if (HOOK_BIN) {
+    // ghorc 2 (O4): a quoted path to ghorc is the wrapper too; text that mentions it is not a command
+    assert.equal(sub('"C:\\Program Files\\ghorc\\ghorc.exe" run --slot heavy -- make full'), false);
+    assert.equal(sub('"C:\\Program Files\\ghorc\\ghorc.exe" run -- make full'), true);
+    assert.equal(sub('echo "ghorc run --slot heavy -- x"; make full'), true);
+  }
   assert.equal(sub("node '/opt/my dir/scripts/heavy-slot.cjs' run --label \"a b\" -- npm test"), true);
   assert.equal(sub('node "${CLAUDE_PLUGIN_ROOT}/scripts/heavy-slot.cjs" run -- make full'), true);
 });

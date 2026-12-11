@@ -3,8 +3,10 @@
 //! code 0; an allow is empty output with exit code 0. Exactly one output per process: whoever
 //! takes the output flag first — the main thread or the 2 s deadline thread — prints it.
 
+pub mod cmd;
 pub mod config;
 mod rules;
+pub mod shell;
 
 use std::io::{Read, Write};
 use std::panic::AssertUnwindSafe;
@@ -33,7 +35,7 @@ pub enum Decision {
     Text(String),
 }
 
-fn cannot_decide(what: &str) -> Decision {
+pub(crate) fn cannot_decide(what: &str) -> Decision {
     Decision::Deny(
         0,
         "ghorc-hook",
