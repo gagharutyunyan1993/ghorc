@@ -31,6 +31,13 @@ use windows_sys::Win32::System::SystemServices::{
 
 /// Exit code of the processes the run kills itself (deadline, cancel, limit, end of the tree).
 pub const KILL_EXIT_CODE: u32 = 0xC0DE_0001;
+/// The longest deadline a run can have, seconds (7 days). A longer `timeout_s` is refused by
+/// the daemon (`invalid_request`); `start` still never lets one overflow into "no deadline".
+pub const TIMEOUT_CEILING_S: u64 = 7 * 24 * 3600;
+/// The deadline a run is given for `timeout_s`: never more than [`TIMEOUT_CEILING_S`].
+pub fn effective_timeout_s(timeout_s: u64) -> u64 {
+    timeout_s.min(TIMEOUT_CEILING_S)
+}
 /// How often the tree is measured (memory, processes, CPU).
 const SAMPLE: Duration = Duration::from_millis(250);
 /// How long a killed tree may take to leave the job before the snapshot says `tree_stuck`.
@@ -51,7 +58,8 @@ pub struct Spec {
     pub stdin: Option<PathBuf>,
     pub env: EnvVars,
     pub limits: EffectiveLimits,
-    /// Deadline in seconds from the actual start.
+    /// Deadline in seconds from the actual start; at most [`TIMEOUT_CEILING_S`] (more is
+    /// cut to it, never read as "no deadline").
     pub timeout_s: u64,
     pub stdout_log: PathBuf,
     pub stderr_log: PathBuf,
@@ -129,6 +137,9 @@ pub struct Snapshot {
     pub stderr_bytes: u64,
     /// A stream reached `log_max_bytes`; further output was dropped.
     pub truncated: bool,
+    /// A log reader could not be stopped (its write never returned) and was let go; its
+    /// stream is also `log_failed`.
+    pub reader_detached: bool,
     /// Output was lost for another reason: a log could not be written (disk full), or a
     /// reader was cut off because a writer of its pipe outlived the tree.
     pub log_failed: bool,
@@ -161,6 +172,8 @@ struct Shared {
     limits: EffectiveLimits,
     state: Mutex<State>,
     done: Condvar,
+    /// Signalled when an outcome that was being decided is recorded.
+    decided: Condvar,
     out: Arc<Stream>,
     err: Arc<Stream>,
 }
@@ -198,7 +211,24 @@ impl Shared {
         st.snap.outcome_hook_error = error;
         st.deciding = false;
         drop(st);
+        self.decided.notify_all();
         self.job.wake();
+        true
+    }
+
+    /// While another thread records its outcome (its hook runs), waits for it, at most `max`;
+    /// true if it waited. Without this a deadline already passed would turn the monitor loop
+    /// into a spin for as long as a slow hook runs.
+    fn wait_decision(&self, max: Duration) -> bool {
+        let st = self.lock();
+        if !st.deciding {
+            return false;
+        }
+        drop(
+            self.decided
+                .wait_timeout_while(st, max, |s| s.deciding)
+                .unwrap_or_else(|e| e.into_inner()),
+        );
         true
     }
 
@@ -210,6 +240,7 @@ impl Shared {
         let mut snap = self.lock().snap.clone();
         (snap.stdout_bytes, snap.stderr_bytes) = (self.out.bytes(), self.err.bytes());
         snap.truncated = self.out.truncated() || self.err.truncated();
+        snap.reader_detached = self.out.detached() || self.err.detached();
         snap.log_failed = self.out.failed() || self.err.failed();
         snap.last_output = self.out.last().max(self.err.last());
         snap
@@ -225,7 +256,23 @@ pub struct Run {
 
 /// Starts `spec`. Returns only once the process runs inside its job (or with the reason it
 /// could not be created); the run then lives on its own threads until its tree is gone.
-pub fn start(spec: &Spec, mut hooks: Hooks) -> Result<Run, StartError> {
+pub fn start(spec: &Spec, hooks: Hooks) -> Result<Run, StartError> {
+    start_with(spec, hooks, Child::resume)
+}
+
+/// [`start`] whose resume of the process can be replaced, to reach the path where it fails.
+#[cfg(test)]
+pub(crate) fn start_unresumable(spec: &Spec, hooks: Hooks) -> Result<Run, StartError> {
+    start_with(spec, hooks, |_| {
+        Err(std::io::Error::other("resume refused"))
+    })
+}
+
+fn start_with(
+    spec: &Spec,
+    mut hooks: Hooks,
+    resume: fn(&Child) -> std::io::Result<()>,
+) -> Result<Run, StartError> {
     use StartFailure::*;
     let program = resolve_program(spec.cmd.first().map_or("", String::as_str), &spec.env).map_err(
         |code| {
@@ -295,13 +342,14 @@ pub fn start(spec: &Spec, mut hooks: Hooks) -> Result<Run, StartError> {
             deciding: false,
         }),
         done: Condvar::new(),
+        decided: Condvar::new(),
         out,
         err,
     });
     // The monitor exists before `before_resume`, so nothing can fail after the hook; it
     // starts once it receives the resumed child, and ends at once if `start` gives up.
-    let deadline = start.checked_add(Duration::from_secs(spec.timeout_s));
-    let timeout_s = spec.timeout_s;
+    let timeout_s = effective_timeout_s(spec.timeout_s);
+    let deadline = start + Duration::from_secs(timeout_s);
     let (go, gate) = mpsc::sync_channel::<Child>(1);
     let sh = shared.clone();
     std::thread::Builder::new()
@@ -315,7 +363,7 @@ pub fn start(spec: &Spec, mut hooks: Hooks) -> Result<Run, StartError> {
     if let Some(hook) = hooks.before_resume.take() {
         hook(started);
     }
-    if child.resume().is_err() {
+    if resume(&child).is_err() {
         // The process never ran; the monitor kills it and ends the run.
         shared.settle(Outcome::Failed {
             exit_code: i64::from(KILL_EXIT_CODE),
@@ -456,7 +504,7 @@ fn drain(sh: &Shared, first: Option<Message>) {
 fn monitor(
     sh: &Shared,
     child: &Child,
-    (deadline, timeout_s): (Option<Instant>, u64),
+    (deadline, timeout_s): (Instant, u64),
     readers: [Reader; 2],
 ) {
     let mut sampler = Sampler {
@@ -467,8 +515,11 @@ fn monitor(
     let mut next_sample = Instant::now() + SAMPLE;
     let mut exit_code = None;
     while !sh.settled() {
+        if sh.wait_decision(SAMPLE) {
+            continue;
+        }
         let now = Instant::now();
-        let until = deadline.map_or(next_sample, |d| d.min(next_sample));
+        let until = deadline.min(next_sample);
         let wait = until
             .saturating_duration_since(now)
             .as_millis()
@@ -488,7 +539,7 @@ fn monitor(
             });
         }
         let now = Instant::now();
-        if deadline.is_some_and(|d| now >= d) {
+        if now >= deadline {
             sh.settle(Outcome::TimedOut { timeout_s });
         }
         if now >= next_sample {
@@ -561,6 +612,22 @@ fn reap(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// Q-S1-1: no `timeout_s` can overflow into a run without a deadline.
+    #[test]
+    fn the_deadline_is_capped() {
+        assert_eq!(effective_timeout_s(u64::MAX), TIMEOUT_CEILING_S);
+        assert_eq!(
+            effective_timeout_s(TIMEOUT_CEILING_S + 1),
+            TIMEOUT_CEILING_S
+        );
+        assert_eq!(effective_timeout_s(60), 60);
+        let now = Instant::now();
+        assert!(
+            now.checked_add(Duration::from_secs(effective_timeout_s(u64::MAX)))
+                .is_some()
+        );
+    }
 
     #[test]
     fn reap_returns_only_once_the_tree_is_gone() {
