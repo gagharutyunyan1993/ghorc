@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::{Map, Value, json};
 
-use crate::proto::{Command, ErrorBody, ErrorCode, PROTO, exit};
+use crate::proto::{Command, ErrorBody, ErrorCode, MAX_FRAME_BYTES, PROTO, exit};
 use crate::transport;
 
 /// Flags that fill one field of `args`: (flag, field, is a number).
@@ -60,6 +60,20 @@ pub fn run(
     );
     let request = json!({ "proto": PROTO, "id": id, "cmd": inv.cmd, "args": inv.args });
     let request = serde_json::to_vec(&request).expect("request serializes");
+    if request.len() + 1 > MAX_FRAME_BYTES {
+        // The daemon would refuse it (section 2): say so without connecting. Not `later`, so
+        // nobody repeats it.
+        let error = ErrorBody::new(
+            ErrorCode::InvalidRequest,
+            format!(
+                "the request is {} bytes, a frame holds at most {MAX_FRAME_BYTES} with its newline",
+                request.len() + 1
+            ),
+        )
+        .with_details(json!({ "field": "frame" }));
+        let envelope = json!({ "proto": PROTO, "id": id, "ok": false, "error": error });
+        return print(&inv, &envelope.to_string(), &envelope, stdout, stderr);
+    }
 
     let pipe = transport::pipe_name();
     let frame = match transport::call(&pipe, &request) {

@@ -108,18 +108,22 @@ impl Pipe {
                 return Err(os_error(code));
             }
             let r = unsafe { WaitForSingleObject(self.event, self.wait_ms()) };
-            if r == WAIT_TIMEOUT {
-                // The buffer and `ov` live on the caller's stack: wait for the cancel to land.
+            if r != WAIT_OBJECT_0 {
+                // Timeout or a failed wait: the I/O is still pending on the caller's buffer and
+                // `ov`. Cancel it and wait until it has landed before either goes away.
+                let err = if r == WAIT_TIMEOUT {
+                    io::Error::from(io::ErrorKind::TimedOut)
+                } else {
+                    last_error()
+                };
                 unsafe { CancelIoEx(self.handle, ov) };
                 let mut n = 0u32;
                 let done = unsafe { GetOverlappedResult(self.handle, ov, &mut n, 1) };
-                if done != 0 && n > 0 {
+                if r == WAIT_TIMEOUT && done != 0 && n > 0 {
+                    // Completed between the timeout and the cancel: the bytes are real.
                     return Ok(n as usize);
                 }
-                return Err(io::Error::from(io::ErrorKind::TimedOut));
-            }
-            if r != WAIT_OBJECT_0 {
-                return Err(last_error());
+                return Err(err);
             }
         }
         let mut n = 0u32;
@@ -374,21 +378,52 @@ impl PipeListener {
         Pipe::from_handle(handle)
     }
 
-    /// Waits for the next client. The replacement instance is created before waiting, so a
-    /// second client arriving meanwhile finds a free instance.
+    /// Waits for the next client. Exactly one instance waits for clients at a time; the
+    /// replacement is created as soon as this one is connected (or broken), before it is handed
+    /// out or closed, so the name never disappears (a client would see "no daemon") and a client
+    /// never lands on an instance nobody waits on.
+    ///
+    /// A client that connected and left before the server got to it (`ERROR_NO_DATA`,
+    /// `ERROR_BROKEN_PIPE`, `ERROR_PIPE_NOT_CONNECTED`) only costs that instance: it is closed
+    /// and the wait goes on. Errors are returned only when a new instance cannot be created.
     pub fn accept(&mut self) -> io::Result<Pipe> {
-        let fresh = self.create(false)?;
-        let mut pipe = self.next.replace(fresh).expect("listener has an instance");
-        let mut ov = pipe.overlapped();
-        let started = unsafe { ConnectNamedPipe(pipe.handle, &mut ov) };
-        if started == 0 && unsafe { GetLastError() } == ERROR_PIPE_CONNECTED {
-            // The client connected between create and connect: nothing to wait for.
-            return Ok(pipe);
+        loop {
+            let pipe = self.next.as_mut().expect("listener has an instance");
+            let connected = connect_instance(pipe);
+            let fresh = self.create(false)?;
+            let pipe = self.next.replace(fresh).expect("listener has an instance");
+            match connected {
+                Ok(()) => return Ok(pipe),
+                Err(e) if client_gone(&e) => drop(pipe),
+                Err(_) => {
+                    // Not a known client-side cause: drop the instance, do not spin.
+                    drop(pipe);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
         }
-        pipe.deadline = None;
-        pipe.finish(started, &mut ov)?;
-        Ok(pipe)
     }
+}
+
+/// The client went away before or while it was being served.
+pub fn client_gone(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::BrokenPipe
+        || matches!(
+            e.raw_os_error().map(|c| c as u32),
+            Some(ERROR_NO_DATA | ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED)
+        )
+}
+
+/// Waits, without a deadline, until a client is connected to this server instance.
+fn connect_instance(pipe: &mut Pipe) -> io::Result<()> {
+    pipe.deadline = None;
+    let mut ov = pipe.overlapped();
+    let started = unsafe { ConnectNamedPipe(pipe.handle, &mut ov) };
+    if started == 0 && unsafe { GetLastError() } == ERROR_PIPE_CONNECTED {
+        // The client connected between create and connect: nothing to wait for.
+        return Ok(());
+    }
+    pipe.finish(started, &mut ov).map(|_| ())
 }
 
 impl Drop for PipeListener {

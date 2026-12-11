@@ -77,7 +77,8 @@ fn big_response_arrives_whole_after_the_server_closes() {
     });
     for i in 0..400 {
         let mut args = run_args(&format!("r{i}"));
-        args["task"] = json!("x".repeat(400));
+        args["task"] = json!("x".repeat(200));
+        args["cwd"] = json!(format!("C:/{}", "w".repeat(400)));
         assert_eq!(ask(&pipe, "submit", args)["ok"], true);
     }
     let out = transport::call(&pipe, &request("list", json!({"limit": 1000}))).unwrap();
@@ -142,10 +143,94 @@ fn own_server_is_accepted() {
 }
 
 #[test]
-fn silent_client_does_not_block_others() {
+fn clients_that_connect_and_leave_do_not_stop_the_server() {
     let pipe = start(MockOptions::default());
-    let _idle = ghorc::pipe::connect(&pipe, Duration::from_secs(2)).unwrap();
+    for _ in 0..300 {
+        let p = ghorc::pipe::connect(&pipe, Duration::from_secs(2)).expect("connect");
+        drop(p);
+    }
+    assert_eq!(ask(&pipe, "hello", json!({}))["ok"], true);
+    // A client that leaves halfway through its frame costs only its own connection.
+    for _ in 0..20 {
+        let mut p = ghorc::pipe::connect(&pipe, Duration::from_secs(2)).expect("connect");
+        p.set_timeout(Duration::from_secs(2));
+        let _ = p.write_all(br#"{"proto":1,"id":"half"#);
+    }
     assert_eq!(ask(&pipe, "status", json!({}))["ok"], true);
+}
+
+#[test]
+fn server_gives_up_on_a_silent_client_after_request_wait() {
+    let pipe = start(MockOptions::default());
+    let mut idle = ghorc::pipe::connect(&pipe, Duration::from_secs(2)).unwrap();
+    let started = Instant::now();
+    // Others are served while the silent client holds its connection.
+    assert_eq!(ask(&pipe, "status", json!({}))["ok"], true);
+    // The server cancels its read at REQUEST_WAIT and closes: the client sees the end, not its
+    // own deadline.
+    idle.set_timeout(transport::REQUEST_WAIT * 3);
+    let r = transport::read_frame(&mut idle);
+    let waited = started.elapsed();
+    assert!(
+        matches!(r, Err(transport::FrameError::Closed)),
+        "{r:?} after {waited:?}"
+    );
+    assert!(
+        waited >= transport::REQUEST_WAIT - Duration::from_millis(100)
+            && waited < transport::REQUEST_WAIT * 2,
+        "closed after {waited:?}"
+    );
+    // And the server still answers after that.
+    assert_eq!(ask(&pipe, "hello", json!({}))["ok"], true);
+}
+
+/// A server whose handler answers every request with `answer(id)`.
+fn start_raw(answer: fn(&str) -> Vec<u8>) -> String {
+    let pipe = unique_pipe();
+    let listener = transport::bind(&pipe).expect("bind");
+    let handler: Arc<transport::Handler> = Arc::new(move |incoming| match incoming {
+        transport::Incoming::Frame(frame) => {
+            let v: Value = serde_json::from_slice(frame).unwrap();
+            Some(answer(v["id"].as_str().unwrap()))
+        }
+        transport::Incoming::TooLarge => None,
+    });
+    std::thread::spawn(move || {
+        let _ = transport::serve(listener, handler);
+    });
+    pipe
+}
+
+/// A success frame of exactly `len` bytes (newline not counted).
+fn answer_of(id: &str, len: usize) -> Vec<u8> {
+    let head = format!(r#"{{"proto":1,"id":"{id}","ok":true,"result":{{"pad":""#);
+    let tail = r#""}}"#;
+    let mut out = head.into_bytes();
+    out.extend(std::iter::repeat_n(b'x', len - out.len() - tail.len()));
+    out.extend_from_slice(tail.as_bytes());
+    out
+}
+
+#[test]
+fn response_of_a_full_frame_arrives_whole() {
+    let pipe = start_raw(|id| answer_of(id, MAX_FRAME_BYTES - 1));
+    let out = transport::call(&pipe, &request("status", json!({}))).expect("answer");
+    assert_eq!(out.len(), MAX_FRAME_BYTES - 1);
+    let r: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(r["id"], "p-1");
+}
+
+#[test]
+fn response_over_the_frame_becomes_internal_with_the_same_id() {
+    let pipe = start_raw(|id| answer_of(id, MAX_FRAME_BYTES));
+    let r: Value = serde_json::from_slice(
+        &transport::call(&pipe, &request("status", json!({}))).expect("answer"),
+    )
+    .unwrap();
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["id"], "p-1");
+    assert_eq!(r["error"]["code"], "internal");
+    assert_eq!(r["error"]["retry"], "later");
 }
 
 // ------------------------------------------------------------------ CLI
@@ -234,6 +319,24 @@ fn cli_exit_codes_and_one_frame_on_stdout() {
     let c = cli(&pipe, &["status"], None);
     assert_eq!(c.code, 0);
     assert!(c.out.contains("\"slots\""));
+}
+
+#[test]
+fn cli_refuses_an_oversize_request_without_connecting() {
+    // No server on this pipe: had the CLI connected, the answer would be daemon_unavailable.
+    let pipe = unique_pipe();
+    let mut args = run_args("big");
+    args["task"] = json!("t".repeat(MAX_FRAME_BYTES));
+    let c = cli(
+        &pipe,
+        &["submit", "--args", "-", "--json"],
+        Some(&args.to_string()),
+    );
+    assert_eq!(c.code, 1, "{}", c.err);
+    let v = one_frame(&c);
+    assert_eq!(v["error"]["code"], "invalid_request");
+    assert_eq!(v["error"]["retry"], "never");
+    assert_eq!(v["error"]["details"]["field"], "frame");
 }
 
 #[test]

@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::pipe::{self, PipeListener};
-use crate::proto::{ENV_PIPE, MAX_FRAME_BYTES, PIPE_PREFIX};
+use crate::proto::{ENV_PIPE, ErrorBody, ErrorCode, MAX_FRAME_BYTES, PIPE_PREFIX, PROTO, Response};
 
 /// Client waits this long for a free pipe instance.
 pub const CONNECT_WAIT: Duration = Duration::from_secs(2);
@@ -150,7 +150,9 @@ pub fn bind(pipe_name: &str) -> io::Result<Listener> {
     PipeListener::bind(pipe_name)
 }
 
-/// Serves connections forever, one thread per connection. Returns only on a listener error.
+/// Serves connections forever, one thread per connection. A client that leaves early costs only
+/// its own connection (see [`PipeListener::accept`]); this returns only when a new pipe instance
+/// cannot be created.
 pub fn serve(mut listener: Listener, handler: Arc<Handler>) -> io::Result<()> {
     loop {
         let mut pipe = listener.accept()?;
@@ -160,15 +162,46 @@ pub fn serve(mut listener: Listener, handler: Arc<Handler>) -> io::Result<()> {
             let answer = match read_frame(&mut pipe) {
                 Ok(frame) => handler(Incoming::Frame(&frame)),
                 Err(FrameError::TooLarge) => handler(Incoming::TooLarge),
-                // The client never finished its frame: nothing to answer.
+                // The client never finished its frame (silent past `REQUEST_WAIT`, or gone):
+                // nothing to answer, the connection is closed.
                 Err(_) => None,
             };
             if let Some(answer) = answer {
                 pipe.set_timeout(REQUEST_WAIT);
-                let _ = write_frame(&mut pipe, &answer);
+                // A client that left meanwhile only loses its own answer.
+                let _ = write_frame(&mut pipe, &fit_answer(answer));
             }
         });
     }
+}
+
+/// An answer that does not fit into a frame is never dropped silently: it becomes `internal`
+/// with the same `id` and `proto` (`docs/v2/protocol.md`, section 2).
+pub fn fit_answer(answer: Vec<u8>) -> Vec<u8> {
+    if answer.len() < MAX_FRAME_BYTES && !answer.contains(&b'\n') {
+        return answer;
+    }
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        proto: Option<u32>,
+        id: Option<String>,
+    }
+    let env: Envelope = serde_json::from_slice(&answer).unwrap_or(Envelope {
+        proto: None,
+        id: None,
+    });
+    let mut response = Response::<serde_json::Value>::failure(
+        env.id,
+        ErrorBody::new(
+            ErrorCode::Internal,
+            format!(
+                "the response of {} bytes does not fit into a frame",
+                answer.len()
+            ),
+        ),
+    );
+    response.proto = env.proto.unwrap_or(PROTO);
+    serde_json::to_vec(&response).expect("error response serializes")
 }
 
 #[cfg(test)]
