@@ -5,6 +5,7 @@
 //! and `hook`: `ghorc hook <Event>` (`docs/v2/hooks-plan.md`).
 
 pub mod cli;
+pub mod daemon;
 pub mod hook;
 pub mod mock;
 pub mod pipe;

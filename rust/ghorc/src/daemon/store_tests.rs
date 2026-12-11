@@ -1,0 +1,827 @@
+//! One suite for both stores (`both!`), then what only SQLite can show: WAL, a reopened
+//! database, and a process that is killed at every write point.
+
+use std::cell::Cell;
+use std::io::Write;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use super::store::*;
+use super::store_memory::MemoryStore;
+use super::store_sqlite::{CRASH_AT, CRASH_EXIT_CODE, SqliteStore};
+use crate::mock::rfc3339;
+use crate::proto::*;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> TempDir {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let name = format!(
+            "ghorc-store-{}-{}-{nanos}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        );
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn rec(project: &str, run_id: &str) -> RunRecord {
+    RunRecord {
+        project: project.into(),
+        run_id: run_id.into(),
+        task: Some("task".into()),
+        cmd: vec!["mock:sleep".into(), "1".into()],
+        cwd: "C:\\work".into(),
+        slot: SlotClass::Normal,
+        priority: 0,
+        limits: Limits::default().effective(),
+        timeout_s: 60,
+        start_within_s: None,
+        silence_s: 600,
+        fingerprint: format!("fp-{run_id}"),
+        state: RunState::Queued,
+        wait_reason: None,
+        silent: false,
+        silent_since: None,
+        outcome: None,
+        submitted_at: rfc3339(0),
+        started_at: None,
+        deadline_at: None,
+        finished_at: None,
+        cancel_requested_at: None,
+        pid: None,
+        peak_memory_mib: None,
+        peak_processes: None,
+        memory_mib: None,
+        processes: None,
+        cpu_percent: None,
+        log: LogInfo {
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+            truncated: false,
+        },
+    }
+}
+
+fn submit<S: Store>(s: &mut S, run_id: &str) -> bool {
+    s.submit_run(rec("p", run_id), None, None, None).unwrap()
+}
+
+fn row<S: Store>(s: &S, run_id: &str) -> RunRow {
+    s.run("p", run_id).unwrap().expect("run is stored")
+}
+
+fn kinds<S: Store>(s: &S) -> Vec<String> {
+    let events = s.events_after(0, usize::MAX).unwrap();
+    let kind = |e: &Event| {
+        serde_json::to_value(e).unwrap()["kind"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    events.iter().map(kind).collect()
+}
+
+fn alert(id: &str) -> Alert {
+    Alert {
+        id: id.into(),
+        kind: AlertKind::QueueStuck,
+        since: rfc3339(0),
+        project: None,
+        run_id: None,
+        message: "stuck".into(),
+        notified: None,
+    }
+}
+
+fn lease(key: &str, order: u64) -> LeaseRow {
+    let lease = Lease {
+        key: key.into(),
+        class: SlotClass::Heavy,
+        label: "cargo test".into(),
+        pid: 10,
+        pid_created_at: 5,
+        state: LeaseState::Waiting,
+        wait_reason: None,
+        requested_at: rfc3339(0),
+        granted_at: None,
+    };
+    LeaseRow { lease, order }
+}
+
+// ---------------------------------------------------------------- the common suite
+
+type Make<'a, S> = &'a dyn Fn(usize) -> S;
+
+fn keys_stay_taken<S: Store>(make: Make<S>) {
+    let mut s = make(100);
+    assert!(submit(&mut s, "a"));
+    assert!(!submit(&mut s, "a"), "a taken key is refused");
+    let key = s.key("p", "a").unwrap().unwrap();
+    assert_eq!(key.state(), KeyState::Run);
+    assert_eq!(key.fingerprint.as_deref(), Some("fp-a"));
+    assert!(s.close_key("p", "z", 5).unwrap());
+    assert!(
+        !s.close_key("p", "z", 9).unwrap(),
+        "closing twice changes nothing"
+    );
+    let closed = s.key("p", "z").unwrap().unwrap();
+    assert_eq!(
+        (closed.state(), closed.closed_at_ms),
+        (KeyState::Closed, Some(5))
+    );
+    assert!(!submit(&mut s, "z"), "a closed key takes no run");
+    assert!(
+        !s.close_key("p", "a", 1).unwrap(),
+        "a key with a run is not closed"
+    );
+    assert!(s.run("p", "z").unwrap().is_none());
+}
+
+fn start_order<S: Store>(make: Make<S>) {
+    let mut s = make(100);
+    let env = EnvSpec {
+        inherit: vec!["PATH".into()],
+        ..Default::default()
+    };
+    assert!(
+        s.submit_run(rec("p", "a"), Some(env.clone()), None, Some(9))
+            .unwrap()
+    );
+    assert_eq!(row(&s, "a").env, Some(env));
+    assert!(
+        s.set_wait_reason("p", "a", WaitReason::MachineSlots, 10)
+            .unwrap()
+    );
+    assert!(
+        !s.set_wait_reason("p", "a", WaitReason::HeavySlot, 11)
+            .unwrap()
+    );
+    assert_eq!(row(&s, "a").rec.wait_reason, Some(WaitReason::HeavySlot));
+    assert!(
+        !s.mark_running("p", "a", 12, 1, "D").unwrap(),
+        "not from queued"
+    );
+    assert!(s.begin_start("p", "a").unwrap());
+    assert!(!s.begin_start("p", "a").unwrap(), "a run starts once");
+    let r = row(&s, "a");
+    assert_eq!(
+        (r.rec.state, r.rec.wait_reason, r.expire_at_ms),
+        (RunState::Starting, None, None)
+    );
+    assert!(s.mark_running("p", "a", 20, 4242, "D").unwrap());
+    assert!(!s.mark_running("p", "a", 21, 1, "D").unwrap());
+    let r = row(&s, "a");
+    assert_eq!(
+        (r.rec.pid, r.rec.started_at),
+        (Some(4242), Some(rfc3339(20)))
+    );
+    let done = s.finish_run("p", "a", 30, Outcome::Succeeded).unwrap();
+    assert_eq!(done, Some(Outcome::Succeeded));
+    assert_eq!(
+        s.finish_run("p", "a", 31, Outcome::Failed { exit_code: 1 })
+            .unwrap(),
+        None
+    );
+    let r = row(&s, "a");
+    assert_eq!(
+        r.rec.outcome,
+        Some(Outcome::Succeeded),
+        "the first outcome stays"
+    );
+    assert_eq!(
+        (r.rec.state, r.finished_ms, r.env),
+        (RunState::Finished, Some(30), None)
+    );
+    assert_eq!(kinds(&s), ["run_queued", "run_started", "run_finished"]);
+    assert!(
+        !s.begin_start("p", "a").unwrap(),
+        "a finished run does not start"
+    );
+    assert!(!s.begin_start("p", "nope").unwrap());
+}
+
+fn cancel_is_first<S: Store>(make: Make<S>) {
+    let mut s = make(100);
+    submit(&mut s, "a");
+    assert!(
+        !s.request_cancel("p", "a", 5, None).unwrap(),
+        "a queued run is finished directly"
+    );
+    s.begin_start("p", "a").unwrap();
+    s.mark_running("p", "a", 10, 7, "D").unwrap();
+    assert!(s.request_cancel("p", "a", 30, Some("stop".into())).unwrap());
+    assert!(
+        !s.request_cancel("p", "a", 31, Some("again".into()))
+            .unwrap()
+    );
+    let late = s.finish_run("p", "a", 40, Outcome::Succeeded).unwrap();
+    let cancelled = Outcome::Cancelled {
+        reason: Some("stop".into()),
+    };
+    assert_eq!(
+        late,
+        Some(cancelled.clone()),
+        "cancel written first beats the exit"
+    );
+    assert_eq!(row(&s, "a").rec.cancel_requested_at, Some(rfc3339(30)));
+    assert_eq!(
+        kinds(&s),
+        ["run_started", "run_cancel_requested", "run_finished"]
+    );
+    submit(&mut s, "b");
+    s.begin_start("p", "b").unwrap();
+    s.request_cancel("p", "b", 50, None).unwrap();
+    let failed = Outcome::StartFailed {
+        code: StartFailure::CreateFailed,
+        message: "x".into(),
+    };
+    let got = s.finish_run("p", "b", 51, failed).unwrap();
+    assert_eq!(got, Some(Outcome::Cancelled { reason: None }));
+}
+
+fn events_are_gapless<S: Store>(make: Make<S>) {
+    let mut s = make(3);
+    assert_eq!((s.oldest_seq().unwrap(), s.latest_seq().unwrap()), (1, 0));
+    for i in 1..=5 {
+        let body = EventBody::DaemonState {
+            state: DaemonState::Running,
+        };
+        assert_eq!(s.emit(i, body).unwrap(), i);
+    }
+    assert_eq!((s.oldest_seq().unwrap(), s.latest_seq().unwrap()), (3, 5));
+    let seqs = |after, limit| -> Vec<u64> {
+        s.events_after(after, limit)
+            .unwrap()
+            .iter()
+            .map(|e| e.seq)
+            .collect()
+    };
+    assert_eq!(seqs(0, 100), [3, 4, 5], "the window keeps the newest");
+    assert_eq!(
+        (seqs(3, 100), seqs(0, 1), seqs(5, 9)),
+        (vec![4, 5], vec![3], vec![])
+    );
+}
+
+fn atomic_undoes_everything<S: Store>(make: Make<S>) {
+    let mut s = make(100);
+    let failing = s.atomic(|s| {
+        s.submit_run(rec("p", "a"), None, None, None)?;
+        s.emit(
+            1,
+            EventBody::DaemonState {
+                state: DaemonState::Draining,
+            },
+        )?;
+        s.put_alert(&alert("x"))?;
+        Err::<(), _>(StoreError("no".into()))
+    });
+    assert!(failing.is_err());
+    assert!(s.run("p", "a").unwrap().is_none() && s.key("p", "a").unwrap().is_none());
+    assert_eq!((s.latest_seq().unwrap(), s.alerts().unwrap().len()), (0, 0));
+    let nested = s.atomic(|s| {
+        s.submit_run(rec("p", "a"), None, None, None)?;
+        let inner = s.atomic(|s| {
+            s.submit_run(rec("p", "b"), None, None, None)?;
+            Err::<(), _>(StoreError("inner".into()))
+        });
+        assert!(inner.is_err());
+        Ok(())
+    });
+    assert!(
+        nested.is_ok() && s.run("p", "a").unwrap().is_some() && s.run("p", "b").unwrap().is_none()
+    );
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = s.atomic(|s| -> Result<()> {
+            s.submit_run(rec("p", "c"), None, None, None)?;
+            panic!("boom");
+        });
+    }));
+    assert!(
+        caught.is_err() && s.run("p", "c").unwrap().is_none(),
+        "a panic undoes the writes"
+    );
+}
+
+fn restart_pass<S: Store>(make: Make<S>) {
+    let mut s = make(100);
+    for id in ["a", "b", "c", "d", "e", "f"] {
+        let mut r = rec("p", id);
+        r.start_within_s = Some(5);
+        let expire = match id {
+            "b" => Some(500),
+            "c" => Some(5000),
+            _ => None,
+        };
+        s.submit_run(r, None, None, expire).unwrap();
+    }
+    for id in ["d", "e", "f"] {
+        s.begin_start("p", id).unwrap();
+    }
+    s.mark_running("p", "e", 10, 1, "D").unwrap();
+    s.mark_running("p", "f", 10, 2, "D").unwrap();
+    s.finish_run("p", "f", 20, Outcome::Succeeded).unwrap();
+    let start = s.start_daemon(1000).unwrap();
+    assert_eq!(
+        start,
+        DaemonStart {
+            start_no: 1,
+            interrupted: 2,
+            expired: 1
+        }
+    );
+    let state = |id| (row(&s, id).rec.state, row(&s, id).rec.outcome);
+    assert_eq!(state("a").0, RunState::Queued);
+    assert_eq!(
+        state("c").0,
+        RunState::Queued,
+        "a queued run not yet expired stays"
+    );
+    assert_eq!(state("b").1, Some(Outcome::Expired { start_within_s: 5 }));
+    let restart = Outcome::Interrupted {
+        reason: InterruptReason::DaemonRestart,
+    };
+    let stopped = Outcome::Interrupted {
+        reason: InterruptReason::DaemonStopped,
+    };
+    assert_eq!(
+        state("d").1,
+        Some(restart),
+        "starting: the process may exist"
+    );
+    assert_eq!(state("e").1, Some(stopped));
+    assert_eq!(state("f").1, Some(Outcome::Succeeded));
+    assert_eq!(row(&s, "d").rec.finished_at, Some(rfc3339(1000)));
+    let tail = kinds(&s).split_off(kinds(&s).len() - 3);
+    assert_eq!(tail, ["run_finished"; 3]);
+    assert!(
+        !s.begin_start("p", "d").unwrap(),
+        "no second start of an interrupted run"
+    );
+    assert_eq!(s.restarts_24h(1000).unwrap(), 1);
+    assert_eq!(
+        s.start_daemon(2000).unwrap(),
+        DaemonStart {
+            start_no: 2,
+            interrupted: 0,
+            expired: 0
+        }
+    );
+    assert_eq!(s.restarts_24h(2000).unwrap(), 2);
+    assert_eq!(
+        s.restarts_24h(1001 + START_KEEP_MS).unwrap(),
+        1,
+        "old starts fall out"
+    );
+}
+
+fn prune_keeps_keys<S: Store>(make: Make<S>) {
+    let mut s = make(100);
+    let now = 5_000 + KEEP_MS;
+    for (id, at) in [("old", 4_999), ("edge", now - KEEP_MS), ("new", now - 10)] {
+        submit(&mut s, id);
+        s.finish_run("p", id, at, Outcome::Cancelled { reason: None })
+            .unwrap();
+    }
+    submit(&mut s, "live");
+    s.close_key("p", "gone", 4_000).unwrap();
+    s.close_key("p", "fresh", now - 5).unwrap();
+    assert_eq!(s.prune(now).unwrap(), Pruned { runs: 1, keys: 1 });
+    assert!(s.run("p", "old").unwrap().is_none());
+    let key = s.key("p", "old").unwrap().unwrap();
+    assert_eq!(
+        (key.state(), key.fingerprint.as_deref()),
+        (KeyState::Pruned, Some("fp-old"))
+    );
+    assert!(!submit(&mut s, "old"), "a pruned key is never free");
+    for kept in ["edge", "new", "live"] {
+        assert!(s.run("p", kept).unwrap().is_some(), "{kept}");
+    }
+    assert_eq!(
+        s.key("p", "gone").unwrap().unwrap().state(),
+        KeyState::Pruned
+    );
+    assert_eq!(
+        s.key("p", "fresh").unwrap().unwrap().state(),
+        KeyState::Closed
+    );
+    assert_eq!(s.prune(now).unwrap(), Pruned::default());
+}
+
+fn queries<S: Store>(make: Make<S>) {
+    let mut s = make(100);
+    submit(&mut s, "a");
+    submit(&mut s, "b");
+    s.submit_run(rec("q", "c"), None, None, None).unwrap();
+    s.finish_run("p", "b", 1, Outcome::Succeeded).unwrap();
+    let ids = |q: RunQuery| -> Vec<String> {
+        s.query_runs(&q)
+            .unwrap()
+            .iter()
+            .map(|r| r.rec.run_id.clone())
+            .collect()
+    };
+    assert_eq!(ids(RunQuery::ALL), ["a", "b", "c"]);
+    let newest = RunQuery {
+        newest_first: true,
+        ..RunQuery::ALL
+    };
+    assert_eq!(ids(newest), ["c", "b", "a"]);
+    assert_eq!(ids(RunQuery { limit: 2, ..newest }), ["c", "b"]);
+    assert_eq!(
+        ids(RunQuery {
+            project: Some("p"),
+            ..RunQuery::ALL
+        }),
+        ["a", "b"]
+    );
+    let queued = [RunState::Queued];
+    assert_eq!(
+        ids(RunQuery {
+            states: Some(&queued),
+            ..RunQuery::ALL
+        }),
+        ["a", "c"]
+    );
+    assert!(
+        ids(RunQuery {
+            states: Some(&[]),
+            ..RunQuery::ALL
+        })
+        .is_empty()
+    );
+    assert_eq!(s.count_runs(RunState::Queued).unwrap(), 2);
+    let (a, b) = (row(&s, "a").order, row(&s, "b").order);
+    assert!(a < b && b < s.next_order().unwrap());
+}
+
+fn documents<S: Store>(make: Make<S>) {
+    let mut s = make(100);
+    let (first, second) = (s.next_order().unwrap(), s.next_order().unwrap());
+    s.put_lease(&lease("z", first)).unwrap();
+    s.put_lease(&lease("a", second)).unwrap();
+    let keys: Vec<String> = s
+        .leases()
+        .unwrap()
+        .iter()
+        .map(|l| l.lease.key.clone())
+        .collect();
+    assert_eq!(keys, ["z", "a"], "leases come in arrival order");
+    assert!(s.remove_lease("z").unwrap() && !s.remove_lease("z").unwrap());
+    assert!(s.lease("z").unwrap().is_none() && s.lease("a").unwrap().is_some());
+    let engine = EngineRow {
+        project: "p".into(),
+        engine: Some("e".into()),
+        interval_s: 30,
+        last_ms: 7,
+        ready: 2,
+        running: 1,
+        stopping: false,
+    };
+    s.put_engine(&engine).unwrap();
+    assert_eq!(s.engines().unwrap(), std::slice::from_ref(&engine));
+    let info = SessionInfo {
+        session_id: "s1".into(),
+        cwd: "C:\\w".into(),
+        project: None,
+        status: SessionStatus::Working,
+        hook_event: None,
+        message: None,
+        updated_at: rfc3339(1),
+        last_seen: rfc3339(2),
+    };
+    s.put_session(&SessionRow { info, last_ms: 2 }).unwrap();
+    assert_eq!(s.session("s1").unwrap().unwrap().last_ms, 2);
+    assert!(s.remove_session("s1").unwrap() && s.sessions().unwrap().is_empty());
+    assert!(s.remove_engine("p").unwrap() && s.engine("p").unwrap().is_none());
+    assert!(s.raise_alert(&alert("a1"), 5).unwrap());
+    assert!(!s.raise_alert(&alert("a1"), 6).unwrap());
+    assert!(s.clear_alert("a1", 7).unwrap() && !s.clear_alert("a1", 8).unwrap());
+    assert_eq!(kinds(&s), ["alert_raised", "alert_cleared"]);
+}
+
+macro_rules! both {
+    ($($name:ident),* $(,)?) => {
+        mod memory {
+            use super::*;
+            $(#[test] fn $name() { super::$name(&|w| MemoryStore::new("mem", w)); })*
+        }
+        mod sqlite {
+            use super::*;
+            $(#[test] fn $name() {
+                let dir = TempDir::new();
+                let n = Cell::new(0);
+                super::$name(&|w| {
+                    n.set(n.get() + 1);
+                    let path = dir.0.join(format!("{}.db", n.get()));
+                    SqliteStore::open(&path, w, 1000).unwrap()
+                });
+            })*
+        }
+    };
+}
+
+both!(
+    keys_stay_taken,
+    start_order,
+    cancel_is_first,
+    events_are_gapless,
+    atomic_undoes_everything,
+    restart_pass,
+    prune_keeps_keys,
+    queries,
+    documents,
+);
+
+// ---------------------------------------------------------------- SQLite only
+
+#[test]
+fn journal_mode_is_wal() {
+    let dir = TempDir::new();
+    let path = dir.0.join("s.db");
+    let s = SqliteStore::open(&path, 10, 1).unwrap();
+    assert_eq!(s.journal_mode().unwrap(), "wal");
+    let other = rusqlite::Connection::open(&path).unwrap();
+    let mode: String = other
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        mode, "wal",
+        "the mode belongs to the file, not to one connection"
+    );
+}
+
+#[test]
+fn epoch_seq_and_order_survive_a_restart() {
+    let dir = TempDir::new();
+    let path = dir.0.join("s.db");
+    let mut s = SqliteStore::open(&path, 100, 1000).unwrap();
+    let epoch = s.epoch().to_string();
+    assert!(epoch.len() <= 64);
+    assert_eq!(s.start_daemon(1000).unwrap().start_no, 1);
+    submit(&mut s, "a");
+    s.set_wait_reason("p", "a", WaitReason::MachineSlots, 1001)
+        .unwrap();
+    let order = row(&s, "a").order;
+    drop(s);
+    let mut s = SqliteStore::open(&path, 100, 2000).unwrap();
+    assert_eq!(
+        s.epoch(),
+        epoch,
+        "the epoch is the database's, not the start's"
+    );
+    assert_eq!(s.latest_seq().unwrap(), 1);
+    assert_eq!(s.start_daemon(2000).unwrap().start_no, 2);
+    submit(&mut s, "b");
+    assert!(row(&s, "b").order > order);
+    let seq = s
+        .emit(
+            3,
+            EventBody::DaemonState {
+                state: DaemonState::Draining,
+            },
+        )
+        .unwrap();
+    assert_eq!(seq, 2, "no gap and no reuse across the restart");
+    assert_eq!(s.restarts_24h(2000).unwrap(), 2);
+    assert_eq!(row(&s, "a").rec.wait_reason, Some(WaitReason::MachineSlots));
+}
+
+#[test]
+fn another_schema_is_refused_untouched() {
+    let dir = TempDir::new();
+    let path = dir.0.join("s.db");
+    drop(SqliteStore::open(&path, 10, 1).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("UPDATE meta SET value = 2 WHERE name = 'schema'", [])
+        .unwrap();
+    drop(conn);
+    let err = SqliteStore::open(&path, 10, 1).err().expect("refused");
+    assert!(err.0.contains("schema"), "{err}");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let v: i64 = conn
+        .query_row("SELECT value FROM meta WHERE name = 'schema'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(v, 2);
+}
+
+#[test]
+fn a_panic_leaves_no_open_transaction() {
+    let dir = TempDir::new();
+    let path = dir.0.join("s.db");
+    let mut s = SqliteStore::open(&path, 10, 1).unwrap();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = s.atomic(|s| -> Result<()> {
+            submit(s, "a");
+            panic!("boom");
+        });
+    }));
+    assert!(caught.is_err());
+    submit(&mut s, "b");
+    drop(s);
+    let s = SqliteStore::open(&path, 10, 1).unwrap();
+    assert!(s.run("p", "a").unwrap().is_none() && s.run("p", "b").unwrap().is_some());
+}
+
+// ---------------------------------------------------------------- killed at every write point
+
+const KEYS: [&str; 5] = ["a", "b", "c", "d", "gone"];
+const STEPS: usize = 16;
+
+/// Everything the store shows, except the epoch.
+fn snapshot<S: Store>(s: &S) -> String {
+    let keys: Vec<_> = KEYS.iter().map(|k| s.key("p", k).unwrap()).collect();
+    format!(
+        "{:?}|{keys:?}|{:?}|{:?}|{}|{}|{}|{}|{}",
+        s.query_runs(&RunQuery::ALL).unwrap(),
+        s.events_after(0, usize::MAX).unwrap(),
+        s.alerts().unwrap(),
+        s.oldest_seq().unwrap(),
+        s.latest_seq().unwrap(),
+        s.counter(Counter::Order).unwrap(),
+        s.counter(Counter::Start).unwrap(),
+        s.starts_since(0).unwrap(),
+    )
+}
+
+/// The writes of a daemon's first life, one public operation per step; `mark` runs after each.
+fn script<S: Store>(s: &mut S, mark: &mut dyn FnMut(&S)) {
+    macro_rules! step {
+        ($e:expr) => {
+            $e.unwrap();
+            mark(s);
+        };
+    }
+    let mut expiring = rec("p", "d");
+    expiring.start_within_s = Some(1);
+    let env = EnvSpec {
+        inherit: vec!["PATH".into()],
+        ..Default::default()
+    };
+    step!(s.start_daemon(1000));
+    step!(s.submit_run(rec("p", "a"), Some(env), None, None));
+    step!(s.set_wait_reason("p", "a", WaitReason::MachineSlots, 1100));
+    step!(s.submit_run(rec("p", "b"), None, None, None));
+    step!(s.begin_start("p", "a"));
+    step!(s.mark_running("p", "a", 1200, 77, "D"));
+    step!(s.request_cancel("p", "a", 1300, Some("r".into())));
+    step!(s.finish_run("p", "a", 1400, Outcome::Succeeded));
+    step!(s.begin_start("p", "b"));
+    step!(s.start_daemon(2000));
+    step!(s.close_key("p", "gone", 2100));
+    step!(s.submit_run(expiring, None, None, Some(2500)));
+    step!(s.start_daemon(3000));
+    step!(s.raise_alert(&alert("alert-1"), 3100));
+    step!(s.clear_alert("alert-1", 3200));
+    step!(s.prune(10_000 + KEEP_MS));
+}
+
+fn count<S: Store>(s: &S, kind: &str, rec: &RunRecord) -> usize {
+    let events = s.events_after(0, usize::MAX).unwrap();
+    let same = |e: &&Event| {
+        let v = serde_json::to_value(e).unwrap();
+        v["kind"] == kind
+            && v["project"] == rec.project.as_str()
+            && v["run_id"] == rec.run_id.as_str()
+    };
+    events.iter().filter(same).count()
+}
+
+/// What must hold in any stored state, committed at any moment.
+fn check_whole<S: Store>(s: &S) {
+    let events = s.events_after(0, usize::MAX).unwrap();
+    let latest = s.latest_seq().unwrap();
+    assert!(
+        events.windows(2).all(|w| w[1].seq == w[0].seq + 1),
+        "gap in seq"
+    );
+    assert_eq!(
+        events.last().map_or(0, |e| e.seq),
+        latest,
+        "seq counter and last event differ"
+    );
+    assert_eq!(
+        events.first().map_or(latest + 1, |e| e.seq),
+        s.oldest_seq().unwrap()
+    );
+    for r in s.query_runs(&RunQuery::ALL).unwrap() {
+        let rec = &r.rec;
+        let finished = rec.state == RunState::Finished;
+        assert_eq!(rec.outcome.is_some(), finished, "{}", rec.run_id);
+        assert_eq!(r.finished_ms.is_some(), finished);
+        assert_eq!(
+            count(s, "run_finished", rec),
+            usize::from(finished),
+            "lost or doubled run_finished"
+        );
+        assert_eq!(
+            count(s, "run_started", rec),
+            usize::from(rec.started_at.is_some()),
+            "run_started"
+        );
+        assert!(rec.state != RunState::Running || rec.pid.is_some());
+        assert!(s.key(&rec.project, &rec.run_id).unwrap().is_some());
+    }
+}
+
+#[test]
+fn crash_child() {
+    let (Ok(dir), Ok(at)) = (
+        std::env::var("GHORC_STORE_CRASH_DIR"),
+        std::env::var("GHORC_STORE_CRASH_AT"),
+    ) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    CRASH_AT.store(at.parse().unwrap(), Ordering::SeqCst);
+    let mut progress = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("progress"))
+        .unwrap();
+    let mut s = SqliteStore::open(&dir.join("s.db"), 1000, 500).unwrap();
+    script(&mut s, &mut |_| progress.write_all(b"x").unwrap());
+}
+
+#[test]
+fn killed_at_every_write_point_the_store_is_whole() {
+    let mut model = MemoryStore::new("model", 1000);
+    let mut snaps = vec![snapshot(&model)];
+    script(&mut model, &mut |m| {
+        check_whole(m);
+        snaps.push(snapshot(m));
+    });
+    assert_eq!(snaps.len(), STEPS + 1);
+    let exe = std::env::current_exe().unwrap();
+    // Test names carry no crate name: `daemon::store_tests::crash_child`.
+    let (_, in_crate) = module_path!().split_once("::").unwrap();
+    let filter = format!("{in_crate}::crash_child");
+    let mut points = 0;
+    for at in 1..5000 {
+        let dir = TempDir::new();
+        let status = Command::new(&exe)
+            .args([filter.as_str(), "--exact", "--test-threads=1"])
+            .env("GHORC_STORE_CRASH_DIR", &dir.0)
+            .env("GHORC_STORE_CRASH_AT", at.to_string())
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        let acked = std::fs::metadata(dir.0.join("progress")).map_or(0, |m| m.len() as usize);
+        if status.success() {
+            assert_eq!(acked, STEPS, "the child ran to the end");
+            points = at;
+            break;
+        }
+        assert_eq!(
+            status.code(),
+            Some(CRASH_EXIT_CODE as i32),
+            "child failed at point {at}"
+        );
+        let mut s = SqliteStore::open(&dir.0.join("s.db"), 1000, 9_000).unwrap();
+        let snap = snapshot(&s);
+        let after = snaps.get(acked + 1);
+        assert!(
+            snap == snaps[acked] || after == Some(&snap),
+            "point {at}: not the state of step {acked} or the next"
+        );
+        check_whole(&s);
+        s.start_daemon(20_000).unwrap();
+        check_whole(&s);
+        let states = [RunState::Starting, RunState::Running];
+        let q = RunQuery {
+            states: Some(&states),
+            ..RunQuery::ALL
+        };
+        assert!(
+            s.query_runs(&q).unwrap().is_empty(),
+            "point {at}: a run in flight after the restart pass"
+        );
+    }
+    println!("write points killed: {}", points - 1);
+    assert!(
+        points > 60,
+        "only {points} write points: the script no longer covers the writes"
+    );
+}
