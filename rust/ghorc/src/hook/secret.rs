@@ -57,6 +57,12 @@ impl Word {
 /// The words of a command: blanks and `; | & ( ) < >` (and a bash backtick) end a word outside
 /// quotes, quotes are dropped and keep their content in one word, escapes are taken off.
 pub(super) fn words(text: &str, ps: bool) -> Vec<Word> {
+    read_words(text, ps, false)
+}
+
+/// `quoted_bs`: a bash `\` kept inside quotes becomes `QUOTED_BS` (P2 only: the path guards of
+/// `confine_cmd.rs` keep the real `\`, a path separator on Windows).
+fn read_words(text: &str, ps: bool, quoted_bs: bool) -> Vec<Word> {
     let (esc, mut out, mut cur, mut quote) = (
         if ps { '`' } else { '\\' },
         Vec::new(),
@@ -74,7 +80,7 @@ pub(super) fn words(text: &str, ps: bool) -> Vec<Word> {
                 None => true,
                 Some(q) => q == '"' && it.peek().is_some_and(|n| ps || "\"\\$`\n".contains(*n)),
             };
-        let shown = if !ps && c == '\\' && !escaped && quote.is_some() {
+        let shown = if quoted_bs && !ps && c == '\\' && !escaped && quote.is_some() {
             QUOTED_BS
         } else {
             c
@@ -232,7 +238,7 @@ fn shield(text: &str) -> String {
         let inner = &cs[i + 1..j];
         let plain = !inner
             .iter()
-            .any(|x| x.is_whitespace() || ";|&".contains(*x));
+            .any(|x| x.is_whitespace() || ";|&<>()`".contains(*x));
         out.push(c);
         let mut k = 0;
         while k < inner.len() {
@@ -258,9 +264,9 @@ fn shield(text: &str) -> String {
 /// each segment of `cmd.rs` also reach a wrapped command (`cmd /c "type .env"`).
 fn command_secret(text: &str, ps: bool) -> Option<String> {
     let segs = super::cmd::segments(&if ps { text.to_string() } else { shield(text) }, ps);
-    let all = words(text, ps)
+    let all = read_words(text, ps, true)
         .into_iter()
-        .chain(segs.iter().flat_map(|s| words(s, ps)));
+        .chain(segs.iter().flat_map(|s| read_words(s, ps, true)));
     let cut = |c: char| "=:@{},".contains(c);
     for w in all {
         if let Some(p) = brace_secret(&w) {
@@ -411,6 +417,7 @@ mod tests {
             "cat .{env,foo}",
             "cat \\.env",
             "bash -c \"cat \\.env\"",
+            "bash -c 'cat<\\.env'",
         ] {
             assert!(command_secret(c, false).is_some(), "{c}");
         }

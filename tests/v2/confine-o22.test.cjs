@@ -187,4 +187,12 @@ test('O12 false denial: bash takes a backslash off only where bash does', { skip
   for (const c of ["rg '\\.env' docs", 'rg "\\.env" docs']) assert.equal(bin(p, 'Bash', c), '', c);
   assert.match(bin(p, 'Bash', 'cat \\.env'), /^secret paths:/);
   assert.match(bin(p, 'Bash', 'cat ..\\.env'), /^secret paths:/);
+  assert.match(bin(p, 'Bash', "bash -c 'cat<\\.env'"), /^secret paths:/);
+});
+
+test('O22: a backslash inside quotes stays a path separator for the .git and .claude guards', { skip }, () => {
+  const p = proj();
+  denied(run(p, 'Bash', 'git log -1 --output=".git\\config"'), /\.git directory/);
+  denied(run(p, 'Bash', "git log -1 --output='.git\\config'"), /\.git directory/);
+  denied(run(p, 'Bash', 'git mv -f sub/x ".claude\\settings.json"'), /\.claude directory/);
 });
