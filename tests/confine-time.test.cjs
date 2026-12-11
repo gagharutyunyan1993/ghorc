@@ -6,7 +6,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { runScript, isDeny, tmpProject, bareProject, sid, TEST_TMP } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, bareProject, sid, TEST_TMP, HOOK_BIN, binSeam } = require('./helpers.cjs');
+// ghorc 2 (O2): a panic in a rule refuses every PreToolUse call of a project with a config, with the P0 text
+const CANNOT = 'ghorc hook: cannot decide: internal error';
 const confine = require('../scripts/lib/confine.cjs');
 const config = require('../scripts/lib/config.cjs');
 const { segments, variants, matches, BUILTIN_SUBAGENT_DENY } = require('../scripts/lib/cmd.cjs');
@@ -89,13 +91,13 @@ test('confine time: a path of dots and blanks and a long digit run do not blow u
   assert.ok(Number(process.hrtime.bigint() - t0) / 1e6 < 1500);
 });
 
-test('confine time: the hook refuses a call that is not judged in time (watchdog), with the text of the session kind', () => {
+test('confine time: the hook refuses a call that is not judged in time (watchdog), with the text of the session kind', { skip: binSeam() }, () => {
   const p = tmpProject({ isolation: { subagents: 'on' } });
   const call = (extraEnv = {}, extra = {}) => {
     const t0 = Date.now();
     const r = runScript(
       'context-guard.cjs',
-      { hook_event_name: 'PreToolUse', session_id: sid(), agent_id: 'agent-1', tool_name: 'Bash', tool_input: { command: 'git status' }, cwd: p, ...extra },
+      { hook_event_name: 'PreToolUse', session_id: sid(), agent_id: 'agent-1', ...(HOOK_BIN ? { tool_name: 'Read', tool_input: { file_path: path.join(p, 'a.txt') } } : { tool_name: 'Bash', tool_input: { command: 'git status' } }), cwd: p, ...extra }, // shell commands: H3 phase 2
       { env: { CLAUDE_PROJECT_DIR: p, GHORC_PROFILE: '', GHORC_OUTBOX: '', ...extraEnv } },
     );
     return { r, ms: Date.now() - t0 };
@@ -107,7 +109,7 @@ test('confine time: the hook refuses a call that is not judged in time (watchdog
   assert.equal(reasonOf(slow.r), 'isolation.subagents: the command could not be judged in time, so it is refused; write it shorter and simpler.');
   assert.ok(slow.ms < 4000, `the deny took ${slow.ms} ms`);
   // a profiled worker session: the prefix of the profile
-  const w = call({ GHORC_TEST_CONFINE_DELAY_MS: '20000', GHORC_ROLE: 'worker', GHORC_PROFILE: '1' }, { agent_id: undefined, agent_type: undefined });
+  const w = call({ GHORC_TEST_CONFINE_DELAY_MS: '20000', GHORC_ROLE: HOOK_BIN ? '' : 'worker', GHORC_PROFILE: '1' }, { agent_id: undefined, agent_type: undefined });
   assert.ok(isDeny(w.r), w.r.out + w.r.err);
   assert.equal(reasonOf(w.r), 'worker profile: the command could not be judged in time, so it is refused; write it shorter and simpler.');
   assert.ok(w.ms < 4000, `the deny took ${w.ms} ms`);
@@ -137,18 +139,19 @@ test('confine time: a call that is not confined never waits: no key, no record, 
 const BROKEN = /^worker profile: the ghorc hook could not run \((.*)\), so the call is refused; repair the plugin installation\.$/;
 const WORKER_ENV = { GHORC_ROLE: 'worker', GHORC_PROFILE: '1', GHORC_OUTBOX: '' };
 
-test('hook failure: a guard that throws refuses the call of a profiled worker, and only of a profiled worker', () => {
+test('hook failure: a guard that throws refuses the call of a profiled worker, and only of a profiled worker', { skip: binSeam() }, () => {
   const p = tmpProject({});
   const payload = (event, extra = {}) => ({ hook_event_name: event, session_id: sid(), tool_name: 'Read', tool_input: { file_path: `${p}/a.txt` }, cwd: p, ...extra });
   const env = (extra = {}) => ({ CLAUDE_PROJECT_DIR: p, ...extra });
   // profiled worker environment, seam on: a deny with the text
   const w = runScript('context-guard.cjs', payload('PreToolUse'), { env: env({ ...WORKER_ENV, GHORC_TEST_GUARD_THROW: '1' }) });
   assert.ok(isDeny(w), w.out + w.err);
-  assert.equal(reasonOf(w), 'worker profile: the ghorc hook could not run (GHORC_TEST_GUARD_THROW is set), so the call is refused; repair the plugin installation.');
+  assert.equal(reasonOf(w), HOOK_BIN ? CANNOT : 'worker profile: the ghorc hook could not run (GHORC_TEST_GUARD_THROW is set), so the call is refused; repair the plugin installation.');
   assert.equal(w.code, 0);
   // the same for a subagent call inside a profiled worker session
   const s = runScript('context-guard.cjs', payload('PreToolUse', { agent_id: 'a1' }), { env: env({ ...WORKER_ENV, GHORC_TEST_GUARD_THROW: '1' }) });
-  assert.match(reasonOf(s), BROKEN);
+  if (HOOK_BIN) assert.equal(reasonOf(s), CANNOT);
+  else assert.match(reasonOf(s), BROKEN);
   // an event other than PreToolUse has no decision to refuse
   const stop = runScript('context-guard.cjs', payload('Stop'), { env: env({ ...WORKER_ENV, GHORC_TEST_GUARD_THROW: '1' }) });
   assert.equal(stop.out.trim(), '');
@@ -159,30 +162,46 @@ test('hook failure: a guard that throws refuses the call of a profiled worker, a
   // any other session: the throw stays a silent exit 0, as today
   for (const e of [{}, { GHORC_ROLE: 'worker' }, { GHORC_PROFILE: '1' }, { GHORC_ROLE: 'lead', GHORC_PROFILE: '1' }]) {
     const r = runScript('context-guard.cjs', payload('PreToolUse'), { env: env({ GHORC_PROFILE: '', ...e, GHORC_TEST_GUARD_THROW: '1' }) });
-    assert.equal(r.out.trim(), '', JSON.stringify(e) + r.out);
+    if (HOOK_BIN) assert.equal(reasonOf(r), CANNOT, JSON.stringify(e)); // O2: every session
+    else assert.equal(r.out.trim(), '', JSON.stringify(e) + r.out);
     assert.equal(r.code, 0);
   }
 });
 
 // b8 L-2: the fail-closed block reads the role like the rest of ghorc (trimmed, lower case) and GHORC_PROFILE trimmed.
-test('hook failure: a profiled worker whose role is written Worker, " worker " or WORKER is refused like worker (L-2)', () => {
+test('hook failure: a profiled worker whose role is written Worker, " worker " or WORKER is refused like worker (L-2)', { skip: binSeam() }, () => {
   const p = tmpProject({});
   const payload = { hook_event_name: 'PreToolUse', session_id: sid(), tool_name: 'Read', tool_input: { file_path: `${p}/a.txt` }, cwd: p };
   for (const role of ['Worker', ' worker ', 'WORKER', 'worker	']) {
     for (const profile of ['1', ' 1 ']) {
       const r = runScript('context-guard.cjs', payload, { env: { CLAUDE_PROJECT_DIR: p, GHORC_ROLE: role, GHORC_PROFILE: profile, GHORC_OUTBOX: '', GHORC_TEST_GUARD_THROW: '1' } });
-      assert.match(reasonOf(r), BROKEN, JSON.stringify([role, profile]) + r.out + r.err);
+      if (HOOK_BIN) assert.equal(reasonOf(r), CANNOT, JSON.stringify([role, profile]));
+      else assert.match(reasonOf(r), BROKEN, JSON.stringify([role, profile]) + r.out + r.err);
     }
   }
   // not a worker, or not profiled: the throw stays a silent exit 0
   for (const e of [{ GHORC_ROLE: 'workers', GHORC_PROFILE: '1' }, { GHORC_ROLE: 'Worker', GHORC_PROFILE: '' }, { GHORC_ROLE: 'Worker', GHORC_PROFILE: '2' }]) {
     const r = runScript('context-guard.cjs', payload, { env: { CLAUDE_PROJECT_DIR: p, GHORC_OUTBOX: '', ...e, GHORC_TEST_GUARD_THROW: '1' } });
-    assert.equal(r.out.trim(), '', JSON.stringify(e) + r.out);
+    if (HOOK_BIN) assert.equal(reasonOf(r), CANNOT, JSON.stringify(e)); // O16: the spelling of the role plays no part, O2: every session
+    else assert.equal(r.out.trim(), '', JSON.stringify(e) + r.out);
   }
 });
 
-test('hook failure: a lib file that does not load refuses a profiled worker (message cut at 120 characters), and exits 0 silently elsewhere', () => {
+test('hook failure: a lib file that does not load refuses a profiled worker (message cut at 120 characters), and exits 0 silently elsewhere', { skip: binSeam() }, () => {
   const p = tmpProject({});
+  if (HOOK_BIN) {
+    // ghorc 2 (O2): one binary, no lib to fail loading; a panic stands in for it and refuses any session, Stop stays empty
+    const call = (event, env) => runScript('context-guard.cjs', { hook_event_name: event, session_id: sid(), tool_name: 'Read', tool_input: { file_path: `${p}/a.txt` }, cwd: p }, { env: { CLAUDE_PROJECT_DIR: p, GHORC_TEST_GUARD_THROW: '1', ...env } });
+    for (const env of [WORKER_ENV, {}]) {
+      const r = call('PreToolUse', env);
+      assert.equal(r.code, 0);
+      assert.equal(reasonOf(r), CANNOT);
+    }
+    const stop = call('Stop', WORKER_ENV);
+    assert.equal(stop.code, 0);
+    assert.equal(stop.out.trim(), '');
+    return;
+  }
   const copy = path.join(TEST_TMP, `hook-copy-${process.pid}-${Date.now()}`);
   fs.cpSync(path.join(__dirname, '..', 'scripts'), copy, { recursive: true });
   fs.writeFileSync(path.join(copy, 'lib', 'hook-io.cjs'), `throw new Error('boom ' + 'x'.repeat(300));\n`);
@@ -211,7 +230,7 @@ test('hook failure: a lib file that does not load refuses a profiled worker (mes
   assert.equal(stop.stdout.trim(), '');
 });
 
-test('confine time: an internal error of the judge in the worker still fails closed with the T-B8 text', () => {
+test('confine time: an internal error of the judge in the worker still fails closed with the T-B8 text', { skip: binSeam() }, () => {
   const p = tmpProject({ isolation: { subagents: 'on' } });
   const r = runScript(
     'context-guard.cjs',

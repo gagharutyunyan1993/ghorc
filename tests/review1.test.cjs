@@ -63,7 +63,9 @@ test('P2-1: paths are normalized (relative and absolute are one file)', () => {
 test('A2: NotebookEdit of the same path resets; Bash and PowerShell never reset (no basename heuristic)', () => {
   const s = sid();
   const cwd = tmpProject();
+  fs.writeFileSync(path.join(cwd, 'a.ipynb'), '{}');
   for (let i = 0; i < 3; i++) runScript('read-guard.cjs', read(s, cwd, 'a.ipynb'));
+  fs.writeFileSync(path.join(cwd, 'a.ipynb'), '{"cells":[]}'); // ghorc 2 (O10): the edit changes the file, which starts a new count
   runScript('read-guard.cjs', post(s, cwd, 'NotebookEdit', { notebook_path: 'a.ipynb' }));
   assert.equal(isDeny(runScript('read-guard.cjs', read(s, cwd, 'a.ipynb'))), false, 'notebook');
   for (const tool of ['Bash', 'PowerShell']) {

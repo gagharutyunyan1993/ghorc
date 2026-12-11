@@ -24,11 +24,14 @@ const HOOK_RULES = {
 };
 // The rules the binary carries so far: H2 added P3-P5, H3 adds P1, P2 and P7. A test part that needs a missing rule is skipped
 // in binary mode through binLacks(); the list shrinks to nothing when H3 is done.
-const BIN_RULES = new Set(['P0', 'P3', 'P4', 'P5', 'P6']);
+const BIN_RULES = new Set(['P0', 'P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7']);
 // O16: a session that is not the lead and not a subagent. ghorc 2 does not read GHORC_ROLE; such a session is a daemon
 // attempt (GHORC_RUN_ID). Without the binary it is the 1.1.x worker.
 const AGENT_ENV = HOOK_BIN ? { GHORC_RUN_ID: 'r-test' } : { GHORC_ROLE: 'worker' };
 const binLacks = (...rules) => (HOOK_BIN && rules.some((r) => !BIN_RULES.has(r)) ? `ghorc ${rules.join(', ')} not in the binary yet` : false);
+// The test seams of 1.1.x (GHORC_TEST_CONFINE_DELAY_MS, GHORC_CONFINE_TEST_THROW, GHORC_TEST_GUARD_THROW) exist only in a debug build
+// of the binary (plan section 4): a case that needs one is skipped unless GHORC_HOOK_BIN_DEBUG=1 says the binary is a debug build.
+const binSeam = () => (HOOK_BIN && process.env.GHORC_HOOK_BIN_DEBUG !== '1' ? 'ghorc test seam: debug build only (GHORC_HOOK_BIN_DEBUG=1)' : false);
 
 // ghorc 2 (O2): garbage on stdin of PreToolUse in a project with a config is a deny "[P0] ... cannot decide"; every other
 // event stays empty with exit code 0.
@@ -187,4 +190,4 @@ function sid() {
   return id;
 }
 
-module.exports = { HOOK_BIN, AGENT_ENV, binLacks, binGarbage, killTree, stopWatchdogs, runScript, isDeny, tmpProject, bareProject, ctxPath, sid, TEST_TMP, TEST_ROOT };
+module.exports = { HOOK_BIN, AGENT_ENV, binLacks, binSeam, binGarbage, killTree, stopWatchdogs, runScript, isDeny, tmpProject, bareProject, ctxPath, sid, TEST_TMP, TEST_ROOT };

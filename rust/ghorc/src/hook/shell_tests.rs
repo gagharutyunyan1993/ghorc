@@ -233,7 +233,10 @@ fn p5_switch_and_branches() {
 
 #[test]
 fn rules_in_order_through_the_hook() {
-    use crate::hook::rules::pre_tool_use;
+    fn pre_tool_use(i: &Value, c: &Config, v: &dyn Fn(&str) -> Option<String>) -> Decision {
+        let t = std::env::temp_dir();
+        crate::hook::rules::pre_tool_use(i, c, v, &t, &t)
+    }
     let none = |_: &str| None;
     let run_id = |k: &str| (k == "GHORC_RUN_ID").then(|| "r1".to_string());
     let call = |c: &str, agent: Option<&str>| json!({"tool_name": "Bash", "tool_input": {"command": c}, "agent_id": agent});

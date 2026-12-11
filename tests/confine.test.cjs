@@ -1,10 +1,19 @@
 'use strict';
 // Subagent confinement (scripts/lib/confine.cjs, run by context-guard.cjs for a PreToolUse call with agent_id).
-const test = require('node:test');
+const nodeTest = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { runScript, isDeny, tmpProject, bareProject, sid, TEST_TMP } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, bareProject, sid, TEST_TMP, HOOK_BIN, binSeam } = require('./helpers.cjs');
+
+// ghorc 2 (O22, plan section 8): a case that judged command words and paths has the fate X (removed with the 1.1.x scripts in H4) or R
+// (rewritten in tests/v2/confine-o22.test.cjs); both are skipped through the binary and run as before on the 1.1.x scripts.
+const FATES = require('./v2/confine-o22-fates.json');
+function test(name, opts, fn) {
+  if (typeof opts === 'function') [fn, opts] = [opts, {}];
+  const wait = HOOK_BIN && (FATES.X.includes(name) ? 'X (O22): command words and paths are not judged by ghorc 2' : FATES.R.includes(name) ? 'R (O22): rewritten in tests/v2/confine-o22.test.cjs' : false) || false;
+  return nodeTest(name, { ...opts, skip: opts.skip || wait }, fn);
+}
 const confine = require('../scripts/lib/confine.cjs');
 const cmd = require('../scripts/lib/cmd.cjs');
 const config = require('../scripts/lib/config.cjs');
@@ -30,7 +39,8 @@ function sub(project, tool, toolInput, extra = {}, env = {}) {
   );
 }
 // A call of a profiled worker session: its own (no agent_id) unless extra gives one; GHORC_ROLE=worker and GHORC_PROFILE=1.
-const WORKER = { GHORC_ROLE: 'worker', GHORC_PROFILE: '1' };
+// ghorc 2 (O16): GHORC_ROLE is not read, the profile is GHORC_PROFILE=1 alone
+const WORKER = HOOK_BIN ? { GHORC_PROFILE: '1' } : { GHORC_ROLE: 'worker', GHORC_PROFILE: '1' };
 const wk = (project, tool, toolInput, extra = {}, env = {}) =>
   sub(project, tool, toolInput, { agent_id: undefined, agent_type: undefined, ...extra }, { ...WORKER, ...env });
 const wkBash = (project, command, extra, env) => wk(project, 'Bash', { command }, extra, env);
@@ -384,7 +394,7 @@ test('confine on: invalid config denies every subagent call', () => {
   }
 });
 
-test('confine on: an internal error denies', () => {
+test('confine on: an internal error denies', { skip: binSeam() }, () => {
   const p = withConfig({});
   const r = sub(p, 'Read', { file_path: path.join(p, 'a.txt') }, {}, { GHORC_CONFINE_TEST_THROW: '1' });
   denied(r, /the confinement check failed/);
@@ -1209,8 +1219,13 @@ test('worker profile: a subagent call inside a profiled worker is confined whate
   allowed(sub(off, 'Read', { file_path: out })); // a plain subagent: key off, not confined
   denied(wk(off, 'Read', { file_path: out }, { agent_id: 'agent-1', agent_type: 'ghorc:scout' }), /^worker profile: .* is outside the project/);
   const none = workerProject(null);
-  denied(wk(none, 'Read', { file_path: out }, { agent_id: 'agent-1', agent_type: 'ghorc:scout' }), /^worker profile: /);
-  denied(wk(none, 'WebFetch', { url: 'https://x' }, { agent_id: 'agent-1' }), /^worker profile: WebFetch is not available to a profiled worker/);
+  // ghorc 2: the hook acts only in a project with .claude/ghorc.json (plan, the invariants), so without one nothing is confined
+  const noConfig = HOOK_BIN ? allowed : (r, re) => denied(r, re);
+  noConfig(wk(none, 'Read', { file_path: out }, { agent_id: 'agent-1', agent_type: 'ghorc:scout' }), /^worker profile: /);
+  noConfig(wk(none, 'WebFetch', { url: 'https://x' }, { agent_id: 'agent-1' }), /^worker profile: WebFetch is not available to a profiled worker/);
+  const empty = workerProject({});
+  denied(wk(empty, 'Read', { file_path: out }, { agent_id: 'agent-1', agent_type: 'ghorc:scout' }), /^worker profile: /);
+  denied(wk(empty, 'WebFetch', { url: 'https://x' }, { agent_id: 'agent-1' }), /^worker profile: WebFetch is not available to a profiled worker/);
 });
 
 test('worker profile: the texts use the prefix and the words of the profile; T-B5 gets one more sentence', () => {
@@ -1287,6 +1302,12 @@ test('worker profile: the profile mode and the text mapping of the module', () =
 
 // The decision of check() for a subagent call in `project`: the deny text or null. The environment is set for the call only.
 function decide(project, tool, toolInput, env = {}, extra = {}, opts = {}) {
+  if (HOOK_BIN) {
+    // ghorc 2 (plan section 6): the tables go through the binary (E2E)
+    const r = sub(project, tool, toolInput, extra, env);
+    if (r.err && !r.out.trim()) throw new Error(r.err);
+    return r.out.trim() ? reasonOf(r) : null;
+  }
   const set = { CLAUDE_PROJECT_DIR: project, GHORC_PROFILE: '', GHORC_OUTBOX: '', GHORC_ROLE: '', GHORC_TMP: TEST_TMP, ...env };
   const saved = {};
   for (const [k, v] of Object.entries(set)) {
@@ -2454,6 +2475,7 @@ test('confine on: no process is spawned for a subagent call in a project that ne
       { env: { CLAUDE_PROJECT_DIR: '', NODE_OPTIONS: `--require ${JSON.stringify(preload.split(path.sep).join('/'))}`, SPAWN_LOG: logFile, ...extraEnv } },
     );
     allowed(r);
+    if (HOOK_BIN) return fs.existsSync(logFile) ? -1 : 0; // ghorc 2: a native process with no node in it, which starts no process at all
     return Number(fs.readFileSync(logFile, 'utf8').trim().split('\n').pop());
   };
   const bare = bareProject();
@@ -2465,7 +2487,8 @@ test('confine on: no process is spawned for a subagent call in a project that ne
   assert.equal(count(path.join(withGit, 'sub')), 0, 'a subdirectory of such a repository');
   const linked = bareProject();
   fs.writeFileSync(path.join(linked, '.git'), 'gitdir: /nonexistent/.git/worktrees/x\n');
-  assert.ok(count(linked) >= 1, 'a linked worktree (.git is a file) still asks git for the main checkout');
+  if (HOOK_BIN) assert.equal(count(linked), 0, 'ghorc 2 reads .git and commondir, it never asks git (plan 1.1)');
+  else assert.ok(count(linked) >= 1, 'a linked worktree (.git is a file) still asks git for the main checkout');
 });
 
 test('confine on: the off switch: a session that saw the key on stays confined (finding 2)', () => {
