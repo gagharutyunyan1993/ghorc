@@ -3,6 +3,7 @@
 //! code 0; an allow is empty output with exit code 0. Exactly one output per process: whoever
 //! takes the output flag first — the main thread or the 2 s deadline thread — prints it.
 
+pub mod cmd;
 pub mod config;
 mod confine;
 pub mod paths;
