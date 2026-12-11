@@ -8,18 +8,18 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use super::check::rfc3339;
 use super::store::*;
 use super::store_memory::MemoryStore;
 use super::store_sqlite::{CRASH_AT, CRASH_EXIT_CODE, SqliteStore};
-use crate::mock::rfc3339;
 use crate::proto::*;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(pub(super) PathBuf);
 
 impl TempDir {
-    fn new() -> TempDir {
+    pub(super) fn new() -> TempDir {
         static N: AtomicU32 = AtomicU32::new(0);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -41,7 +41,7 @@ impl Drop for TempDir {
     }
 }
 
-fn rec(project: &str, run_id: &str) -> RunRecord {
+pub(super) fn rec(project: &str, run_id: &str) -> RunRecord {
     RunRecord {
         project: project.into(),
         run_id: run_id.into(),
@@ -473,8 +473,8 @@ fn queries<S: Store>(make: Make<S>) {
 fn documents<S: Store>(make: Make<S>) {
     let mut s = make(100);
     let (first, second) = (s.next_order().unwrap(), s.next_order().unwrap());
-    s.put_lease(&lease("z", first)).unwrap();
-    s.put_lease(&lease("a", second)).unwrap();
+    s.atomic(|s| s.put_lease(&lease("z", first))).unwrap();
+    s.atomic(|s| s.put_lease(&lease("a", second))).unwrap();
     let keys: Vec<String> = s
         .leases()
         .unwrap()
@@ -482,7 +482,8 @@ fn documents<S: Store>(make: Make<S>) {
         .map(|l| l.lease.key.clone())
         .collect();
     assert_eq!(keys, ["z", "a"], "leases come in arrival order");
-    assert!(s.remove_lease("z").unwrap() && !s.remove_lease("z").unwrap());
+    assert!(s.atomic(|s| s.remove_lease("z")).unwrap());
+    assert!(!s.atomic(|s| s.remove_lease("z")).unwrap());
     assert!(s.lease("z").unwrap().is_none() && s.lease("a").unwrap().is_some());
     let engine = EngineRow {
         project: "p".into(),
@@ -493,7 +494,7 @@ fn documents<S: Store>(make: Make<S>) {
         running: 1,
         stopping: false,
     };
-    s.put_engine(&engine).unwrap();
+    s.atomic(|s| s.put_engine(&engine)).unwrap();
     assert_eq!(s.engines().unwrap(), std::slice::from_ref(&engine));
     let info = SessionInfo {
         session_id: "s1".into(),
@@ -505,10 +506,11 @@ fn documents<S: Store>(make: Make<S>) {
         updated_at: rfc3339(1),
         last_seen: rfc3339(2),
     };
-    s.put_session(&SessionRow { info, last_ms: 2 }).unwrap();
+    s.atomic(|s| s.put_session(&SessionRow { info, last_ms: 2 }))
+        .unwrap();
     assert_eq!(s.session("s1").unwrap().unwrap().last_ms, 2);
-    assert!(s.remove_session("s1").unwrap() && s.sessions().unwrap().is_empty());
-    assert!(s.remove_engine("p").unwrap() && s.engine("p").unwrap().is_none());
+    assert!(s.atomic(|s| s.remove_session("s1")).unwrap() && s.sessions().unwrap().is_empty());
+    assert!(s.atomic(|s| s.remove_engine("p")).unwrap() && s.engine("p").unwrap().is_none());
     assert!(s.raise_alert(&alert("a1"), 5).unwrap());
     assert!(!s.raise_alert(&alert("a1"), 6).unwrap());
     assert!(s.clear_alert("a1", 7).unwrap() && !s.clear_alert("a1", 8).unwrap());
@@ -616,32 +618,83 @@ fn submit_answers_from_its_transaction<S: Store>(make: Make<S>) {
     );
 }
 
-/// Protocol 1 is frozen: a run that was `running` when the daemon stopped is
-/// `interrupted/daemon_stopped` (pr:484-495), also when a cancel was written for it; a
-/// `starting` one is `daemon_restart`. The cancel request stays on the record.
-fn restart_ignores_a_written_cancel<S: Store>(make: Make<S>) {
+/// A cancel written before the restart wins (protocol 4.1, 5.4: the first one written wins,
+/// a cancel before the exit is `cancelled`), for a `running` and for a `starting` run; without
+/// a cancel the outcomes stay `daemon_stopped` and `daemon_restart`.
+fn restart_keeps_a_written_cancel<S: Store>(make: Make<S>) {
     let mut s = make(100);
-    for id in ["run", "start"] {
+    for id in ["run", "start", "plain", "plainstart"] {
         submit(&mut s, id);
         s.begin_start("p", id).unwrap();
     }
-    s.mark_running("p", "run", 10, 1, "D").unwrap();
+    for id in ["run", "plain"] {
+        s.mark_running("p", id, 10, 1, "D").unwrap();
+    }
     assert!(
         s.request_cancel("p", "run", 11, Some("why".into()))
             .unwrap()
     );
     assert!(s.request_cancel("p", "start", 11, None).unwrap());
-    assert_eq!(s.start_daemon(100).unwrap().interrupted, 2);
+    let boot = s.start_daemon(100).unwrap();
+    assert_eq!((boot.interrupted, boot.expired), (2, 0));
+    let why = Outcome::Cancelled {
+        reason: Some("why".into()),
+    };
+    assert_eq!(row(&s, "run").rec.outcome, Some(why));
+    assert_eq!(
+        row(&s, "start").rec.outcome,
+        Some(Outcome::Cancelled { reason: None })
+    );
     let stopped = Outcome::Interrupted {
         reason: InterruptReason::DaemonStopped,
     };
     let restart = Outcome::Interrupted {
         reason: InterruptReason::DaemonRestart,
     };
-    assert_eq!(row(&s, "run").rec.outcome, Some(stopped));
-    assert_eq!(row(&s, "start").rec.outcome, Some(restart));
+    assert_eq!(row(&s, "plain").rec.outcome, Some(stopped));
+    assert_eq!(row(&s, "plainstart").rec.outcome, Some(restart));
     assert!(row(&s, "run").rec.cancel_requested_at.is_some());
-    assert!(row(&s, "run").env.is_none() && row(&s, "run").finished_ms == Some(100));
+    let r = row(&s, "run");
+    assert!(r.env.is_none() && r.finished_ms == Some(100));
+    assert_eq!(r.rec.finished_at, Some(rfc3339(100)));
+}
+
+/// What the scheduler reads of the queue is what the full rows say, in the same order, on
+/// both stores (SQLite reads it from the JSON without decoding the records).
+fn queued_view_matches_the_rows<S: Store>(make: Make<S>) {
+    let mut s = make(100);
+    for (i, id) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+        let mut r = rec("p", id);
+        r.priority = i as i32 - 2;
+        r.slot = if i % 2 == 0 {
+            SlotClass::Heavy
+        } else {
+            SlotClass::Normal
+        };
+        r.limits.memory_mib = 1000 * (i as u64 + 1);
+        r.start_within_s = (i > 2).then_some(30 + i as u64);
+        s.submit_run(r, None, None).unwrap();
+    }
+    s.set_wait_reason("p", "b", WaitReason::ProjectLimit, 5)
+        .unwrap();
+    s.begin_start("p", "c").unwrap();
+    let states = [RunState::Queued];
+    let q = RunQuery {
+        states: Some(&states),
+        ..RunQuery::ALL
+    };
+    let want: Vec<QueuedRun> = s
+        .query_runs(&q)
+        .unwrap()
+        .iter()
+        .map(QueuedRun::of)
+        .collect();
+    assert_eq!(want.len(), 4);
+    assert!(
+        want.iter()
+            .any(|r| r.expire_at_ms.is_some() && r.start_within_s.is_some())
+    );
+    assert_eq!(s.queued_runs().unwrap(), want);
 }
 
 macro_rules! both {
@@ -678,7 +731,8 @@ both!(
     emit_leaves_no_gap,
     queue_expiry_is_computed,
     submit_answers_from_its_transaction,
-    restart_ignores_a_written_cancel,
+    restart_keeps_a_written_cancel,
+    queued_view_matches_the_rows,
 );
 
 // ---------------------------------------------------------------- SQLite only
@@ -697,6 +751,40 @@ fn journal_mode_is_wal() {
         mode, "wal",
         "the mode belongs to the file, not to one connection"
     );
+}
+
+/// The same with the file closed and opened again between the cancel and the restart.
+#[test]
+fn a_cancel_written_before_the_file_was_closed_wins() {
+    let dir = TempDir::new();
+    let path = dir.0.join("s.db");
+    let mut s = SqliteStore::open(&path, 100, 1000).unwrap();
+    s.start_daemon(1000).unwrap();
+    for id in ["run", "start"] {
+        submit(&mut s, id);
+        s.begin_start("p", id).unwrap();
+    }
+    s.mark_running("p", "run", 1001, 1, "D").unwrap();
+    assert!(
+        s.request_cancel("p", "run", 1002, Some("why".into()))
+            .unwrap()
+    );
+    assert!(s.request_cancel("p", "start", 1002, None).unwrap());
+    drop(s);
+    let mut s = SqliteStore::open(&path, 100, 5000).unwrap();
+    let boot = s.start_daemon(5000).unwrap();
+    assert_eq!(boot.interrupted, 0);
+    let why = Outcome::Cancelled {
+        reason: Some("why".into()),
+    };
+    assert_eq!(row(&s, "run").rec.outcome, Some(why));
+    assert_eq!(
+        row(&s, "start").rec.outcome,
+        Some(Outcome::Cancelled { reason: None })
+    );
+    assert_eq!(row(&s, "run").rec.finished_at, Some(rfc3339(5000)));
+    assert_eq!(row(&s, "start").finished_ms, Some(5000));
+    assert_eq!(kinds(&s).iter().filter(|k| *k == "run_finished").count(), 2);
 }
 
 #[test]

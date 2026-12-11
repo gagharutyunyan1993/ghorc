@@ -19,7 +19,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::mock::rfc3339;
+use super::check::rfc3339;
 use crate::proto::*;
 
 /// A full record stays this long after `finished_at`; so does the mark of a closed key.
@@ -112,6 +112,37 @@ pub(crate) fn from_json<T: DeserializeOwned>(text: &str) -> Result<T> {
 }
 
 // ---------------------------------------------------------------- rows
+
+/// What the scheduler reads of a queued run: no environment, no input, no record to decode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedRun {
+    pub project: String,
+    pub run_id: String,
+    pub order: u64,
+    pub priority: i32,
+    pub slot: SlotClass,
+    pub wait_reason: Option<WaitReason>,
+    /// `limits.memory_mib` in force.
+    pub memory_mib: u64,
+    pub expire_at_ms: Option<u64>,
+    pub start_within_s: Option<u64>,
+}
+
+impl QueuedRun {
+    pub fn of(row: &RunRow) -> QueuedRun {
+        QueuedRun {
+            project: row.rec.project.clone(),
+            run_id: row.rec.run_id.clone(),
+            order: row.order,
+            priority: row.rec.priority,
+            slot: row.rec.slot,
+            wait_reason: row.rec.wait_reason,
+            memory_mib: row.rec.limits.memory_mib,
+            expire_at_ms: row.expire_at_ms,
+            start_within_s: row.rec.start_within_s,
+        }
+    }
+}
 
 /// A run as stored: the record of the protocol plus what the daemon needs to start it later.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -335,6 +366,9 @@ pub trait Store: Sized {
     fn put_run(&mut self, row: &RunRow) -> Result<()>;
     fn delete_run(&mut self, project: &str, run_id: &str) -> Result<()>;
     fn query_runs(&self, q: &RunQuery<'_>) -> Result<Vec<RunRow>>;
+    /// The queued runs in arrival order, as much of each as the scheduler needs; it asks on
+    /// every request, so a store may not decode whole records for it.
+    fn queued_runs(&self) -> Result<Vec<QueuedRun>>;
     /// Keys of runs with `finished_ms` before `ms`.
     fn runs_finished_before(&self, ms: u64) -> Result<Vec<(String, String)>>;
 
@@ -415,7 +449,7 @@ pub trait Store: Sized {
 
     /// Next arrival number, for runs and leases alike.
     fn next_order(&mut self) -> Result<u64> {
-        self.bump(Counter::Order)
+        self.atomic(|s| s.bump(Counter::Order))
     }
 
     fn count_runs(&self, state: RunState) -> Result<u32> {
@@ -665,7 +699,8 @@ pub trait Store: Sized {
 
     /// A daemon starts (section 1.7 of the plan, section 5.4 of the protocol), in one
     /// transaction and before any request: counts the start, `starting` -> `interrupted` /
-    /// `daemon_restart`, `running` -> `interrupted` / `daemon_stopped`, a queued run past
+    /// `daemon_restart`, `running` -> `interrupted` / `daemon_stopped` (either one with a cancel
+    /// written before: `cancelled`, as `finish_run` does), a queued run past
     /// `start_within_s` -> `expired`; `finished_at` is `now_ms`. Other queued runs stay.
     fn start_daemon(&mut self, now_ms: u64) -> Result<DaemonStart> {
         self.atomic(|s| {
@@ -682,7 +717,12 @@ pub trait Store: Sized {
                 ..RunQuery::ALL
             };
             for mut row in s.query_runs(&q)? {
+                let cancelled = row.rec.cancel_requested_at.is_some();
                 let outcome = match row.rec.state {
+                    // The cancel was written before the restart: it wins (4.1, 5.4).
+                    RunState::Starting | RunState::Running if cancelled => Outcome::Cancelled {
+                        reason: row.cancel_reason.clone(),
+                    },
                     RunState::Starting => Outcome::Interrupted {
                         reason: InterruptReason::DaemonRestart,
                     },
@@ -698,7 +738,8 @@ pub trait Store: Sized {
                 };
                 match outcome {
                     Outcome::Expired { .. } => out.expired += 1,
-                    _ => out.interrupted += 1,
+                    Outcome::Interrupted { .. } => out.interrupted += 1,
+                    _ => {}
                 }
                 settle(&mut row, now_ms, outcome.clone());
                 s.put_run(&row)?;

@@ -162,6 +162,14 @@ impl SqliteStore {
         db(self.conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)))
     }
 
+    /// Every write primitive starts here: outside `atomic` (no open transaction) it is refused.
+    fn guard(&self, what: &str) -> Result<()> {
+        if self.conn.is_autocommit() {
+            return Err(StoreError(format!("{what} outside atomic")));
+        }
+        Ok(())
+    }
+
     fn write(&self, sql: &str, p: impl Params) -> Result<usize> {
         crash_point();
         let n = db(self.conn.prepare_cached(sql).and_then(|mut s| s.execute(p)))?;
@@ -222,6 +230,7 @@ impl Store for SqliteStore {
     }
 
     fn bump(&mut self, c: Counter) -> Result<u64> {
+        self.guard("bump")?;
         crash_point();
         let sql = "INSERT INTO meta(name, value) VALUES (?1, 1) \
                    ON CONFLICT(name) DO UPDATE SET value = value + 1 RETURNING value";
@@ -240,6 +249,7 @@ impl Store for SqliteStore {
     }
 
     fn put_run(&mut self, row: &RunRow) -> Result<()> {
+        self.guard("put_run")?;
         let sql = "INSERT OR REPLACE INTO runs(project, run_id, ord, state, finished_ms, data) \
                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
         let rec = &row.rec;
@@ -257,6 +267,7 @@ impl Store for SqliteStore {
     }
 
     fn delete_run(&mut self, project: &str, run_id: &str) -> Result<()> {
+        self.guard("delete_run")?;
         let sql = "DELETE FROM runs WHERE project = ?1 AND run_id = ?2";
         self.write(sql, [project, run_id]).map(|_| ())
     }
@@ -279,6 +290,49 @@ impl Store for SqliteStore {
         texts.iter().map(|t| from_json(t)).collect()
     }
 
+    fn queued_runs(&self) -> Result<Vec<QueuedRun>> {
+        // One `json_extract` with several paths reads the record once and answers an array.
+        let sql = "SELECT project, run_id, ord, json_extract(data, '$.rec.priority', \
+                   '$.rec.slot', '$.rec.wait_reason', '$.rec.limits.memory_mib', \
+                   '$.expire_at_ms', '$.rec.start_within_s') \
+                   FROM runs WHERE state = 'queued' ORDER BY ord";
+        type Fields = (
+            i32,
+            SlotClass,
+            Option<WaitReason>,
+            u64,
+            Option<u64>,
+            Option<u64>,
+        );
+        let mut stmt = db(self.conn.prepare_cached(sql))?;
+        let rows = db(stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+            .and_then(|(p, id, ord)| Ok((p, id, ord, r.get::<_, String>(3)?)))
+        }))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (project, run_id, order, fields) = db(row)?;
+            let (priority, slot, wait_reason, memory_mib, expire_at_ms, start_within_s): Fields =
+                from_json(&fields)?;
+            out.push(QueuedRun {
+                project,
+                run_id,
+                order: order as u64,
+                priority,
+                slot,
+                wait_reason,
+                memory_mib,
+                expire_at_ms,
+                start_within_s,
+            });
+        }
+        Ok(out)
+    }
+
     fn runs_finished_before(&self, ms: u64) -> Result<Vec<(String, String)>> {
         let sql = "SELECT project, run_id FROM runs WHERE finished_ms < ?1";
         self.pairs(sql, [int(ms)])
@@ -298,6 +352,7 @@ impl Store for SqliteStore {
     }
 
     fn put_key(&mut self, project: &str, run_id: &str, key: &KeyRow) -> Result<()> {
+        self.guard("put_key")?;
         let sql = "INSERT OR REPLACE INTO keys(project, run_id, fingerprint, closed_at, pruned) \
                    VALUES (?1, ?2, ?3, ?4, ?5)";
         let closed = key.closed_at_ms.map(int);
@@ -311,6 +366,7 @@ impl Store for SqliteStore {
     }
 
     fn write_event(&mut self, event: &Event) -> Result<()> {
+        self.guard("write_event")?;
         let sql = "INSERT INTO events(seq, data) VALUES (?1, ?2)";
         self.write(sql, params![int(event.seq), to_json(event)?])?;
         let drop_to = event.seq.saturating_sub(self.event_window as u64);
@@ -347,6 +403,7 @@ impl Store for SqliteStore {
     }
 
     fn doc_put(&mut self, doc: Doc, id: &str, text: &str) -> Result<()> {
+        self.guard("doc_put")?;
         let sql = format!(
             "INSERT OR REPLACE INTO {}(id, data) VALUES (?1, ?2)",
             doc.table()
@@ -355,11 +412,13 @@ impl Store for SqliteStore {
     }
 
     fn doc_del(&mut self, doc: Doc, id: &str) -> Result<bool> {
+        self.guard("doc_del")?;
         let sql = format!("DELETE FROM {} WHERE id = ?1", doc.table());
         Ok(self.write(&sql, [id])? > 0)
     }
 
     fn write_start(&mut self, n: u64, at_ms: u64) -> Result<()> {
+        self.guard("write_start")?;
         let old = int(at_ms.saturating_sub(START_KEEP_MS));
         self.write("DELETE FROM starts WHERE at_ms < ?1", [old])?;
         let sql = "INSERT OR REPLACE INTO starts(n, at_ms) VALUES (?1, ?2)";
