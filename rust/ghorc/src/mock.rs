@@ -8,7 +8,7 @@
 //! here: the mock creates no process.
 //!
 //! `hold` leases share the slots and the queue with runs; the mock does not watch the wrapper's
-//! `pid`, a lease ends only with `release`.
+//! `pid`, a lease ends only with `unhold`.
 //!
 //! Time is an argument (`now_ms`, Unix milliseconds), so the state machine is testable without
 //! waiting. Runs are finished lazily: every request first brings the state up to its own time,
@@ -350,7 +350,7 @@ impl Mock {
             Command::Status(_) => self.status(now),
             Command::Session(a) => self.session(now, a),
             Command::Hold(a) => self.hold(now, a),
-            Command::Release(a) => {
+            Command::Unhold(a) => {
                 let before = self.leases.len();
                 self.leases.retain(|l| l.lease.key != a.key);
                 let released = self.leases.len() < before;
@@ -358,7 +358,7 @@ impl Mock {
                     self.schedule(now);
                     self.advance(now);
                 }
-                to_value(&ReleaseResult { released })
+                to_value(&UnholdResult { released })
             }
         }
     }

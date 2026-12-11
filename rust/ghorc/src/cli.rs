@@ -22,7 +22,7 @@ const FIELD_FLAGS: [(&str, &str, bool); 7] = [
 
 const USAGE: &str = "usage: ghorc <cmd> [--json] [--args FILE|-] [--project P] [--run-id R] \
 [--after N] [--limit N] [--stream S] [--offset N] [--tail N]\n\
-cmd: hello submit get list cancel logs events heartbeat drain status session hold release";
+cmd: hello submit get list cancel logs events heartbeat drain status session hold unhold";
 
 struct Invocation {
     cmd: String,

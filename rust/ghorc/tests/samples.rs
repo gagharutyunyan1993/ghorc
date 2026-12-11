@@ -58,7 +58,7 @@ fn response_for(cmd: &str, name: &str, value: &Value) {
         "status" => check::<Response<StatusResult>>(name, value),
         "session" => check::<Response<SessionResult>>(name, value),
         "hold" => check::<Response<HoldResult>>(name, value),
-        "release" => check::<Response<ReleaseResult>>(name, value),
+        "unhold" => check::<Response<UnholdResult>>(name, value),
         other => panic!("no result type for {other}"),
     }
 }

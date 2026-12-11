@@ -111,7 +111,7 @@ pub enum Command {
     Status(StatusArgs),
     Session(SessionArgs),
     Hold(HoldArgs),
-    Release(ReleaseArgs),
+    Unhold(UnholdArgs),
 }
 
 /// Why `cmd` and `args` do not make a command of this version.
@@ -149,7 +149,7 @@ impl Command {
         "status",
         "session",
         "hold",
-        "release",
+        "unhold",
     ];
 
     /// Wire name of the command.
@@ -167,7 +167,7 @@ impl Command {
             Command::Status(_) => "status",
             Command::Session(_) => "session",
             Command::Hold(_) => "hold",
-            Command::Release(_) => "release",
+            Command::Unhold(_) => "unhold",
         }
     }
 
@@ -981,7 +981,7 @@ pub struct SessionInfo {
     pub last_seen: String,
 }
 
-// ---------------------------------------------------------------- hold, release
+// ---------------------------------------------------------------- hold, unhold
 
 /// Lease of a slot for a process the daemon did not start (a wrapped heavy command).
 /// Repeating `hold` with the same `key` and the same fields is a poll.
@@ -1024,17 +1024,17 @@ pub struct Lease {
 pub enum LeaseState {
     /// In the queue; ask again with the same key.
     Waiting,
-    /// The slot is the wrapper's until `release` or its death.
+    /// The slot is the wrapper's until `unhold` or its death.
     Held,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ReleaseArgs {
+pub struct UnholdArgs {
     pub key: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ReleaseResult {
+pub struct UnholdResult {
     /// False: there was no lease with this key (already released, or never held).
     pub released: bool,
 }

@@ -1,7 +1,7 @@
 {
   "proto": 1,
   "id": "c-0013",
-  "cmd": "release",
+  "cmd": "unhold",
   "args": {
     "key": "heavy-22100-1"
   }

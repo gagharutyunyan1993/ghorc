@@ -661,14 +661,14 @@ fn hold_shares_the_heavy_slot_with_runs_in_one_order() {
     let st = call(&mut m, 51, "status", json!({}));
     assert_eq!(st["result"]["slots"]["heavy"]["holders"][0]["key"], "k1");
     assert_eq!(st["result"]["slots"]["used"], 1);
-    // Release hands the slot to h2; a second release finds nothing.
+    // Unhold hands the slot to h2; a second unhold finds nothing.
     assert_eq!(
-        call(&mut m, 60, "release", json!({"key": "k1"}))["result"]["released"],
+        call(&mut m, 60, "unhold", json!({"key": "k1"}))["result"]["released"],
         true
     );
     assert_eq!(get(&mut m, 60, "h2")["started_at"], rfc3339(T0 + 60_000));
     assert_eq!(
-        call(&mut m, 61, "release", json!({"key": "k1"}))["result"]["released"],
+        call(&mut m, 61, "unhold", json!({"key": "k1"}))["result"]["released"],
         false
     );
     // Drain: a new lease is refused, the queue stays.
