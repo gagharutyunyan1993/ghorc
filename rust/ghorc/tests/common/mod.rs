@@ -160,3 +160,94 @@ pub fn assert_dead_within_2s(pidfile: &std::path::Path, t0: Instant, min: usize)
 pub fn stdout(spec: &Spec) -> String {
     std::fs::read_to_string(&spec.stdout_log).unwrap_or_default()
 }
+
+/// A local stand-in for the Bot API: answers every request with `status` after `hold`, and keeps
+/// the requests it got (head and body as text).
+pub struct Receiver {
+    pub url: String,
+    pub got: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Receiver {
+    pub fn start(status: u16, hold: Duration) -> Receiver {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let keep = got.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+                loop {
+                    let n = s.read(&mut chunk).unwrap_or(0);
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let want = text.split("\r\n\r\n").next().and_then(|h| {
+                        let l = h.to_ascii_lowercase();
+                        let at = l.find("content-length:")? + 15;
+                        l[at..].lines().next()?.trim().parse::<usize>().ok()
+                    });
+                    let body = text.split_once("\r\n\r\n").map_or(0, |(_, b)| b.len());
+                    if n == 0 || (text.contains("\r\n\r\n") && body >= want.unwrap_or(0)) {
+                        break;
+                    }
+                }
+                keep.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).to_string());
+                std::thread::sleep(hold);
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{{\"ok\":true}}"
+                );
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+        Receiver { url, got }
+    }
+
+    pub fn count(&self) -> usize {
+        self.got.lock().unwrap().len()
+    }
+
+    pub fn wait_for(&self, n: usize, secs: u64) -> bool {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            if self.count() >= n {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+}
+
+/// A profile directory with the two files `ghorc notify telegram` reads.
+pub fn profile(name: &str, token: &str, chat: &str) -> PathBuf {
+    let home = dir(name);
+    std::fs::create_dir_all(home.join(".ghorc")).unwrap();
+    std::fs::write(
+        home.join(".ghorc/telegram-token.txt"),
+        format!("{token}\r\n"),
+    )
+    .unwrap();
+    std::fs::write(home.join(".ghorc/telegram-chat-id.txt"), chat).unwrap();
+    home
+}
+
+/// The text of every file under `root`, for a search for a string that must not be there.
+pub fn all_text(root: &std::path::Path) -> String {
+    let mut out = String::new();
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out += &all_text(&p);
+        } else if let Ok(b) = std::fs::read(&p) {
+            out += &String::from_utf8_lossy(&b);
+        }
+    }
+    out
+}

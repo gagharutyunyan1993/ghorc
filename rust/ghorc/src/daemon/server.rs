@@ -13,6 +13,8 @@ use serde_json::Value;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 
+use super::alarm::Alarm;
+use super::awake::{KeepAwake, keep_awake, system_call};
 use super::check::now_ms;
 use super::core::{Core, CoreOptions, Host};
 use super::exec;
@@ -21,7 +23,7 @@ use super::real::{self, RealExec};
 use super::store_sqlite::SqliteStore;
 use super::svclog::ServiceLog;
 use crate::pipe::Stop;
-use crate::proto::ENV_HOME;
+use crate::proto::{ENV_HOME, defaults};
 use crate::transport::{self, Conns, Handler, Incoming};
 
 /// How often the core and the executor are driven by the clock.
@@ -36,7 +38,7 @@ const DRAIN_TREES_WAIT: Duration = Duration::from_secs(60);
 /// The write-ahead log is folded into the database and emptied this often.
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(300);
 const LOG_MAX_BYTES: u64 = 1 << 20;
-const USAGE: &str = "usage: ghorc daemon [--home DIR] [--pipe NAME] [--slots N] [--max-connections N] [--min-free-memory-mib N]";
+const USAGE: &str = "usage: ghorc daemon [--home DIR] [--pipe NAME] [--slots N] [--max-connections N] [--min-free-memory-mib N]\n  [--alarm-cmd JSON_ARRAY] [--alarm-repeat-s N] [--stuck-after-s N] [--idle-after-s N]";
 
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
@@ -46,6 +48,13 @@ pub struct ServerOptions {
     pub max_connections: usize,
     /// Free memory below which nothing starts; `None`: the default of the core.
     pub min_free_memory_mib: Option<u64>,
+    /// The alarm command, program first; `None`: `ghorc.exe notify telegram` beside this program.
+    pub alarm_cmd: Option<Vec<String>>,
+    /// The alarm command is called again this often while the alert burns; 0: once.
+    pub alarm_repeat_s: u64,
+    /// Thresholds of the watchers (`CoreOptions`).
+    pub stuck_after_s: u64,
+    pub idle_after_s: u64,
 }
 
 impl ServerOptions {
@@ -62,6 +71,10 @@ impl ServerOptions {
             slots: CoreOptions::default().slots,
             max_connections: MAX_CONNECTIONS,
             min_free_memory_mib: None,
+            alarm_cmd: None,
+            alarm_repeat_s: defaults::ALARM_REPEAT_MIN * 60,
+            stuck_after_s: CoreOptions::default().stuck_after_s,
+            idle_after_s: CoreOptions::default().idle_after_s,
         }
     }
 
@@ -72,25 +85,45 @@ impl ServerOptions {
             let value = it
                 .next()
                 .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
-            let number = || value.parse::<usize>().ok().filter(|n| *n > 0);
+            let number = |zero_ok: bool| {
+                (value.parse::<u64>().ok().filter(|n| zero_ok || *n > 0)).ok_or_else(|| {
+                    format!(
+                        "{flag}: not a {}number",
+                        if zero_ok { "" } else { "positive " }
+                    )
+                })
+            };
             match flag.as_str() {
                 "--home" => o.home = PathBuf::from(value),
                 "--pipe" => o.pipe = value.clone(),
-                "--slots" => o.slots = number().ok_or("--slots: not a positive number")? as u32,
-                "--max-connections" => {
-                    o.max_connections =
-                        number().ok_or("--max-connections: not a positive number")?
+                "--slots" => o.slots = number(false)? as u32,
+                "--max-connections" => o.max_connections = number(false)? as usize,
+                "--min-free-memory-mib" => o.min_free_memory_mib = Some(number(true)?),
+                "--alarm-cmd" => {
+                    let cmd = serde_json::from_str::<Vec<String>>(value).ok();
+                    o.alarm_cmd = Some(
+                        cmd.filter(|c| !c.is_empty())
+                            .ok_or("--alarm-cmd: not a JSON array")?,
+                    );
                 }
-                "--min-free-memory-mib" => {
-                    let n = value.parse::<u64>();
-                    o.min_free_memory_mib =
-                        Some(n.map_err(|_| "--min-free-memory-mib: not a number")?);
-                }
+                "--alarm-repeat-s" => o.alarm_repeat_s = number(true)?,
+                "--stuck-after-s" => o.stuck_after_s = number(true)?,
+                "--idle-after-s" => o.idle_after_s = number(true)?,
                 other => return Err(format!("unknown option {other}\n{USAGE}")),
             }
         }
         Ok(o)
     }
+}
+
+/// `ghorc.exe notify telegram`, the `ghorc.exe` that sits beside this program.
+fn default_alarm_cmd() -> Vec<String> {
+    let ghorc = std::env::current_exe()
+        .unwrap_or_default()
+        .with_file_name("ghorc.exe");
+    [&*ghorc.to_string_lossy(), "notify", "telegram"]
+        .map(String::from)
+        .to_vec()
 }
 
 /// How `run` ended without an error.
@@ -258,8 +291,13 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         min_free_memory_mib: o
             .min_free_memory_mib
             .unwrap_or(CoreOptions::default().min_free_memory_mib),
+        stuck_after_s: o.stuck_after_s,
+        idle_after_s: o.idle_after_s,
         ..CoreOptions::default()
     };
+    let alarm_cmd = o.alarm_cmd.clone().unwrap_or_else(default_alarm_cmd);
+    let mut alarm = Alarm::new(alarm_cmd, o.home.join("alarm"), o.alarm_repeat_s * 1000);
+    let mut awake = KeepAwake::new(system_call);
     // The restart pass (plan 1.7) runs inside `Core::new`, before the pipe exists.
     let core = Core::new(store, real, Box::new(host), opts, clock.now())
         .map_err(|e| fail(format!("start: {e}")))?;
@@ -293,6 +331,11 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
                     if let Err(e) = result {
                         say(&format!("tick failed: {e}"));
                     }
+                    if let Err(e) = alarm.step(&mut c, now, &say) {
+                        say(&format!("alarm step failed: {e}"));
+                    }
+                    let (attempts, stall) = c.awake_inputs().unwrap_or((0, false));
+                    awake.set(keep_awake(attempts, stall, defaults::KEEP_AWAKE_ON_ALARM));
                     if checkpointed.elapsed() >= CHECKPOINT_EVERY {
                         checkpointed = Instant::now();
                         if let Err(e) = c.store.checkpoint() {

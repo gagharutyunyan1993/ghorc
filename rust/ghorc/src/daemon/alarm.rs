@@ -1,0 +1,177 @@
+//! The alarm command (plan 1.4): what is done about an alert that burns. It is an attempt outside
+//! the queue: its own Job Object, no window, 60 s to live (`run::start` enforces all three), the
+//! alert as JSON on its stdin. The command is polled, never waited for, so the core is not locked
+//! while it works. One command per alert at a time; while the alert burns the command is called
+//! again every `repeat_ms` (0: once). `notified` in the alert record is the memory of it, so a
+//! restart of the daemon neither raises the alert again nor calls the command at once. An alert
+//! that goes and comes back (a heartbeat that is late every other time) has no `notified` again:
+//! the moment of the last call of each `id` is kept here, and a new burn waits for `repeat_ms` too.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use serde_json::json;
+
+use super::check::rfc3339;
+use super::core::{Core, Executor};
+use super::core_watch::kind_name;
+use super::store::*;
+use crate::proto::{Alert, EffectiveLimits, Notified};
+use crate::run::{self, EnvVars, Hooks, Run, Spec};
+
+/// Time an alarm command has; then its tree is killed.
+pub const COMMAND_S: u64 = 60;
+
+struct Flight {
+    run: Run,
+    /// The alert on its stdin, and the two logs of the command.
+    files: [PathBuf; 3],
+}
+
+pub struct Alarm {
+    cmd: Vec<String>,
+    dir: PathBuf,
+    repeat_ms: u64,
+    /// Time a command has (`COMMAND_S`; a test shortens it).
+    pub timeout_s: u64,
+    env: EnvVars,
+    flights: HashMap<String, Flight>,
+    /// The last call by alert id, while it is younger than `repeat_ms` (an alert raised again).
+    called: HashMap<String, u64>,
+}
+
+/// Whether the command is to be called for `a` at `now`; `last` is the last call of its `id` that
+/// this process made.
+pub fn due(a: &Alert, now: u64, repeat_ms: u64, last: Option<u64>) -> bool {
+    let after = |at: u64| now >= at.saturating_add(repeat_ms);
+    match &a.notified {
+        None => last.is_none_or(after),
+        Some(n) => repeat_ms > 0 && parse_rfc3339(&n.last_at).is_none_or(after),
+    }
+}
+
+fn stem(id: &str) -> String {
+    let hash = (id.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    format!("{hash:016x}")
+}
+
+impl Alarm {
+    /// `dir` holds the files of the commands in flight; `cmd` is the program and its arguments.
+    pub fn new(cmd: Vec<String>, dir: PathBuf, repeat_ms: u64) -> Alarm {
+        let daemon: Vec<(String, String)> = std::env::vars().collect();
+        Alarm {
+            cmd,
+            dir,
+            repeat_ms,
+            timeout_s: COMMAND_S,
+            env: run::build_env(None, "ghorc", "alarm", &daemon),
+            flights: HashMap::new(),
+            called: HashMap::new(),
+        }
+    }
+
+    pub fn in_flight(&self) -> usize {
+        self.flights.len()
+    }
+
+    fn launch(&self, a: &Alert, count: u32) -> std::result::Result<Flight, String> {
+        std::fs::create_dir_all(&self.dir).map_err(|e| format!("alarm directory: {e}"))?;
+        let stem = stem(&a.id);
+        let files = ["in", "out", "err"].map(|e| self.dir.join(format!("{stem}.{e}")));
+        let body = json!({"kind": kind_name(a.kind), "project": a.project, "message": a.message,
+                          "since": a.since, "count": count});
+        std::fs::write(&files[0], body.to_string()).map_err(|e| format!("alarm input: {e}"))?;
+        let spec = Spec {
+            cmd: self.cmd.clone(),
+            cwd: self.dir.clone(),
+            stdin: Some(files[0].clone()),
+            env: self.env.clone(),
+            limits: EffectiveLimits {
+                memory_mib: 256,
+                cpu_max_percent: 20,
+                processes_warn: 16,
+                processes_max: 32,
+                log_max_bytes: 16 * 1024,
+            },
+            timeout_s: self.timeout_s,
+            stdout_log: files[1].clone(),
+            stderr_log: files[2].clone(),
+        };
+        match run::start(&spec, Hooks::default()) {
+            Ok(run) => Ok(Flight { run, files }),
+            Err(e) => Err(e.message),
+        }
+    }
+
+    /// Writes down how a finished command ended (`last_exit_code`; -1: killed, no code).
+    fn reap<S: Store, E: Executor>(
+        &mut self,
+        core: &mut Core<S, E>,
+        log: &dyn Fn(&str),
+    ) -> Result<()> {
+        let done: Vec<String> = (self.flights.iter())
+            .filter(|(_, f)| f.run.snapshot().finished)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in done {
+            let Some(f) = self.flights.remove(&id) else {
+                continue;
+            };
+            let code = f.run.snapshot().exit_code.map_or(-1, i64::from);
+            if code != 0 {
+                let err = std::fs::read_to_string(&f.files[2]).unwrap_or_default();
+                let line = err.lines().next().unwrap_or("").chars().take(200);
+                log(&format!(
+                    "alarm {id}: exit {code}: {}",
+                    line.collect::<String>()
+                ));
+            }
+            for file in &f.files {
+                let _ = std::fs::remove_file(file);
+            }
+            if let Some(mut a) = core.store.alert(&id)? {
+                if let Some(n) = a.notified.as_mut() {
+                    n.last_exit_code = Some(code);
+                }
+                core.store.atomic(|s| s.put_alert(&a))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reaps the commands that ended, then calls the command for every alert that is due.
+    pub fn step<S: Store, E: Executor>(
+        &mut self,
+        core: &mut Core<S, E>,
+        now: u64,
+        log: &dyn Fn(&str),
+    ) -> Result<()> {
+        self.reap(core, log)?;
+        self.called
+            .retain(|_, at| now < at.saturating_add(self.repeat_ms));
+        for mut a in core.store.alerts()? {
+            let last = self.called.get(&a.id).copied();
+            if self.flights.contains_key(&a.id) || !due(&a, now, self.repeat_ms, last) {
+                continue;
+            }
+            self.called.insert(a.id.clone(), now);
+            let count = a.notified.as_ref().map_or(0, |n| n.count) + 1;
+            let started = self.launch(&a, count);
+            if let Err(m) = &started {
+                log(&format!("alarm {}: cannot start: {m}", a.id));
+            }
+            a.notified = Some(Notified {
+                count,
+                last_at: rfc3339(now),
+                last_exit_code: started.is_err().then_some(-1),
+            });
+            core.store.atomic(|s| s.put_alert(&a))?;
+            if let Ok(f) = started {
+                self.flights.insert(a.id, f);
+            }
+        }
+        Ok(())
+    }
+}

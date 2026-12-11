@@ -62,7 +62,7 @@ thread_local! {
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 /// Unix milliseconds of a time written by `rfc3339` (`2026-12-11T09:30:00.120Z`).
-fn parse_rfc3339(text: &str) -> Option<u64> {
+pub(super) fn parse_rfc3339(text: &str) -> Option<u64> {
     let b = text.as_bytes();
     let fixed = b.len() == 24
         && [

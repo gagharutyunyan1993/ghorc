@@ -590,6 +590,7 @@ const HOST_ALLOW = new Set([
   'star-history.com', // README chart link
   'api.star-history.com', // README chart image
   'registry.npmjs.org', // a fixture that names the npm registry
+  'api.telegram.org', // the default Bot API of `ghorc notify telegram` (rust/ghorc/src/notify.rs)
 ]);
 const RESERVED_HOST = /(^|\.)(example|invalid|test|localhost)$|(^|\.)example\.(com|net|org)$/;
 const BARE_TLD = new Set('com net org info biz gov edu cloud corp internal intranet lan ai eu uk de fr ru am'.split(' '));

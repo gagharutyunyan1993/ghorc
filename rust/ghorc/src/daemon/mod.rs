@@ -4,10 +4,13 @@
 //! its two seams (`Executor`, `Host`).
 
 pub mod acl;
+pub mod alarm;
+pub mod awake;
 pub mod check;
 pub mod core;
 mod core_cmds;
 mod core_sched;
+pub mod core_watch;
 pub mod exec;
 pub mod host;
 pub mod logs;

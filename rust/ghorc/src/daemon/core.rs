@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use super::check::*;
+use super::core_watch::WatchState;
 use super::logs::LogState;
 use super::store::*;
 use crate::proto::*;
@@ -47,6 +48,10 @@ pub struct CoreOptions {
     /// While free memory is below this, queued work waits with `memory`. 0: no such wait.
     pub min_free_memory_mib: u64,
     pub time_cap_s: u64,
+    /// A ready queue that starts nothing for this long is `queue_stuck` (plan, section 1.4).
+    pub stuck_after_s: u64,
+    /// An engine that reports ready work and has none for this long is `engine_idle`.
+    pub idle_after_s: u64,
 }
 
 impl Default for CoreOptions {
@@ -61,6 +66,8 @@ impl Default for CoreOptions {
             memory_ceiling_mib: u64::MAX,
             min_free_memory_mib: MIN_FREE_MEMORY_MIB,
             time_cap_s: TIME_CAP_S,
+            stuck_after_s: 60,
+            idle_after_s: 600,
         }
     }
 }
@@ -167,6 +174,8 @@ pub struct Core<S: Store, E: Executor> {
     /// When this core started each attempt in `starting` or `running`: a start is not seen in
     /// the free memory for a while, so its limit is reserved (`core_sched.rs`).
     pub(super) started: BTreeMap<(String, String), u64>,
+    /// What the watchers (`core_watch.rs`) remember between ticks.
+    pub(super) watch: WatchState,
 }
 
 impl<S: Store, E: Executor> Core<S, E> {
@@ -204,6 +213,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             draining: false,
             min_free_mib,
             started: BTreeMap::new(),
+            watch: WatchState::default(),
         };
         core.tick(now_ms)?;
         Ok(core)
@@ -239,11 +249,13 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 
     /// Everything that depends on the passage of time or on the machine: ends, expiry, leases of
-    /// dead wrappers (`advance`), then the queue (`schedule`: a slot, memory or a lease freed).
+    /// dead wrappers (`advance`), then the queue (`schedule`: a slot, memory or a lease freed), then the watchers
+    /// (`watch_alerts`).
     /// The daemon calls it on every request and from its clock.
     pub fn tick(&mut self, now_ms: u64) -> Result<()> {
         let queued = self.advance_view(now_ms)?;
-        self.schedule_at(now_ms, false, queued)
+        self.schedule_at(now_ms, false, queued)?;
+        self.watch_alerts(now_ms)
     }
 
     fn encode(&self, mut response: Response<Value>) -> Vec<u8> {

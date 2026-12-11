@@ -5,6 +5,9 @@ fn main() {
     if argv.first().map(String::as_str) == Some("hook") {
         std::process::exit(ghorc::hook::main(&argv[1..]));
     }
+    if argv.first().map(String::as_str) == Some("notify") {
+        std::process::exit(ghorc::notify::main(&argv[1..]));
+    }
     if argv.first().map(String::as_str) == Some("daemon") {
         std::process::exit(ghorc::daemon::server::main(&argv[1..]));
     }
