@@ -8,18 +8,18 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use super::check::rfc3339;
 use super::store::*;
 use super::store_memory::MemoryStore;
 use super::store_sqlite::{CRASH_AT, CRASH_EXIT_CODE, SqliteStore};
-use crate::mock::rfc3339;
 use crate::proto::*;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(pub(super) PathBuf);
 
 impl TempDir {
-    fn new() -> TempDir {
+    pub(super) fn new() -> TempDir {
         static N: AtomicU32 = AtomicU32::new(0);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -41,7 +41,7 @@ impl Drop for TempDir {
     }
 }
 
-fn rec(project: &str, run_id: &str) -> RunRecord {
+pub(super) fn rec(project: &str, run_id: &str) -> RunRecord {
     RunRecord {
         project: project.into(),
         run_id: run_id.into(),
@@ -473,8 +473,8 @@ fn queries<S: Store>(make: Make<S>) {
 fn documents<S: Store>(make: Make<S>) {
     let mut s = make(100);
     let (first, second) = (s.next_order().unwrap(), s.next_order().unwrap());
-    s.put_lease(&lease("z", first)).unwrap();
-    s.put_lease(&lease("a", second)).unwrap();
+    s.atomic(|s| s.put_lease(&lease("z", first))).unwrap();
+    s.atomic(|s| s.put_lease(&lease("a", second))).unwrap();
     let keys: Vec<String> = s
         .leases()
         .unwrap()
@@ -482,7 +482,8 @@ fn documents<S: Store>(make: Make<S>) {
         .map(|l| l.lease.key.clone())
         .collect();
     assert_eq!(keys, ["z", "a"], "leases come in arrival order");
-    assert!(s.remove_lease("z").unwrap() && !s.remove_lease("z").unwrap());
+    assert!(s.atomic(|s| s.remove_lease("z")).unwrap());
+    assert!(!s.atomic(|s| s.remove_lease("z")).unwrap());
     assert!(s.lease("z").unwrap().is_none() && s.lease("a").unwrap().is_some());
     let engine = EngineRow {
         project: "p".into(),
@@ -493,7 +494,7 @@ fn documents<S: Store>(make: Make<S>) {
         running: 1,
         stopping: false,
     };
-    s.put_engine(&engine).unwrap();
+    s.atomic(|s| s.put_engine(&engine)).unwrap();
     assert_eq!(s.engines().unwrap(), std::slice::from_ref(&engine));
     let info = SessionInfo {
         session_id: "s1".into(),
@@ -505,10 +506,11 @@ fn documents<S: Store>(make: Make<S>) {
         updated_at: rfc3339(1),
         last_seen: rfc3339(2),
     };
-    s.put_session(&SessionRow { info, last_ms: 2 }).unwrap();
+    s.atomic(|s| s.put_session(&SessionRow { info, last_ms: 2 }))
+        .unwrap();
     assert_eq!(s.session("s1").unwrap().unwrap().last_ms, 2);
-    assert!(s.remove_session("s1").unwrap() && s.sessions().unwrap().is_empty());
-    assert!(s.remove_engine("p").unwrap() && s.engine("p").unwrap().is_none());
+    assert!(s.atomic(|s| s.remove_session("s1")).unwrap() && s.sessions().unwrap().is_empty());
+    assert!(s.atomic(|s| s.remove_engine("p")).unwrap() && s.engine("p").unwrap().is_none());
     assert!(s.raise_alert(&alert("a1"), 5).unwrap());
     assert!(!s.raise_alert(&alert("a1"), 6).unwrap());
     assert!(s.clear_alert("a1", 7).unwrap() && !s.clear_alert("a1", 8).unwrap());

@@ -1,0 +1,360 @@
+//! Core of the daemon: the protocol logic over a `Store`, shared by the stand-in (`mock.rs`)
+//! and the daemon. It parses a frame, runs the command and writes the answer; every change of
+//! state goes through the domain methods of `Store`, so the stand-in on `MemoryStore` and the
+//! daemon on `SqliteStore` obey the same rules.
+//!
+//! Time is an argument (`now_ms`, Unix milliseconds): the core never reads a clock. Two seams
+//! hold what the core does not own:
+//! - `Executor` creates the process of an attempt, asks it to stop, and, for an executor that
+//!   runs on virtual time (the stand-in), says which attempts end by a given moment. A real
+//!   executor reports outcomes the other way, through `finish`.
+//! - `Host` reads the machine: whether a process is alive, when it was created, free memory.
+//!
+//! The scheduler is in `core_sched.rs`, the commands in `core_cmds.rs`.
+
+use serde_json::{Value, json};
+
+use super::check::*;
+use super::store::*;
+use crate::proto::*;
+use crate::transport;
+
+/// Heavy slots of the machine (plan, section 1.1).
+pub const HEAVY_SLOTS: u32 = 1;
+/// Attempts of one project that run at the same time (plan, section 6.1).
+pub const PROJECT_LIMIT: u32 = 3;
+/// Free memory below which no new attempt starts (plan, section 6.1): 24 GiB.
+pub const MIN_FREE_MEMORY_MIB: u64 = 24 * 1024;
+/// `timeout_s` and `start_within_s` above this are `invalid_request` (plan, section 6.1).
+pub const TIME_CAP_S: u64 = START_WITHIN_CAP_S;
+
+#[derive(Debug, Clone)]
+pub struct CoreOptions {
+    pub pipe: String,
+    pub home: String,
+    /// Protocol version this daemon announces.
+    pub proto: u32,
+    /// Machine slots: runs and leases that may hold a slot at the same time.
+    pub slots: u32,
+    pub heavy_slots: u32,
+    /// Runs of one project in `starting` or `running` at the same time.
+    pub project_limit: u32,
+    /// Machine ceiling of `limits.memory_mib`; above it `submit` is `invalid_request`.
+    pub memory_ceiling_mib: u64,
+    /// While free memory is below this, queued work waits with `memory`. 0: no such wait.
+    pub min_free_memory_mib: u64,
+    pub time_cap_s: u64,
+}
+
+impl Default for CoreOptions {
+    fn default() -> Self {
+        CoreOptions {
+            pipe: transport::pipe_name(),
+            home: "daemon".to_string(),
+            proto: PROTO,
+            slots: 16,
+            heavy_slots: HEAVY_SLOTS,
+            project_limit: PROJECT_LIMIT,
+            memory_ceiling_mib: u64::MAX,
+            min_free_memory_mib: MIN_FREE_MEMORY_MIB,
+            time_cap_s: TIME_CAP_S,
+        }
+    }
+}
+
+/// The process of an attempt exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Launched {
+    pub pid: u32,
+    /// When the attempt is killed for its time: start + `timeout_s`.
+    pub deadline_ms: u64,
+}
+
+/// Why an attempt could not start; the message carries no paths (protocol, section 5.4).
+pub type StartError = (StartFailure, String);
+
+/// An attempt of a virtual-time executor that ends by itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Due {
+    pub at_ms: u64,
+    /// Arrival order of the run (`RunRow::order`); breaks ties between equal moments.
+    pub order: u64,
+    pub project: String,
+    pub run_id: String,
+    pub outcome: Outcome,
+}
+
+pub trait Executor {
+    /// Creates the process of `row`, which the store already holds as `starting`.
+    fn start(&mut self, row: &RunRow, now_ms: u64) -> std::result::Result<Launched, StartError>;
+    /// Asks the process tree of a started run to stop. The outcome comes back through
+    /// `Core::finish` (a real executor) or `peek_due` (a virtual one), and the store turns
+    /// it into `cancelled` because the request was written first.
+    fn cancel(&mut self, project: &str, run_id: &str, now_ms: u64);
+    /// The earliest attempt that ends by `now_ms` on its own, if the executor keeps time itself.
+    fn peek_due(&self, _now_ms: u64) -> Option<Due> {
+        None
+    }
+    /// The run is finished: drop what is kept for it.
+    fn forget(&mut self, _project: &str, _run_id: &str) {}
+}
+
+pub trait Host {
+    /// `true` unless it is proven that process `pid` created at `created_ms` (Unix
+    /// milliseconds, as in `hold`) is gone.
+    fn is_alive(&self, pid: u32, created_ms: u64) -> bool;
+    /// Creation time of `pid` in Unix milliseconds.
+    fn creation_ms(&self, pid: u32) -> Option<u64>;
+    /// Free physical memory; `None`: unknown, nothing waits for it.
+    fn free_memory_mib(&self) -> Option<u64>;
+}
+
+/// The host of the stand-in: it reads no process and no memory; a lease ends with `unhold`.
+pub struct NoHost;
+
+impl Host for NoHost {
+    fn is_alive(&self, _pid: u32, _created_ms: u64) -> bool {
+        true
+    }
+    fn creation_ms(&self, _pid: u32) -> Option<u64> {
+        None
+    }
+    fn free_memory_mib(&self) -> Option<u64> {
+        None
+    }
+}
+
+type Failure = (Option<String>, ErrorBody);
+
+pub struct Core<S: Store, E: Executor> {
+    pub opts: CoreOptions,
+    pub store: S,
+    pub exec: E,
+    pub host: Box<dyn Host + Send>,
+    pub started_ms: u64,
+    /// What the pass of this start did to the database (plan, section 1.7).
+    pub boot: DaemonStart,
+    pub(super) draining: bool,
+}
+
+impl<S: Store, E: Executor> Core<S, E> {
+    /// Starts the daemon on `store`: the restart pass (`start_daemon`) runs first, then the
+    /// leases of dead wrappers go, then queued work starts. Requests come after this returns.
+    pub fn new(
+        mut store: S,
+        exec: E,
+        host: Box<dyn Host + Send>,
+        opts: CoreOptions,
+        now_ms: u64,
+    ) -> Result<Core<S, E>> {
+        let boot = store.start_daemon(now_ms)?;
+        let mut core = Core {
+            opts,
+            store,
+            exec,
+            host,
+            started_ms: now_ms,
+            boot,
+            draining: false,
+        };
+        core.tick(now_ms)?;
+        Ok(core)
+    }
+
+    /// Answer to a request frame that was over the size limit.
+    pub fn too_large(&self) -> Vec<u8> {
+        let e = invalid("frame is over 1 MiB", "frame");
+        self.encode(Response::<Value>::failure(None, e))
+    }
+
+    /// Handles one request frame at `now_ms`.
+    pub fn handle(&mut self, now_ms: u64, frame: &[u8]) -> Vec<u8> {
+        self.handle_named(now_ms, frame).1
+    }
+
+    /// As `handle`, with the name of the command when the frame parsed as one.
+    pub fn handle_named(&mut self, now_ms: u64, frame: &[u8]) -> (Option<&'static str>, Vec<u8>) {
+        let (id, command, args) = match self.parse(frame) {
+            Ok(parsed) => parsed,
+            Err((id, e)) => return (None, self.encode(Response::<Value>::failure(id, e))),
+        };
+        let name = command.name();
+        let result = match self.tick(now_ms) {
+            Ok(()) => self.execute(now_ms, command, &args),
+            Err(e) => Err(e.into()),
+        };
+        let response = match result {
+            Ok(result) => Response::success(id, result),
+            Err(e) => Response::failure(Some(id), e),
+        };
+        (Some(name), self.encode(response))
+    }
+
+    /// Everything that depends on the passage of time or on the machine: ends, expiry, leases of
+    /// dead wrappers (`advance`), then the queue (`schedule`: a slot, memory or a lease freed).
+    /// The daemon calls it on every request and from its clock.
+    pub fn tick(&mut self, now_ms: u64) -> Result<()> {
+        self.advance(now_ms)?;
+        self.schedule(now_ms)
+    }
+
+    fn encode(&self, mut response: Response<Value>) -> Vec<u8> {
+        response.proto = self.opts.proto;
+        serde_json::to_vec(&response).expect("response serializes")
+    }
+
+    /// Raw envelope first (section 2.1), then the version (section 3), then `args`.
+    fn parse(&self, frame: &[u8]) -> std::result::Result<(String, Command, Value), Failure> {
+        let v: Value = serde_json::from_slice(frame)
+            .map_err(|e| (None, invalid(format!("not JSON: {e}"), "frame")))?;
+        let obj = v
+            .as_object()
+            .ok_or((None, invalid("frame is not an object", "frame")))?;
+        let id = match obj.get("id").and_then(Value::as_str) {
+            Some(id) if (1..=64).contains(&id.chars().count()) => id.to_string(),
+            _ => {
+                return Err((
+                    None,
+                    invalid("id must be a string of 1-64 characters", "id"),
+                ));
+            }
+        };
+        let fail = |e: ErrorBody| (Some(id.clone()), e);
+        let proto = obj
+            .get("proto")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| fail(invalid("proto must be an integer", "proto")))?;
+        let cmd = obj
+            .get("cmd")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fail(invalid("cmd must be a string", "cmd")))?;
+        // The envelope is the same in every version, `cmd` and `args` belong to one: another
+        // version is refused before they are looked at; `hello` answers any version.
+        if proto != u64::from(self.opts.proto) && cmd != "hello" {
+            let e = ErrorBody::new(
+                ErrorCode::VersionMismatch,
+                format!(
+                    "client speaks proto {proto}, daemon speaks proto {}; retry after the update",
+                    self.opts.proto
+                ),
+            )
+            .with_details(json!({ "client_proto": proto, "daemon_proto": self.opts.proto }));
+            return Err(fail(e));
+        }
+        let args = obj.get("args").cloned().unwrap_or(Value::Null);
+        let command = Command::parse(cmd, &args).map_err(|e| {
+            let field = match e {
+                CommandError::UnknownCommand(_) => "cmd",
+                CommandError::ArgsNotObject | CommandError::BadArgs(_) => "args",
+            };
+            fail(invalid(e.to_string(), field))
+        })?;
+        Ok((id.clone(), command, args))
+    }
+
+    fn execute(&mut self, now: u64, command: Command, args: &Value) -> Reply<Value> {
+        match command {
+            Command::Hello(_) => to_value(&HelloResult {
+                proto: self.opts.proto,
+                daemon_version: crate::VERSION.to_string(),
+                pid: std::process::id(),
+                started_at: rfc3339(self.started_ms),
+                state: self.state(),
+                home: self.opts.home.clone(),
+                pipe: self.opts.pipe.clone(),
+                epoch: self.store.epoch().to_string(),
+            }),
+            Command::Submit(req) => self.submit(now, req, args),
+            Command::Get(r) => {
+                check_key(&r.project, &r.run_id)?;
+                let row = self.find(&r.project, &r.run_id)?;
+                to_value(&RunResult { run: row.rec })
+            }
+            Command::List(a) => self.list(a),
+            Command::Cancel(a) => self.cancel(now, a),
+            Command::Logs(a) => self.logs(a),
+            Command::Events(a) => self.events(a),
+            Command::Heartbeat(a) => self.heartbeat(now, a),
+            Command::Drain(_) => {
+                if !self.draining {
+                    self.draining = true;
+                    let body = EventBody::DaemonState {
+                        state: DaemonState::Draining,
+                    };
+                    self.store.emit(now, body)?;
+                    self.schedule(now)?;
+                }
+                to_value(&DrainResult {
+                    state: self.state(),
+                    running: self.store.count_runs(RunState::Running)?,
+                    queued: self.store.count_runs(RunState::Queued)?,
+                })
+            }
+            Command::Status(_) => self.status(now),
+            Command::Session(a) => self.session(now, a),
+            Command::Hold(a) => self.hold(now, a),
+            Command::Unhold(a) => {
+                let unheld = self.store.atomic(|s| s.remove_lease(&a.key))?;
+                if unheld {
+                    self.schedule(now)?;
+                    self.advance(now)?;
+                }
+                to_value(&UnholdResult { unheld })
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ state helpers
+
+    pub fn state(&self) -> DaemonState {
+        if self.draining {
+            DaemonState::Draining
+        } else {
+            DaemonState::Running
+        }
+    }
+
+    /// `drain` was asked and no attempt is `starting` or `running` any more: the daemon may
+    /// exit with code 0 (plan, section 1.6). Queued work stays in the database.
+    pub fn drained(&self) -> Result<bool> {
+        if !self.draining {
+            return Ok(false);
+        }
+        let started = self.store.count_runs(RunState::Starting)?;
+        Ok(started + self.store.count_runs(RunState::Running)? == 0)
+    }
+
+    pub fn latest_seq(&self) -> Result<u64> {
+        self.store.latest_seq()
+    }
+
+    pub(super) fn find(&self, project: &str, run_id: &str) -> Reply<RunRow> {
+        self.store.run(project, run_id)?.ok_or_else(|| {
+            ErrorBody::new(ErrorCode::NotFound, format!("no run {project}/{run_id}"))
+                .with_details(json!({ "project": project, "run_id": run_id }))
+        })
+    }
+
+    pub(super) fn draining_error(&self) -> Reply<ErrorBody> {
+        let running = self.store.count_runs(RunState::Running)?;
+        let queued = self.store.count_runs(RunState::Queued)?;
+        Ok(ErrorBody::new(ErrorCode::Draining, "daemon is draining")
+            .with_details(json!({ "running": running, "queued": queued })))
+    }
+
+    /// The outcome of a started attempt, reported by the executor: the first one written wins
+    /// (a cancel written earlier turns it into `cancelled`). Slots free up, so queued work
+    /// starts. `Ok(None)`: no such run, or it was finished already.
+    pub fn finish(
+        &mut self,
+        project: &str,
+        run_id: &str,
+        now_ms: u64,
+        outcome: Outcome,
+    ) -> Result<Option<Outcome>> {
+        let done = self.store.finish_run(project, run_id, now_ms, outcome)?;
+        self.exec.forget(project, run_id);
+        self.schedule(now_ms)?;
+        Ok(done)
+    }
+}

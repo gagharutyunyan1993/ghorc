@@ -19,7 +19,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::mock::rfc3339;
+use super::check::rfc3339;
 use crate::proto::*;
 
 /// A full record stays this long after `finished_at`; so does the mark of a closed key.
@@ -415,7 +415,7 @@ pub trait Store: Sized {
 
     /// Next arrival number, for runs and leases alike.
     fn next_order(&mut self) -> Result<u64> {
-        self.bump(Counter::Order)
+        self.atomic(|s| s.bump(Counter::Order))
     }
 
     fn count_runs(&self, state: RunState) -> Result<u32> {
