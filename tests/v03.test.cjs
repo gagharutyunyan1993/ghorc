@@ -194,6 +194,7 @@ const CYRILLIC_ALLOWED = [
   /^evals\/.*\/prompt\.md$/,
   /^skills\/methodology-driven-thinking\/SKILL\.md:\d+:when_to_use: /,
   /^agents\/(red-team-critic|evidence-scout)\.md:\d+:description: /,
+  /^(docs\/v2|xp)\//, // v2 working docs, translated or removed before the merge into main
 ];
 
 test('no Cyrillic anywhere in the repository files, except the allowlist', () => {
@@ -205,6 +206,7 @@ test('no Cyrillic anywhere in the repository files, except the allowlist', () =>
       // .claude holds untracked worktrees and local state, not repository files
       if (e.name === '.git' || e.name === 'node_modules' || (d === root && e.name === '.claude')) continue;
       const p = path.join(d, e.name);
+      if (p === path.join(root, 'rust', 'target')) continue; // cargo build output, not repository files
       if (e.isDirectory()) { walk(p); continue; }
       const name = path.relative(root, p).split(path.sep).join('/');
       if (CYRILLIC_ALLOWED[0].test(name)) continue;
@@ -228,6 +230,11 @@ test('the Cyrillic allowlist is narrow: it does not excuse other lines of the al
   assert.ok(!ok('agents/red-team-critic.md:12:Body line'));
   assert.ok(!ok('agents/reviewer.md:3:description: x'));
   assert.ok(!ok('skills/lead/SKILL.md:4:when_to_use: x'));
+  assert.ok(ok('docs/v2/protocol.md:1:x'));
+  assert.ok(ok('xp/claude-experiments.md:1:x'));
+  assert.ok(!ok('docs/v2.md:1:x'));
+  assert.ok(!ok('docs/a.md:1:x'));
+  assert.ok(!ok('tests/xp/a.md:1:x'));
   assert.ok(!CYRILLIC_ALLOWED[0].test('docs/prompt.md'));
   assert.ok(CYRILLIC_ALLOWED[0].test('evals/methodology/08-x/prompt.md'));
 });
