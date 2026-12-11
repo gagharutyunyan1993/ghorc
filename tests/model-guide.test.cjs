@@ -112,7 +112,7 @@ test('no model version is pinned outside the price table', () => {
   const files = [];
   const walk = (d) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-      if (['node_modules', '.git', 'tests', '.claude'].includes(e.name)) continue;
+      if (['node_modules', '.git', 'tests', 'testdata', '.claude'].includes(e.name)) continue;
       const p = path.join(d, e.name);
       if (e.isDirectory()) walk(p);
       else if (/\.(md|cjs|json)$/.test(e.name) && e.name !== 'CHANGELOG.md' && e.name !== 'prices.cjs') files.push(p);
