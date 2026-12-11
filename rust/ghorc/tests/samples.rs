@@ -29,6 +29,9 @@ const ERROR_VARIANTS: [(&str, ErrorCode, &str); 2] = [
     ("conflict-pruned", ErrorCode::Conflict, "pruned"),
 ];
 
+/// A second answer to `status.request.json`: more sessions than `status` shows.
+const STATUS_TRUNCATED: &str = "status-truncated.response.json";
+
 fn samples_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/v2/samples")
 }
@@ -177,6 +180,7 @@ fn every_sample_is_covered() {
         expected.push(format!("error-{name}.request.json"));
         expected.push(format!("error-{name}.response.json"));
     }
+    expected.push(STATUS_TRUNCATED.to_string());
     expected.sort();
     let mut found: Vec<String> = fs::read_dir(samples_dir())
         .unwrap()
@@ -185,6 +189,26 @@ fn every_sample_is_covered() {
         .collect();
     found.sort();
     assert_eq!(found, expected);
+}
+
+#[test]
+fn truncated_status_sample_shows_a_full_list() {
+    let value = load(STATUS_TRUNCATED);
+    let resp: Response<StatusResult> = roundtrip(STATUS_TRUNCATED, &value);
+    assert_eq!(
+        resp.id.as_deref(),
+        load("status.request.json")["id"].as_str()
+    );
+    let status = resp.into_result().expect("ok");
+    assert_eq!(status.truncated, Some(true));
+    assert_eq!(status.sessions.len(), defaults::STATUS_SESSIONS_MAX);
+    // The most recent first.
+    assert!(
+        status
+            .sessions
+            .windows(2)
+            .all(|w| w[0].last_seen > w[1].last_seen)
+    );
 }
 
 /// Every event, outcome and alert in any sample: what can reach the event stream.
@@ -308,6 +332,10 @@ fn defaults_match_the_contract() {
     assert_eq!(defaults::RECORD_KEEP_DAYS, 30);
     assert_eq!(defaults::SESSION_TTL_S, 12 * 3600);
     assert_eq!(defaults::SESSION_LOST_KEEP_S, 24 * 3600);
+    assert_eq!(defaults::ENGINE_STOPPING_KEEP_S, 24 * 3600);
+    assert_eq!(defaults::HEARTBEAT_INTERVAL_MIN_S, 1);
+    assert_eq!(defaults::HEARTBEAT_INTERVAL_MAX_S, 3600);
+    assert_eq!(defaults::ERROR_VALUE_MAX_BYTES, 256);
     // Size caps of section 4 and the caps of `status` (section 4.4).
     assert_eq!(
         [
@@ -323,7 +351,7 @@ fn defaults_match_the_contract() {
     assert_eq!(
         [
             defaults::STATUS_SESSIONS_MAX,
-            defaults::STATUS_ENGINES_MAX,
+            defaults::ENGINES_MAX,
             defaults::STATUS_ALERTS_MAX,
             defaults::STATUS_HOLDERS_MAX,
         ],

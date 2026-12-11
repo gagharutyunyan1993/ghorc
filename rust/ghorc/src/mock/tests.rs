@@ -1001,11 +1001,11 @@ fn status_at_the_caps_fits_the_frame_and_says_truncated() {
         });
         assert_eq!(call(&mut m, n as u64, "session", args)["ok"], true);
     }
-    let engines = defaults::STATUS_ENGINES_MAX + 8;
+    let engines = defaults::ENGINES_MAX;
     for n in 0..engines {
         let args = json!({"project": worst(defaults::PROJECT_MAX_BYTES, n),
                           "engine": worst(defaults::ENGINE_MAX_BYTES, n),
-                          "interval_s": u64::MAX / 4000, "ready": u32::MAX, "running": u32::MAX,
+                          "interval_s": defaults::HEARTBEAT_INTERVAL_MAX_S, "ready": u32::MAX, "running": u32::MAX,
                           "state": "stopping"});
         assert_eq!(call(&mut m, n as u64, "heartbeat", args)["ok"], true);
     }
@@ -1033,7 +1033,7 @@ fn status_at_the_caps_fits_the_frame_and_says_truncated() {
     );
     assert_eq!(
         res["engines"].as_array().unwrap().len(),
-        defaults::STATUS_ENGINES_MAX
+        defaults::ENGINES_MAX
     );
     assert_eq!(
         res["slots"]["heavy"]["holders"].as_array().unwrap().len(),
@@ -1043,7 +1043,7 @@ fn status_at_the_caps_fits_the_frame_and_says_truncated() {
     let size = |v: &Value| serde_json::to_vec(v).unwrap().len();
     assert!(shown.iter().all(|s| size(s) <= 20_913), "session");
     let engines_shown = res["engines"].as_array().unwrap();
-    assert!(engines_shown.iter().all(|e| size(e) <= 1_702), "engine");
+    assert!(engines_shown.iter().all(|e| size(e) <= 1_686), "engine");
     assert!(
         size(&res["slots"]["heavy"]["holders"][0]) <= 2_377,
         "holder"
@@ -1137,4 +1137,153 @@ fn closure2_repro_status_events_and_get_answer() {
         let r = call(&mut m, 0, "events", json!({"after": 0}));
         assert_eq!(r["ok"], true);
     }
+}
+
+fn heartbeat(project: &str, interval_s: u64) -> Value {
+    json!({"project": project, "interval_s": interval_s, "ready": 0, "running": 0})
+}
+
+/// Sends the frame; the response must be a short `invalid_request` naming `field`.
+fn refused_shortly(m: &mut Mock, frame: &[u8], field: &str) -> String {
+    let out = m.handle(T0, frame).expect("answered");
+    assert!(out.len() < 4096, "{field}: response of {} bytes", out.len());
+    let r: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(error_code(&r), "invalid_request", "{field}");
+    assert_eq!(r["error"]["retry"], "never", "{field}");
+    assert_eq!(r["error"]["details"]["field"], field);
+    r["error"]["message"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn an_error_message_repeats_at_most_256_bytes_of_a_value() {
+    let mut m = mock(1);
+    let max = defaults::ERROR_VALUE_MAX_BYTES;
+    // `s0-closure3-scratch/repro.sh`: frames of about 600 KB.
+    let cmd = frame(PROTO, &"\"".repeat(300_000), json!({}));
+    assert!(cmd.len() > 600_000);
+    let message = refused_shortly(&mut m, &cmd, "cmd");
+    assert_eq!(message, format!("unknown cmd {:?}", "\"".repeat(max) + "…"));
+
+    let mut args = heartbeat("demo", 10);
+    args["interval_s"] = json!("\\".repeat(300_000));
+    let message = refused_shortly(&mut m, &frame(PROTO, "heartbeat", args), "args");
+    assert!(message.starts_with("heartbeat: invalid type"), "{message}");
+    assert!(message.ends_with('…'), "{message}");
+    assert!(message.len() <= "heartbeat: ".len() + max + "…".len());
+
+    // Environment names have no cap of their own. Control characters escape the longest.
+    let long = "\u{1}".repeat(100_000);
+    for (env, field) in [
+        (json!({"inherit": [long]}), "env.inherit"),
+        (json!({"set": {long.as_str(): ""}}), "env.set"),
+        (
+            json!({"inherit": ["ANTHROPIC".to_string() + &"A".repeat(300_000)]}),
+            "env.inherit",
+        ),
+        (
+            json!({"set": {"ANTHROPIC".to_string() + &"A".repeat(300_000): ""}}),
+            "env.set",
+        ),
+        (
+            json!({"set": {"A".repeat(200_000): "", "a".repeat(200_000): ""}}),
+            "env.set",
+        ),
+    ] {
+        let mut args = run_args("a", "1");
+        args["env"] = env;
+        let message = refused_shortly(&mut m, &frame(PROTO, "submit", args), field);
+        assert!(message.contains('…'), "{message}");
+    }
+    assert!(m.runs.is_empty());
+
+    // The cut is at a character boundary: 'é' is 2 bytes, 255 of them do not split one.
+    assert_eq!(clip(&("a".to_string() + &"é".repeat(200))).len(), 255 + 3);
+    assert_eq!(clip(&"a".repeat(max)), "a".repeat(max));
+}
+
+#[test]
+fn heartbeat_interval_is_from_1_to_3600_seconds() {
+    let mut m = mock(1);
+    for bad in [0, 3601, u64::MAX] {
+        let r = call(&mut m, 0, "heartbeat", heartbeat("demo", bad));
+        assert_eq!(error_code(&r), "invalid_request", "{bad}");
+        assert_eq!(r["error"]["details"]["field"], "interval_s", "{bad}");
+    }
+    assert!(m.engines.is_empty());
+    for (project, good) in [("one", 1), ("hour", 3600)] {
+        let r = call(&mut m, 0, "heartbeat", heartbeat(project, good));
+        assert_eq!(r["ok"], true, "{good}");
+    }
+    let state = |m: &mut Mock, at_s, project: &str| {
+        let r = call(m, at_s, "status", json!({}));
+        let engines = r["result"]["engines"].as_array().unwrap().clone();
+        let found = engines.iter().find(|e| e["project"] == project).unwrap();
+        found["state"].as_str().unwrap().to_string()
+    };
+    assert_eq!(state(&mut m, 3, "one"), "alive");
+    assert_eq!(state(&mut m, 4, "one"), "missed");
+    assert_eq!(state(&mut m, 3 * 3600, "hour"), "alive");
+    assert_eq!(state(&mut m, 3 * 3600 + 1, "hour"), "missed");
+}
+
+#[test]
+fn time_arithmetic_saturates_on_any_request() {
+    let mut m = mock(1);
+    let mut args = run_args("a", &u64::MAX.to_string());
+    args["timeout_s"] = json!(u64::MAX);
+    let r = submit(&mut m, 0, args);
+    assert_eq!(r["run"]["deadline_at"], "9999-12-31T23:59:59.999Z");
+    let mut queued = run_args("b", "1");
+    queued["start_within_s"] = json!(u64::MAX);
+    assert_eq!(submit(&mut m, 1, queued)["run"]["state"], "queued");
+    assert_eq!(get(&mut m, 2, "b")["state"], "queued");
+    // A cursor at the end of u64 is outside the window, not an overflow.
+    let r = call(&mut m, 2, "events", json!({"after": u64::MAX}));
+    assert_eq!(error_code(&r), "cursor_expired");
+}
+
+#[test]
+fn a_new_project_over_64_heartbeat_records_is_refused() {
+    let mut m = mock(1);
+    for n in 0..defaults::ENGINES_MAX {
+        let r = call(&mut m, 0, "heartbeat", heartbeat(&format!("p{n}"), 10));
+        assert_eq!(r["ok"], true, "{n}");
+    }
+    let r = call(&mut m, 0, "heartbeat", heartbeat("new", 10));
+    assert_eq!(error_code(&r), "invalid_request");
+    assert_eq!(r["error"]["details"]["field"], "project");
+    assert_eq!(m.engines.len(), defaults::ENGINES_MAX);
+    // A recorded project still reports, and `status` shows every record.
+    assert_eq!(
+        call(&mut m, 0, "heartbeat", heartbeat("p0", 10))["ok"],
+        true
+    );
+    let st = call(&mut m, 0, "status", json!({}));
+    assert_eq!(st["result"]["engines"].as_array().unwrap().len(), 64);
+    assert!(st["result"].get("truncated").is_none());
+    // `missed` records stay, however old.
+    let r = call(&mut m, 100 * 86_400, "heartbeat", heartbeat("new", 10));
+    assert_eq!(error_code(&r), "invalid_request");
+}
+
+#[test]
+fn a_stopping_record_is_removed_after_a_day_without_a_heartbeat() {
+    let mut m = mock(1);
+    let keep = defaults::ENGINE_STOPPING_KEEP_S;
+    for n in 0..defaults::ENGINES_MAX {
+        let mut args = heartbeat(&format!("p{n}"), 10);
+        if n == 0 {
+            args["state"] = json!("stopping");
+        }
+        assert_eq!(call(&mut m, 0, "heartbeat", args)["ok"], true, "{n}");
+    }
+    let r = call(&mut m, keep, "heartbeat", heartbeat("new", 10));
+    assert_eq!(error_code(&r), "invalid_request");
+    assert!(m.engines.contains_key("p0"));
+    let seq = m.seq;
+    let r = call(&mut m, keep + 1, "heartbeat", heartbeat("new", 10));
+    assert_eq!(r["ok"], true);
+    assert!(!m.engines.contains_key("p0"));
+    assert!(m.engines.contains_key("p1"), "only the stopping one goes");
+    assert_eq!(m.seq, seq, "removed without an event");
 }
