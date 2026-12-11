@@ -1,0 +1,28 @@
+[package]
+name = "job-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Stage-0 probe: run a command inside a Windows Job Object and report its process tree"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "job-probe"
+path = "src/main.rs"
+
+[[bin]]
+name = "stub"
+path = "src/bin/stub.rs"
+
+[dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
