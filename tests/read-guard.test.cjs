@@ -5,6 +5,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { runScript, isDeny, tmpProject, sid, HOOK_BIN, binGarbage } = require('./helpers.cjs');
+// ghorc 2 (O10): no PostToolUse; an edit changes the file, and a changed mtime or size starts a new count
+const touch = (file, text) => fs.writeFileSync(file, text);
 
 const pre = (s, file, extra = {}, tool_input = {}) => ({
   hook_event_name: 'PreToolUse',
@@ -36,7 +38,9 @@ test('the 4th identical read in a row is denied, the first 3 are allowed', () =>
 test('Read after Edit is allowed (counter reset)', () => {
   const s = sid();
   const cwd = tmpProject();
+  touch(path.join(cwd, 'a.txt'), 'one');
   for (let i = 0; i < 3; i++) runScript('read-guard.cjs', pre(s, 'a.txt', { agent_id: 'ag1', cwd }));
+  touch(path.join(cwd, 'a.txt'), 'one, edited');
   runScript('read-guard.cjs', post(s, 'Edit', { agent_id: 'ag1', cwd }, { file_path: 'a.txt' }));
   assert.equal(isDeny(runScript('read-guard.cjs', pre(s, 'a.txt', { agent_id: 'ag1', cwd }))), false);
 });
@@ -80,7 +84,7 @@ test('an image above the limit is denied to an agent, below it allowed', () => {
   }
 });
 
-test('an explicit lead (GHORC_ROLE=lead) does not read PDFs and images; leadNoMedia=false disables this', () => {
+test('an explicit lead (GHORC_ROLE=lead) does not read PDFs and images; leadNoMedia=false disables this', { skip: HOOK_BIN && 'ghorc 2 (O11): readGuard.leadNoMedia is not enforced; the case leaves in H4' }, () => {
   const s = sid();
   const cwd = tmpProject();
   const lead = { env: { GHORC_ROLE: 'lead' } };

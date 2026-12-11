@@ -1,26 +1,51 @@
-//! PreToolUse rules. H1: P6 (the port of `agent-guard.cjs`, with O16 and O17); P1–P5, P7 come
-//! in H2 and H3.
+//! PreToolUse rules in plan order: P1 (`confine`), P2 (`secret`), P6 (`agent-guard.cjs`, with
+//! O16 and O17), P7 (`read_guard`); P3-P5 come with the command parser (H2).
+
+use std::path::Path;
 
 use serde_json::Value;
 
 use super::Decision;
 use super::config::Config;
 
-/// The rules in plan order; the first deny is the answer.
-pub fn pre_tool_use(input: &Value, cfg: &Config, var: &dyn Fn(&str) -> Option<String>) -> Decision {
+/// The rules in plan order; the first deny is the answer. `tmp` is the ghorc temporary directory,
+/// `proc_cwd` the directory of this process (a relative `cwd` of the input is read from it).
+pub fn pre_tool_use(
+    input: &Value,
+    cfg: &Config,
+    var: &dyn Fn(&str) -> Option<String>,
+    tmp: &Path,
+    proc_cwd: &Path,
+) -> Decision {
     #[cfg(debug_assertions)]
     if var("GHORC_TEST_GUARD_THROW").is_some() {
         panic!("GHORC_TEST_GUARD_THROW");
     }
-    let _ = var;
-    match agent_guard(input, cfg) {
-        Some(reason) => Decision::Deny(6, "agent-guard", reason),
-        None => Decision::Allow,
+    let cwd = proc_cwd.to_string_lossy();
+    let env = super::confine::Env {
+        var,
+        tmp,
+        proc_cwd: &cwd,
+    };
+    if let Some(reason) = super::confine::p1(input, cfg, &env) {
+        return Decision::Deny(1, "context-guard", reason);
     }
+    match super::secret::p2(input, tmp, &cwd) {
+        Ok(Some(reason)) => return Decision::Deny(2, "secret-guard", reason),
+        Ok(None) => {}
+        Err(e) => return super::cannot_decide(&format!("secret paths: {e}")),
+    }
+    if let Some(reason) = agent_guard(input, cfg) {
+        return Decision::Deny(6, "agent-guard", reason);
+    }
+    if let Some(reason) = super::read_guard::p7(input, &cfg.raw, tmp, &cwd) {
+        return Decision::Deny(7, "read-guard", reason);
+    }
+    Decision::Allow
 }
 
 /// JS truthiness of an input field.
-fn truthy(v: Option<&Value>) -> bool {
+pub(super) fn truthy(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,

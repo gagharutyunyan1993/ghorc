@@ -138,6 +138,15 @@ test('fix F: the reading rule says a range of up to 100 lines is fine and why a 
 });
 
 test('fix F: the already-read deny points to a scout for a long file', () => {
-  const g = read('scripts', 'read-guard.cjs');
+  // ghorc 2: the text comes from the hook (script or binary), not from the source of the script
+  const { runScript, tmpProject, sid } = require('./helpers.cjs');
+  const cwd = tmpProject();
+  fs.writeFileSync(path.join(cwd, 'a.txt'), 'x');
+  const s = sid();
+  const call = () => runScript('read-guard.cjs', { hook_event_name: 'PreToolUse', session_id: s, cwd, agent_id: 'ag1', tool_name: 'Read', tool_input: { file_path: 'a.txt' } });
+  for (let i = 0; i < 3; i++) call();
+  const out = call().out.trim();
+  assert.ok(out, 'the 4th read is denied');
+  const g = JSON.parse(out).hookSpecificOutput.permissionDecisionReason;
   assert.match(g, /do not re-read it, use what you have or edit it first\. For a long file the lead sends a scout \(ghorc:scout\); any other role reports to its lead instead of re-reading\./);
 });

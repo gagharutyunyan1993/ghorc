@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { runScript, isDeny, tmpProject, ctxPath, sid } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, ctxPath, sid, HOOK_BIN } = require('./helpers.cjs');
 
 const REPO = path.join(__dirname, '..');
 const mk = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
@@ -93,7 +93,7 @@ const pre = (file, extra = {}) => ({
   ...extra,
 });
 
-test('read-guard: GHORC_ROLE=worker without agent_id is not the lead for media; GHORC_ROLE=lead is', () => {
+test('read-guard: GHORC_ROLE=worker without agent_id is not the lead for media; GHORC_ROLE=lead is', { skip: HOOK_BIN && 'ghorc 2 (O11): no lead role; the case leaves in H4' }, () => {
   const proj = tmpProject();
   const f = path.join(proj, 'a.png');
   fs.writeFileSync(f, 'x');
@@ -112,7 +112,7 @@ test('read-guard: extension checks are case-insensitive (.PDF, .PNG)', () => {
   assert.equal(isDeny(runScript('read-guard.cjs', pre(png, sub), { cwd: proj, env })), true, 'large .PNG denied');
   const nopages = { ...pre(pdf, sub), tool_input: { file_path: pdf } };
   assert.equal(isDeny(runScript('read-guard.cjs', nopages, { cwd: proj, env })), true, '.PDF without pages denied');
-  assert.equal(isDeny(runScript('read-guard.cjs', pre(pdf, { cwd: proj }), { cwd: proj, env: { GHORC_ROLE: 'lead' } })), true, 'lead .PDF denied');
+  if (!HOOK_BIN) assert.equal(isDeny(runScript('read-guard.cjs', pre(pdf, { cwd: proj }), { cwd: proj, env: { GHORC_ROLE: 'lead' } })), true, 'lead .PDF denied'); // ghorc 2 (O11): no lead
 });
 
 test('watchdog: alert state survives a restart; re-alerts only after growth of warnMiB/2 or a level rise', () => {

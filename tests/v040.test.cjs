@@ -51,7 +51,9 @@ test('A1: round-robin over 8 paths, 4 passes: the 4th read of every path is deni
 test('A2: Edit of path A resets only A', () => {
   const s = sid();
   const cwd = tmpProject();
+  for (const n of ['a.txt', 'b.txt']) fs.writeFileSync(path.join(cwd, n), n);
   for (let i = 0; i < 3; i++) for (const n of ['a.txt', 'b.txt']) rg(read(s, cwd, n));
+  fs.writeFileSync(path.join(cwd, 'a.txt'), 'a.txt, edited'); // ghorc 2 (O10): the edit changes A, which starts a new count for A only
   rg({ hook_event_name: 'PostToolUse', session_id: s, cwd, agent_id: 'ag1', tool_name: 'Edit', tool_input: { file_path: 'a.txt' } });
   assert.equal(isDeny(rg(read(s, cwd, 'a.txt'))), false, 'a reset');
   assert.equal(isDeny(rg(read(s, cwd, 'b.txt'))), true, 'b not reset');

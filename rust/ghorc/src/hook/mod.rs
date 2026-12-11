@@ -4,7 +4,11 @@
 //! takes the output flag first — the main thread or the 2 s deadline thread — prints it.
 
 pub mod config;
+mod confine;
+pub mod paths;
+mod read_guard;
 mod rules;
+mod secret;
 
 use std::io::{Read, Write};
 use std::panic::AssertUnwindSafe;
@@ -33,7 +37,7 @@ pub enum Decision {
     Text(String),
 }
 
-fn cannot_decide(what: &str) -> Decision {
+pub(crate) fn cannot_decide(what: &str) -> Decision {
     Decision::Deny(
         0,
         "ghorc-hook",
@@ -122,7 +126,10 @@ pub fn watchdog<W: Write>(out: &Output<W>, state: &State, guard: bool, deadline:
         std::thread::sleep(deadline - now);
     }
     let d = if guard && state.config.load(Ordering::Acquire) != 1 {
-        cannot_decide("no decision within 2 s")
+        match confine::deadline_text() {
+            Some(t) => Decision::Deny(1, "context-guard", t),
+            None => cannot_decide("no decision within 2 s"),
+        }
     } else {
         Decision::Allow
     };
@@ -207,6 +214,17 @@ pub fn decide(
     let file = match config::find_config(&cwd, var("CLAUDE_PROJECT_DIR")) {
         Ok(Some(file)) => file,
         Ok(None) => {
+            // F3: a subagent of a session that has seen confinement on stays confined when the file is gone
+            if event == "PreToolUse"
+                && let Ok(v) = &input
+                && confine::has_record(v, &state.tmp)
+            {
+                state.config.store(2, Ordering::Release);
+                return std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    confine::without_config(v, &cwd, var, &state.tmp, proc_cwd)
+                }))
+                .unwrap_or_else(|_| cannot_decide("internal error"));
+            }
             state.config.store(1, Ordering::Release);
             return Decision::Allow;
         }
@@ -230,7 +248,7 @@ pub fn decide(
     let guarded = std::panic::catch_unwind(AssertUnwindSafe(|| {
         let cfg = config::load(&file, Some(&state.tmp));
         match event {
-            "PreToolUse" => pre_tool_use(input, &cfg, var),
+            "PreToolUse" => pre_tool_use(input, &cfg, var, &state.tmp, proc_cwd),
             "SessionStart" => session_start(&cfg),
             _ => Decision::Allow,
         }
@@ -246,6 +264,8 @@ fn pre_tool_use(
     input: Result<Value, &'static str>,
     cfg: &config::Config,
     var: &dyn Fn(&str) -> Option<String>,
+    tmp: &Path,
+    proc_cwd: &Path,
 ) -> Decision {
     let d = match input {
         Err(what) => cannot_decide(what),
@@ -253,7 +273,7 @@ fn pre_tool_use(
         Ok(v) if !v.get("tool_input").is_some_and(Value::is_object) => {
             cannot_decide("tool_input is not an object")
         }
-        Ok(v) => rules::pre_tool_use(&v, cfg, var),
+        Ok(v) => rules::pre_tool_use(&v, cfg, var, tmp, proc_cwd),
     };
     match (d, &cfg.invalid) {
         (Decision::Deny(rule, script, reason), Some(why)) => {
