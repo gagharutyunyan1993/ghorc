@@ -6,7 +6,7 @@
 //! Only a `queued` run is started, so a run is never started twice.
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::check::rfc3339;
 use super::core::{Core, Due, Executor};
@@ -15,22 +15,30 @@ use crate::proto::*;
 
 /// One candidate of the shared queue.
 enum Item {
-    Run(Box<RunRow>),
+    Run(QueuedRun),
     Lease(LeaseRow),
 }
 
 impl Item {
     fn class(&self) -> SlotClass {
         match self {
-            Item::Run(r) => r.rec.slot,
+            Item::Run(r) => r.slot,
             Item::Lease(l) => l.lease.class,
+        }
+    }
+
+    /// Memory the attempt may take (`limits.memory_mib`; a lease takes none of its own).
+    fn limit_mib(&self) -> u64 {
+        match self {
+            Item::Run(r) => r.memory_mib,
+            Item::Lease(_) => 0,
         }
     }
 
     /// Priority first (a lease has 0), then arrival.
     fn rank(&self) -> (Reverse<i32>, u64) {
         match self {
-            Item::Run(r) => (Reverse(r.rec.priority), r.order),
+            Item::Run(r) => (Reverse(r.priority), r.order),
             Item::Lease(l) => (Reverse(0), l.order),
         }
     }
@@ -44,15 +52,38 @@ impl Item {
     }
 }
 
-/// Slots in use: runs `starting` or `running`, and held leases.
+/// A start is not seen in the free memory right away: for this long the limit of an attempt
+/// the core started is reserved (protocol: free memory "under the limit of the attempt").
+const RESERVE_MS: u64 = 60_000;
+
+/// Slots in use: runs `starting` or `running`, and held leases; and the memory the machine
+/// does not show yet.
 struct Usage {
     used: u32,
     heavy: u32,
     by_project: BTreeMap<String, u32>,
+    /// Free memory as read now, less `reserved_mib`; `None`: unknown, nothing waits for it.
+    free_mib: Option<u64>,
+}
+
+impl Usage {
+    /// Takes the slot (and the reserve) of an attempt or lease that just started.
+    fn take(&mut self, item: &Item) {
+        self.used += 1;
+        self.heavy += u32::from(item.class() == SlotClass::Heavy);
+        if let Item::Run(r) = item {
+            *self.by_project.entry(r.project.clone()).or_default() += 1;
+        }
+        if let Some(free) = &mut self.free_mib {
+            *free = free.saturating_sub(item.limit_mib());
+        }
+    }
 }
 
 impl<S: Store, E: Executor> Core<S, E> {
-    fn usage(&self) -> Result<Usage> {
+    /// `past`: `now` is a moment already gone (an end or expiry found late). What the machine
+    /// reports now says nothing about it, so nothing that needs free memory starts then.
+    fn usage(&mut self, now: u64, past: bool) -> Result<Usage> {
         let states = [RunState::Starting, RunState::Running];
         let q = RunQuery {
             states: Some(&states),
@@ -62,33 +93,46 @@ impl<S: Store, E: Executor> Core<S, E> {
             used: 0,
             heavy: 0,
             by_project: BTreeMap::new(),
+            free_mib: None,
         };
+        let mut reserved = 0u64;
+        let mut live = BTreeSet::new();
         for row in self.store.query_runs(&q)? {
             u.used += 1;
             u.heavy += u32::from(row.rec.slot == SlotClass::Heavy);
+            let key = (row.rec.project.clone(), row.rec.run_id.clone());
+            let at = self.started.get(&key).copied();
+            if at.is_some_and(|at| now.saturating_sub(at) < RESERVE_MS) {
+                reserved += row.rec.limits.memory_mib;
+            }
+            live.insert(key);
             *u.by_project.entry(row.rec.project).or_default() += 1;
         }
+        // What is not started any more, or started long ago, is in the measurement.
+        self.started
+            .retain(|k, at| live.contains(k) && now.saturating_sub(*at) < RESERVE_MS);
         for l in self.store.leases()? {
             if l.lease.state == LeaseState::Held {
                 u.used += 1;
                 u.heavy += u32::from(l.lease.class == SlotClass::Heavy);
             }
         }
+        if self.min_free_mib > 0 {
+            let free = self.host.free_memory_mib();
+            u.free_mib = free.map(|free| {
+                if past {
+                    0
+                } else {
+                    free.saturating_sub(reserved)
+                }
+            });
+        }
         Ok(u)
     }
 
     /// Queued runs and waiting leases in start order.
-    fn queue(&self) -> Result<Vec<Item>> {
-        let states = [RunState::Queued];
-        let q = RunQuery {
-            states: Some(&states),
-            ..RunQuery::ALL
-        };
-        let runs = self
-            .store
-            .query_runs(&q)?
-            .into_iter()
-            .map(|r| Item::Run(Box::new(r)));
+    fn queue(&self, queued: Vec<QueuedRun>) -> Result<Vec<Item>> {
+        let runs = queued.into_iter().map(Item::Run);
         let waiting = (self.store.leases()?.into_iter())
             .filter(|l| l.lease.state == LeaseState::Waiting)
             .map(Item::Lease);
@@ -97,19 +141,14 @@ impl<S: Store, E: Executor> Core<S, E> {
         Ok(all)
     }
 
-    fn low_memory(&self) -> bool {
-        let floor = self.opts.min_free_memory_mib;
-        floor > 0 && self.host.free_memory_mib().is_some_and(|free| free < floor)
-    }
-
     /// Why `item` cannot start now, in the order the reasons are reported: machine slots, the
-    /// project's limit, the heavy slot, free memory.
-    fn block(&self, item: &Item, usage: &Usage, low_memory: bool) -> Option<WaitReason> {
+    /// project's limit, the heavy slot, free memory (the threshold plus the limit of the item).
+    fn block(&self, item: &Item, usage: &Usage) -> Option<WaitReason> {
         if usage.used >= self.opts.slots {
             return Some(WaitReason::MachineSlots);
         }
         if let Item::Run(r) = item {
-            let running = usage.by_project.get(&r.rec.project).copied().unwrap_or(0);
+            let running = usage.by_project.get(&r.project).copied().unwrap_or(0);
             if running >= self.opts.project_limit {
                 return Some(WaitReason::ProjectLimit);
             }
@@ -117,85 +156,114 @@ impl<S: Store, E: Executor> Core<S, E> {
         if item.class() == SlotClass::Heavy && usage.heavy >= self.opts.heavy_slots {
             return Some(WaitReason::HeavySlot);
         }
-        low_memory.then_some(WaitReason::Memory)
+        let need = self.min_free_mib.saturating_add(item.limit_mib());
+        (usage.free_mib.is_some_and(|free| free < need)).then_some(WaitReason::Memory)
     }
 
-    /// Starts queued work while slots allow, then records why the rest waits. `run_queued`
-    /// goes out only for a run that is still queued after this pass.
+    /// Starts queued work while slots allow, then records why the rest waits. The queue is read
+    /// once: usage only grows during the pass, so one walk in start order finds what starts,
+    /// and a reason is written only when it changed. `run_queued` goes out only for a run that
+    /// is still queued after this pass.
     pub fn schedule(&mut self, now: u64) -> Result<()> {
-        let low_memory = self.low_memory();
-        while !self.draining {
-            let usage = self.usage()?;
-            let pick = (self.queue()?.into_iter())
-                .find(|i| i.in_time(now) && self.block(i, &usage, low_memory).is_none());
-            match pick {
-                Some(Item::Run(row)) => self.start_run(*row, now)?,
-                Some(Item::Lease(l)) => self.grant(l, now)?,
-                None => break,
-            }
-        }
-        let usage = self.usage()?;
-        for item in self.queue()? {
+        let queued = self.store.queued_runs()?;
+        self.schedule_at(now, false, queued)
+    }
+
+    /// `schedule` over the queued runs `queued` as they are now.
+    pub(super) fn schedule_at(
+        &mut self,
+        now: u64,
+        past: bool,
+        queued: Vec<QueuedRun>,
+    ) -> Result<()> {
+        let mut usage = self.usage(now, past)?;
+        for item in self.queue(queued)? {
             let reason = if self.draining {
-                WaitReason::Draining
+                Some(WaitReason::Draining)
+            } else if item.in_time(now) {
+                self.block(&item, &usage)
             } else {
-                (self.block(&item, &usage, low_memory)).unwrap_or(WaitReason::MachineSlots)
+                // Past its `start_within_s`: it expires, it does not start.
+                self.block(&item, &usage).or(Some(WaitReason::MachineSlots))
+            };
+            let Some(reason) = reason else {
+                let started = match &item {
+                    Item::Run(r) => self.start_run(r, now)?,
+                    Item::Lease(l) => self.grant(l.clone(), now)?,
+                };
+                if started {
+                    usage.take(&item);
+                }
+                continue;
             };
             match item {
-                Item::Run(r) => {
-                    self.store
-                        .set_wait_reason(&r.rec.project, &r.rec.run_id, reason, now)?;
+                Item::Run(r) if r.wait_reason != Some(reason) => {
+                    let (project, run_id) = (&r.project, &r.run_id);
+                    self.store.set_wait_reason(project, run_id, reason, now)?;
                 }
                 Item::Lease(mut l) if l.lease.wait_reason != Some(reason) => {
                     l.lease.wait_reason = Some(reason);
                     self.store.atomic(|s| s.put_lease(&l))?;
                 }
-                Item::Lease(_) => {}
+                _ => {}
             }
         }
         Ok(())
     }
 
-    fn grant(&mut self, mut l: LeaseRow, now: u64) -> Result<()> {
+    fn grant(&mut self, mut l: LeaseRow, now: u64) -> Result<bool> {
         l.lease.state = LeaseState::Held;
         l.lease.wait_reason = None;
         l.lease.granted_at = Some(rfc3339(now));
-        self.store.atomic(|s| s.put_lease(&l))
+        self.store.atomic(|s| s.put_lease(&l))?;
+        Ok(true)
     }
 
     /// `queued` -> `starting` -> `running`; the process is created between the two writes.
-    fn start_run(&mut self, row: RunRow, now: u64) -> Result<()> {
-        let (project, run_id) = (row.rec.project.clone(), row.rec.run_id.clone());
+    /// `true`: the attempt holds a slot now (a failed start does not).
+    fn start_run(&mut self, queued: &QueuedRun, now: u64) -> Result<bool> {
+        let (project, run_id) = (queued.project.clone(), queued.run_id.clone());
         if !self.store.begin_start(&project, &run_id)? {
             return Err(StoreError(format!("{project}/{run_id} is not queued")));
         }
+        let row = (self.store.run(&project, &run_id)?)
+            .ok_or_else(|| StoreError(format!("{project}/{run_id} is gone")))?;
+        self.started.insert((project.clone(), run_id.clone()), now);
         match self.exec.start(&row, now) {
             Err((code, message)) => {
                 let outcome = Outcome::StartFailed { code, message };
                 self.store.finish_run(&project, &run_id, now, outcome)?;
+                self.started.remove(&(project, run_id));
+                Ok(false)
             }
             Ok(launched) => {
                 let deadline = rfc3339(launched.deadline_ms);
                 let pid = launched.pid;
                 self.store
                     .mark_running(&project, &run_id, now, pid, &deadline)?;
+                Ok(true)
             }
         }
-        Ok(())
     }
 
     /// Brings the state up to `now`: forgets sessions and heartbeat records past their keep
     /// time, drops the leases of dead wrappers, expires every queued run whose `start_within_s`
-    /// passed and finishes every virtual-time attempt that is due, in time order, starting
-    /// queued work as slots free up. Each change is stamped with the moment it was due.
+    /// passed and finishes every virtual-time attempt that is due, in time order.
+    /// Each change is stamped with the moment it was due, and the queue is walked at that
+    /// moment (slots only: the memory read now is not the memory of then, so a start that
+    /// needs it waits for `tick`, which schedules at `now`, and never takes a past moment).
     pub fn advance(&mut self, now: u64) -> Result<()> {
+        self.advance_view(now).map(drop)
+    }
+
+    /// `advance`, and the queued runs as it left them: `tick` schedules over the same read.
+    pub(super) fn advance_view(&mut self, now: u64) -> Result<Vec<QueuedRun>> {
         self.forget_stale(now)?;
-        if self.sweep_leases()? > 0 {
-            self.schedule(now)?;
-        }
+        self.sweep_leases()?;
         loop {
+            let queued = self.store.queued_runs()?;
             let end = self.exec.peek_due(now);
-            let expiry = self.next_expiry(now)?;
+            let expiry = Self::next_expiry(now, &queued);
             let ends_first = match (&end, &expiry) {
                 (Some(d), Some(x)) => (d.at_ms, d.order) <= (x.at_ms, x.order),
                 (Some(_), None) => true,
@@ -210,7 +278,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                     ..
                 }) = end
                 else {
-                    return Ok(());
+                    return Ok(queued);
                 };
                 self.store.finish_run(&project, &run_id, at_ms, outcome)?;
                 self.exec.forget(&project, &run_id);
@@ -223,32 +291,27 @@ impl<S: Store, E: Executor> Core<S, E> {
                     .finish_run(&x.project, &x.run_id, x.at_ms, outcome)?;
                 x.at_ms
             } else {
-                return Ok(());
+                return Ok(queued);
             };
-            self.schedule(at)?;
+            let queued = self.store.queued_runs()?;
+            self.schedule_at(at, at < now, queued)?;
         }
     }
 
     /// The queued run whose `start_within_s` ran out first.
-    fn next_expiry(&self, now: u64) -> Result<Option<Expiry>> {
-        let states = [RunState::Queued];
-        let q = RunQuery {
-            states: Some(&states),
-            ..RunQuery::ALL
-        };
-        let due = (self.store.query_runs(&q)?.into_iter())
+    fn next_expiry(now: u64, queued: &[QueuedRun]) -> Option<Expiry> {
+        (queued.iter())
             .filter_map(|r| {
                 let at_ms = r.expire_at_ms.filter(|at| *at <= now)?;
                 Some(Expiry {
                     at_ms,
                     order: r.order,
-                    start_within_s: r.rec.start_within_s.unwrap_or(0),
-                    project: r.rec.project,
-                    run_id: r.rec.run_id,
+                    start_within_s: r.start_within_s.unwrap_or(0),
+                    project: r.project.clone(),
+                    run_id: r.run_id.clone(),
                 })
             })
-            .min_by_key(|x| (x.at_ms, x.order));
-        Ok(due)
+            .min_by_key(|x| (x.at_ms, x.order))
     }
 
     /// A session `lost` for SESSION_LOST_KEEP_S is gone (section 4.5), and so is a heartbeat

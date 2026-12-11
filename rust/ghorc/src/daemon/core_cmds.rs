@@ -132,8 +132,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             }
             Submit::Created => {}
         }
-        self.schedule(now)?;
-        self.advance(now)?;
+        self.tick(now)?;
         let run = self.find(&project, &run_id)?.rec;
         to_value(&SubmitResult { created: true, run })
     }
@@ -199,7 +198,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 {
                     self.exec.cancel(&a.project, &a.run_id, now);
                 }
-                self.advance(now)?;
+                self.tick(now)?;
             }
         }
         let run = self.find(&a.project, &a.run_id)?.rec;

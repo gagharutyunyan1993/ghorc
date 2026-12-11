@@ -12,6 +12,8 @@
 //!
 //! The scheduler is in `core_sched.rs`, the commands in `core_cmds.rs`.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
 
 use super::check::*;
@@ -107,6 +109,10 @@ pub trait Host {
     fn creation_ms(&self, pid: u32) -> Option<u64>;
     /// Free physical memory; `None`: unknown, nothing waits for it.
     fn free_memory_mib(&self) -> Option<u64>;
+    /// All physical memory of the machine; `None`: unknown, the threshold is used as given.
+    fn total_memory_mib(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// The host of the stand-in: it reads no process and no memory; a lease ends with `unhold`.
@@ -134,7 +140,15 @@ pub struct Core<S: Store, E: Executor> {
     pub started_ms: u64,
     /// What the pass of this start did to the database (plan, section 1.7).
     pub boot: DaemonStart,
+    /// Lines for the service log, written once at start (the core has no log of its own): the
+    /// daemon prints them, `doctor` (D6) can show them.
+    pub warnings: Vec<String>,
     pub(super) draining: bool,
+    /// The free-memory threshold in force: `opts.min_free_memory_mib`, at most half of all memory.
+    pub(super) min_free_mib: u64,
+    /// When this core started each attempt in `starting` or `running`: a start is not seen in
+    /// the free memory for a while, so its limit is reserved (`core_sched.rs`).
+    pub(super) started: BTreeMap<(String, String), u64>,
 }
 
 impl<S: Store, E: Executor> Core<S, E> {
@@ -148,6 +162,19 @@ impl<S: Store, E: Executor> Core<S, E> {
         now_ms: u64,
     ) -> Result<Core<S, E>> {
         let boot = store.start_daemon(now_ms)?;
+        let mut warnings = Vec::new();
+        let mut min_free_mib = opts.min_free_memory_mib;
+        // A threshold over half of the memory would hold every attempt and lease back for good.
+        if let Some(total) = host.total_memory_mib()
+            && min_free_mib > total / 2
+        {
+            min_free_mib = total / 2;
+            warnings.push(format!(
+                "free-memory threshold {} MiB is over half of the machine memory ({total} MiB); \
+                 using {min_free_mib} MiB",
+                opts.min_free_memory_mib
+            ));
+        }
         let mut core = Core {
             opts,
             store,
@@ -155,7 +182,10 @@ impl<S: Store, E: Executor> Core<S, E> {
             host,
             started_ms: now_ms,
             boot,
+            warnings,
             draining: false,
+            min_free_mib,
+            started: BTreeMap::new(),
         };
         core.tick(now_ms)?;
         Ok(core)
@@ -194,8 +224,8 @@ impl<S: Store, E: Executor> Core<S, E> {
     /// dead wrappers (`advance`), then the queue (`schedule`: a slot, memory or a lease freed).
     /// The daemon calls it on every request and from its clock.
     pub fn tick(&mut self, now_ms: u64) -> Result<()> {
-        self.advance(now_ms)?;
-        self.schedule(now_ms)
+        let queued = self.advance_view(now_ms)?;
+        self.schedule_at(now_ms, false, queued)
     }
 
     fn encode(&self, mut response: Response<Value>) -> Vec<u8> {
@@ -296,8 +326,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             Command::Unhold(a) => {
                 let unheld = self.store.atomic(|s| s.remove_lease(&a.key))?;
                 if unheld {
-                    self.schedule(now)?;
-                    self.advance(now)?;
+                    self.tick(now)?;
                 }
                 to_value(&UnholdResult { unheld })
             }

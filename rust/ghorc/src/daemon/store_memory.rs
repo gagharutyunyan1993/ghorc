@@ -165,6 +165,15 @@ impl Store for MemoryStore {
         Ok(rows.into_iter().take(q.limit).cloned().collect())
     }
 
+    fn queued_runs(&self) -> Result<Vec<QueuedRun>> {
+        let mut rows: Vec<QueuedRun> = (self.state.runs.values())
+            .filter(|r| r.rec.state == RunState::Queued)
+            .map(QueuedRun::of)
+            .collect();
+        rows.sort_by_key(|r| r.order);
+        Ok(rows)
+    }
+
     fn runs_finished_before(&self, ms: u64) -> Result<Vec<(String, String)>> {
         Ok((self.state.runs.iter())
             .filter(|(_, r)| r.finished_ms.is_some_and(|t| t < ms))

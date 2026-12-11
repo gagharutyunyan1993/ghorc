@@ -25,6 +25,8 @@ type Make<'a, S> = &'a dyn Fn() -> S;
 struct Quiet {
     started: Vec<String>,
     cancelled: Vec<String>,
+    /// Ends of virtual-time attempts a test schedules (`peek_due`).
+    due: Vec<Due>,
 }
 
 impl Executor for Quiet {
@@ -39,6 +41,16 @@ impl Executor for Quiet {
     fn cancel(&mut self, _project: &str, run_id: &str, _now_ms: u64) {
         self.cancelled.push(run_id.to_string());
     }
+
+    fn peek_due(&self, now_ms: u64) -> Option<Due> {
+        let due = self.due.iter().filter(|d| d.at_ms <= now_ms);
+        due.min_by_key(|d| (d.at_ms, d.order)).cloned()
+    }
+
+    fn forget(&mut self, project: &str, run_id: &str) {
+        self.due
+            .retain(|d| !(d.project == project && d.run_id == run_id));
+    }
 }
 
 /// A host the test controls: which wrappers live, and how much memory is free.
@@ -47,6 +59,7 @@ struct Machine {
     /// pid -> creation time of the processes that are alive.
     alive: Arc<Mutex<BTreeMap<u32, u64>>>,
     free_mib: Arc<Mutex<Option<u64>>>,
+    total_mib: Arc<Mutex<Option<u64>>>,
 }
 
 impl Host for Machine {
@@ -58,6 +71,9 @@ impl Host for Machine {
     }
     fn free_memory_mib(&self) -> Option<u64> {
         *self.free_mib.lock().unwrap()
+    }
+    fn total_memory_mib(&self) -> Option<u64> {
+        *self.total_mib.lock().unwrap()
     }
 }
 
@@ -327,13 +343,182 @@ fn memory_waits_while_low<S: Store>(make: Make<S>) {
     assert_eq!(r["result"]["run"]["wait_reason"], "memory");
     assert!(c.exec.started.is_empty());
     // Memory frees up: the next request starts it, nothing is asked of the run.
-    *machine.free_mib.lock().unwrap() = Some(30 * 1024);
+    *machine.free_mib.lock().unwrap() = Some(40 * 1024);
     let got = call(&mut c, 5, "get", json!({"project": "p", "run_id": "a"}));
     assert_eq!(got["result"]["run"]["state"], "running", "{got}");
     // Unknown free memory waits for nothing.
     *machine.free_mib.lock().unwrap() = None;
     call(&mut c, 6, "submit", run_args("p", "b"));
     assert_eq!(state_of(&c, "p", "b").state, RunState::Running);
+}
+
+fn limited(project: &str, id: &str, mib: u64) -> Value {
+    let mut args = run_args(project, id);
+    args["limits"] = json!({ "memory_mib": mib });
+    args
+}
+
+fn memory_boot<S: Store>(make: Make<S>, free_gib: u64) -> (Core<S, Quiet>, Machine) {
+    let o = CoreOptions {
+        min_free_memory_mib: 24 * 1024,
+        ..opts(32)
+    };
+    let machine = Machine::default();
+    *machine.free_mib.lock().unwrap() = Some(free_gib * 1024);
+    (boot(make(), &machine, o, T0), machine)
+}
+
+fn waiting_for_memory<S: Store>(c: &Core<S, Quiet>, n: usize) -> usize {
+    let ids = (0..n).map(|i| format!("r{i}"));
+    let waits = |id: String| state_of(c, "p", &id).wait_reason == Some(WaitReason::Memory);
+    ids.filter(|id| waits(id.clone())).count()
+}
+
+/// Free memory must cover the threshold plus the limit of the attempt, less what the attempts
+/// started a moment ago will still take: separate requests one after another start no more than
+/// fit (50 GiB free, 24 GiB threshold, 8000 MiB each: three), and after a minute the
+/// measurement is trusted again.
+fn memory_counts_the_limit_of_each_attempt<S: Store>(make: Make<S>) {
+    let (mut c, _machine) = memory_boot(make, 50);
+    for i in 0..11 {
+        call(&mut c, i, "submit", limited("p", &format!("r{i}"), 8000));
+    }
+    assert_eq!(c.exec.started, ["r0", "r1", "r2"]);
+    assert_eq!(waiting_for_memory(&c, 11), 8);
+    // A request that changes nothing starts nothing more.
+    call(&mut c, 30, "get", json!({"project": "p", "run_id": "r5"}));
+    assert_eq!(c.exec.started.len(), 3);
+    // 60 s on, the three are in the measurement: the next three start.
+    call(&mut c, 62, "get", json!({"project": "p", "run_id": "r5"}));
+    assert_eq!(c.exec.started, ["r0", "r1", "r2", "r3", "r4", "r5"]);
+}
+
+/// The same in one pass: eleven queued while memory was short, then one request.
+fn memory_counts_the_limit_in_one_pass<S: Store>(make: Make<S>) {
+    let (mut c, machine) = memory_boot(make, 8);
+    for i in 0..11 {
+        call(&mut c, 0, "submit", limited("p", &format!("r{i}"), 8000));
+    }
+    assert!(c.exec.started.is_empty());
+    *machine.free_mib.lock().unwrap() = Some(50 * 1024);
+    call(&mut c, 1, "get", json!({"project": "p", "run_id": "r5"}));
+    assert_eq!(c.exec.started, ["r0", "r1", "r2"]);
+    assert_eq!(waiting_for_memory(&c, 11), 8);
+}
+
+fn memory_waits_for_the_limit_of_the_attempt<S: Store>(make: Make<S>) {
+    // 25 GiB free over a 24 GiB threshold: 1000 MiB fit, 60000 MiB and the default do not.
+    let (mut c, _machine) = memory_boot(make, 25);
+    call(&mut c, 0, "submit", limited("p", "big", 60_000));
+    call(&mut c, 0, "submit", run_args("p", "default"));
+    call(&mut c, 0, "submit", limited("p", "small", 1000));
+    assert_eq!(
+        state_of(&c, "p", "big").wait_reason,
+        Some(WaitReason::Memory)
+    );
+    assert_eq!(
+        state_of(&c, "p", "default").wait_reason,
+        Some(WaitReason::Memory)
+    );
+    assert_eq!(state_of(&c, "p", "small").state, RunState::Running);
+}
+
+/// A tick that comes late finds an end and an expiry of an hour ago: the end frees the slot
+/// of then, and the memory of now is not the memory of then, so the queued attempt does not
+/// start in the past; it expires at its moment, and no stamp runs backwards.
+fn a_late_tick_does_not_start_in_the_past<S: Store>(make: Make<S>) {
+    let o = CoreOptions {
+        min_free_memory_mib: 24 * 1024,
+        ..opts(1)
+    };
+    let machine = Machine::default();
+    *machine.free_mib.lock().unwrap() = Some(100 * 1024);
+    let mut c = boot(make(), &machine, o, T0);
+    call(&mut c, 0, "submit", limited("p", "a", 1000));
+    c.exec.due.push(Due {
+        at_ms: T0 + 50_000,
+        order: 0,
+        project: "p".into(),
+        run_id: "a".into(),
+        outcome: Outcome::Succeeded,
+    });
+    let mut b = limited("p", "b", 1000);
+    b["start_within_s"] = json!(100);
+    call(&mut c, 1, "submit", b);
+    assert_eq!(
+        state_of(&c, "p", "b").wait_reason,
+        Some(WaitReason::MachineSlots)
+    );
+    let got = call(&mut c, 3600, "get", json!({"project": "p", "run_id": "b"}));
+    let run = &got["result"]["run"];
+    assert_eq!(run["state"], "finished", "{got}");
+    assert_eq!(
+        run["outcome"],
+        json!({"kind": "expired", "start_within_s": 100})
+    );
+    assert_eq!(run["finished_at"], rfc3339(T0 + 101_000));
+    assert_eq!(c.exec.started, ["a"]);
+    let events = c.store.events_after(0, usize::MAX).unwrap();
+    assert!(
+        events.windows(2).all(|w| w[0].at <= w[1].at),
+        "stamps go back: {events:?}"
+    );
+}
+
+fn a_threshold_over_half_of_the_memory_is_halved<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    *machine.free_mib.lock().unwrap() = Some(10 * 1024);
+    *machine.total_mib.lock().unwrap() = Some(16 * 1024);
+    let o = CoreOptions {
+        min_free_memory_mib: 24 * 1024,
+        ..opts(4)
+    };
+    let mut c = boot(make(), &machine, o, T0);
+    assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+    assert!(c.warnings[0].contains("24576") && c.warnings[0].contains("8192"));
+    // 10 GiB free over an 8 GiB threshold: 1000 MiB start (the whole 24 GiB would hold it).
+    call(&mut c, 0, "submit", limited("p", "a", 1000));
+    assert_eq!(state_of(&c, "p", "a").state, RunState::Running);
+    call(&mut c, 0, "submit", limited("p", "b", 3000));
+    assert_eq!(state_of(&c, "p", "b").wait_reason, Some(WaitReason::Memory));
+    // A threshold within half of the memory, or none, is left alone and says nothing.
+    for floor in [8 * 1024, 0] {
+        let o = CoreOptions {
+            min_free_memory_mib: floor,
+            ..opts(4)
+        };
+        assert!(boot(make(), &machine, o, T0).warnings.is_empty());
+    }
+}
+
+/// Measure, not a rule of the suite: SQLite with 2000 queued runs, `get` and `submit` each.
+/// Before the change (review of d762c52, debug build): get 86 ms, submit 175 ms; after: 8.5 and 18.8.
+/// Run with `cargo test --lib -- --ignored queue_of_2000 --nocapture`.
+#[test]
+#[ignore = "timing"]
+fn queue_of_2000_is_cheap_on_sqlite() {
+    let dir = TempDir::new();
+    let store = SqliteStore::open(&dir.0.join("q.db"), 100, 1).unwrap();
+    let mut c = boot(store, &Machine::default(), opts(0), T0);
+    for i in 0..2000 {
+        let id = format!("r{i}");
+        c.store.submit_run(rec("p", &id), None, None).unwrap();
+    }
+    call(&mut c, 0, "get", json!({"project": "p", "run_id": "r0"}));
+    let timed = |c: &mut Core<SqliteStore, Quiet>, at: u64, cmd: &str, args: Value| {
+        let t = std::time::Instant::now();
+        call(c, at, cmd, args);
+        t.elapsed().as_secs_f64() * 1000.0
+    };
+    let get = timed(&mut c, 1, "get", json!({"project": "p", "run_id": "r1"}));
+    let submit = timed(&mut c, 2, "submit", run_args("p", "extra"));
+    eprintln!("2000 queued, SQLite: get {get:.1} ms, submit {submit:.1} ms");
+    // `get` reads the queue once (8 ms of a debug build); `submit` ticks twice. Guards a return
+    // of the per-record cost; the aim for `submit` is 15 ms (see the report of the round).
+    assert!(
+        get <= 15.0 && submit <= 25.0,
+        "get {get} ms, submit {submit} ms"
+    );
 }
 
 // ---------------------------------------------------------------- leases
@@ -655,6 +840,11 @@ both!(
     project_limit_waits,
     reasons_come_in_order,
     memory_waits_while_low,
+    memory_counts_the_limit_of_each_attempt,
+    memory_counts_the_limit_in_one_pass,
+    memory_waits_for_the_limit_of_the_attempt,
+    a_late_tick_does_not_start_in_the_past,
+    a_threshold_over_half_of_the_memory_is_halved,
     lease_ends_with_its_wrapper,
     restart_sweeps_leases,
     drain_stops_the_queue,

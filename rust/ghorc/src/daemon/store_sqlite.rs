@@ -290,6 +290,49 @@ impl Store for SqliteStore {
         texts.iter().map(|t| from_json(t)).collect()
     }
 
+    fn queued_runs(&self) -> Result<Vec<QueuedRun>> {
+        // One `json_extract` with several paths reads the record once and answers an array.
+        let sql = "SELECT project, run_id, ord, json_extract(data, '$.rec.priority', \
+                   '$.rec.slot', '$.rec.wait_reason', '$.rec.limits.memory_mib', \
+                   '$.expire_at_ms', '$.rec.start_within_s') \
+                   FROM runs WHERE state = 'queued' ORDER BY ord";
+        type Fields = (
+            i32,
+            SlotClass,
+            Option<WaitReason>,
+            u64,
+            Option<u64>,
+            Option<u64>,
+        );
+        let mut stmt = db(self.conn.prepare_cached(sql))?;
+        let rows = db(stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+            .and_then(|(p, id, ord)| Ok((p, id, ord, r.get::<_, String>(3)?)))
+        }))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (project, run_id, order, fields) = db(row)?;
+            let (priority, slot, wait_reason, memory_mib, expire_at_ms, start_within_s): Fields =
+                from_json(&fields)?;
+            out.push(QueuedRun {
+                project,
+                run_id,
+                order: order as u64,
+                priority,
+                slot,
+                wait_reason,
+                memory_mib,
+                expire_at_ms,
+                start_within_s,
+            });
+        }
+        Ok(out)
+    }
+
     fn runs_finished_before(&self, ms: u64) -> Result<Vec<(String, String)>> {
         let sql = "SELECT project, run_id FROM runs WHERE finished_ms < ?1";
         self.pairs(sql, [int(ms)])

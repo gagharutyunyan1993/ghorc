@@ -34,14 +34,22 @@ impl Host for SystemHost {
     }
 
     fn free_memory_mib(&self) -> Option<u64> {
-        let mut status = MEMORYSTATUSEX {
-            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-            ..unsafe { std::mem::zeroed() }
-        };
-        // SAFETY: `status` is a valid out-pointer with `dwLength` set.
-        let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
-        (ok != 0).then_some(status.ullAvailPhys / (1024 * 1024))
+        memory_status().map(|s| s.ullAvailPhys / (1024 * 1024))
     }
+
+    fn total_memory_mib(&self) -> Option<u64> {
+        memory_status().map(|s| s.ullTotalPhys / (1024 * 1024))
+    }
+}
+
+fn memory_status() -> Option<MEMORYSTATUSEX> {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: `status` is a valid out-pointer with `dwLength` set.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (ok != 0).then_some(status)
 }
 
 #[cfg(test)]
@@ -72,5 +80,10 @@ mod tests {
         let host = SystemHost;
         assert!(!host.is_alive(0xFFFF_FFF0, 1_000));
         assert!(host.free_memory_mib().is_some_and(|m| m > 0));
+        let (free, total) = (
+            host.free_memory_mib().unwrap(),
+            host.total_memory_mib().unwrap(),
+        );
+        assert!(total >= free / 2 && total > 0);
     }
 }
