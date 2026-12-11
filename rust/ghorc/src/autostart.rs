@@ -17,27 +17,32 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::daemon::check::{now_ms, rfc3339};
 use crate::daemon::server::{ServerOptions, default_alarm_cmd};
-use crate::proto::{EffectiveLimits, PROTO};
-use crate::run::{self, Hooks, Spec};
+use crate::daemon::{alarm, store::parse_rfc3339};
+use crate::proto::PROTO;
+use crate::run;
 use crate::transport;
 
 /// The check is silent for this long after it has called the alarm command.
 const ALARM_EVERY_MS: u64 = 60 * 60 * 1000;
-/// More daemon starts than this in 24 hours is a crash loop.
+/// More daemon starts than this in 24 hours is a crash loop; it is told once per growth of the number.
 const RESTARTS_MAX: u64 = 1;
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+/// A service whose log ends with its start line this young is still starting, not dead.
+const STARTING_MS: u64 = 60 * 1000;
 const CHECK_EVERY: &str = "PT5M";
-const USAGE: &str = "usage: ghorc install|uninstall|doctor [--prefix NAME] [--home DIR] [--pipe NAME] [--alarm-cmd JSON_ARRAY]\n  doctor [--alarm]; --prefix names the tasks <NAME>-daemon and <NAME>-check (default ghorc)";
+const USAGE: &str = "usage: ghorc install|uninstall|doctor [--prefix NAME] [--home DIR] [--pipe NAME] [--alarm-cmd JSON_ARRAY]\n  doctor [--alarm]; uninstall [--force]; --prefix names the tasks <NAME>-daemon and <NAME>-check (default ghorc);\n  another prefix than ghorc needs --home, --pipe and --alarm-cmd";
 
 pub fn main(args: &[String]) -> i32 {
     let Some((verb, rest)) = args.split_first() else {
         eprintln!("{USAGE}");
         return 2;
     };
-    let (mut prefix, mut alarm) = ("ghorc".to_string(), false);
+    let (mut prefix, mut alarm, mut force) = ("ghorc".to_string(), false, false);
     let (mut passed, mut it) = (Vec::new(), rest.iter());
     while let Some(a) = it.next() {
         match a.as_str() {
             "--alarm" if verb == "doctor" => alarm = true,
+            "--force" if verb == "uninstall" => force = true,
             "--prefix" => prefix = it.next().cloned().unwrap_or_default(),
             _ => passed.push(a.clone()),
         }
@@ -49,7 +54,7 @@ pub fn main(args: &[String]) -> i32 {
     };
     let result = match verb.as_str() {
         "install" => install(&prefix, &passed),
-        "uninstall" => uninstall(&prefix),
+        "uninstall" => uninstall(&o, &prefix, force),
         "doctor" if alarm => check_alarm(&o, &prefix),
         "doctor" => doctor(&o, &prefix),
         _ => Err(USAGE.to_string()),
@@ -118,6 +123,7 @@ fn xml(s: &str) -> String {
 /// The definition of one task: `trigger` is the XML of its triggers, `restart` adds the restart
 /// after a failure (one instance at a time, no time limit, no stop on the battery in both).
 fn task_xml(user: &str, trigger: &str, restart: bool, exe: &Path, args: &[String]) -> String {
+    // It fires only when the program could not start, not on its exit code (the check restarts).
     let restart = match restart {
         true => "<RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>",
         false => "",
@@ -169,6 +175,11 @@ fn check_args(prefix: &str, passed: &[String]) -> Vec<String> {
 
 /// Registers both tasks; again and again without an error and without a second copy (`/f`).
 fn install(prefix: &str, passed: &[String]) -> Result<(), String> {
+    // A test prefix must not reach the real profile: its alarm command is the real Telegram one.
+    let flags = ["--home", "--pipe", "--alarm-cmd"];
+    if prefix != "ghorc" && !flags.iter().all(|f| passed.chunks(2).any(|p| p[0] == *f)) {
+        return Err(format!("prefix {prefix} needs {}", flags.join(", ")));
+    }
     let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
     let exe = exe.with_file_name("ghorcd.exe");
     if !exe.exists() {
@@ -194,19 +205,29 @@ fn install(prefix: &str, passed: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Removes both tasks (one that is not there is not an error); the data stays.
-fn uninstall(prefix: &str) -> Result<(), String> {
-    for task in tasks(prefix) {
-        if exists(&task) {
-            schtasks(&["/delete", "/tn", &task, "/f"])?;
-        }
+/// Removes both tasks (one that is not there is not an error) and ends the service with its task,
+/// but not one with attempts in flight unless `force`; the data stays.
+fn uninstall(o: &ServerOptions, prefix: &str, force: bool) -> Result<(), String> {
+    let found: Vec<String> = tasks(prefix).into_iter().filter(|t| exists(t)).collect();
+    let busy = probe(&o.pipe).map_or(0, |(_, busy)| busy);
+    if busy > 0 && !found.is_empty() && !force {
+        return Err(format!(
+            "the service has {busy} attempt(s) in flight; --force ends them"
+        ));
     }
-    println!("removed {} and {}", tasks(prefix)[0], tasks(prefix)[1]);
+    for task in &found {
+        let _ = schtasks(&["/end", "/tn", task]);
+        schtasks(&["/delete", "/tn", task, "/f"])?;
+    }
+    match found.is_empty() {
+        true => println!("nothing to remove"),
+        false => println!("removed {}", found.join(" and ")),
+    }
     Ok(())
 }
 
-/// `hello` and `status` of the service: the number of its starts in 24 hours.
-fn probe(pipe: &str) -> Result<u64, String> {
+/// `hello` and `status` of the service: its starts in 24 hours and its attempts in flight.
+fn probe(pipe: &str) -> Result<(u64, u64), String> {
     let ask = |cmd: &str| -> Result<Value, String> {
         let req = json!({"proto": PROTO, "id": "doctor", "cmd": cmd, "args": {}});
         let wait = (Duration::from_secs(2), Duration::from_secs(5));
@@ -219,9 +240,13 @@ fn probe(pipe: &str) -> Result<u64, String> {
         }
     };
     ask("hello")?;
-    Ok(ask("status")?["daemon"]["restarts_24h"]
-        .as_u64()
-        .unwrap_or(0))
+    let status = ask("status")?;
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    let runs = &status["runs"];
+    Ok((
+        n(&status["daemon"]["restarts_24h"]),
+        n(&runs["starting"]) + n(&runs["running"]),
+    ))
 }
 
 /// The warnings the service wrote at its last start.
@@ -248,7 +273,7 @@ fn doctor(o: &ServerOptions, prefix: &str) -> Result<(), String> {
         }
     };
     match probe(&o.pipe) {
-        Ok(n) => line(
+        Ok((n, _)) => line(
             n <= RESTARTS_MAX,
             format!("the service answers; {n} start(s) in 24 hours"),
         ),
@@ -272,34 +297,20 @@ fn doctor(o: &ServerOptions, prefix: &str) -> Result<(), String> {
     bad.first().map_or(Ok(()), |first| Err(first.clone()))
 }
 
-/// The alarm command with the alert on stdin, in the way the service calls it (no window, its own
-/// Job, 60 s); its exit code, or an error.
+/// The alarm command with the alert on stdin, as the service calls it (`alarm::start_command`);
+/// its exit code, or an error. When the state directory is the broken part the alert goes from the
+/// temp directory.
 fn call_alarm(o: &ServerOptions, kind: &str, why: &str) -> Result<(), String> {
-    let dir = o.home.join("alarm");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("alarm directory: {e}"))?;
-    let files = ["in", "out", "err"].map(|e| dir.join(format!("doctor.{e}")));
     let alert = json!({"kind": kind, "project": "", "message": why,
                        "since": rfc3339(now_ms()), "count": 1});
-    std::fs::write(&files[0], alert.to_string()).map_err(|e| format!("alarm input: {e}"))?;
+    let cmd = o.alarm_cmd.clone().unwrap_or_else(default_alarm_cmd);
     let daemon: Vec<(String, String)> = std::env::vars().collect();
-    let spec = Spec {
-        cmd: o.alarm_cmd.clone().unwrap_or_else(default_alarm_cmd),
-        cwd: dir,
-        stdin: Some(files[0].clone()),
-        env: run::build_env(None, "ghorc", "doctor", &daemon),
-        limits: EffectiveLimits {
-            memory_mib: 256,
-            cpu_max_percent: 20,
-            processes_warn: 16,
-            processes_max: 32,
-            log_max_bytes: 16 * 1024,
-        },
-        timeout_s: crate::daemon::alarm::COMMAND_S,
-        stdout_log: files[1].clone(),
-        stderr_log: files[2].clone(),
-    };
-    let ended = run::start(&spec, Hooks::default()).map_err(|e| e.message)?;
-    let end = Instant::now() + Duration::from_secs(crate::daemon::alarm::COMMAND_S + 10);
+    let env = run::build_env(None, "ghorc", "doctor", &daemon);
+    let start =
+        |dir: &Path| alarm::start_command(&cmd, dir, "doctor", &alert, &env, alarm::COMMAND_S);
+    let temp = std::env::temp_dir().join(format!("ghorc-alarm-{}", std::process::id()));
+    let (ended, files) = start(&o.home.join("alarm")).or_else(|_| start(&temp))?;
+    let end = Instant::now() + Duration::from_secs(alarm::COMMAND_S + 10);
     let done = loop {
         let s = ended.snapshot();
         if s.finished || Instant::now() > end {
@@ -307,56 +318,81 @@ fn call_alarm(o: &ServerOptions, kind: &str, why: &str) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    let code = done.exit_code;
     files.iter().for_each(|f| drop(std::fs::remove_file(f)));
-    match code {
+    let _ = std::fs::remove_dir(&temp);
+    match done.exit_code {
         Some(0) => Ok(()),
         c => Err(format!("the alarm command ended with {c:?}")),
     }
 }
 
-/// Whether the service ended by a `drain` (a decision, not a failure): its last log line says so.
-fn drained(home: &Path) -> bool {
+/// The last line of the log of the service (it holds no secrets), or an empty one.
+fn last_line(home: &Path) -> String {
     let log = std::fs::read_to_string(home.join("service.log")).unwrap_or_default();
-    log.lines()
-        .last()
-        .is_some_and(|l| l.ends_with(" stop Drained"))
+    log.lines().last().unwrap_or("").to_string()
 }
 
 /// From the task of the check: nothing while the service is alive and calm; else the alarm
-/// command, once an hour at most. The scheduler restarts a task only when it cannot start it, not
-/// when it ends with a failure (checked on this machine), so a dead service that did not end by
-/// a `drain` is started again from here by running its task.
+/// command, once an hour at most (a crash loop: once per growth of the number of starts). Silent
+/// too: a service that is starting (its start line is younger than a minute) and one that ended
+/// by a `drain`, which is a decision. The scheduler restarts a task only when it cannot start it,
+/// not when it ends with a failure (checked on this machine), so another dead service is started
+/// again from here by running its task.
 fn check_alarm(o: &ServerOptions, prefix: &str) -> Result<(), String> {
-    let (kind, why) = match probe(&o.pipe) {
-        Err(e) => (
-            "daemon_down",
-            format!("the ghorc service does not answer: {e}"),
-        ),
-        Ok(n) if n > RESTARTS_MAX => (
+    let now = now_ms();
+    let last = last_line(&o.home);
+    let (kind, why, starts) = match probe(&o.pipe) {
+        Err(e) => {
+            let young = (last.split_once(' '))
+                .filter(|(_, rest)| rest.starts_with("start pid="))
+                .and_then(|(t, _)| parse_rfc3339(t));
+            if last.ends_with(" stop Drained")
+                || young.is_some_and(|t| now.saturating_sub(t) < STARTING_MS)
+            {
+                return Ok(());
+            }
+            let _ = schtasks(&["/run", "/tn", &tasks(prefix)[0]]);
+            (
+                "daemon_down",
+                format!("the ghorc service does not answer: {e}"),
+                0,
+            )
+        }
+        Ok((n, _)) if n > RESTARTS_MAX => (
             "daemon_restarts",
             format!("the ghorc service started {n} times in 24 hours"),
+            n,
         ),
         Ok(_) => return Ok(()),
     };
-    if kind == "daemon_down" && !drained(&o.home) {
-        let _ = schtasks(&["/run", "/tn", &tasks(prefix)[0]]);
-    }
-    let created = !o.home.exists();
-    std::fs::create_dir_all(&o.home).map_err(|e| format!("state directory: {e}"))?;
-    if created {
-        crate::daemon::acl::secure_dir(&o.home, true)?;
-    }
+    // The stamp: the moment of the last call and the number of starts it told. A moment in the
+    // future (a clock set back, a broken file) is no stamp.
     let stamp = o.home.join("doctor-alarm.txt");
-    let last = std::fs::read_to_string(&stamp)
-        .ok()
-        .and_then(|t| t.trim().parse::<u64>().ok());
-    let now = now_ms();
-    if last.is_some_and(|at| now < at.saturating_add(ALARM_EVERY_MS)) {
+    let text = std::fs::read_to_string(&stamp).unwrap_or_default();
+    let field = |i| {
+        text.split_whitespace()
+            .nth(i)
+            .and_then(|t| t.parse::<u64>().ok())
+    };
+    let age = field(0).filter(|at| *at <= now).map(|at| now - at);
+    let told = field(1).unwrap_or(0);
+    if age.is_some_and(|a| a < ALARM_EVERY_MS)
+        || (kind == "daemon_restarts" && age.is_some_and(|a| a < DAY_MS) && starts <= told)
+    {
         return Ok(());
     }
+    // A state directory that cannot be made keeps no stamp, and the alarm is called all the same.
+    let created = !o.home.exists();
+    let home_ok = std::fs::create_dir_all(&o.home).is_ok()
+        && (!created || crate::daemon::acl::secure_dir(&o.home, true).is_ok());
     // The moment is written first: a command that hangs or fails is not called again at once.
-    std::fs::write(&stamp, now.to_string()).map_err(|e| format!("{}: {e}", stamp.display()))?;
+    if home_ok {
+        let _ = std::fs::write(&stamp, format!("{now} {starts}"));
+    }
+    let why = match last.is_empty() {
+        true => why,
+        false => format!("{why}; last line of service.log: {last}"),
+    };
     call_alarm(o, kind, &why)
 }
 
