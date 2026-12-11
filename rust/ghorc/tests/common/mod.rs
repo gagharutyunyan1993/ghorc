@@ -1,0 +1,161 @@
+//! Helpers shared by the run tests. Every test owns its job, its directory and its PIDs; the
+//! limits stay small because the machine is shared (at most 256 MiB, 32 processes).
+
+#![allow(dead_code)]
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use ghorc::proto::EffectiveLimits;
+use ghorc::run::{self, Spec};
+
+pub const STUB: &str = env!("CARGO_BIN_EXE_ghorc-stub");
+
+/// A fresh directory for one test.
+pub fn dir(name: &str) -> PathBuf {
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("run")
+        .join(format!("{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).expect("test dir");
+    d
+}
+
+pub fn limits() -> EffectiveLimits {
+    EffectiveLimits {
+        memory_mib: 256,
+        cpu_max_percent: 50,
+        processes_warn: 16,
+        processes_max: 32,
+        log_max_bytes: 1 << 20,
+    }
+}
+
+/// The daemon environment as the run module sees it.
+pub fn daemon_env() -> Vec<(String, String)> {
+    std::env::vars().collect()
+}
+
+/// A run of the stub with `args`; `STUB_PIDS` points to `<dir>/pids`.
+pub fn spec(name: &str, args: &[&str]) -> Spec {
+    let d = dir(name);
+    let mut env = run::build_env(None, "test", name, &daemon_env());
+    env.push((
+        "STUB_PIDS".into(),
+        pidfile(&d).to_string_lossy().into_owned(),
+    ));
+    let mut cmd = vec![STUB.to_string()];
+    cmd.extend(args.iter().map(|s| s.to_string()));
+    Spec {
+        cmd,
+        cwd: d.clone(),
+        stdin: None,
+        env,
+        limits: limits(),
+        timeout_s: 60,
+        stdout_log: d.join("stdout.log"),
+        stderr_log: d.join("stderr.log"),
+    }
+}
+
+pub fn pidfile(dir: &std::path::Path) -> PathBuf {
+    dir.join("pids")
+}
+
+pub fn pids_of(spec: &Spec) -> PathBuf {
+    pidfile(&spec.cwd)
+}
+
+/// One line of the pid file: `<role> <pid> <creation time>`, or `phase <name>`.
+#[derive(Debug, Clone)]
+pub struct Record {
+    pub role: String,
+    pub pid: u32,
+    pub created: u64,
+}
+
+pub fn lines(pidfile: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(pidfile)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn records(pidfile: &std::path::Path) -> Vec<Record> {
+    lines(pidfile)
+        .iter()
+        .filter_map(|l| {
+            let mut it = l.split(' ');
+            let role = it.next()?.to_string();
+            let pid = it.next()?.parse().ok()?;
+            let created = it.next()?.parse().ok()?;
+            Some(Record { role, pid, created })
+        })
+        .collect()
+}
+
+/// Waits until `pred` holds for the lines of the pid file.
+pub fn wait_lines(
+    pidfile: &std::path::Path,
+    timeout: Duration,
+    pred: impl Fn(&[String]) -> bool,
+) -> bool {
+    let end = Instant::now() + timeout;
+    while Instant::now() < end {
+        if pred(&lines(pidfile)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    pred(&lines(pidfile))
+}
+
+pub fn count(lines: &[String], role: &str) -> usize {
+    lines
+        .iter()
+        .filter(|l| l.split(' ').next() == Some(role))
+        .count()
+}
+
+/// Every process the pid file names is dead within 2 s of `t0`, checked by PID and creation
+/// time; then, after a pause, again (a late record would name a process that escaped).
+/// Returns the number of distinct processes checked.
+pub fn assert_dead_within_2s(pidfile: &std::path::Path, t0: Instant, min: usize) -> usize {
+    let deadline = t0 + Duration::from_secs(2);
+    loop {
+        let alive: Vec<Record> = records(pidfile)
+            .into_iter()
+            .filter(|r| run::is_alive(r.pid, r.created))
+            .collect();
+        if alive.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "alive 2 s after the kill: {alive:?}\n{:?}",
+            lines(pidfile)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let all = records(pidfile);
+    let alive: Vec<&Record> = all
+        .iter()
+        .filter(|r| run::is_alive(r.pid, r.created))
+        .collect();
+    assert!(alive.is_empty(), "alive after the recheck: {alive:?}");
+    let mut distinct: Vec<(u32, u64)> = all.iter().map(|r| (r.pid, r.created)).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert!(
+        distinct.len() >= min,
+        "expected at least {min} processes: {:?}",
+        lines(pidfile)
+    );
+    distinct.len()
+}
+
+pub fn stdout(spec: &Spec) -> String {
+    std::fs::read_to_string(&spec.stdout_log).unwrap_or_default()
+}
