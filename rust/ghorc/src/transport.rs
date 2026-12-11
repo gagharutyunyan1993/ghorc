@@ -1,0 +1,224 @@
+//! Transport of `docs/v2/protocol.md` sections 1 and 2: one frame per line, one request and one
+//! response per connection. Client call and server loop; what the server answers is up to the
+//! handler (the real daemon later, the mock server now).
+
+use std::io::{self, Read, Write};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use crate::pipe::{self, PipeListener};
+use crate::proto::{ENV_PIPE, MAX_FRAME_BYTES, PIPE_PREFIX};
+
+/// Client waits this long for a free pipe instance.
+pub const CONNECT_WAIT: Duration = Duration::from_secs(2);
+/// Client waits this long for the response frame.
+pub const REPLY_WAIT: Duration = Duration::from_secs(10);
+/// Server waits this long for the request frame.
+pub const REQUEST_WAIT: Duration = Duration::from_secs(5);
+
+/// Pipe of this account: `GHORC_PIPE`, else `\\.\pipe\ghorc-<USERNAME>`.
+pub fn pipe_name() -> String {
+    if let Some(name) = std::env::var(ENV_PIPE).ok().filter(|n| !n.is_empty()) {
+        return name;
+    }
+    let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_string());
+    format!("{PIPE_PREFIX}{user}")
+}
+
+#[derive(Debug)]
+pub enum FrameError {
+    /// More than `MAX_FRAME_BYTES` (newline included) without a newline.
+    TooLarge,
+    /// The peer closed before a complete frame arrived.
+    Closed,
+    TimedOut,
+    Io(io::Error),
+}
+
+/// Reads one frame and returns it without the trailing `\n`. Bytes after the newline are dropped:
+/// a connection carries one request and one response.
+pub fn read_frame<R: Read>(reader: &mut R) -> Result<Vec<u8>, FrameError> {
+    let mut frame = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => return Err(FrameError::Closed),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err(FrameError::TimedOut),
+            Err(e) => return Err(FrameError::Io(e)),
+        };
+        match chunk[..n].iter().position(|&b| b == b'\n') {
+            Some(at) => {
+                if frame.len() + at + 1 > MAX_FRAME_BYTES {
+                    return Err(FrameError::TooLarge);
+                }
+                frame.extend_from_slice(&chunk[..at]);
+                return Ok(frame);
+            }
+            None => {
+                frame.extend_from_slice(&chunk[..n]);
+                if frame.len() + 1 > MAX_FRAME_BYTES {
+                    return Err(FrameError::TooLarge);
+                }
+            }
+        }
+    }
+}
+
+/// Writes `line` and the closing `\n` in one go. `line` must be compact JSON (no newline).
+pub fn write_frame<W: Write>(writer: &mut W, line: &[u8]) -> io::Result<()> {
+    if line.contains(&b'\n') || line.len() + 1 > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "frame has a newline or is over the size limit",
+        ));
+    }
+    let mut buf = Vec::with_capacity(line.len() + 1);
+    buf.extend_from_slice(line);
+    buf.push(b'\n');
+    writer.write_all(&buf)
+}
+
+/// Why a call produced no response frame. All of them are `daemon_unavailable` for the caller:
+/// the request may or may not have been executed.
+#[derive(Debug)]
+pub enum CallError {
+    /// No pipe of this name.
+    NoDaemon,
+    /// No free instance within `CONNECT_WAIT`.
+    Busy,
+    /// Connection broke, response timed out or response was malformed or too large.
+    Lost(String),
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CallError::NoDaemon => f.write_str("no daemon on the pipe"),
+            CallError::Busy => f.write_str("pipe busy"),
+            CallError::Lost(why) => write!(f, "connection lost: {why}"),
+        }
+    }
+}
+
+/// Sends one request frame and returns the response frame (without `\n`).
+pub fn call(pipe_name: &str, request: &[u8]) -> Result<Vec<u8>, CallError> {
+    call_with(pipe_name, request, CONNECT_WAIT, REPLY_WAIT)
+}
+
+pub fn call_with(
+    pipe_name: &str,
+    request: &[u8],
+    connect_wait: Duration,
+    reply_wait: Duration,
+) -> Result<Vec<u8>, CallError> {
+    let mut pipe = pipe::connect(pipe_name, connect_wait).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => CallError::NoDaemon,
+        io::ErrorKind::TimedOut => CallError::Busy,
+        _ => CallError::Lost(e.to_string()),
+    })?;
+    pipe.set_timeout(reply_wait);
+    write_frame(&mut pipe, request).map_err(|e| CallError::Lost(e.to_string()))?;
+    read_frame(&mut pipe).map_err(|e| {
+        CallError::Lost(match e {
+            FrameError::TooLarge => "response frame too large".to_string(),
+            FrameError::Closed => "closed before the response".to_string(),
+            FrameError::TimedOut => "response timed out".to_string(),
+            FrameError::Io(e) => e.to_string(),
+        })
+    })
+}
+
+/// What the server got from one connection.
+pub enum Incoming<'a> {
+    /// A complete request frame, without `\n`.
+    Frame(&'a [u8]),
+    /// The request frame was over the size limit.
+    TooLarge,
+}
+
+/// Answers one connection: `Some(frame)` is written and the connection closed; `None` closes the
+/// connection without a response (the daemon died, or a test wants a lost reply).
+pub type Handler = dyn Fn(Incoming) -> Option<Vec<u8>> + Send + Sync;
+
+pub use crate::pipe::PipeListener as Listener;
+
+/// Binds the pipe. Fails with `AddrInUse` when another daemon holds the name.
+pub fn bind(pipe_name: &str) -> io::Result<Listener> {
+    PipeListener::bind(pipe_name)
+}
+
+/// Serves connections forever, one thread per connection. Returns only on a listener error.
+pub fn serve(mut listener: Listener, handler: Arc<Handler>) -> io::Result<()> {
+    loop {
+        let mut pipe = listener.accept()?;
+        let handler = Arc::clone(&handler);
+        thread::spawn(move || {
+            pipe.set_timeout(REQUEST_WAIT);
+            let answer = match read_frame(&mut pipe) {
+                Ok(frame) => handler(Incoming::Frame(&frame)),
+                Err(FrameError::TooLarge) => handler(Incoming::TooLarge),
+                // The client never finished its frame: nothing to answer.
+                Err(_) => None,
+            };
+            if let Some(answer) = answer {
+                pipe.set_timeout(REQUEST_WAIT);
+                let _ = write_frame(&mut pipe, &answer);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn frame_roundtrip_drops_the_tail() {
+        let mut wire = Vec::new();
+        write_frame(&mut wire, br#"{"a":1}"#).unwrap();
+        assert_eq!(wire, b"{\"a\":1}\n");
+        wire.extend_from_slice(b"junk after");
+        assert_eq!(read_frame(&mut Cursor::new(wire)).unwrap(), br#"{"a":1}"#);
+    }
+
+    #[test]
+    fn frame_limit_counts_the_newline() {
+        let mut ok = vec![b'x'; MAX_FRAME_BYTES - 1];
+        ok.push(b'\n');
+        assert_eq!(
+            read_frame(&mut Cursor::new(ok)).unwrap().len(),
+            MAX_FRAME_BYTES - 1
+        );
+        let mut big = vec![b'x'; MAX_FRAME_BYTES];
+        big.push(b'\n');
+        assert!(matches!(
+            read_frame(&mut Cursor::new(big)),
+            Err(FrameError::TooLarge)
+        ));
+        let no_newline = vec![b'x'; MAX_FRAME_BYTES + 10];
+        assert!(matches!(
+            read_frame(&mut Cursor::new(no_newline)),
+            Err(FrameError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn eof_before_newline_is_closed() {
+        assert!(matches!(
+            read_frame(&mut Cursor::new(b"{\"a\"".to_vec())),
+            Err(FrameError::Closed)
+        ));
+    }
+
+    #[test]
+    fn write_refuses_newline_and_oversize() {
+        let mut out = Vec::new();
+        assert!(write_frame(&mut out, b"a\nb").is_err());
+        assert!(write_frame(&mut out, &vec![b'x'; MAX_FRAME_BYTES]).is_err());
+        assert!(out.is_empty());
+    }
+}

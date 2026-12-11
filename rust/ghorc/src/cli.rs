@@ -1,0 +1,271 @@
+//! `ghorc <cmd> [arguments] [--json]` (`docs/v2/protocol.md`, section 7): builds one request,
+//! sends it over the pipe and prints the response. Exit codes: 0, 1, 2, 75.
+
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use serde_json::{Map, Value, json};
+
+use crate::proto::{ErrorBody, ErrorCode, PROTO, exit};
+use crate::transport;
+
+const COMMANDS: [&str; 11] = [
+    "hello",
+    "submit",
+    "get",
+    "list",
+    "cancel",
+    "logs",
+    "events",
+    "heartbeat",
+    "drain",
+    "status",
+    "session",
+];
+
+/// Flags that fill one field of `args`: (flag, field, is a number).
+const FIELD_FLAGS: [(&str, &str, bool); 7] = [
+    ("--project", "project", false),
+    ("--run-id", "run_id", false),
+    ("--after", "after", true),
+    ("--limit", "limit", true),
+    ("--stream", "stream", false),
+    ("--offset", "offset", true),
+    ("--tail", "tail_bytes", true),
+];
+
+const USAGE: &str = "usage: ghorc <cmd> [--json] [--args FILE|-] [--project P] [--run-id R] \
+[--after N] [--limit N] [--stream S] [--offset N] [--tail N]\n\
+cmd: hello submit get list cancel logs events heartbeat drain status session\n\
+--request FILE is the same as --args FILE";
+
+struct Invocation {
+    cmd: String,
+    json: bool,
+    args: Map<String, Value>,
+}
+
+/// Runs the CLI; returns the exit code. `stdin` is read only for `--args -`.
+pub fn run(
+    argv: &[String],
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    if matches!(
+        argv.first().map(String::as_str),
+        Some("--version" | "version")
+    ) {
+        let _ = writeln!(stdout, "ghorc {} (proto {PROTO})", crate::VERSION);
+        return exit::OK;
+    }
+    let inv = match parse(argv, stdin) {
+        Ok(inv) => inv,
+        Err(message) => {
+            let _ = writeln!(stderr, "ghorc: {message}\n{USAGE}");
+            return exit::USAGE;
+        }
+    };
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let id = format!(
+        "cli-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let request = json!({ "proto": PROTO, "id": id, "cmd": inv.cmd, "args": inv.args });
+    let request = serde_json::to_vec(&request).expect("request serializes");
+
+    let pipe = transport::pipe_name();
+    let frame = match transport::call(&pipe, &request) {
+        Ok(frame) => frame,
+        Err(why) => {
+            let _ = writeln!(stderr, "ghorc: {why}");
+            // The request may or may not have been executed (section 2).
+            let error = ErrorBody::new(
+                ErrorCode::DaemonUnavailable,
+                format!("no answer from the daemon at {pipe}: {why}"),
+            )
+            .with_details(json!({ "pipe": pipe }));
+            let envelope = json!({ "proto": PROTO, "id": id, "ok": false, "error": error });
+            return print(&inv, &envelope.to_string(), &envelope, stdout, stderr);
+        }
+    };
+    let text = String::from_utf8_lossy(&frame).into_owned();
+    match serde_json::from_str::<Value>(&text) {
+        Ok(v) if v.get("ok").is_some_and(Value::is_boolean) => {
+            print(&inv, &text, &v, stdout, stderr)
+        }
+        _ => {
+            // Not a response frame: report it as a daemon fault, the same request is safe to repeat.
+            let error = ErrorBody::new(ErrorCode::Internal, "daemon sent a malformed response");
+            let envelope = json!({ "proto": PROTO, "id": id, "ok": false, "error": error });
+            print(&inv, &envelope.to_string(), &envelope, stdout, stderr)
+        }
+    }
+}
+
+/// Prints the response and returns the exit code derived from it. `raw` is the frame to print
+/// with `--json`; `v` is its parsed form.
+fn print(
+    inv: &Invocation,
+    raw: &str,
+    v: &Value,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let ok = v.get("ok").and_then(Value::as_bool) == Some(true);
+    if inv.json {
+        let _ = writeln!(stdout, "{raw}");
+    } else if ok {
+        let result = v.get("result").unwrap_or(&Value::Null);
+        let _ = writeln!(
+            stdout,
+            "{}",
+            serde_json::to_string_pretty(result).unwrap_or_default()
+        );
+    } else {
+        let error = v.get("error");
+        let field = |name| {
+            error
+                .and_then(|e| e.get(name))
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+        };
+        let _ = writeln!(stderr, "error {}: {}", field("code"), field("message"));
+    }
+    if ok {
+        return exit::OK;
+    }
+    // The exit code follows `retry`, not the list of codes (section 7). Unknown means: try later.
+    match v.pointer("/error/retry").and_then(Value::as_str) {
+        Some("never") => exit::FAILED,
+        _ => exit::LATER,
+    }
+}
+
+fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
+    let (cmd, rest) = argv.split_first().ok_or("no command")?;
+    if !COMMANDS.contains(&cmd.as_str()) {
+        return Err(format!("unknown command {cmd:?}"));
+    }
+    let mut json = false;
+    let mut source: Option<String> = None;
+    let mut flags: Vec<(&'static str, Value)> = Vec::new();
+    let mut it = rest.iter();
+    while let Some(flag) = it.next() {
+        if flag == "--json" {
+            json = true;
+        } else if flag == "--args" || flag == "--request" {
+            let path = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+            if source.replace(path.clone()).is_some() {
+                return Err("--args and --request may be given once, together at most once".into());
+            }
+        } else if let Some((_, field, numeric)) = FIELD_FLAGS.iter().find(|(f, _, _)| f == flag) {
+            let text = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+            let value = if *numeric {
+                let n: u64 = text
+                    .parse()
+                    .map_err(|_| format!("{flag}: not a non-negative integer: {text}"))?;
+                json!(n)
+            } else {
+                json!(text)
+            };
+            if flags.iter().any(|(name, _)| name == field) {
+                return Err(format!("{flag} given twice"));
+            }
+            flags.push((field, value));
+        } else {
+            return Err(format!("unknown argument {flag:?}"));
+        }
+    }
+
+    let mut args = match source {
+        None => Map::new(),
+        Some(path) => {
+            let text = if path == "-" {
+                let mut s = String::new();
+                stdin
+                    .read_to_string(&mut s)
+                    .map_err(|e| format!("cannot read stdin: {e}"))?;
+                s
+            } else {
+                std::fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?
+            };
+            // `from_str` rejects a BOM, which the protocol does not allow either.
+            match serde_json::from_str::<Value>(&text) {
+                Ok(Value::Object(map)) => map,
+                Ok(_) => return Err(format!("{path}: the arguments must be a JSON object")),
+                Err(e) => return Err(format!("{path}: not JSON: {e}")),
+            }
+        }
+    };
+    for (field, value) in flags {
+        if args.contains_key(field) {
+            return Err(format!("{field} is both a flag and in the arguments file"));
+        }
+        args.insert(field.to_string(), value);
+    }
+    Ok(Invocation {
+        cmd: cmd.clone(),
+        json,
+        args,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_ok(argv: &[&str]) -> Invocation {
+        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        parse(&argv, &mut std::io::empty()).expect("parses")
+    }
+
+    fn parse_err(argv: &[&str]) -> String {
+        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        parse(&argv, &mut std::io::empty()).err().expect("fails")
+    }
+
+    #[test]
+    fn flags_fill_args() {
+        let inv = parse_ok(&["get", "--project", "demo", "--run-id", "t1", "--json"]);
+        assert!(inv.json);
+        assert_eq!(
+            Value::Object(inv.args),
+            json!({"project": "demo", "run_id": "t1"})
+        );
+        let inv = parse_ok(&["events", "--after", "7", "--limit", "5"]);
+        assert_eq!(Value::Object(inv.args), json!({"after": 7, "limit": 5}));
+        let inv = parse_ok(&["logs", "--tail", "100"]);
+        assert_eq!(Value::Object(inv.args), json!({"tail_bytes": 100}));
+    }
+
+    #[test]
+    fn bad_calls_are_usage_errors() {
+        assert!(parse_err(&["frobnicate"]).contains("unknown command"));
+        assert!(parse_err(&["get", "--bogus"]).contains("unknown argument"));
+        assert!(parse_err(&["events", "--after", "x"]).contains("not a non-negative"));
+        assert!(parse_err(&["get", "--project"]).contains("needs a value"));
+        assert!(parse_err(&["get", "--args", "Z:/nope.json"]).contains("cannot read"));
+        assert!(parse_err(&[]).contains("no command"));
+    }
+
+    #[test]
+    fn flag_and_args_file_with_one_field_clash() {
+        let dir = std::env::temp_dir().join(format!("ghorc-cli-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("args.json");
+        std::fs::write(&file, r#"{"project":"a"}"#).unwrap();
+        let path = file.to_str().unwrap();
+        assert!(parse_err(&["get", "--args", path, "--project", "b"]).contains("both"));
+        let inv = parse_ok(&["get", "--request", path, "--run-id", "r"]);
+        assert_eq!(
+            Value::Object(inv.args),
+            json!({"project": "a", "run_id": "r"})
+        );
+        std::fs::write(&file, "[1]").unwrap();
+        assert!(parse_err(&["get", "--args", path]).contains("JSON object"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

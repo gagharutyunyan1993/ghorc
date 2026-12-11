@@ -1,0 +1,263 @@
+//! Transport and CLI against the mock server on a private pipe, in this process.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ghorc::mock::{self, Mock, MockOptions};
+use ghorc::proto::MAX_FRAME_BYTES;
+use ghorc::transport::{self, CallError};
+use serde_json::{Value, json};
+
+static N: AtomicU32 = AtomicU32::new(0);
+
+fn unique_pipe() -> String {
+    format!(
+        r"\\.\pipe\ghorc-test-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Starts a mock server thread on a fresh pipe; the thread lives until the test process ends.
+fn start(opts: MockOptions) -> String {
+    let pipe = unique_pipe();
+    let listener = transport::bind(&pipe).expect("bind");
+    let handler = mock::handler(Arc::new(Mutex::new(Mock::new(
+        MockOptions {
+            pipe: pipe.clone(),
+            ..opts
+        },
+        mock::now_ms(),
+    ))));
+    std::thread::spawn(move || {
+        let _ = transport::serve(listener, handler);
+    });
+    pipe
+}
+
+fn request(cmd: &str, args: Value) -> Vec<u8> {
+    serde_json::to_vec(&json!({"proto": 1, "id": "p-1", "cmd": cmd, "args": args})).unwrap()
+}
+
+fn ask(pipe: &str, cmd: &str, args: Value) -> Value {
+    let out = transport::call(pipe, &request(cmd, args)).expect("answer");
+    serde_json::from_slice(&out).unwrap()
+}
+
+fn run_args(id: &str) -> Value {
+    json!({"project": "demo", "run_id": id, "cmd": ["mock:sleep", "60"],
+           "cwd": "C:/work", "timeout_s": 3600})
+}
+
+#[test]
+fn request_and_response_roundtrip() {
+    let pipe = start(MockOptions::default());
+    let r = ask(&pipe, "hello", json!({"client": "pipe-test"}));
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["id"], "p-1");
+    assert_eq!(r["result"]["pipe"], pipe);
+    // Several connections in a row and at once.
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let pipe = pipe.clone();
+            std::thread::spawn(move || ask(&pipe, "status", json!({}))["ok"] == true)
+        })
+        .collect();
+    assert!(threads.into_iter().all(|t| t.join().unwrap()));
+}
+
+#[test]
+fn big_response_arrives_whole_after_the_server_closes() {
+    let pipe = start(MockOptions {
+        slots: 1,
+        ..MockOptions::default()
+    });
+    for i in 0..400 {
+        let mut args = run_args(&format!("r{i}"));
+        args["task"] = json!("x".repeat(400));
+        assert_eq!(ask(&pipe, "submit", args)["ok"], true);
+    }
+    let out = transport::call(&pipe, &request("list", json!({"limit": 1000}))).unwrap();
+    assert!(out.len() > 200_000, "response was {} bytes", out.len());
+    let r: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(r["result"]["runs"].as_array().unwrap().len(), 400);
+}
+
+#[test]
+fn no_daemon_is_reported_at_once() {
+    let started = Instant::now();
+    let err = transport::call(&unique_pipe(), &request("hello", json!({}))).unwrap_err();
+    assert!(matches!(err, CallError::NoDaemon), "{err:?}");
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn dropped_reply_is_a_lost_connection_but_the_command_ran() {
+    let pipe = start(MockOptions {
+        drop_reply: [("submit".to_string(), 1)].into(),
+        ..MockOptions::default()
+    });
+    let err = transport::call(&pipe, &request("submit", run_args("a"))).unwrap_err();
+    assert!(matches!(err, CallError::Lost(_)), "{err:?}");
+    let r = ask(&pipe, "submit", run_args("a"));
+    assert_eq!(r["result"]["created"], false);
+}
+
+#[test]
+fn oversized_request_is_invalid_request_with_null_id() {
+    let pipe = start(MockOptions::default());
+    let mut big = br#"{"proto":1,"id":"p","cmd":"status","args":{"pad":""#.to_vec();
+    big.extend(std::iter::repeat_n(b'x', MAX_FRAME_BYTES));
+    big.extend_from_slice(br#""}}"#);
+    // The client refuses to write it, so use the raw pipe: write without the newline guard.
+    let mut p = ghorc::pipe::connect(&pipe, Duration::from_secs(2)).unwrap();
+    p.set_timeout(Duration::from_secs(5));
+    big.push(b'\n');
+    let _ = p.write_all(&big);
+    let out = transport::read_frame(&mut p).unwrap();
+    let r: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(r["error"]["code"], "invalid_request");
+    assert!(r["id"].is_null());
+}
+
+#[test]
+fn second_listener_on_the_same_name_is_refused() {
+    let pipe = start(MockOptions::default());
+    let err = transport::bind(&pipe).err().expect("second bind must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse, "{err}");
+}
+
+#[test]
+fn silent_client_does_not_block_others() {
+    let pipe = start(MockOptions::default());
+    let _idle = ghorc::pipe::connect(&pipe, Duration::from_secs(2)).unwrap();
+    assert_eq!(ask(&pipe, "status", json!({}))["ok"], true);
+}
+
+// ------------------------------------------------------------------ CLI
+
+struct Cli {
+    code: i32,
+    out: String,
+    err: String,
+}
+
+fn cli(pipe: &str, args: &[&str], stdin: Option<&str>) -> Cli {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ghorc"))
+        .args(args)
+        .env("GHORC_PIPE", pipe)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    if let Some(text) = stdin {
+        input.write_all(text.as_bytes()).unwrap();
+    }
+    drop(input);
+    let out = child.wait_with_output().unwrap();
+    Cli {
+        code: out.status.code().unwrap(),
+        out: String::from_utf8(out.stdout).unwrap(),
+        err: String::from_utf8(out.stderr).unwrap(),
+    }
+}
+
+fn one_frame(c: &Cli) -> Value {
+    assert_eq!(c.out.trim_end().lines().count(), 1, "stdout: {:?}", c.out);
+    serde_json::from_str(&c.out).unwrap()
+}
+
+#[test]
+fn cli_exit_codes_and_one_frame_on_stdout() {
+    let pipe = start(MockOptions::default());
+
+    let c = cli(&pipe, &["hello", "--json"], None);
+    assert_eq!(c.code, 0);
+    assert_eq!(one_frame(&c)["ok"], true);
+
+    let c = cli(
+        &pipe,
+        &["submit", "--args", "-", "--json"],
+        Some(&run_args("a").to_string()),
+    );
+    assert_eq!(c.code, 0, "{}", c.err);
+    assert_eq!(one_frame(&c)["result"]["created"], true);
+
+    // retry: never -> 1
+    let c = cli(
+        &pipe,
+        &["get", "--project", "demo", "--run-id", "zz", "--json"],
+        None,
+    );
+    assert_eq!(c.code, 1);
+    assert_eq!(one_frame(&c)["error"]["code"], "not_found");
+    let mut other = run_args("a");
+    other["timeout_s"] = json!(10);
+    let c = cli(
+        &pipe,
+        &["submit", "--args", "-", "--json"],
+        Some(&other.to_string()),
+    );
+    assert_eq!(c.code, 1);
+    assert_eq!(one_frame(&c)["error"]["code"], "conflict");
+
+    // bad invocation -> 2, nothing printed on stdout
+    for bad in [
+        &["frobnicate"][..],
+        &["get", "--bogus"],
+        &["get", "--args", "Z:/no/such.json"],
+    ] {
+        let c = cli(&pipe, bad, None);
+        assert_eq!(c.code, 2, "{bad:?}");
+        assert_eq!(c.out, "");
+    }
+    let c = cli(&pipe, &["submit", "--args", "-"], Some("[1]"));
+    assert_eq!(c.code, 2);
+
+    // human text without --json
+    let c = cli(&pipe, &["status"], None);
+    assert_eq!(c.code, 0);
+    assert!(c.out.contains("\"slots\""));
+}
+
+#[test]
+fn cli_without_daemon_prints_its_own_daemon_unavailable() {
+    let pipe = unique_pipe();
+    let c = cli(&pipe, &["status", "--json"], None);
+    assert_eq!(c.code, 75);
+    let v = one_frame(&c);
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["code"], "daemon_unavailable");
+    assert_eq!(v["error"]["retry"], "later");
+    assert_eq!(v["error"]["details"]["pipe"], pipe);
+    assert!(v["id"].as_str().unwrap().starts_with("cli-"));
+}
+
+#[test]
+fn cli_version_mismatch_is_75_and_dropped_reply_is_75() {
+    let pipe = start(MockOptions {
+        proto: 2,
+        ..MockOptions::default()
+    });
+    let c = cli(&pipe, &["status", "--json"], None);
+    assert_eq!(c.code, 75);
+    assert_eq!(one_frame(&c)["error"]["code"], "version_mismatch");
+    // hello still answers, and exposes the other version
+    let c = cli(&pipe, &["hello", "--json"], None);
+    assert_eq!(c.code, 0);
+    assert_eq!(one_frame(&c)["result"]["proto"], 2);
+
+    let pipe = start(MockOptions {
+        drop_reply: [("status".to_string(), 1)].into(),
+        ..MockOptions::default()
+    });
+    let c = cli(&pipe, &["status", "--json"], None);
+    assert_eq!(c.code, 75);
+    assert_eq!(one_frame(&c)["error"]["code"], "daemon_unavailable");
+    assert_eq!(cli(&pipe, &["status", "--json"], None).code, 0);
+}

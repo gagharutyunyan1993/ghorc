@@ -1,0 +1,351 @@
+//! Windows named pipe, synchronous API on top of overlapped I/O so that every wait has a deadline.
+//!
+//! The pipe is created for the current account only and refuses remote clients
+//! (`docs/v2/protocol.md`, section 1). Nothing here knows about frames or JSON.
+
+use std::io::{self, Read, Write};
+use std::mem::zeroed;
+use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA,
+    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    TokenUser,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, ReadFile,
+    WriteFile,
+};
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, ResetEvent, WaitForSingleObject,
+};
+
+const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+const BUFFER_BYTES: u32 = 64 * 1024;
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn os_error(code: u32) -> io::Error {
+    io::Error::from_raw_os_error(code as i32)
+}
+
+fn last_error() -> io::Error {
+    io::Error::last_os_error()
+}
+
+/// One end of a connected pipe. Reads and writes stop with `TimedOut` at the deadline.
+pub struct Pipe {
+    handle: HANDLE,
+    event: HANDLE,
+    deadline: Option<Instant>,
+}
+
+// The handles are plain kernel objects; a `Pipe` is used by one thread at a time.
+unsafe impl Send for Pipe {}
+
+impl Pipe {
+    fn from_handle(handle: HANDLE) -> io::Result<Pipe> {
+        // Manual-reset event, reused for every operation of this pipe.
+        let event = unsafe { CreateEventW(null(), 1, 0, null()) };
+        if event.is_null() {
+            let err = last_error();
+            unsafe { CloseHandle(handle) };
+            return Err(err);
+        }
+        Ok(Pipe {
+            handle,
+            event,
+            deadline: None,
+        })
+    }
+
+    /// Every following read and write must finish within `timeout` from now.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.deadline = Some(Instant::now() + timeout);
+    }
+
+    fn wait_ms(&self) -> u32 {
+        match self.deadline {
+            None => INFINITE,
+            Some(d) => {
+                let left = d.saturating_duration_since(Instant::now());
+                // Round up so that a sub-millisecond remainder does not become "no wait".
+                (left.as_micros().div_ceil(1000)).min((INFINITE - 1) as u128) as u32
+            }
+        }
+    }
+
+    fn overlapped(&self) -> OVERLAPPED {
+        let mut ov: OVERLAPPED = unsafe { zeroed() };
+        ov.hEvent = self.event;
+        unsafe { ResetEvent(self.event) };
+        ov
+    }
+
+    /// Completes an overlapped call that returned `started` (the BOOL of the call).
+    fn finish(&self, started: i32, ov: &mut OVERLAPPED) -> io::Result<usize> {
+        if started == 0 {
+            let code = unsafe { GetLastError() };
+            if code != ERROR_IO_PENDING {
+                return Err(os_error(code));
+            }
+            let r = unsafe { WaitForSingleObject(self.event, self.wait_ms()) };
+            if r == WAIT_TIMEOUT {
+                // The buffer and `ov` live on the caller's stack: wait for the cancel to land.
+                unsafe { CancelIoEx(self.handle, ov) };
+                let mut n = 0u32;
+                let done = unsafe { GetOverlappedResult(self.handle, ov, &mut n, 1) };
+                if done != 0 && n > 0 {
+                    return Ok(n as usize);
+                }
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            if r != WAIT_OBJECT_0 {
+                return Err(last_error());
+            }
+        }
+        let mut n = 0u32;
+        if unsafe { GetOverlappedResult(self.handle, ov, &mut n, 0) } == 0 {
+            return Err(last_error());
+        }
+        Ok(n as usize)
+    }
+}
+
+impl Read for Pipe {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let len = buf.len().min(BUFFER_BYTES as usize) as u32;
+        let mut ov = self.overlapped();
+        let started = unsafe { ReadFile(self.handle, buf.as_mut_ptr(), len, null_mut(), &mut ov) };
+        match self.finish(started, &mut ov) {
+            Err(e)
+                if matches!(
+                    e.raw_os_error().map(|c| c as u32),
+                    Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED)
+                ) =>
+            {
+                Ok(0)
+            }
+            other => other,
+        }
+    }
+}
+
+impl Write for Pipe {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let len = buf.len().min(BUFFER_BYTES as usize) as u32;
+        let mut ov = self.overlapped();
+        let started = unsafe { WriteFile(self.handle, buf.as_ptr(), len, null_mut(), &mut ov) };
+        match self.finish(started, &mut ov) {
+            Err(e)
+                if matches!(
+                    e.raw_os_error().map(|c| c as u32),
+                    Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED)
+                ) =>
+            {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+            other => other,
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.event);
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+/// Opens the client end. A busy pipe is waited for until `wait` has passed.
+/// `NotFound` means there is no daemon on this name.
+pub fn connect(name: &str, wait: Duration) -> io::Result<Pipe> {
+    let name = wide(name);
+    let deadline = Instant::now() + wait;
+    loop {
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE {
+            return Pipe::from_handle(handle);
+        }
+        let code = unsafe { GetLastError() };
+        if code == ERROR_FILE_NOT_FOUND {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        if code != ERROR_PIPE_BUSY {
+            return Err(os_error(code));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        // Returns when an instance is free or after the remaining time; the loop then tries again.
+        unsafe { WaitNamedPipeW(name.as_ptr(), left.as_millis().clamp(1, 60_000) as u32) };
+    }
+}
+
+/// SDDL that grants everything to the current account and nobody else.
+fn current_account_sddl() -> io::Result<Vec<u16>> {
+    unsafe {
+        let mut token: HANDLE = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(last_error());
+        }
+        let result = (|| {
+            let mut len = 0u32;
+            GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
+            // u64 elements keep the TOKEN_USER structure aligned.
+            let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+            if GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len) == 0 {
+                return Err(last_error());
+            }
+            let user = &*(buf.as_ptr().cast::<TOKEN_USER>());
+            let mut sid_text = null_mut();
+            if ConvertSidToStringSidW(user.User.Sid, &mut sid_text) == 0 {
+                return Err(last_error());
+            }
+            let mut n = 0;
+            while *sid_text.add(n) != 0 {
+                n += 1;
+            }
+            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_text, n));
+            LocalFree(sid_text.cast());
+            Ok(wide(&format!("D:P(A;;GA;;;{sid})")))
+        })();
+        CloseHandle(token);
+        result
+    }
+}
+
+/// Listening side: always holds a pipe instance ready for the next client.
+pub struct PipeListener {
+    name: Vec<u16>,
+    descriptor: PSECURITY_DESCRIPTOR,
+    next: Option<Pipe>,
+}
+
+unsafe impl Send for PipeListener {}
+
+impl PipeListener {
+    /// Creates the first instance. A second listener on the same name fails with `AddrInUse`
+    /// (one daemon per account).
+    pub fn bind(name: &str) -> io::Result<PipeListener> {
+        let sddl = current_account_sddl()?;
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(last_error());
+        }
+        let mut listener = PipeListener {
+            name: wide(name),
+            descriptor,
+            next: None,
+        };
+        listener.next = Some(listener.create(true)?);
+        Ok(listener)
+    }
+
+    fn create(&self, first: bool) -> io::Result<Pipe> {
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.descriptor,
+            bInheritHandle: 0,
+        };
+        let open_mode = PIPE_ACCESS_DUPLEX
+            | FILE_FLAG_OVERLAPPED
+            | if first {
+                FILE_FLAG_FIRST_PIPE_INSTANCE
+            } else {
+                0
+            };
+        let handle = unsafe {
+            CreateNamedPipeW(
+                self.name.as_ptr(),
+                open_mode,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                BUFFER_BYTES,
+                BUFFER_BYTES,
+                0,
+                &attributes,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            let err = last_error();
+            // Access denied on the first instance: the name is taken by another daemon.
+            return Err(if first && err.raw_os_error() == Some(5) {
+                io::Error::new(io::ErrorKind::AddrInUse, "pipe name is already in use")
+            } else {
+                err
+            });
+        }
+        Pipe::from_handle(handle)
+    }
+
+    /// Waits for the next client. The replacement instance is created before waiting, so a
+    /// second client arriving meanwhile finds a free instance.
+    pub fn accept(&mut self) -> io::Result<Pipe> {
+        let fresh = self.create(false)?;
+        let mut pipe = self.next.replace(fresh).expect("listener has an instance");
+        let mut ov = pipe.overlapped();
+        let started = unsafe { ConnectNamedPipe(pipe.handle, &mut ov) };
+        if started == 0 && unsafe { GetLastError() } == ERROR_PIPE_CONNECTED {
+            // The client connected between create and connect: nothing to wait for.
+            return Ok(pipe);
+        }
+        pipe.deadline = None;
+        pipe.finish(started, &mut ov)?;
+        Ok(pipe)
+    }
+}
+
+impl Drop for PipeListener {
+    fn drop(&mut self) {
+        if !self.descriptor.is_null() {
+            unsafe { LocalFree(self.descriptor) };
+        }
+    }
+}
