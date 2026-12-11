@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 'use strict';
-// Runs the cases of one work of docs/v2/hooks-cases.md (П and Р), each file with node --test and a name pattern of its cases.
+// Runs the cases of one work of docs/v2/hooks-cases.md (fates P and R; Cyrillic letters in the manifest), each file with node --test and a name pattern of its cases.
 //   GHORC_HOOK_BIN=<ghorc.exe> node tests/v2/cases.cjs H1     (through the binary)
 //   node tests/v2/cases.cjs H1                               (the same cases on the 1.1.x scripts)
 // The case list is by test title, so a moved line does not lose a case; H2-H4 add their lists here.

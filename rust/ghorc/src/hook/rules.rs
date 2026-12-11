@@ -1,4 +1,4 @@
-//! PreToolUse rules. H1: P6 (the port of `agent-guard.cjs`, with О16 and О17); P1–P5, P7 come
+//! PreToolUse rules. H1: P6 (the port of `agent-guard.cjs`, with O16 and O17); P1–P5, P7 come
 //! in H2 and H3.
 
 use serde_json::Value;
@@ -33,8 +33,8 @@ fn truthy(v: Option<&Value>) -> bool {
 const ROLES: &str = "Use a ghorc role (ghorc:scout for facts about code and git, ghorc:log-reader for logs, ghorc:implementer, ...) with model and effort from the Routing table (skill ghorc:lead)";
 
 /// P6: the main session's Agent calls name a role and a model (`agent-guard.cjs`). The main
-/// session is a call without `agent_id`; `GHORC_ROLE` is not read (О16), so a daemon attempt
-/// (`GHORC_RUN_ID`, no `agent_id`) is under P6 too (О17).
+/// session is a call without `agent_id`; `GHORC_ROLE` is not read (O16), so a daemon attempt
+/// (`GHORC_RUN_ID`, no `agent_id`) is under P6 too (O17).
 fn agent_guard(input: &Value, cfg: &Config) -> Option<String> {
     let tool = input.get("tool_name").and_then(Value::as_str);
     if !matches!(tool, Some("Agent" | "Task")) || truthy(input.get("agent_id")) || !cfg.agent_guard
@@ -136,7 +136,7 @@ mod tests {
             )
             .is_none()
         );
-        // subagents are silent; an empty agent_id is the main session; GHORC_RUN_ID changes nothing (О17)
+        // subagents are silent; an empty agent_id is the main session; GHORC_RUN_ID changes nothing (O17)
         assert!(call(json!({}), json!({"agent_id": "a1"})).is_none());
         assert!(call(json!({}), json!({"agent_id": ""})).is_some());
         assert!(agent_guard(&json!({"tool_name": "Bash", "tool_input": {}}), &c).is_none());

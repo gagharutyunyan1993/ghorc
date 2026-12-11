@@ -156,7 +156,7 @@ test('I4: invalid JSON in the project config: heavy commands are denied for ever
 
 test('I4: a bad regex or a wrong type is a fatal config error with a reason; an unknown key is not', (t) => {
   if (HOOK_BIN) {
-    // ghorc 2 (О19): the same verdicts, seen in the SessionStart line; a pattern valid for JS that neither regex nor fancy-regex
+    // ghorc 2 (O19): the same verdicts, seen in the SessionStart line; a pattern valid for JS that neither regex nor fancy-regex
     // accepts (\cJ, a control character in JS) is a config error too; [^] (any character in JS) is translated, not refused
     const line = (cfg) => runScript('heavy-check-guard.cjs', { hook_event_name: 'SessionStart', session_id: sid(), cwd: tmpProject(cfg) }).out;
     assert.match(line({ heavyCommands: ['(['] }), /^ghorc: config invalid: heavyCommands\[0\]: regex does not compile/m);

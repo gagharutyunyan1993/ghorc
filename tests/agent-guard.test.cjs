@@ -52,7 +52,7 @@ test('silent for subagents, workers, projects without a config, and with agentGu
   const bad = { subagent_type: 'Explore', prompt: 'x' };
   assert.equal(guard(call(tmpProject(), bad, { agent_id: 'a1' })).out, '');
   if (HOOK_BIN) {
-    // ghorc 2 (О16, О17): GHORC_ROLE is not read, and a daemon attempt (GHORC_RUN_ID, no agent_id) is the main session
+    // ghorc 2 (O16, O17): GHORC_ROLE is not read, and a daemon attempt (GHORC_RUN_ID, no agent_id) is the main session
     assert.ok(isDeny(guard(call(tmpProject(), bad), { GHORC_ROLE: 'worker' })));
     assert.ok(isDeny(guard(call(tmpProject(), bad), { GHORC_RUN_ID: 'r1' })));
   } else {

@@ -27,7 +27,7 @@ const HOOK_RULES = {
 const BIN_RULES = new Set(['P0', 'P6']);
 const binLacks = (...rules) => (HOOK_BIN && rules.some((r) => !BIN_RULES.has(r)) ? `ghorc ${rules.join(', ')} not in the binary yet` : false);
 
-// ghorc 2 (О2): garbage on stdin of PreToolUse in a project with a config is a deny "[P0] ... cannot decide"; every other
+// ghorc 2 (O2): garbage on stdin of PreToolUse in a project with a config is a deny "[P0] ... cannot decide"; every other
 // event stays empty with exit code 0.
 function binGarbage(name) {
   const assert = require('node:assert');
