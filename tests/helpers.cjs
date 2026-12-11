@@ -10,15 +10,78 @@ const TEST_TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-testtmp-'));
 const TEST_ROOT = path.join(TEST_TMP, 'transcripts');
 fs.mkdirSync(TEST_ROOT, { recursive: true });
 
+// ghorc 2 (docs/v2/hooks-plan.md, section 6): with GHORC_HOOK_BIN set, the guard scripts run as `<bin> hook <Event>` (the event
+// from hook_event_name, else opts.event, else PreToolUse) with GHORC_HOOK_RULE_TAG=1; the binary starts a deny reason with
+// "[P<n>] ", which runScript strips and checks against the rules of the script (P0, "cannot decide", fits every script). A
+// foreign tag gives an empty out and the error in err, so isDeny is false and the test fails. Without the variable nothing changes.
+const HOOK_BIN = process.env.GHORC_HOOK_BIN || '';
+const HOOK_RULES = {
+  'context-guard.cjs': ['P1'],
+  'heavy-check-guard.cjs': ['P3', 'P4'],
+  'git-guard.cjs': ['P5'],
+  'agent-guard.cjs': ['P6'],
+  'read-guard.cjs': ['P7'],
+};
+// The rules the binary carries so far: H2 adds P3-P5, H3 P1, P2 and P7. A test part that needs a missing rule is skipped
+// in binary mode through binLacks(); the list shrinks to nothing when H3 is done.
+const BIN_RULES = new Set(['P0', 'P6']);
+const binLacks = (...rules) => (HOOK_BIN && rules.some((r) => !BIN_RULES.has(r)) ? `ghorc ${rules.join(', ')} not in the binary yet` : false);
+
+// ghorc 2 (О2): garbage on stdin of PreToolUse in a project with a config is a deny "[P0] ... cannot decide"; every other
+// event stays empty with exit code 0.
+function binGarbage(name) {
+  const assert = require('node:assert');
+  const cwd = tmpProject({});
+  for (const raw of ['###', 'not json {{{', '[1]', '{}', '{"tool_name":"Bash","tool_input":null}']) {
+    const r = runScript(name, raw, { cwd });
+    assert.equal(r.code, 0);
+    assert.ok(isDeny(r), `${raw}: ${r.out}${r.err}`);
+    assert.match(JSON.parse(r.out).hookSpecificOutput.permissionDecisionReason, /^ghorc hook: cannot decide: /);
+    for (const event of ['Stop', 'Notification', 'SessionStart']) {
+      const s = runScript(name, raw, { cwd, event });
+      assert.equal(s.code, 0);
+      assert.equal(s.out, '', `${event} ${raw}`);
+    }
+  }
+}
+
+function untag(name, out) {
+  if (!out.trim()) return { out, err: '' };
+  let j;
+  try {
+    j = JSON.parse(out);
+  } catch {
+    return { out, err: '' };
+  }
+  const h = j && j.hookSpecificOutput;
+  if (!h || typeof h.permissionDecisionReason !== 'string') return { out, err: '' };
+  const m = /^\[(P\d)\] /.exec(h.permissionDecisionReason);
+  if (!m) return { out: '', err: `ghorc hook: deny without a rule tag: ${h.permissionDecisionReason}` };
+  if (m[1] !== 'P0' && !(HOOK_RULES[name] || []).includes(m[1])) {
+    return { out: '', err: `ghorc hook: ${name} got a deny of rule ${m[1]}: ${h.permissionDecisionReason}` };
+  }
+  h.permissionDecisionReason = h.permissionDecisionReason.slice(m[0].length);
+  return { out: JSON.stringify(j), err: '' };
+}
+
 function runScript(name, input, opts = {}) {
-  const r = spawnSync(process.execPath, [path.join(SCRIPTS, name), ...(opts.args || [])], {
+  const bin = HOOK_BIN && HOOK_RULES[name] && !(opts.args || []).length;
+  let event = opts.event || 'PreToolUse';
+  if (input && typeof input === 'object' && typeof input.hook_event_name === 'string') event = input.hook_event_name;
+  const argv = bin ? [HOOK_BIN, ['hook', event]] : [process.execPath, [path.join(SCRIPTS, name), ...(opts.args || [])]];
+  const r = spawnSync(argv[0], argv[1], {
     input: typeof input === 'string' ? input : JSON.stringify(input),
     encoding: 'utf8',
     // the herdr ids of a test run inside a herdr pane must not reach the hooks (own workspace, HERDR_BIN_PATH fallback)
-    env: { ...process.env, CLAUDE_PROJECT_DIR: '', GHORC_ROLE: '', HC_TERMINAL_ID: '', HERDR_ENV: '', HERDR_PANE_ID: '', HERDR_WORKSPACE_ID: '', HERDR_TAB_ID: '', HERDR_BIN_PATH: '', GHORC_TMP: TEST_TMP, GHORC_HOME: path.join(TEST_TMP, 'home'), CLAUDE_CONFIG_DIR: '', GHORC_USER_FILE: '', GHORC_DENYLIST_FILE: '', GHORC_OWNER: '', GHORC_DENYLIST: '', GHORC_WATCHDOG_ROOT: TEST_ROOT, GHORC_NO_AUTOSTART: '1', GHORC_HOOK_GIT_TIMEOUT_MS: '15000', GHORC_TOOL_TIMEOUT_MS: '30000', ...(opts.env || {}) }, // root.cjs gives git 1000 ms, backend.cjs and the tabs guard give a fake hc or herdr 3 s or 2.5 s: too little under load
+    env: { ...process.env, CLAUDE_PROJECT_DIR: '', GHORC_ROLE: '', HC_TERMINAL_ID: '', HERDR_ENV: '', HERDR_PANE_ID: '', HERDR_WORKSPACE_ID: '', HERDR_TAB_ID: '', HERDR_BIN_PATH: '', GHORC_TMP: TEST_TMP, GHORC_HOME: path.join(TEST_TMP, 'home'), CLAUDE_CONFIG_DIR: '', GHORC_USER_FILE: '', GHORC_DENYLIST_FILE: '', GHORC_OWNER: '', GHORC_DENYLIST: '', GHORC_WATCHDOG_ROOT: TEST_ROOT, GHORC_NO_AUTOSTART: '1', GHORC_HOOK_GIT_TIMEOUT_MS: '15000', GHORC_TOOL_TIMEOUT_MS: '30000', ...(bin ? { GHORC_HOOK_RULE_TAG: '1' } : {}), ...(opts.env || {}) }, // root.cjs gives git 1000 ms, backend.cjs and the tabs guard give a fake hc or herdr 3 s or 2.5 s: too little under load
     cwd: opts.cwd,
   });
-  return { code: r.status, out: r.stdout, err: r.stderr };
+  if (!bin) return { code: r.status, out: r.stdout, err: r.stderr };
+  // the binary must run and end with code 0 on every path: a missing exe or a crash is a failure, not an empty allow
+  if (r.error) throw new Error(`ghorc hook did not run: ${HOOK_BIN}: ${r.error.message}`);
+  if (r.status !== 0) throw new Error(`ghorc hook ${event} exited with ${r.status} (signal ${r.signal}): ${(r.stderr || '').slice(0, 300)}`);
+  const t = untag(name, r.stdout || '');
+  return { code: r.status, out: t.out, err: (r.stderr || '') + t.err };
 }
 
 function isDeny(r) {
@@ -121,4 +184,4 @@ function sid() {
   return id;
 }
 
-module.exports = { killTree, stopWatchdogs, runScript, isDeny, tmpProject, bareProject, ctxPath, sid, TEST_TMP, TEST_ROOT };
+module.exports = { HOOK_BIN, binLacks, binGarbage, killTree, stopWatchdogs, runScript, isDeny, tmpProject, bareProject, ctxPath, sid, TEST_TMP, TEST_ROOT };

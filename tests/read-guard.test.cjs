@@ -4,7 +4,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { runScript, isDeny, tmpProject, sid } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, sid, HOOK_BIN, binGarbage } = require('./helpers.cjs');
 
 const pre = (s, file, extra = {}, tool_input = {}) => ({
   hook_event_name: 'PreToolUse',
@@ -98,6 +98,7 @@ test('the lead can read an ordinary text file', () => {
 });
 
 test('garbage on stdin: exit 0, empty output', () => {
+  if (HOOK_BIN) return binGarbage('read-guard.cjs'); // ghorc 2 (О2): a deny on PreToolUse, empty elsewhere
   const r = runScript('read-guard.cjs', 'not json {{{');
   assert.equal(r.code, 0);
   assert.equal(r.out, '');

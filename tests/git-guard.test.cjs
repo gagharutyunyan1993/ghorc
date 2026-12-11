@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
-const { runScript, isDeny, tmpProject, bareProject, sid, TEST_TMP } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, bareProject, sid, TEST_TMP, HOOK_BIN, binLacks, binGarbage } = require('./helpers.cjs');
 
 const call = (cwd, command, tool = 'Bash', agent_id) => ({
   hook_event_name: 'PreToolUse',
@@ -134,14 +134,19 @@ test('--help passes; other commands and text that only mentions git pass', () =>
   }
 });
 
-test('a deny is appended to the denial log; garbage on stdin does not crash', () => {
+test('a deny is appended to the denial log; garbage on stdin does not crash', (t) => {
   const cwd = tmpProject(ON);
   const s = sid();
-  runScript('git-guard.cjs', { ...call(cwd, 'git push --force origin x'), session_id: s });
-  const log = fs.readFileSync(path.join(TEST_TMP, 'denials.log'), 'utf8');
-  assert.match(log, new RegExp(`${s.slice(0, 8)} git-guard git-guard \\(force push\\)`));
-  assert.equal(runScript('git-guard.cjs', '###').code, 0);
+  const lacks = binLacks('P5'); // the log half needs P5 (H2): the test is a skip then, not a pass
+  if (!lacks) {
+    runScript('git-guard.cjs', { ...call(cwd, 'git push --force origin x'), session_id: s });
+    const log = fs.readFileSync(path.join(TEST_TMP, 'denials.log'), 'utf8');
+    assert.match(log, new RegExp(`${s.slice(0, 8)} git-guard git-guard \\(force push\\)`));
+  }
+  if (HOOK_BIN) binGarbage('git-guard.cjs'); // ghorc 2 (О2): a deny on PreToolUse, empty elsewhere
+  else assert.equal(runScript('git-guard.cjs', '###').code, 0);
   assert.equal(guard(cwd, 'git push origin main', 'Read').out, '');
+  if (lacks) t.skip(lacks);
 });
 
 test('hooks.json registers git-guard on Bash|PowerShell; --help prints', () => {

@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { runScript, isDeny, tmpProject, sid, TEST_TMP, killTree } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, sid, TEST_TMP, killTree, binLacks } = require('./helpers.cjs');
 
 const ROOT = path.join(__dirname, '..');
 const read = (s, cwd, file, extra = {}) => ({
@@ -144,7 +144,7 @@ test('#6 #7 skills: lead, status exist with the right names', () => {
   assert.match(fm('status'), /setup\.cjs/);
 });
 
-test('#8 denials are logged by both guards, shown by setup --status, trimmed after 7 days', () => {
+test('#8 denials are logged by both guards, shown by setup --status, trimmed after 7 days', { skip: binLacks('P4', 'P7') }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-v050-den-'));
   const env = { GHORC_TMP: dir };
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-home-'));

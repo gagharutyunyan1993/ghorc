@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
-const { runScript, isDeny, tmpProject, ctxPath, sid, TEST_TMP } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, ctxPath, sid, TEST_TMP, HOOK_BIN, binLacks } = require('./helpers.cjs');
 
 const tmpLib = require('../scripts/lib/tmp.cjs');
 const watch = require('../scripts/lib/watch.cjs');
@@ -154,7 +154,18 @@ test('I4: invalid JSON in the project config: heavy commands are denied for ever
   assert.equal(isDeny(hg(bash(cwd, 'make full', 'ag1'))), true);
 });
 
-test('I4: a bad regex or a wrong type is a fatal config error with a reason; an unknown key is not', () => {
+test('I4: a bad regex or a wrong type is a fatal config error with a reason; an unknown key is not', (t) => {
+  if (HOOK_BIN) {
+    // ghorc 2 (О19): the same verdicts, seen in the SessionStart line; a pattern valid for JS that neither regex nor fancy-regex
+    // accepts (\cJ, a control character in JS) is a config error too; [^] (any character in JS) is translated, not refused
+    const line = (cfg) => runScript('heavy-check-guard.cjs', { hook_event_name: 'SessionStart', session_id: sid(), cwd: tmpProject(cfg) }).out;
+    assert.match(line({ heavyCommands: ['(['] }), /^ghorc: config invalid: heavyCommands\[0\]: regex does not compile/m);
+    assert.match(line({ heavyCommands: 'npm test' }), /^ghorc: config invalid: heavyCommands: expected array, got string$/m);
+    assert.match(line({ heavyCommands: ['^npm\\cJtest'] }), /^ghorc: config invalid: heavyCommands\[0\]: regex does not compile/m);
+    assert.equal(line({ heavyCommand: ['x'] }), '', 'an unknown key is not a problem');
+    assert.equal(line({ heavyCommands: ['live\\.mjs\\b(?!.*--plan\\b)', '\\bnpm\\s+test\\b', '^npm[^]*test'] }), '', 'lookaround goes to fancy-regex');
+    if (binLacks('P4')) return t.skip(binLacks('P4')); // the deny half needs P4 (H2)
+  }
   const bad = tmpProject({ heavyCommands: ['(['] });
   const r = hg(bash(bad, 'npm test'));
   assert.equal(isDeny(r), true);
