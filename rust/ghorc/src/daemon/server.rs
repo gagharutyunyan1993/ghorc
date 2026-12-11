@@ -127,16 +127,21 @@ impl Clock {
     }
 }
 
-/// The named mutex of one state directory.
-struct Instance(HANDLE);
+/// One instance per state directory: a named mutex of this logon session (`Local\`, with the
+/// account in its name, so that nobody else can squat on it), and a lock file inside the
+/// protected directory for the other sessions, opened without sharing.
+struct Instance(HANDLE, Option<std::fs::File>);
 
 impl Instance {
+    const TAKEN: &str = "another daemon already runs on this state directory";
+
     fn take(home: &std::path::Path) -> Result<Instance, String> {
-        let key = home.to_string_lossy().to_lowercase();
+        let sid = crate::pipe::current_sid_text().unwrap_or_default();
+        let key = format!("{sid}{}", home.to_string_lossy().to_lowercase());
         let hash = (key.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
             (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
         });
-        let name: Vec<u16> = format!("Global\\ghorc-daemon-{hash:016x}\0")
+        let name: Vec<u16> = format!("Local\\ghorc-daemon-{hash:016x}\0")
             .encode_utf16()
             .collect();
         // SAFETY: `name` is NUL-terminated; no security attributes.
@@ -146,9 +151,23 @@ impl Instance {
             if !handle.is_null() {
                 unsafe { CloseHandle(handle) };
             }
-            return Err("another daemon already runs on this state directory".into());
+            return Err(Self::TAKEN.into());
         }
-        Ok(Instance(handle))
+        Ok(Instance(handle, None))
+    }
+
+    /// The file lock, taken once the directory is protected and before the database is opened.
+    fn lock_file(&mut self, home: &std::path::Path) -> Result<(), String> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .share_mode(0)
+            .open(home.join("ghorc.lock"))
+            .map_err(|_| Self::TAKEN.to_string())?;
+        self.1 = Some(file);
+        Ok(())
     }
 }
 
@@ -198,9 +217,10 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         log.line(&format!("start failed: {m}"));
         m
     };
-    let _instance = Instance::take(&o.home).map_err(fail)?;
+    let mut instance = Instance::take(&o.home).map_err(fail)?;
     super::acl::protect_dir(&o.home)
         .map_err(|e| fail(format!("cannot protect the state directory: {e}")))?;
+    instance.lock_file(&o.home).map_err(fail)?;
     let clock = Arc::new(Clock::default());
     let db = o.home.join("ghorc.db");
     let store = SqliteStore::open(&db, EVENT_WINDOW, clock.now())
