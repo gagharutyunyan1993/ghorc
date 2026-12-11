@@ -39,6 +39,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 [dev-dependencies]
 regex-lite = "0.1"
