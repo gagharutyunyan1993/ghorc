@@ -162,11 +162,23 @@ export class GhorcClient {
   }
 }
 
+export interface TrackerOptions {
+  /** Pause before a call that answered `later` is repeated. Default 200. */
+  retryAfterMs?: number;
+  /** Calls in total for one step of a poll, the first one included. Default 3. */
+  attempts?: number;
+}
+
 /**
  * Follows the events of a daemon. State is a map of runs and a cursor with its epoch. When the
  * daemon no longer stores events after the cursor, or its database is another one
  * (`cursor_expired`), the state is rebuilt from `list` and the cursor is set to its `as_of_seq`
  * (protocol, section 6). A `list` cut to the frame (`truncated`) cannot rebuild the state.
+ *
+ * A poll does not throw on `later`: the call is repeated after `retryAfterMs`; when it still
+ * answers `later`, the poll returns `later` and leaves the cursor where it was, so the next poll
+ * reads the same events again. A run whose `get` is `not_found` (its record was removed) is
+ * skipped.
  */
 export class RunTracker {
   client: GhorcClient;
@@ -177,21 +189,35 @@ export class RunTracker {
   runs = new Map<string, Run>();
   /** How many times the state was rebuilt from `list`, the first build included. */
   rebuilds = 0;
+  retryAfterMs: number;
+  attempts: number;
 
-  constructor(client: GhorcClient, project?: string) {
+  constructor(client: GhorcClient, project?: string, options: TrackerOptions = {}) {
     this.client = client;
     this.project = project;
+    this.retryAfterMs = options.retryAfterMs ?? 200;
+    this.attempts = Math.max(1, options.attempts ?? 3);
   }
 
   static key(project: string, runId: string): string {
     return `${project}/${runId}`;
   }
 
-  /** Rebuilds the state from `list`. */
-  async rebuild(): Promise<void> {
+  /** The call, repeated after `retryAfterMs` while it answers `later`, at most `attempts` times. */
+  private async patient<T>(call: () => Promise<Reply<T>>): Promise<Reply<T>> {
+    for (let n = 1; ; n++) {
+      const reply = await call();
+      if (reply.kind !== "later" || n >= this.attempts) return reply;
+      await sleep(this.retryAfterMs);
+    }
+  }
+
+  /** Rebuilds the state from `list`. Returns the `later` error when the daemon stayed away. */
+  async rebuild(): Promise<ErrorBody | undefined> {
     const runs = new Map<string, Run>();
     const filter = this.project === undefined ? {} : { project: this.project };
-    const r = await this.client.list({ ...filter, limit: 1000 });
+    const r = await this.patient(() => this.client.list({ ...filter, limit: 1000 }));
+    if (r.kind === "later") return r.error;
     if (r.kind !== "ok") throw new GhorcReplyError("list", r);
     if (r.result.truncated) throw new GhorcClientError("more than 1000 runs: narrow the project");
     for (const run of r.result.runs) runs.set(RunTracker.key(run.project, run.run_id), run);
@@ -199,22 +225,25 @@ export class RunTracker {
     this.cursor = r.result.as_of_seq;
     this.epoch = r.result.epoch;
     this.rebuilds++;
+    return undefined;
   }
 
   /**
    * One poll: new events, runs they touch refreshed with `get`. Returns the events and whether
    * the state had to be rebuilt (then the events are not returned: the state already has them).
+   * `later`: the daemon answered `later` after every repeat; nothing moved, poll again later.
    */
-  async poll(limit?: number): Promise<{ events: GhorcEvent[]; rebuilt: boolean }> {
+  async poll(limit?: number): Promise<{ events: GhorcEvent[]; rebuilt: boolean; later?: ErrorBody }> {
     if (this.cursor === null) {
-      await this.rebuild();
-      return { events: [], rebuilt: true };
+      const later = await this.rebuild();
+      return later ? { events: [], rebuilt: false, later } : { events: [], rebuilt: true };
     }
-    const r = await this.client.events(this.cursor, limit, this.epoch);
+    const r = await this.patient(() => this.client.events(this.cursor!, limit, this.epoch));
     if (r.kind === "error" && r.error.code === "cursor_expired") {
-      await this.rebuild();
-      return { events: [], rebuilt: true };
+      const later = await this.rebuild();
+      return later ? { events: [], rebuilt: false, later } : { events: [], rebuilt: true };
     }
+    if (r.kind === "later") return { events: [], rebuilt: false, later: r.error };
     if (r.kind !== "ok") throw new GhorcReplyError("events", r);
     const touched = new Map<string, [string, string]>();
     for (const e of r.result.events) {
@@ -223,13 +252,19 @@ export class RunTracker {
           touched.set(RunTracker.key(e.project, e.run_id), [e.project, e.run_id]);
         }
       }
-      this.cursor = e.seq;
     }
+    const fresh = new Map<string, Run>();
     for (const [key, [project, runId]] of touched) {
-      const g = await this.client.get(project, runId);
+      const g = await this.patient(() => this.client.get(project, runId));
+      if (g.kind === "later") return { events: [], rebuilt: false, later: g.error };
+      if (g.kind === "error" && g.error.code === "not_found") continue;
       if (g.kind !== "ok") throw new GhorcReplyError(`get ${key}`, g);
-      this.runs.set(key, g.result.run);
+      fresh.set(key, g.result.run);
     }
+    // Only a complete step moves the cursor: after `later` the same events are read again.
+    for (const [key, run] of fresh) this.runs.set(key, run);
+    const last = r.result.events.at(-1);
+    if (last) this.cursor = last.seq;
     return { events: r.result.events, rebuilt: false };
   }
 }
