@@ -110,6 +110,44 @@ const HC_SEND = new RegExp(`${HC}send\\b`, 'i');
 // `hc send [--force|--json|--wait|--if S|--timeout N] <target> <text>`: the target is the first word that is not an option.
 const HC_SEND_TARGET = new RegExp(`${HC}send((?:\\s+(?:--(?:if|timeout)\\s+\\S+|--[\\w-]+))*)\\s+(\\S+)`, 'i');
 
+// The one command form the interlocutor role may use (heavy-check-guard.cjs): a single herdr pane run|send-keys|send-text call.
+// Strict on purpose and read with the quoting of its own shell: anything that could run a second command or write a file answers
+// false. Outside quotes: ; & | < > ( ) { } # backtick, a line break, bash $'...', a PowerShell here-string or --%. Inside double
+// quotes: $( and, in bash, a backtick or a function substitution. An unfinished quote is false too.
+const PANE_SEND_HEAD = /^[ \t]*herdr[ \t]+pane[ \t]+(?:run|send-keys|send-text)[ \t]/;
+function isPaneSend(command, { powershell = false } = {}) {
+  const text = String(command).trim();
+  if (!PANE_SEND_HEAD.test(text) || (powershell && text.includes('--%'))) return false;
+  // PowerShell reads the typographic quotes as quotes too
+  const single = powershell ? /['\u2018-\u201b]/ : /'/;
+  const double = powershell ? /["\u201c-\u201e]/ : /"/;
+  const escape = powershell ? '`' : '\\';
+  let open = null;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    const next = text[i + 1] || '';
+    if (open === single) {
+      if (single.test(c)) open = null;
+    } else if (open === double) {
+      if (c === escape) i++;
+      else if (c === '$' && next === '(') return false;
+      else if (!powershell && (c === '`' || /^\$\{[\s|]/.test(text.slice(i, i + 3)))) return false;
+      else if (double.test(c)) open = null;
+    } else if (!powershell && c === '\\') {
+      i++;
+    } else if (/[;&|<>(){}#`\r\n]/.test(c)) {
+      return false;
+    } else if (powershell ? c === '@' && (single.test(next) || double.test(next)) : c === '$' && next === "'") {
+      return false;
+    } else if (single.test(c)) {
+      open = single;
+    } else if (double.test(c)) {
+      open = double;
+    }
+  }
+  return open === null;
+}
+
 // `herdr agent start` alone: launching a candidate lead or a worker (handoff.pushGuard).
 const HERDR_AGENT_START = new RegExp(`${HERDR}agent\\s+start\\b`, 'i');
 // The hc form: `hc run` of claude (a quoted prompt is blanked before matching, so only the program name counts).
@@ -1036,6 +1074,7 @@ module.exports = {
   stdinScripts,
   encodedScripts,
   BUILTIN_SUBAGENT_DENY,
+  isPaneSend,
   HERDR_AGENT_START,
   HC_AGENT_START,
   AGENT_START: [HERDR_AGENT_START, HC_AGENT_START],

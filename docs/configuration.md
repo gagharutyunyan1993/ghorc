@@ -528,7 +528,9 @@ as `off`; a value in another case, or with spaces around it, is unknown and stat
   commands denied, reminder-only context guard). For a herdr tab set it with `herdr tab create --env GHORC_ROLE=worker`,
   not before `herdr agent start` (it would not reach the session); with `hc run` (no `--env`) put `env GHORC_ROLE=worker`
   in front of the program. `lead` switches on the strict mode (`leadNoMedia`, `heavyGuard.requireLeadEnv`) and is the sure way to make a session a lead for
-  `handoff.stickyOnCompact`. The value is trimmed and lowercased (`Worker` is `worker`).
+  `handoff.stickyOnCompact`. `interlocutor` marks a second session of the owner: a worker for every hook, except that
+  one `herdr pane run|send-keys|send-text` command is allowed to it ([hooks.md](hooks.md#heavy-check-guardcjs)). The
+  value is trimmed and lowercased (`Worker` is `worker`).
 - `GHORC_ROLE`, `GHORC_WORKER_UUID`, `GHORC_TMP`: `worker.cjs spawn` sets them for the worker (role, its
   registration, the lead's tmp directory so its hooks write into the same `<tmp>/workers/`); not set by hand.
 - `GHORC_HERDR_BIN`, `GHORC_HC_BIN`, `GHORC_TMUX_BIN`, `GHORC_WEZTERM_BIN`, `GHORC_WTCLI_BIN`, `GHORC_WT_BIN`,

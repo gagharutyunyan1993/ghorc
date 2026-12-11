@@ -1818,7 +1818,7 @@ These are the gaps and the false refusals the checks have today. Everything in "
   refuse: a profiled worker's hook that cannot load or throws, and a confined command whose judging takes more than 3
   seconds. The 3 seconds count from the start of the hook process, so on a very slow machine a legitimate call can be
   refused; it is never allowed by that limit. **Under heavy machine load the hook can exceed its time and the call goes
-  through, a profiled worker's call included.** The 5 seconds are the `timeout` of the `context-guard.cjs` entries in
+  through, a profiled worker's call included.** The 10 seconds are the `timeout` of the `context-guard.cjs` entries in
   `hooks/hooks.json` (8 seconds for `tabs-guard.cjs`), and what Claude Code does when a hook exceeds it is that it lets
   the call through (assumed from its documented behaviour, not run in a session). The 3 second limit counts from the start
   of the hook process, and the slow part of an overloaded machine can be the start of the process itself, before any
@@ -1959,7 +1959,7 @@ Subagent confinement and the worker profile's hook layer:
 13. **Slow judging is bounded, not removed.** Some shapes of a very long command take quadratic time in the parser (many
     wrapper words, long runs of blanks). The 3 second limit turns them into a refusal; the judging has no limit when the
     worker thread cannot be created (the call is then judged in the hook's own thread, which Claude Code stops at its
-    own 5 second timeout and lets through).
+    own 10 second timeout and lets through).
 14. **Links inside the tree and the Grep and Glob tools.** What ripgrep does with a link when Claude Code's tools call
     it was not checked (see 2).
 15. **The session id of a subagent.** "Confinement that was on stays on for the session" assumes that a subagent's hook
@@ -2024,7 +2024,7 @@ The list under "What a confined session can no longer do" is the list of false r
   (the test command, git hooks, an option such as `--output`).
 - Hard links are not detected; symlinks and junctions are.
 - The check fails open when node cannot start the hook, when `context-guard.cjs` cannot load (except in a profiled
-  worker, where that is refused), and at Claude Code's 5 second hook timeout (a failing hook allows the call). The one
+  worker, where that is refused), and at Claude Code's 10 second hook timeout (a failing hook allows the call). The one
   timeout the hook handles itself is its own 3 second limit on judging a command, which refuses. A fail-closed hook
   entry would block every tool call of every session in every project on any ghorc failure, so it is not used.
 - A URL argument of an allowed MCP tool is not checked: the chrome tools of `ghorc:consult` can open any page.

@@ -31,8 +31,12 @@ function registeredRole(opts = {}) {
 // session link of the chain can match; without it the pid map and GHORC_WORKER_UUID still do.
 const role = (opts) => registeredRole(opts) || roleOf((opts && opts.env) || process.env);
 
+// The interlocutor role (GHORC_ROLE=interlocutor, set by the owner on a session of their own) is a worker for every hook; the one
+// difference is the pane send exception of heavy-check-guard.cjs. A worker registration wins over the variable.
+const NON_LEAD = ['worker', 'interlocutor'];
+
 // Is this session a lead that may be blocked (the sticky handoff block)? Order: a registration or GHORC_ROLE=lead -> yes; worker
-// -> never; no role -> only if the terminal proves it (lib/backend.cjs terminalIsLead: on hc the terminal name starts with
+// or interlocutor -> never; no role -> only if the terminal proves it (lib/backend.cjs terminalIsLead: on hc the terminal name starts with
 // capacity.leadNamePrefix or it has no parent; on herdr this session's agent name starts with the prefix as configured, dash included). A failed or
 // timed-out lookup is "not proven": a false block on a worker is worse than a missed block. The lookup is asked only when
 // the role variable does not answer. opts: { env, exec, session, leadPrefix, prefer, cwd }. Never throws.
@@ -40,11 +44,19 @@ function provenLead(opts = {}) {
   try {
     const r = role(opts);
     if (r === 'lead') return true;
-    if (r === 'worker') return false;
+    if (NON_LEAD.includes(r)) return false;
     return require('./backend.cjs').terminalIsLead(opts) === true;
   } catch {
     return false;
   }
 }
 
-module.exports = { role, roleOf, registeredRole, provenLead, isWorker: (opts) => role(opts) === 'worker', isLead: (opts) => role(opts) === 'lead' };
+module.exports = {
+  role,
+  roleOf,
+  registeredRole,
+  provenLead,
+  isWorker: (opts) => NON_LEAD.includes(role(opts)),
+  isInterlocutor: (opts) => role(opts) === 'interlocutor',
+  isLead: (opts) => role(opts) === 'lead',
+};

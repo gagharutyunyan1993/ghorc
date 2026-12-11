@@ -2,9 +2,9 @@
 // PreToolUse(Bash|PowerShell): heavy commands from heavyCommands are denied to subagents and workers.
 const { deny, run } = require('./lib/hook-io.cjs');
 const { load, optedIn } = require('./lib/config.cjs');
-const { isWorker, isLead } = require('./lib/role.cjs');
+const { isWorker, isInterlocutor, isLead } = require('./lib/role.cjs');
 const slots = require('./lib/slots.cjs');
-const { BUILTIN_SUBAGENT_DENY, DEFAULT_HEAVY, matches, compile, hcSendTargets } = require('./lib/cmd.cjs');
+const { BUILTIN_SUBAGENT_DENY, DEFAULT_HEAVY, matches, compile, hcSendTargets, isPaneSend } = require('./lib/cmd.cjs');
 const backend = require('./lib/backend.cjs');
 const { projectRoot } = require('./lib/root.cjs');
 
@@ -17,6 +17,7 @@ if (process.argv.includes('--help')) {
       'env assignments, shell wrappers, npm global options and npm run/npx. ' +
       'Built in for subagents and workers: claude -p/--print, herdr agent start/prompt/send-keys, herdr pane run/send-keys/send-text, hc run/exec/keys/interrupt (also with an invalid config; the lead may use them). ' +
       '`hc send` is denied too, except for a worker (GHORC_ROLE=worker, not a subagent) sending to its own parent terminal (`hc get $HC_TERMINAL_ID` -> parent) or to a live claude-code lead of the same project from `hc ls` (no parent, or named lead-*, cwd inside the project root or the parent\'s cwd); nothing readable means deny. ' +
+      'GHORC_ROLE=interlocutor is a worker with one exception: a call that is a single `herdr pane run|send-keys|send-text` command (no ; & | redirection, parentheses, braces, command substitution or unquoted line break) is allowed; its subagents get no exception and it may not hc send. ' +
       'heavyGuard.requireLeadEnv=true: also denies without GHORC_ROLE=lead. ' +
       'heavySlots.slots > 0: the lead is also denied a heavy command while every slot holds a live claim of another session (the holder is named; scripts/heavy-slot.cjs is the real lock; read errors fail open). ' +
       'heavyGuard.agentsWhenFree=true with heavySlots.slots > 0: a subagent or worker may start a heavy command while a slot is free and is denied only when all slots are taken. ' +
@@ -39,13 +40,16 @@ run((input) => {
   const sub = Boolean(input.agent_id) || isWorker();
   const agentsMsg =
     'subagents and workers may not start other agents (claude -p, herdr agent start/prompt/send-keys, herdr pane run/send-keys/send-text, hc run/exec/keys/interrupt/send): ask the lead.';
-  if (sub && matches(command, BUILTIN_SUBAGENT_DENY, ps)) return deny(agentsMsg);
+  // the interlocutor's one way to talk to the lead; its subagents (agent_id) get no exception
+  const interlocutor = !input.agent_id && isInterlocutor({ sessionId: input.session_id });
+  const paneSend = interlocutor && isPaneSend(command, ps);
+  if (sub && !paneSend && matches(command, BUILTIN_SUBAGENT_DENY, ps)) return deny(agentsMsg);
   if (sub) {
     // hc send is a worker's way to report to its parent or, after a lead handover, to the new lead; so it is judged by its
     // target. A subagent has no terminal of its own.
     const targets = hcSendTargets(command, ps);
     if (targets.length) {
-      const allowed = input.agent_id ? [] : backend.hcSendTargets(process.env, undefined, [projectRoot(input.cwd)]);
+      const allowed = input.agent_id || interlocutor ? [] : backend.hcSendTargets(process.env, undefined, [projectRoot(input.cwd)]);
       if (!allowed.length || !targets.every((t) => allowed.includes(t))) {
         return deny(`${agentsMsg} A worker may hc send only to its own parent terminal or a live lead${allowed.length ? ` (${allowed.join(', ')})` : ' (none readable here)'}.`);
       }
