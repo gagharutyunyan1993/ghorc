@@ -23,7 +23,10 @@
 //!   supervise <phase> <pidfile> <cmd...>
 //!                                       own a run of `cmd` (limits 256 MiB, 32 processes)
 //!                                       and never exit; phase `suspended` stops inside
-//!                                       `before_resume`, `resumed` reports right after start
+//!                                       `before_resume`, `resumed` reports right after start;
+//!                                       `detached` first leaves its console (a child created
+//!                                       without `CREATE_NO_WINDOW` would get a new, visible
+//!                                       one), waits for the run and exits
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -34,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use ghorc::proto::EffectiveLimits;
 use ghorc::run::{self, Hooks, Spec};
-use windows_sys::Win32::System::Console::GetConsoleWindow;
+use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
 fn ms(n: u64) -> Duration {
@@ -224,6 +227,11 @@ fn supervise(args: &[String]) -> ExitCode {
         eprintln!("usage: ghorc-stub supervise <phase> <pidfile> <cmd...>");
         return ExitCode::from(2);
     };
+    let detached = phase == "detached";
+    if detached {
+        // SAFETY: no pointers; leaving no console is harmless.
+        unsafe { FreeConsole() };
+    }
     let daemon: Vec<(String, String)> = std::env::vars().collect();
     let mut env = run::build_env(None, "test", "supervised", &daemon);
     env.push(("STUB_PIDS".into(), pidfile.clone()));
@@ -263,6 +271,9 @@ fn supervise(args: &[String]) -> ExitCode {
         Ok(r) => {
             append(pidfile, "phase resumed");
             r.wait();
+            if detached {
+                return ExitCode::SUCCESS;
+            }
             loop {
                 sleep(ms(1_000));
             }

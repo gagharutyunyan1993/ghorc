@@ -218,3 +218,29 @@ fn no_console_window() {
         assert!(l.ends_with("visible 0"), "{out}");
     }
 }
+
+/// The test process may itself sit on a console without a window (then any child inherits
+/// one, flag or not): the owner here leaves its console first, so a child created without
+/// `CREATE_NO_WINDOW` would get a new, visible console.
+#[test]
+fn no_console_window_from_an_owner_without_console() {
+    let d = dir("window-detached");
+    let pids = pidfile(&d);
+    let status = Command::new(STUB)
+        .args(["supervise", "detached", &pids.to_string_lossy(), STUB])
+        .args(["window", "--child", "1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("owner");
+    assert!(status.success(), "{status:?} {:?}", lines(&pids));
+    let out = std::fs::read_to_string(format!("{}.out", pids.display())).unwrap_or_default();
+    let reports: Vec<&str> = out.lines().filter(|l| l.starts_with("window: ")).collect();
+    assert_eq!(reports.len(), 2, "{out}");
+    // No console window at all, not merely a hidden one: a terminal host may hide a new
+    // console's window, so visibility alone would not catch a missing CREATE_NO_WINDOW.
+    for l in reports {
+        assert!(l.ends_with("hwnd 0 visible 0"), "{out}");
+    }
+}
