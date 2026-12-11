@@ -15,6 +15,11 @@ path = "src/main.rs"
 name = "ghorc-mockd"
 path = "src/bin/ghorc-mockd.rs"
 
+# Test-only: the stand-in child for `tests/run*.rs` and their supervisor (`ghorc-stub supervise`).
+[[bin]]
+name = "ghorc-stub"
+path = "src/bin/ghorc-stub.rs"
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
@@ -23,7 +28,12 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
     "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
 ] }
