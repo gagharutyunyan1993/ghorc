@@ -6,12 +6,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { runScript, isDeny, tmpProject, bareProject, sid, TEST_TMP, HOOK_BIN, binSeam } = require('./helpers.cjs');
 
-// ghorc 2, stage 3 H3 phase 1: the binary judges the tool calls of P1; a case that runs a shell command through the hook waits for
-// phase 2 (the command parser of H2) and is skipped in binary mode until then. Without GHORC_HOOK_BIN nothing changes.
-const SHELL = /\b(?:bash|ps|wkBash)\(|\b(?:dBash|dPs)\b|'Bash'|'PowerShell'/;
+// ghorc 2 (O22, plan section 8): a case that judged command words and paths has the fate X (removed with the 1.1.x scripts in H4) or R
+// (rewritten in tests/v2/confine-o22.test.cjs); both are skipped through the binary and run as before on the 1.1.x scripts.
+const FATES = require('./v2/confine-o22-fates.json');
 function test(name, opts, fn) {
   if (typeof opts === 'function') [fn, opts] = [opts, {}];
-  const wait = HOOK_BIN && SHELL.test(String(fn)) ? 'ghorc P1 shell commands: stage 3 H3 phase 2' : false;
+  const wait = HOOK_BIN && (FATES.X.includes(name) ? 'X (O22): command words and paths are not judged by ghorc 2' : FATES.R.includes(name) ? 'R (O22): rewritten in tests/v2/confine-o22.test.cjs' : false) || false;
   return nodeTest(name, { ...opts, skip: opts.skip || wait }, fn);
 }
 const confine = require('../scripts/lib/confine.cjs');

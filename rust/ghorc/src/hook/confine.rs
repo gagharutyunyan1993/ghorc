@@ -120,7 +120,7 @@ fn mapped(profile: bool, t: String) -> String {
 }
 
 /// The isolation object of an effective config (`{}` when absent or not an object).
-fn iso(cfg: &Value) -> &Map<String, Value> {
+pub(super) fn iso(cfg: &Value) -> &Map<String, Value> {
     static EMPTY: std::sync::OnceLock<Map<String, Value>> = std::sync::OnceLock::new();
     cfg.get("isolation")
         .and_then(Value::as_object)
@@ -576,9 +576,14 @@ pub fn check(
         if !ti.get("command").is_some_and(Value::is_string) {
             return Err(format!("{tool} call without a command string"));
         }
-        // stage 3 H3 phase 2 ports the command rules with the parser of H2; until then a confined
-        // shell command is refused, never let through unjudged
-        return Err("shell commands are not judged by this build yet".into());
+        let text = ti.get("command").and_then(Value::as_str).unwrap_or("");
+        return super::confine_cmd::command_reason(
+            text,
+            tool == "PowerShell",
+            &super::confine_cmd::command_list(cfg),
+            &cwd,
+            roots,
+        );
     }
     Ok(None)
 }

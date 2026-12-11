@@ -2,7 +2,7 @@
 //! `.env.example`), as written or through a link; and (Q-H3-1) a tool may not change the ghorc
 //! temporary directory, which holds the config validity cache and the session records, so a
 //! forged verdict there cannot turn a rule off: that directory is guarded like `ghorc.json`.
-//! Shell commands come with the command parser.
+//! Shell commands: the words of each command segment (`cmd.rs`), for every session.
 
 use std::path::Path;
 
@@ -34,6 +34,27 @@ fn t_tmp(p: &str) -> String {
     )
 }
 
+/// The words of a command (segments of `cmd.rs`, split at blanks and shell punctuation, quotes
+/// dropped, and also cut at `=`) as a secret path: `cat .env`, `type "C:\p\.env"`, `--env-file=.env`.
+fn command_secret(text: &str, ps: bool) -> Option<String> {
+    let flat: String = text.chars().filter(|c| !"\"'`".contains(*c)).collect();
+    if !flat.to_ascii_lowercase().contains(".env") {
+        return None;
+    }
+    let cut = |c: char| c.is_whitespace() || ";|&<>(){},".contains(c);
+    for seg in super::cmd::segments(text, ps) {
+        for w in seg.split(cut) {
+            let bare: String = w.chars().filter(|c| !"\"'`".contains(*c)).collect();
+            for x in std::iter::once(bare.as_str()).chain(bare.split('=')) {
+                if secret_name(x) || paths::colon_cut_secret(x) {
+                    return Some(x.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// `Ok(Some(text))` a deny, `Ok(None)` allowed, `Err` a path that could not be read (cannot decide).
 pub fn p2(input: &Value, tmp: &Path, proc_cwd: &str) -> Result<Option<String>, String> {
     let tool = input.get("tool_name").and_then(Value::as_str).unwrap_or("");
@@ -44,6 +65,14 @@ pub fn p2(input: &Value, tmp: &Path, proc_cwd: &str) -> Result<Option<String>, S
         Some(c) if !c.is_empty() => paths::resolve(proc_cwd, c),
         _ => proc_cwd.to_string(),
     };
+    if (tool == "Bash" || tool == "PowerShell")
+        && let Some(w) = ti
+            .get("command")
+            .and_then(Value::as_str)
+            .and_then(|c| command_secret(c, tool == "PowerShell"))
+    {
+        return Ok(Some(t_secret(&w)));
+    }
     let write = WRITE_TOOLS.contains(&tool) || tool.starts_with("mcp__");
     let mut values = Vec::new();
     path_values(ti, "", 0, &mut values)?;
@@ -96,6 +125,30 @@ mod tests {
         for s in [".env.example", ".envrc", "env", "a.env", ".environment"] {
             assert!(!secret_name(s), "{s}");
         }
+    }
+
+    #[test]
+    fn command_words() {
+        for c in [
+            "cat .env",
+            "cat a/.env.local",
+            "type \".ENV\"",
+            "cat --file=.env.x",
+            "cat .e\"\"nv",
+            "ls; cat .env",
+        ] {
+            assert!(command_secret(c, false).is_some(), "{c}");
+        }
+        for c in [
+            "cat .env.example",
+            "git add .env.example",
+            "cat a.env",
+            "ls .envrc",
+            "ls",
+        ] {
+            assert!(command_secret(c, false).is_none(), "{c}");
+        }
+        assert!(command_secret("Get-Content .env", true).is_some());
     }
 
     #[test]

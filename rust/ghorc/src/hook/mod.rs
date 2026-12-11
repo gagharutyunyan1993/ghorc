@@ -6,6 +6,7 @@
 pub mod cmd;
 pub mod config;
 mod confine;
+mod confine_cmd;
 pub mod paths;
 mod read_guard;
 mod rules;

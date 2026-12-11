@@ -187,6 +187,15 @@ const CASES = {
       "I4: read-guard keeps working with defaults while the config is invalid",
       "A2: Edit of path A resets only A",
     ],
+    // O22 (R fate): the command cases rewritten for the command list; binary only
+    'v2/confine-o22': [
+      "O22: listed segments run, whatever paths they name; checks.fast joins the list",
+      "O22: a segment off the list is refused, a directory change with the hint",
+      "O22: variables, substitutions, backticks, here-documents, redirections, comments and PowerShell forms are refused",
+      "O22: an invalid config denies every confined call; the working directory must be a root",
+      "O22: a profiled session is judged as a subagent is, with its own wording",
+      "O22/O12: .env and .env.* (not .env.example) in the words of a command, for every session",
+    ],
     'worker-delivery': [
       "fix F: the already-read deny points to a scout for a long file",
     ],

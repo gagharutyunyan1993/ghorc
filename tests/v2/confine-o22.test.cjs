@@ -1,0 +1,93 @@
+'use strict';
+// O22 (docs/v2/hooks-plan.md, section 8; owner decision 12.12): a confined session runs a command only when every segment is on the
+// command list (isolation.commands, then checks.fast); the paths inside a listed command are not read; every other form is refused.
+// These cases are the R fate of the confine.test.cjs cases that judged command words and paths (tests/v2/confine-o22-fates.json).
+// P2 for commands (.env in the words of a command) holds for every session (O12). Binary only: GHORC_HOOK_BIN.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const { runScript, isDeny, tmpProject, sid, HOOK_BIN } = require('../helpers.cjs');
+
+const skip = HOOK_BIN ? false : 'binary only: O22 is a ghorc 2 difference';
+const proj = (isolation = {}, rest = {}) => tmpProject({ isolation: { subagents: 'on', ...isolation }, checks: { fast: 'npm test && npm run lint' }, ...rest });
+const run = (project, tool, command, extra = {}, env = {}) =>
+  runScript(
+    'context-guard.cjs',
+    { hook_event_name: 'PreToolUse', session_id: sid(), agent_id: 'agent-1', agent_type: 'ghorc:scout', tool_name: tool, tool_input: { command }, cwd: project, ...extra },
+    { env: { CLAUDE_PROJECT_DIR: project, GHORC_PROFILE: '', GHORC_OUTBOX: '', ...env } },
+  );
+const reason = (r) => JSON.parse(r.out).hookSpecificOutput.permissionDecisionReason;
+const allowed = (r, m) => assert.equal(r.out.trim(), '', m || `expected an allow, got: ${r.out} ${r.err}`);
+const denied = (r, re, m) => {
+  assert.ok(isDeny(r), m || `expected a deny, got: ${r.out} ${r.err}`);
+  assert.match(reason(r), re, m);
+};
+
+test('O22: listed segments run, whatever paths they name; checks.fast joins the list', { skip }, () => {
+  const p = proj();
+  for (const c of ['git status', 'ls -la | wc -l', 'git --no-pager log', 'npm test', 'npm run lint --silent', 'ls 2>&1', 'git commit -m "fix #1; a > b"', 'cat ../outside.txt', 'grep -r x /etc']) {
+    allowed(run(p, 'Bash', c), c);
+  }
+  allowed(run(p, 'PowerShell', 'ls'));
+  denied(run(p, 'Bash', 'npm testing'), /is not on isolation\.commands/);
+});
+
+test('O22: a segment off the list is refused, a directory change with the hint', { skip }, () => {
+  const p = proj();
+  for (const c of ['rm x', 'ls; rm x', 'ls && rm x', 'eval ls', 'bash -c "rm x"', 'git -C .. status', 'node a.js']) denied(run(p, 'Bash', c), /is not on isolation\.commands/, c);
+  denied(run(p, 'Bash', 'cd .. && ls'), /"cd \.\." is not on isolation\.commands.* Run the command from the project directory/);
+  denied(run(p, 'PowerShell', 'Get-ChildItem'), /is not on isolation\.commands/);
+  const q = proj({ commands: ['make'] });
+  allowed(run(q, 'Bash', 'make all'));
+  denied(run(q, 'Bash', 'ls'), /is not on isolation\.commands/);
+});
+
+test('O22: variables, substitutions, backticks, here-documents, redirections, comments and PowerShell forms are refused', { skip }, () => {
+  const p = proj();
+  for (const c of ['ls $HOME', 'ls $(pwd)', 'ls `pwd`', "ls \\'x"]) denied(run(p, 'Bash', c), /may not use variables, substitutions or backticks/, c);
+  for (const c of ['ls > out', 'ls >> out', 'ls &> out', 'cat < f', 'cat <<EOF\nx\nEOF', 'ls # c', "ls #'\nrm x #'", 'ls <(ls)']) denied(run(p, 'Bash', c), /redirection to or from a file|a comment/, c);
+  denied(run(p, 'PowerShell', "ls --% '\nGet-Content ../x\nls --% '"), /stop-parsing token/);
+  denied(run(p, 'PowerShell', 'ls \u2013x'), /typographic/);
+  denied(run(p, 'PowerShell', "ls @'\nx\n'@"), /here-string/);
+  denied(run(p, 'PowerShell', 'ls $env:PATH'), /variables, substitutions or backticks/);
+});
+
+test('O22: an invalid config denies every confined call; the working directory must be a root', { skip }, () => {
+  const bad = tmpProject({ isolation: { subagents: 'maybe' } });
+  denied(run(bad, 'Bash', 'git status'), /is invalid/);
+  denied(run(bad, 'Read', undefined, {}, {}), /is invalid/);
+  const p = proj();
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'o22-'));
+  denied(run(p, 'Bash', 'ls', { cwd: out }), /working directory .* is outside/);
+  allowed(run(proj({ extraDirs: [out] }), 'Bash', 'ls', { cwd: out }));
+});
+
+test('O22: a profiled session is judged as a subagent is, with its own wording', { skip }, () => {
+  const p = proj();
+  const w = { agent_id: undefined, agent_type: undefined };
+  allowed(run(p, 'Bash', 'git status', w, { GHORC_PROFILE: '1' }));
+  denied(run(p, 'Bash', 'rm x', w, { GHORC_PROFILE: '1' }), /^worker profile: .*is not on isolation\.commands/);
+});
+
+// P2 has no 1.1.x script, so the hook helper cannot name it: the binary is called directly.
+const bin = (project, tool, command, extra = {}) => {
+  const r = spawnSync(HOOK_BIN, ['hook', 'PreToolUse'], {
+    input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: sid(), tool_name: tool, tool_input: { command }, cwd: project, ...extra }),
+    env: { ...process.env, CLAUDE_PROJECT_DIR: project, GHORC_PROFILE: '', GHORC_OUTBOX: '' },
+    encoding: 'utf8',
+  });
+  return r.stdout.trim() ? JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason : '';
+};
+
+test('O22/O12: .env and .env.* (not .env.example) in the words of a command, for every session', { skip }, () => {
+  const p = tmpProject({});
+  for (const c of ['cat .env', 'cat sub/.env.local', 'type ".env"', 'cat --file=.env.production', 'cat .e""nv', 'ls; cat .ENV']) {
+    assert.match(bin(p, 'Bash', c), /^secret paths:/, c);
+  }
+  assert.match(bin(p, 'PowerShell', 'Get-Content .env'), /^secret paths:/);
+  for (const c of ['cat .env.example', 'git add .env.example', 'cat a.env', 'cat .envrc']) assert.equal(bin(p, 'Bash', c), '', c);
+  assert.match(bin(proj(), 'Bash', 'cat .env', { agent_id: 'agent-1' }), /^secret paths:/);
+});
