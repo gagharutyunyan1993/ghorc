@@ -883,3 +883,258 @@ fn batch_files_and_unknown_programs_fail_to_start_without_paths() {
             .contains("C:/")
     );
 }
+
+/// `n` control characters (6 bytes each in JSON) and the rest `x`, `bytes` UTF-8 bytes in all:
+/// the most expensive text a cap of `bytes` lets through.
+fn worst(bytes: usize, tag: usize) -> String {
+    let head = format!("{tag:08}");
+    head.clone() + &"\u{1}".repeat(bytes - head.len())
+}
+
+#[test]
+fn keys_over_the_caps_are_invalid_request_and_cancel_closes_nothing() {
+    let mut m = mock(1);
+    let long_project =
+        json!({"project": "p".repeat(defaults::PROJECT_MAX_BYTES + 1), "run_id": "r"});
+    let long_run_id = json!({"project": "p", "run_id": "r".repeat(defaults::RUN_ID_MAX_BYTES + 1)});
+    for cmd in ["get", "cancel", "logs"] {
+        for (args, field) in [(&long_project, "project"), (&long_run_id, "run_id")] {
+            let r = call(&mut m, 0, cmd, args.clone());
+            assert_eq!(error_code(&r), "invalid_request", "{cmd} {field}");
+            assert_eq!(r["error"]["details"]["field"], field, "{cmd}");
+        }
+    }
+    assert!(m.closed.is_empty(), "a key that cannot exist is not closed");
+    // At the cap: an ordinary not_found, and cancel closes the key.
+    let at_cap = json!({"project": "p".repeat(defaults::PROJECT_MAX_BYTES),
+                        "run_id": "r".repeat(defaults::RUN_ID_MAX_BYTES)});
+    assert_eq!(
+        error_code(&call(&mut m, 0, "get", at_cap.clone())),
+        "not_found"
+    );
+    assert_eq!(error_code(&call(&mut m, 0, "cancel", at_cap)), "not_found");
+    assert_eq!(m.closed.len(), 1);
+}
+
+#[test]
+fn session_heartbeat_and_hold_over_a_cap_are_invalid_request_naming_the_field() {
+    let mut m = mock(1);
+    let session = json!({"session_id": "s1", "cwd": "C:/w", "project": "demo",
+                         "status": "working", "hook_event": "Stop", "message": "m"});
+    let cases = [
+        ("session_id", defaults::SESSION_ID_MAX_BYTES),
+        ("cwd", defaults::SESSION_CWD_MAX_BYTES),
+        ("project", defaults::PROJECT_MAX_BYTES),
+        ("hook_event", defaults::HOOK_EVENT_MAX_BYTES),
+        ("message", defaults::SESSION_MESSAGE_MAX_BYTES),
+    ];
+    for (field, max) in cases {
+        let mut args = session.clone();
+        args[field] = json!("\u{e9}".repeat(max / 2) + "x");
+        let r = call(&mut m, 0, "session", args);
+        assert_eq!(error_code(&r), "invalid_request", "{field}");
+        assert_eq!(r["error"]["details"]["field"], field);
+        let mut args = session.clone();
+        args[field] = json!("\u{e9}".repeat(max / 2));
+        assert_eq!(
+            call(&mut m, 0, "session", args)["ok"],
+            true,
+            "{field} at the cap"
+        );
+    }
+    assert!(
+        m.sessions
+            .keys()
+            .all(|id| id.len() <= defaults::SESSION_ID_MAX_BYTES)
+    );
+
+    let hb = json!({"project": "demo", "engine": "e", "interval_s": 10, "ready": 0, "running": 0});
+    for (field, max) in [
+        ("project", defaults::PROJECT_MAX_BYTES),
+        ("engine", defaults::ENGINE_MAX_BYTES),
+    ] {
+        let mut args = hb.clone();
+        args[field] = json!("e".repeat(max + 1));
+        let r = call(&mut m, 0, "heartbeat", args);
+        assert_eq!(error_code(&r), "invalid_request", "{field}");
+        assert_eq!(r["error"]["details"]["field"], field);
+        let mut args = hb.clone();
+        args[field] = json!("e".repeat(max));
+        assert_eq!(
+            call(&mut m, 0, "heartbeat", args)["ok"],
+            true,
+            "{field} at the cap"
+        );
+    }
+
+    let hold = |label: String| json!({"class": "heavy", "label": label, "pid": 1, "key": "k"});
+    let r = call(
+        &mut m,
+        0,
+        "hold",
+        hold("L".repeat(defaults::HOLD_LABEL_MAX_BYTES + 1)),
+    );
+    assert_eq!(error_code(&r), "invalid_request");
+    assert_eq!(r["error"]["details"]["field"], "label");
+    assert!(m.leases.is_empty());
+    let r = call(
+        &mut m,
+        0,
+        "hold",
+        hold("L".repeat(defaults::HOLD_LABEL_MAX_BYTES)),
+    );
+    assert_eq!(r["ok"], true);
+}
+
+#[test]
+fn status_at_the_caps_fits_the_frame_and_says_truncated() {
+    let mut m = mock(1);
+    let sessions = defaults::STATUS_SESSIONS_MAX + 8;
+    for n in 0..sessions {
+        let args = json!({
+            "session_id": worst(defaults::SESSION_ID_MAX_BYTES, n),
+            "cwd": worst(defaults::SESSION_CWD_MAX_BYTES, n),
+            "project": worst(defaults::PROJECT_MAX_BYTES, n),
+            "status": "waiting_permission",
+            "hook_event": worst(defaults::HOOK_EVENT_MAX_BYTES, n),
+            "message": worst(defaults::SESSION_MESSAGE_MAX_BYTES, n),
+        });
+        assert_eq!(call(&mut m, n as u64, "session", args)["ok"], true);
+    }
+    let engines = defaults::STATUS_ENGINES_MAX + 8;
+    for n in 0..engines {
+        let args = json!({"project": worst(defaults::PROJECT_MAX_BYTES, n),
+                          "engine": worst(defaults::ENGINE_MAX_BYTES, n),
+                          "interval_s": u64::MAX / 4000, "ready": u32::MAX, "running": u32::MAX,
+                          "state": "stopping"});
+        assert_eq!(call(&mut m, n as u64, "heartbeat", args)["ok"], true);
+    }
+    let hold = json!({"class": "heavy", "label": worst(defaults::HOLD_LABEL_MAX_BYTES, 0),
+                      "pid": u32::MAX, "pid_created_at": u64::MAX,
+                      "key": "\u{1}".repeat(128)});
+    assert_eq!(call(&mut m, 0, "hold", hold)["ok"], true);
+
+    let at = sessions.max(engines) as u64;
+    let out = m
+        .handle(T0 + at * 1000, &frame(PROTO, "status", json!({})))
+        .unwrap();
+    // The bound of protocol.md section 4.4 (no alerts in the mock).
+    assert!(out.len() < 1_000_000, "status of {} bytes", out.len());
+    let r: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(r["ok"], true);
+    let res = &r["result"];
+    assert_eq!(res["truncated"], true);
+    let shown = res["sessions"].as_array().unwrap();
+    assert_eq!(shown.len(), defaults::STATUS_SESSIONS_MAX);
+    // The most recent first.
+    assert_eq!(
+        shown[0]["session_id"],
+        worst(defaults::SESSION_ID_MAX_BYTES, sessions - 1)
+    );
+    assert_eq!(
+        res["engines"].as_array().unwrap().len(),
+        defaults::STATUS_ENGINES_MAX
+    );
+    assert_eq!(
+        res["slots"]["heavy"]["holders"].as_array().unwrap().len(),
+        1
+    );
+    // Item bounds of protocol.md section 4.7 (without the array comma).
+    let size = |v: &Value| serde_json::to_vec(v).unwrap().len();
+    assert!(shown.iter().all(|s| size(s) <= 20_913), "session");
+    let engines_shown = res["engines"].as_array().unwrap();
+    assert!(engines_shown.iter().all(|e| size(e) <= 1_702), "engine");
+    assert!(
+        size(&res["slots"]["heavy"]["holders"][0]) <= 2_377,
+        "holder"
+    );
+
+    // Every event fits and the reader moves on: session_status with the longest session_id.
+    let r = call(&mut m, at, "events", json!({"after": 0, "limit": 5000}));
+    assert_eq!(r["result"]["events"].as_array().unwrap().len(), sessions);
+
+    // Under the caps nothing says truncated.
+    let mut small = mock(1);
+    call(
+        &mut small,
+        0,
+        "session",
+        json!({"session_id": "s", "cwd": "C:/w", "status": "idle"}),
+    );
+    assert!(
+        call(&mut small, 0, "status", json!({}))["result"]
+            .get("truncated")
+            .is_none()
+    );
+}
+
+#[test]
+fn a_lost_session_is_removed_after_a_day_in_lost() {
+    let mut m = mock(1);
+    call(
+        &mut m,
+        0,
+        "session",
+        json!({"session_id": "s1", "cwd": "C:/w", "status": "idle"}),
+    );
+    let ttl = defaults::SESSION_TTL_S;
+    let keep = defaults::SESSION_LOST_KEEP_S;
+    let st = call(&mut m, ttl + keep, "status", json!({}));
+    assert_eq!(st["result"]["sessions"][0]["status"], "lost");
+    let st = call(&mut m, ttl + keep + 1, "status", json!({}));
+    assert_eq!(st["result"]["sessions"], json!([]));
+    assert!(m.sessions.is_empty());
+    // A later report brings it back as a new session.
+    call(
+        &mut m,
+        ttl + keep + 2,
+        "session",
+        json!({"session_id": "s1", "cwd": "C:/w", "status": "idle"}),
+    );
+    assert_eq!(
+        call(&mut m, ttl + keep + 2, "status", json!({}))["result"]["sessions"][0]["status"],
+        "idle"
+    );
+}
+
+/// `s0-closure2-scratch/status-repro.sh` at the level of the mock: the oversize fields are
+/// refused, so `status`, `events` and `get` answer instead of `internal`.
+#[test]
+fn closure2_repro_status_events_and_get_answer() {
+    let mut m = mock(1);
+    let message = "m".repeat(600_000);
+    for id in ["s1", "s2"] {
+        let args =
+            json!({"session_id": id, "cwd": "C:/x", "status": "working", "message": message});
+        let r = call(&mut m, 0, "session", args);
+        assert_eq!(r["error"]["details"]["field"], "message");
+    }
+    let out = m.handle(T0, &frame(PROTO, "status", json!({}))).unwrap();
+    assert!(out.len() < MAX_FRAME_BYTES);
+    assert_eq!(serde_json::from_slice::<Value>(&out).unwrap()["ok"], true);
+    let r = call(
+        &mut m,
+        0,
+        "get",
+        json!({"project": "p".repeat(400_000), "run_id": "r".repeat(400_000)}),
+    );
+    assert_eq!(error_code(&r), "invalid_request");
+    let r = call(
+        &mut m,
+        0,
+        "hold",
+        json!({"class": "heavy", "label": "L".repeat(1_048_300), "pid": 1, "key": "k"}),
+    );
+    assert_eq!(r["error"]["details"]["field"], "label");
+    let r = call(
+        &mut m,
+        0,
+        "session",
+        json!({"session_id": "i".repeat(1_048_400), "cwd": "C:/x", "status": "working"}),
+    );
+    assert_eq!(r["error"]["details"]["field"], "session_id");
+    for _ in 0..2 {
+        let r = call(&mut m, 0, "events", json!({"after": 0}));
+        assert_eq!(r["ok"], true);
+    }
+}

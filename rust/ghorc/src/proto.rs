@@ -59,6 +59,26 @@ pub mod defaults {
     pub const CWD_MAX_UNITS: usize = 32_767;
     /// `env.set`: UTF-8 bytes of all names and values together.
     pub const ENV_SET_MAX_BYTES: usize = 32 * 1024;
+    /// Size caps of the other stored or returned strings (section 4), UTF-8 bytes; over a cap
+    /// is `invalid_request` naming the field. A key (`project`, `run_id`) of `get`, `cancel`
+    /// and `logs` over [`PROJECT_MAX_BYTES`] / [`RUN_ID_MAX_BYTES`] cannot exist and is refused
+    /// the same way.
+    pub const SESSION_ID_MAX_BYTES: usize = 128;
+    pub const SESSION_CWD_MAX_BYTES: usize = 1024;
+    pub const HOOK_EVENT_MAX_BYTES: usize = 128;
+    pub const SESSION_MESSAGE_MAX_BYTES: usize = 2048;
+    pub const HOLD_LABEL_MAX_BYTES: usize = 256;
+    pub const ENGINE_MAX_BYTES: usize = 128;
+    /// `status` shows at most this many sessions, engines, alerts and heavy slot holders, the
+    /// most recent first, with `truncated: true` when there were more; so the largest `status`
+    /// fits into a frame (section 4.4).
+    pub const STATUS_SESSIONS_MAX: usize = 32;
+    pub const STATUS_ENGINES_MAX: usize = 64;
+    pub const STATUS_ALERTS_MAX: usize = 32;
+    pub const STATUS_HOLDERS_MAX: usize = 16;
+    /// A `lost` session is removed after this long in `lost` (`session_ttl` + this without a
+    /// report).
+    pub const SESSION_LOST_KEEP_S: u64 = 24 * 3600;
     /// A full run record is kept at least this long; key and fingerprint are kept forever.
     pub const RECORD_KEEP_DAYS: u64 = 30;
     /// A session without any report for this long is shown as `lost` (setting `session_ttl`).
@@ -874,6 +894,10 @@ pub struct StatusResult {
     pub sessions: Vec<SessionInfo>,
     pub latest_seq: u64,
     pub epoch: String,
+    /// `true`: more sessions, engines, alerts or heavy holders exist than are shown (the caps of
+    /// section 4.4). Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
