@@ -5,7 +5,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
-const { runScript, isDeny, tmpProject, sid } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, sid, HOOK_BIN } = require('./helpers.cjs');
 const slots = require('../scripts/lib/slots.cjs');
 const { SLOTS_LIB, NODE, hookIn, mkTmp, world, deadPid, sleepNode, exitNode, wait, waitClaim } = require('./slots-helpers.cjs');
 
@@ -223,6 +223,13 @@ test('P1.4: in a linked worktree the wrapper finds the config of the main checko
   const add = git(main, 'worktree', 'add', '-q', linked, '-b', 'linked-b');
   assert.equal(add.status, 0, add.stderr);
   assert.equal(fs.existsSync(path.join(linked, '.claude', 'ghorc.json')), false, 'the config exists only in the main checkout');
+  if (HOOK_BIN) {
+    // ghorc 2 (F2): no slot wrapper; the binary reads .git and commondir instead of git, and the config of the main checkout
+    // turns on P6 for an Agent call made in the linked worktree
+    const agent = { hook_event_name: 'PreToolUse', session_id: sid(), cwd: path.join(linked), tool_name: 'Agent', tool_input: { subagent_type: 'Explore' } };
+    assert.equal(isDeny(runScript('agent-guard.cjs', agent, { env: { CLAUDE_PROJECT_DIR: '' } })), true, 'the hook sees the same config');
+    return;
+  }
   w.plant(1, { session: 'other-session', pid: process.pid });
   const env = { CLAUDE_PROJECT_DIR: '' };
 

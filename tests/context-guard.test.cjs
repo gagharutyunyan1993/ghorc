@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { runScript, isDeny, tmpProject, ctxPath, sid, TEST_TMP } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, ctxPath, sid, TEST_TMP, HOOK_BIN, binGarbage } = require('./helpers.cjs');
 
 process.env.GHORC_TMP = TEST_TMP; // the in-process lib calls below use the same tmp area as the spawned hooks
 const tmpLib = require('../scripts/lib/tmp.cjs');
@@ -227,7 +227,8 @@ test('unread watchdog alerts are shown on the prompt (and marked read)', () => {
 });
 
 test('garbage input and unknown events never fail the session', () => {
-  assert.equal(runScript('context-guard.cjs', '###').code, 0);
+  if (HOOK_BIN) binGarbage('context-guard.cjs'); // ghorc 2 (О2): a deny on PreToolUse, empty elsewhere
+  else assert.equal(runScript('context-guard.cjs', '###').code, 0);
   assert.equal(runScript('context-guard.cjs', { hook_event_name: 'Notification', session_id: 'x', cwd: tmpProject({}) }).out, '');
 });
 

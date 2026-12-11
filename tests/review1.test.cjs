@@ -4,7 +4,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { runScript, isDeny, tmpProject, ctxPath, bareProject, sid } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, ctxPath, bareProject, sid, binLacks } = require('./helpers.cjs');
 // The in-process root.cjs calls of this file (config.projectRoot, ctxPath) share one git budget of 2.5 x this timeout; the default
 // 1000 ms runs out on a loaded machine. Set before root.cjs is first loaded (it reads the variable at require time). Not in helpers.cjs:
 // tests/v051.test.cjs asserts the 1000 ms default in-process.
@@ -93,7 +93,7 @@ test('P2-5: no counter is kept without session_id', () => {
   }
 });
 
-test('P1-3: the config is found from a project subdirectory (walk up to the git root)', () => {
+test('P1-3: the config is found from a project subdirectory (walk up to the git root)', { skip: binLacks('P4') }, () => {
   const cwd = tmpProject({ heavyCommands: ['\\bnpm\\s+test\\b'] });
   fs.mkdirSync(path.join(cwd, '.git'));
   const sub = path.join(cwd, 'a', 'b');
@@ -102,7 +102,7 @@ test('P1-3: the config is found from a project subdirectory (walk up to the git 
   assert.equal(isDeny(runScript('heavy-check-guard.cjs', input)), true);
 });
 
-test('P1-3: CLAUDE_PROJECT_DIR takes priority over cwd', () => {
+test('P1-3: CLAUDE_PROJECT_DIR takes priority over cwd', { skip: binLacks('P4') }, () => {
   const proj = tmpProject({ heavyCommands: ['zzheavy'] });
   const other = tmpProject();
   const input = { hook_event_name: 'PreToolUse', session_id: sid(), cwd: other, agent_id: 'ag1', tool_name: 'Bash', tool_input: { command: 'zzheavy --go' } };

@@ -1,0 +1,507 @@
+//! `ghorc hook <Event>` (`docs/v2/hooks-plan.md`): one process per hook event, the event name
+//! from the argument, the input JSON on stdin. A deny is `permissionDecision = "deny"` with exit
+//! code 0; an allow is empty output with exit code 0. Exactly one output per process: whoever
+//! takes the output flag first — the main thread or the 2 s deadline thread — prints it.
+
+pub mod config;
+mod rules;
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+/// Largest stdin read whole; a bigger one is "cannot decide" (section 4).
+pub const MAX_STDIN: u64 = 64 << 20;
+/// Own deadline of a decision, from the start of `main`.
+pub const DEADLINE: Duration = Duration::from_secs(2);
+/// `denials.log` is kept under this size (`hook-io.cjs:23`).
+const DENIAL_CAP: u64 = 1 << 20;
+
+/// What one hook call answers.
+#[derive(Debug, PartialEq)]
+pub enum Decision {
+    /// Empty output.
+    Allow,
+    /// A PreToolUse deny: rule number (0 = cannot decide), 1.1.x script name for the log, reason.
+    Deny(u8, &'static str, String),
+    /// Plain text lines (SessionStart).
+    Text(String),
+}
+
+fn cannot_decide(what: &str) -> Decision {
+    Decision::Deny(
+        0,
+        "ghorc-hook",
+        format!("ghorc hook: cannot decide: {what}"),
+    )
+}
+
+/// The single output of a process: the first `emit` writes and flushes under the lock, every
+/// later one writes nothing (`decisionPrinted`, `context-guard.cjs:10-13`).
+pub struct Output<W: Write> {
+    taken: AtomicBool,
+    sink: Mutex<W>,
+}
+
+impl<W: Write> Output<W> {
+    pub fn new(sink: W) -> Self {
+        Output {
+            taken: AtomicBool::new(false),
+            sink: Mutex::new(sink),
+        }
+    }
+
+    /// True when this call won the flag (and wrote `bytes`). A loser waits on the lock, so it
+    /// returns only after the winner's write and flush are done.
+    pub fn emit(&self, bytes: &[u8]) -> bool {
+        let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+        if self
+            .taken
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let _ = sink.write_all(bytes);
+        let _ = sink.flush();
+        true
+    }
+
+    pub fn into_inner(self) -> W {
+        self.sink.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// What the deadline thread needs to know of the main thread's progress.
+#[derive(Default)]
+pub struct State {
+    /// 0 not looked up yet, 1 no config (allow), 2 config found.
+    config: AtomicU8,
+    session: OnceLock<String>,
+    /// `GHORC_HOOK_RULE_TAG=1`: reasons start with `[P<n>] ` (tests only, F5).
+    tag: bool,
+    tmp: PathBuf,
+}
+
+/// Prints `d` if this call wins the output flag; a printed deny goes to `denials.log` (F11).
+pub fn finish<W: Write>(out: &Output<W>, state: &State, d: Decision) -> bool {
+    match d {
+        Decision::Allow => out.emit(b""),
+        Decision::Text(t) => out.emit(t.as_bytes()),
+        Decision::Deny(rule, script, reason) => {
+            let shown = if state.tag {
+                format!("[P{rule}] {reason}")
+            } else {
+                reason.clone()
+            };
+            let body = json!({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": shown,
+            }});
+            let won = out.emit(body.to_string().as_bytes());
+            if won {
+                let sid = state.session.get().map_or("", String::as_str);
+                log_denial(&state.tmp, sid, script, &reason);
+            }
+            won
+        }
+    }
+}
+
+/// The deadline thread's body: waits until `deadline`, then answers for the main thread (a deny
+/// for a guarding event in a project with a config, else empty). True when it won the flag.
+pub fn watchdog<W: Write>(out: &Output<W>, state: &State, guard: bool, deadline: Instant) -> bool {
+    let now = Instant::now();
+    if deadline > now {
+        std::thread::sleep(deadline - now);
+    }
+    let d = if guard && state.config.load(Ordering::Acquire) != 1 {
+        cannot_decide("no decision within 2 s")
+    } else {
+        Decision::Allow
+    };
+    finish(out, state, d)
+}
+
+/// `ghorc hook <Event>`: the process entry; returns the exit code (always 0).
+pub fn main(args: &[String]) -> i32 {
+    let start = Instant::now();
+    let event = args.first().cloned().unwrap_or_default();
+    let guard = event == "PreToolUse";
+    std::panic::set_hook(Box::new(|_| {}));
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let state = Arc::new(State {
+        tag: var("GHORC_HOOK_RULE_TAG").as_deref() == Some("1"),
+        tmp: tmp_dir(var("GHORC_TMP")),
+        ..State::default()
+    });
+    let out = Arc::new(Output::new(std::io::stdout()));
+    {
+        let (out, state) = (Arc::clone(&out), Arc::clone(&state));
+        std::thread::spawn(move || {
+            if watchdog(&out, &state, guard, start + DEADLINE) {
+                std::process::exit(0);
+            }
+        });
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let d = decide(&event, &mut std::io::stdin().lock(), &state, &cwd, &var);
+    finish(&out, &state, d);
+    0
+}
+
+fn read_input(stdin: &mut dyn Read) -> Result<Value, &'static str> {
+    let mut buf = Vec::new();
+    stdin
+        .take(MAX_STDIN + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| "stdin not read")?;
+    if buf.len() as u64 > MAX_STDIN {
+        return Err("stdin over 64 MiB");
+    }
+    match serde_json::from_slice::<Value>(&buf) {
+        Ok(v) if v.is_object() => Ok(v),
+        Ok(_) => Err("stdin is not a JSON object"),
+        Err(_) => Err("stdin is not JSON"),
+    }
+}
+
+/// The decision of one call, without the deadline. `var` reads the environment (blank = unset).
+pub fn decide(
+    event: &str,
+    stdin: &mut dyn Read,
+    state: &State,
+    proc_cwd: &Path,
+    var: &dyn Fn(&str) -> Option<String>,
+) -> Decision {
+    let input = read_input(stdin);
+    let cwd = match input.as_ref().ok().and_then(|v| v.get("cwd")?.as_str()) {
+        Some(c) if !c.is_empty() => config::resolve(proc_cwd, Path::new(c)),
+        _ => config::resolve(proc_cwd, Path::new(".")),
+    };
+    let Some(file) = config::find_config(&cwd, var("CLAUDE_PROJECT_DIR")) else {
+        state.config.store(1, Ordering::Release);
+        return Decision::Allow;
+    };
+    state.config.store(2, Ordering::Release);
+    if let Some(sid) = input
+        .as_ref()
+        .ok()
+        .and_then(|v| v.get("session_id")?.as_str())
+    {
+        let _ = state.session.set(sid.to_string());
+    }
+    let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cfg = config::load(&file);
+        match event {
+            "PreToolUse" => pre_tool_use(input, &cfg, var),
+            "SessionStart" => session_start(&cfg),
+            _ => Decision::Allow,
+        }
+    }));
+    match guarded {
+        Ok(d) => d,
+        Err(_) if event == "PreToolUse" => cannot_decide("internal error"),
+        Err(_) => Decision::Allow,
+    }
+}
+
+fn pre_tool_use(
+    input: Result<Value, &'static str>,
+    cfg: &config::Config,
+    var: &dyn Fn(&str) -> Option<String>,
+) -> Decision {
+    let d = match input {
+        Err(what) => cannot_decide(what),
+        Ok(v) if !v.get("tool_name").is_some_and(Value::is_string) => cannot_decide("no tool_name"),
+        Ok(v) if !v.get("tool_input").is_some_and(Value::is_object) => {
+            cannot_decide("tool_input is not an object")
+        }
+        Ok(v) => rules::pre_tool_use(&v, cfg, var),
+    };
+    match (d, &cfg.invalid) {
+        (Decision::Deny(rule, script, reason), Some(why)) => {
+            Decision::Deny(rule, script, format!("{reason} (config invalid: {why})"))
+        }
+        (d, _) => d,
+    }
+}
+
+fn session_start(cfg: &config::Config) -> Decision {
+    let mut lines = Vec::new();
+    if let Some(why) = &cfg.invalid {
+        lines.push(format!("ghorc: config invalid: {why}"));
+    }
+    let off = config::not_enforced(&cfg.raw);
+    if !off.is_empty() {
+        lines.push(format!(
+            "ghorc: enabled but not enforced by ghorc 2: {}",
+            off.join(", ")
+        ));
+    }
+    if lines.is_empty() {
+        Decision::Allow
+    } else {
+        Decision::Text(lines.join("\n") + "\n")
+    }
+}
+
+/// `GHORC_TMP`, else `<tmp>/ghorc-<user>` (`tmp.cjs:12-27`).
+pub fn tmp_dir(env: Option<String>) -> PathBuf {
+    if let Some(t) = env {
+        return PathBuf::from(t);
+    }
+    let user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_default();
+    std::env::temp_dir().join(format!("ghorc-{}", safe_name(&user, 40, "user")))
+}
+
+fn safe_name(s: &str, max: usize, empty: &str) -> String {
+    let out: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(max)
+        .collect();
+    if out.is_empty() { empty.into() } else { out }
+}
+
+/// `<iso> <session8> <script> <reason>` into `<tmp>/denials.log` (`hook-io.cjs:23-36`): reason
+/// to 300 characters on one line, the file kept under 1 MiB, never through a link. Errors skip.
+pub fn log_denial(tmp: &Path, sid: &str, script: &str, reason: &str) {
+    let sid8: String = safe_name(sid, 80, "nosession").chars().take(8).collect();
+    let text: String = reason
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(300)
+        .collect();
+    let line = format!("{} {sid8} {script} {text}\n", iso_now());
+    let _ = append_capped(&tmp.join("denials.log"), &line, DENIAL_CAP);
+}
+
+fn append_capped(file: &Path, line: &str, cap: u64) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    match std::fs::symlink_metadata(file) {
+        Ok(m) if !m.is_file() => return Ok(()),
+        Ok(m) if m.len() > cap => {
+            let buf = std::fs::read(file)?;
+            let cut = buf.len() - (cap / 2) as usize;
+            let cut = buf[cut..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(buf.len(), |i| cut + i + 1);
+            let part = file.with_extension(format!("log.{}", std::process::id()));
+            std::fs::write(&part, &buf[cut..])?;
+            std::fs::rename(&part, file)?;
+        }
+        _ => {}
+    }
+    std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(file)?
+        .write_all(line.as_bytes())
+}
+
+/// `new Date().toISOString()`.
+fn iso_now() -> String {
+    let d = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    iso(d.as_secs() as i64, d.subsec_millis())
+}
+
+fn iso(secs: i64, ms: u32) -> String {
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // civil_from_days (H. Hinnant)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{ms:03}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn one_output_when_many_threads_race() {
+        for _ in 0..50 {
+            let out = Arc::new(Output::new(Vec::new()));
+            let wins: Vec<bool> = (0..8u8)
+                .map(|i| {
+                    let out = Arc::clone(&out);
+                    std::thread::spawn(move || out.emit(&[b'a' + i; 64]))
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect();
+            assert_eq!(wins.iter().filter(|w| **w).count(), 1);
+            let bytes = Arc::try_unwrap(out).ok().unwrap().into_inner();
+            assert_eq!(bytes.len(), 64, "one whole write, nothing interleaved");
+            assert!(bytes.iter().all(|b| *b == bytes[0]));
+        }
+    }
+
+    #[test]
+    fn deadline_and_main_thread_race_for_one_output() {
+        let tmp = std::env::temp_dir().join(format!("ghorc-h1-race-{}", std::process::id()));
+        for i in 0..40u64 {
+            let state = Arc::new(State {
+                tmp: tmp.clone(),
+                ..State::default()
+            });
+            state.config.store(2, Ordering::Release);
+            let out = Arc::new(Output::new(Vec::new()));
+            let deadline = Instant::now() + Duration::from_micros(i * 25);
+            let dog = {
+                let (out, state) = (Arc::clone(&out), Arc::clone(&state));
+                std::thread::spawn(move || watchdog(&out, &state, true, deadline))
+            };
+            let main_won = finish(&out, &state, Decision::Allow);
+            let dog_won = dog.join().unwrap();
+            assert!(main_won ^ dog_won);
+            let bytes = Arc::try_unwrap(out).ok().unwrap().into_inner();
+            if dog_won {
+                assert!(
+                    String::from_utf8(bytes)
+                        .unwrap()
+                        .contains("no decision within 2 s")
+                );
+            } else {
+                assert!(bytes.is_empty());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn deadline_without_config_or_on_a_status_event_is_empty() {
+        let state = State::default();
+        state.config.store(1, Ordering::Release);
+        let out = Output::new(Vec::new());
+        assert!(watchdog(&out, &state, true, Instant::now()));
+        assert!(out.into_inner().is_empty());
+        let out = Output::new(Vec::new());
+        assert!(watchdog(&out, &State::default(), false, Instant::now()));
+        assert!(out.into_inner().is_empty());
+    }
+
+    fn project(name: &str, cfg: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ghorc-h1-dec-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".claude")).unwrap();
+        std::fs::write(d.join(".claude").join("ghorc.json"), cfg).unwrap();
+        d
+    }
+
+    fn run(event: &str, stdin: &str, cwd: &Path, env: &[(&str, &str)]) -> Decision {
+        let env: HashMap<String, String> = env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let var = |k: &str| env.get(k).cloned();
+        decide(event, &mut stdin.as_bytes(), &State::default(), cwd, &var)
+    }
+
+    #[test]
+    fn garbage_denies_pre_tool_use_only() {
+        let d = project("garbage", "{}");
+        for (input, what) in [
+            ("###", "stdin is not JSON"),
+            ("[1]", "stdin is not a JSON object"),
+            ("{}", "no tool_name"),
+            (
+                "{\"tool_name\":\"Bash\",\"tool_input\":null}",
+                "tool_input is not an object",
+            ),
+        ] {
+            assert_eq!(
+                run("PreToolUse", input, &d, &[]),
+                Decision::Deny(
+                    0,
+                    "ghorc-hook",
+                    format!("ghorc hook: cannot decide: {what}")
+                )
+            );
+            for ev in ["Stop", "SessionStart", "Notification", ""] {
+                assert_eq!(run(ev, input, &d, &[]), Decision::Allow, "{ev} {input}");
+            }
+        }
+        let bare = std::env::temp_dir().join(format!("ghorc-h1-bare-{}", std::process::id()));
+        std::fs::create_dir_all(&bare).unwrap();
+        assert_eq!(run("PreToolUse", "###", &bare, &[]), Decision::Allow);
+    }
+
+    #[test]
+    fn session_start_lines() {
+        let d = project(
+            "ss",
+            "{\"heavyCommands\":[\"([\"],\"ciRetry\":{\"enabled\":true}}",
+        );
+        let Decision::Text(t) = run("SessionStart", "{}", &d, &[]) else {
+            panic!("no text")
+        };
+        assert!(t.starts_with("ghorc: config invalid: heavyCommands[0]: regex does not compile"));
+        assert!(t.ends_with("ghorc: enabled but not enforced by ghorc 2: ciRetry.enabled\n"));
+        let ok = project("ss-ok", "{}");
+        assert_eq!(run("SessionStart", "{}", &ok, &[]), Decision::Allow);
+    }
+
+    #[test]
+    fn denial_log_line_and_cap() {
+        let tmp = std::env::temp_dir().join(format!("ghorc-h1-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        log_denial(&tmp, "sess/1234567890", "agent-guard", "a  b\nc");
+        let text = std::fs::read_to_string(tmp.join("denials.log")).unwrap();
+        assert!(text.ends_with(" sess_123 agent-guard a b c\n"), "{text}");
+        assert_eq!(&text[4..5], "-");
+        let f = tmp.join("big.log");
+        std::fs::write(&f, "x\n".repeat(1000)).unwrap();
+        append_capped(&f, "last\n", 1000).unwrap();
+        let len = std::fs::metadata(&f).unwrap().len();
+        assert!(len <= 510, "{len}");
+        log_denial(&tmp, "", "x", "y");
+        assert!(
+            std::fs::read_to_string(tmp.join("denials.log"))
+                .unwrap()
+                .contains(" nosessio x y\n")
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn iso_matches_js() {
+        assert_eq!(iso(0, 0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(iso(1_781_222_400, 5), "2026-06-12T00:00:00.005Z");
+        assert_eq!(iso(951_782_400 + 86_399, 999), "2000-02-29T23:59:59.999Z");
+    }
+}

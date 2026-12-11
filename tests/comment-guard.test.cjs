@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { runScript, isDeny, tmpProject, bareProject, sid } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, bareProject, sid, binLacks } = require('./helpers.cjs');
 
 const HARSH = 'This is wrong and obviously broken, you should revert it.'; // T4 T6 T7
 const HARSH_IDS = 'T4,T6,T7';
@@ -582,7 +582,7 @@ test('cleanup trims tone-observe.log by age like the denial log', () => {
   }
 });
 
-test('hook-io deny(reason, { log }): the log gets the given text; without it the reason, as before', () => {
+test('hook-io deny(reason, { log }): the log gets the given text; without it the reason, as before', { skip: binLacks('P5') }, () => {
   const ctx = ctxOf({ project: { git: { guard: true } } });
   const g = runScript('git-guard.cjs', { session_id: sid(), cwd: ctx.cwd, ...shell('git push --force origin feat/x') }, { cwd: ctx.cwd, env: { GHORC_TMP: ctx.tmp } });
   assert.ok(isDeny(g), g.out);
