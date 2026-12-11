@@ -182,12 +182,12 @@ test('O12 R2: bash brace expansion of a part that starts with a dot is refused',
   for (const c of ['ls *.{ts,tsx}', 'cat src/{a,b}.rs', 'cat ".en{v,}"', "cat '.en{v,}'"]) assert.equal(bin(p, 'Bash', c), '', c);
 });
 
-test('O12 false denial: bash takes a backslash off only where bash does', { skip }, () => {
+test('O12 backslash: inside bash quotes a backslash is a separator, except at the start of the word', { skip }, () => {
   const p = tmpProject({});
   for (const c of ["rg '\\.env' docs", 'rg "\\.env" docs']) assert.equal(bin(p, 'Bash', c), '', c);
-  assert.match(bin(p, 'Bash', 'cat \\.env'), /^secret paths:/);
-  assert.match(bin(p, 'Bash', 'cat ..\\.env'), /^secret paths:/);
-  assert.match(bin(p, 'Bash', "bash -c 'cat<\\.env'"), /^secret paths:/);
+  for (const c of ['cat \\.env', 'cat ..\\.env', 'cat "C:\\x\\.env"', "cat 'D:\\app\\.env'", 'cat "app\\.env"', 'type "\\\\srv\\share\\.env"', "bash -c 'cat<\\.env'"]) {
+    assert.match(bin(p, 'Bash', c), /^secret paths:/, c);
+  }
 });
 
 test('O22: a backslash inside quotes stays a path separator for the .git and .claude guards', { skip }, () => {

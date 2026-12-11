@@ -34,7 +34,8 @@ fn t_tmp(p: &str) -> String {
     )
 }
 
-/// Stands for a `\` that bash keeps inside quotes (`rg '\.env'`, a regex): it is no path separator.
+/// Stands for a `\` that bash keeps inside quotes at the start of a word (`rg '\.env'`, a regex): it
+/// is no path separator; anywhere else in a quoted word a `\` is one (`cat "C:\x\.env"`).
 const QUOTED_BS: char = '\u{29F5}';
 
 /// A shell word as the program gets it: each character with whether the shell or the cmdlet
@@ -60,7 +61,7 @@ pub(super) fn words(text: &str, ps: bool) -> Vec<Word> {
     read_words(text, ps, false)
 }
 
-/// `quoted_bs`: a bash `\` kept inside quotes becomes `QUOTED_BS` (P2 only: the path guards of
+/// `quoted_bs`: a bash `\` kept inside quotes as the first character of the word becomes `QUOTED_BS` (P2 only: the path guards of
 /// `confine_cmd.rs` keep the real `\`, a path separator on Windows).
 fn read_words(text: &str, ps: bool, quoted_bs: bool) -> Vec<Word> {
     let (esc, mut out, mut cur, mut quote) = (
@@ -80,11 +81,13 @@ fn read_words(text: &str, ps: bool, quoted_bs: bool) -> Vec<Word> {
                 None => true,
                 Some(q) => q == '"' && it.peek().is_some_and(|n| ps || "\"\\$`\n".contains(*n)),
             };
-        let shown = if quoted_bs && !ps && c == '\\' && !escaped && quote.is_some() {
-            QUOTED_BS
-        } else {
-            c
-        };
+        let shown =
+            if quoted_bs && !ps && c == '\\' && !escaped && quote.is_some() && cur.chars.is_empty()
+            {
+                QUOTED_BS
+            } else {
+                c
+            };
         if quote.is_some_and(|q| c != q) || (quote.is_none() && !"'\"".contains(c)) {
             cur.raw.push(shown);
         }
@@ -209,9 +212,9 @@ fn piece_secret(piece: &[(char, bool)], glob: bool, ps: bool) -> bool {
     secret_name(&text) || (glob && glob_secret(&piece[cut..]))
 }
 
-/// bash: a `\` kept inside quotes around a word with no blanks (`rg '\.env'`) becomes `QUOTED_BS`,
-/// so the readings of `cmd.rs`, which drop the quotes, do not take it for an escape. A quoted
-/// piece with blanks may be a wrapped command (`bash -c "cat \.env"`): its `\` stays.
+/// bash: a `\` that starts a quoted word with no blanks (`rg '\.env'`) becomes `QUOTED_BS`, so the
+/// readings of `cmd.rs`, which drop the quotes, do not take it for an escape. A quoted piece
+/// with blanks may be a wrapped command (`bash -c "cat \.env"`): its `\` stays.
 fn shield(text: &str) -> String {
     let cs: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -239,6 +242,10 @@ fn shield(text: &str) -> String {
         let plain = !inner
             .iter()
             .any(|x| x.is_whitespace() || ";|&<>()`".contains(*x));
+        let start = out
+            .chars()
+            .next_back()
+            .is_none_or(|p| p.is_whitespace() || ";|&()<>".contains(p));
         out.push(c);
         let mut k = 0;
         while k < inner.len() {
@@ -249,7 +256,11 @@ fn shield(text: &str) -> String {
                 k += 2;
                 continue;
             }
-            out.push(if plain && x == '\\' { QUOTED_BS } else { x });
+            out.push(if plain && start && k == 0 && x == '\\' {
+                QUOTED_BS
+            } else {
+                x
+            });
             k += 1;
         }
         out.push(c);
