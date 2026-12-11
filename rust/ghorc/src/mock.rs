@@ -151,8 +151,9 @@ fn check_env(env: Option<&EnvSpec>) -> Result<(), ErrorBody> {
         if !env_name_ok(stem) || stem.contains('*') {
             return Err(invalid(
                 format!(
-                    "env.inherit: {name:?} is not a name or NAME_* prefix (printable ASCII \
-                     without =); a bare * is refused"
+                    "env.inherit: {:?} is not a name or NAME_* prefix (printable ASCII \
+                     without =); a bare * is refused",
+                    clip(name)
                 ),
                 "env.inherit",
             ));
@@ -166,7 +167,7 @@ fn check_env(env: Option<&EnvSpec>) -> Result<(), ErrorBody> {
         }
         if !name.ends_with('*') && upper.starts_with(ENV_ANTHROPIC_PREFIX) && !allow {
             return Err(invalid(
-                format!("env.inherit: {name} needs env.allow_anthropic"),
+                format!("env.inherit: {} needs env.allow_anthropic", clip(name)),
                 "env.inherit",
             ));
         }
@@ -176,7 +177,10 @@ fn check_env(env: Option<&EnvSpec>) -> Result<(), ErrorBody> {
     for (name, value) in &env.set {
         if !env_name_ok(name) {
             return Err(invalid(
-                format!("env.set: {name:?} is not a name (printable ASCII without =)"),
+                format!(
+                    "env.set: {:?} is not a name (printable ASCII without =)",
+                    clip(name)
+                ),
                 "env.set",
             ));
         }
@@ -184,7 +188,7 @@ fn check_env(env: Option<&EnvSpec>) -> Result<(), ErrorBody> {
         let upper = name.to_ascii_uppercase();
         if !seen.insert(upper.clone()) {
             return Err(invalid(
-                format!("env.set: {name} given twice (names ignore case)"),
+                format!("env.set: {} given twice (names ignore case)", clip(name)),
                 "env.set",
             ));
         }
@@ -193,7 +197,7 @@ fn check_env(env: Option<&EnvSpec>) -> Result<(), ErrorBody> {
         }
         if upper.starts_with(ENV_ANTHROPIC_PREFIX) && !allow {
             return Err(invalid(
-                format!("env.set: {name} needs env.allow_anthropic"),
+                format!("env.set: {} needs env.allow_anthropic", clip(name)),
                 "env.set",
             ));
         }
@@ -257,6 +261,20 @@ fn check_bytes(field: &str, text: &str, max: usize) -> Result<(), ErrorBody> {
 fn check_key(project: &str, run_id: &str) -> Result<(), ErrorBody> {
     check_bytes("project", project, defaults::PROJECT_MAX_BYTES)?;
     check_bytes("run_id", run_id, defaults::RUN_ID_MAX_BYTES)
+}
+
+fn check_interval(interval_s: u64) -> Result<(), ErrorBody> {
+    let (min, max) = (
+        defaults::HEARTBEAT_INTERVAL_MIN_S,
+        defaults::HEARTBEAT_INTERVAL_MAX_S,
+    );
+    if !(min..=max).contains(&interval_s) {
+        return Err(invalid(
+            format!("interval_s is {interval_s}, from {min} to {max}"),
+            "interval_s",
+        ));
+    }
+    Ok(())
 }
 
 fn check_session(a: &SessionArgs) -> Result<(), ErrorBody> {
@@ -412,6 +430,18 @@ impl Mock {
                 if let Some(engine) = &a.engine {
                     check_bytes("engine", engine, defaults::ENGINE_MAX_BYTES)?;
                 }
+                check_interval(a.interval_s)?;
+                if !self.engines.contains_key(&a.project)
+                    && self.engines.len() >= defaults::ENGINES_MAX
+                {
+                    return Err(invalid(
+                        format!(
+                            "project: {} heartbeat records are kept already",
+                            defaults::ENGINES_MAX
+                        ),
+                        "project",
+                    ));
+                }
                 self.engines.insert(
                     a.project,
                     Engine {
@@ -515,6 +545,10 @@ impl Mock {
         let keep_ms = (defaults::SESSION_TTL_S + defaults::SESSION_LOST_KEEP_S) * 1000;
         self.sessions
             .retain(|_, s| now.saturating_sub(s.last_ms) <= keep_ms);
+        // So is a heartbeat record left in `stopping` (section 4.3).
+        let keep_ms = defaults::ENGINE_STOPPING_KEEP_S * 1000;
+        self.engines
+            .retain(|_, e| !e.stopping || now.saturating_sub(e.last_ms) <= keep_ms);
         loop {
             let ends = self
                 .runs
@@ -683,7 +717,7 @@ impl Mock {
                 rec.state = RunState::Running;
                 rec.wait_reason = None;
                 rec.started_at = Some(rfc3339(now));
-                let deadline = rfc3339(now + timeout_s * 1000);
+                let deadline = rfc3339(later(now, timeout_s));
                 rec.deadline_at = Some(deadline.clone());
                 rec.pid = Some(pid);
                 let (secs, outcome) = if sleep_s <= timeout_s {
@@ -697,7 +731,7 @@ impl Mock {
                     pid,
                     deadline_at: deadline,
                 };
-                self.runs[i].end = Some((now + secs * 1000, outcome));
+                self.runs[i].end = Some((later(now, secs), outcome));
                 self.emit(now, body);
             }
         }
@@ -841,7 +875,7 @@ impl Mock {
         self.runs.push(Entry {
             rec,
             order,
-            expire_at: req.start_within_s.map(|s| now + s * 1000),
+            expire_at: req.start_within_s.map(|s| later(now, s)),
             end: None,
         });
         self.schedule(now);
@@ -952,7 +986,8 @@ impl Mock {
         // `after: 0` reads from the oldest stored event and never expires (section 6); any
         // other cursor must lie inside the window of this epoch.
         let other_epoch = a.epoch.as_ref().is_some_and(|e| *e != self.epoch);
-        if other_epoch || (a.after != 0 && (a.after + 1 < oldest || a.after > latest)) {
+        if other_epoch || (a.after != 0 && (a.after.saturating_add(1) < oldest || a.after > latest))
+        {
             return Err(ErrorBody::new(
                 ErrorCode::CursorExpired,
                 format!(
@@ -1044,7 +1079,7 @@ impl Mock {
             if !same {
                 return Err(ErrorBody::new(
                     ErrorCode::Conflict,
-                    format!("lease {} exists for another holder", a.key),
+                    format!("lease {} exists for another holder", clip(&a.key)),
                 )
                 .with_details(json!({ "key": a.key })));
             }
@@ -1120,12 +1155,12 @@ impl Mock {
         // Caps of section 4.4, the most recent first: the largest `status` fits into a frame.
         let (holders, cut_holders) = capped(holders, defaults::STATUS_HOLDERS_MAX);
         let mut engines: Vec<(&String, &Engine)> = self.engines.iter().collect();
+        // All of them: no more than ENGINES_MAX are kept.
         engines.sort_by_key(|(project, e)| (std::cmp::Reverse(e.last_ms), *project));
-        let (engines, cut_engines) = capped(engines, defaults::STATUS_ENGINES_MAX);
         let mut sessions: Vec<&Session> = self.sessions.values().collect();
         sessions.sort_by_key(|s| (std::cmp::Reverse(s.last_ms), &s.info.session_id));
         let (sessions, cut_sessions) = capped(sessions, defaults::STATUS_SESSIONS_MAX);
-        let truncated = (cut_holders || cut_engines || cut_sessions).then_some(true);
+        let truncated = (cut_holders || cut_sessions).then_some(true);
         to_value(&StatusResult {
             daemon: DaemonInfo {
                 version: crate::VERSION.to_string(),
@@ -1158,7 +1193,9 @@ impl Mock {
                     engine: e.engine.clone(),
                     state: if e.stopping {
                         EngineState::Stopping
-                    } else if now.saturating_sub(e.last_ms) <= 3 * e.interval_s * 1000 {
+                    } else if now.saturating_sub(e.last_ms)
+                        <= e.interval_s.saturating_mul(3).saturating_mul(1000)
+                    {
                         EngineState::Alive
                     } else {
                         EngineState::Missed
@@ -1205,6 +1242,14 @@ pub fn fingerprint(args: &Value) -> String {
 
 // ---------------------------------------------------------------- time
 
+/// 9999-12-31T23:59:59.999Z, the last moment RFC 3339 can write.
+const TIME_MAX_MS: u64 = 253_402_300_799_999;
+
+/// `seconds` after `now_ms`; saturates, so no request can overflow the clock.
+fn later(now_ms: u64, seconds: u64) -> u64 {
+    now_ms.saturating_add(seconds.saturating_mul(1000))
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1213,6 +1258,7 @@ pub fn now_ms() -> u64 {
 
 /// `2026-12-11T09:30:00.120Z` from Unix milliseconds.
 pub fn rfc3339(ms: u64) -> String {
+    let ms = ms.min(TIME_MAX_MS);
     let secs = ms / 1000;
     let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
     // Civil date from day count (proleptic Gregorian, days since 1970-01-01).

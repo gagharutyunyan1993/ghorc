@@ -1,0 +1,61 @@
+{
+  "proto": 1,
+  "id": "c-0010",
+  "ok": true,
+  "result": {
+    "daemon": {
+      "version": "2.0.0",
+      "proto": 1,
+      "pid": 9120,
+      "started_at": "2026-12-11T08:02:11.004Z",
+      "state": "running",
+      "restarts_24h": 1
+    },
+    "slots": {
+      "total": 3,
+      "used": 0,
+      "cpu_budget_percent": 70,
+      "heavy": { "total": 1, "holders": [] }
+    },
+    "runs": { "queued": 0, "starting": 0, "running": 0, "silent": 0 },
+    "engines": [],
+    "alerts": [],
+    "sessions": [
+      { "session_id": "s-32", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:41:00.000Z", "last_seen": "2026-12-11T09:41:00.000Z" },
+      { "session_id": "s-31", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:40:00.000Z", "last_seen": "2026-12-11T09:40:00.000Z" },
+      { "session_id": "s-30", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:39:00.000Z", "last_seen": "2026-12-11T09:39:00.000Z" },
+      { "session_id": "s-29", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:38:00.000Z", "last_seen": "2026-12-11T09:38:00.000Z" },
+      { "session_id": "s-28", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:37:00.000Z", "last_seen": "2026-12-11T09:37:00.000Z" },
+      { "session_id": "s-27", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:36:00.000Z", "last_seen": "2026-12-11T09:36:00.000Z" },
+      { "session_id": "s-26", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:35:00.000Z", "last_seen": "2026-12-11T09:35:00.000Z" },
+      { "session_id": "s-25", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:34:00.000Z", "last_seen": "2026-12-11T09:34:00.000Z" },
+      { "session_id": "s-24", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:33:00.000Z", "last_seen": "2026-12-11T09:33:00.000Z" },
+      { "session_id": "s-23", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:32:00.000Z", "last_seen": "2026-12-11T09:32:00.000Z" },
+      { "session_id": "s-22", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:31:00.000Z", "last_seen": "2026-12-11T09:31:00.000Z" },
+      { "session_id": "s-21", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:30:00.000Z", "last_seen": "2026-12-11T09:30:00.000Z" },
+      { "session_id": "s-20", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:29:00.000Z", "last_seen": "2026-12-11T09:29:00.000Z" },
+      { "session_id": "s-19", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:28:00.000Z", "last_seen": "2026-12-11T09:28:00.000Z" },
+      { "session_id": "s-18", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:27:00.000Z", "last_seen": "2026-12-11T09:27:00.000Z" },
+      { "session_id": "s-17", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:26:00.000Z", "last_seen": "2026-12-11T09:26:00.000Z" },
+      { "session_id": "s-16", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:25:00.000Z", "last_seen": "2026-12-11T09:25:00.000Z" },
+      { "session_id": "s-15", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:24:00.000Z", "last_seen": "2026-12-11T09:24:00.000Z" },
+      { "session_id": "s-14", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:23:00.000Z", "last_seen": "2026-12-11T09:23:00.000Z" },
+      { "session_id": "s-13", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:22:00.000Z", "last_seen": "2026-12-11T09:22:00.000Z" },
+      { "session_id": "s-12", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:21:00.000Z", "last_seen": "2026-12-11T09:21:00.000Z" },
+      { "session_id": "s-11", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:20:00.000Z", "last_seen": "2026-12-11T09:20:00.000Z" },
+      { "session_id": "s-10", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:19:00.000Z", "last_seen": "2026-12-11T09:19:00.000Z" },
+      { "session_id": "s-09", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:18:00.000Z", "last_seen": "2026-12-11T09:18:00.000Z" },
+      { "session_id": "s-08", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:17:00.000Z", "last_seen": "2026-12-11T09:17:00.000Z" },
+      { "session_id": "s-07", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:16:00.000Z", "last_seen": "2026-12-11T09:16:00.000Z" },
+      { "session_id": "s-06", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:15:00.000Z", "last_seen": "2026-12-11T09:15:00.000Z" },
+      { "session_id": "s-05", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:14:00.000Z", "last_seen": "2026-12-11T09:14:00.000Z" },
+      { "session_id": "s-04", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:13:00.000Z", "last_seen": "2026-12-11T09:13:00.000Z" },
+      { "session_id": "s-03", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:12:00.000Z", "last_seen": "2026-12-11T09:12:00.000Z" },
+      { "session_id": "s-02", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:11:00.000Z", "last_seen": "2026-12-11T09:11:00.000Z" },
+      { "session_id": "s-01", "cwd": "D:/work/demo", "status": "idle", "updated_at": "2026-12-11T09:10:00.000Z", "last_seen": "2026-12-11T09:10:00.000Z" }
+    ],
+    "latest_seq": 1388,
+    "epoch": "db-7f3a91c2",
+    "truncated": true
+  }
+}

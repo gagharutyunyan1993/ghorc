@@ -4,6 +4,7 @@
 //! Rule for optional fields: an absent field means "no value"; `null` is not sent,
 //! except `id` in a response to a frame whose `id` could not be read.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -69,16 +70,25 @@ pub mod defaults {
     pub const SESSION_MESSAGE_MAX_BYTES: usize = 2048;
     pub const HOLD_LABEL_MAX_BYTES: usize = 256;
     pub const ENGINE_MAX_BYTES: usize = 128;
-    /// `status` shows at most this many sessions, engines, alerts and heavy slot holders, the
-    /// most recent first, with `truncated: true` when there were more; so the largest `status`
-    /// fits into a frame (section 4.4).
+    /// `status` shows at most this many sessions and alerts (the most recent first) and heavy
+    /// slot holders, with `truncated: true` when there were more; so the largest `status` fits
+    /// into a frame (section 4.4).
     pub const STATUS_SESSIONS_MAX: usize = 32;
-    pub const STATUS_ENGINES_MAX: usize = 64;
+    /// Heartbeat records the daemon keeps, one per project: `status` shows all of them. A
+    /// heartbeat of a new project over this is `invalid_request` naming `project`.
+    pub const ENGINES_MAX: usize = 64;
     pub const STATUS_ALERTS_MAX: usize = 32;
     pub const STATUS_HOLDERS_MAX: usize = 16;
     /// A `lost` session is removed after this long in `lost` (`session_ttl` + this without a
     /// report).
     pub const SESSION_LOST_KEEP_S: u64 = 24 * 3600;
+    /// A heartbeat record in `stopping` is removed this long after its last heartbeat.
+    pub const ENGINE_STOPPING_KEEP_S: u64 = 24 * 3600;
+    /// Range of `heartbeat.interval_s`, both ends included.
+    pub const HEARTBEAT_INTERVAL_MIN_S: u64 = 1;
+    pub const HEARTBEAT_INTERVAL_MAX_S: u64 = 3600;
+    /// An error message repeats at most this many UTF-8 bytes of a received value.
+    pub const ERROR_VALUE_MAX_BYTES: usize = 256;
     /// A full run record is kept at least this long; key and fingerprint are kept forever.
     pub const RECORD_KEEP_DAYS: u64 = 30;
     /// A session without any report for this long is shown as `lost` (setting `session_ttl`).
@@ -154,6 +164,16 @@ pub fn env_name_ok(name: &str) -> bool {
             .all(|b| (0x20..=0x7e).contains(&b) && b != b'=')
 }
 
+/// A received value as an error message may repeat it: at most
+/// [`defaults::ERROR_VALUE_MAX_BYTES`] bytes, cut at a character boundary, then `…`.
+pub(crate) fn clip(value: &str) -> Cow<'_, str> {
+    if value.len() <= defaults::ERROR_VALUE_MAX_BYTES {
+        return Cow::Borrowed(value);
+    }
+    let end = value.floor_char_boundary(defaults::ERROR_VALUE_MAX_BYTES);
+    Cow::Owned(format!("{}…", &value[..end]))
+}
+
 // ---------------------------------------------------------------- envelope
 
 /// One request frame, as it travels. The envelope is the same in every protocol version:
@@ -207,7 +227,7 @@ pub enum CommandError {
 impl std::fmt::Display for CommandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CommandError::UnknownCommand(c) => write!(f, "unknown cmd {c:?}"),
+            CommandError::UnknownCommand(c) => write!(f, "unknown cmd {:?}", clip(c)),
             CommandError::ArgsNotObject => f.write_str("args must be an object"),
             CommandError::BadArgs(why) => f.write_str(why),
         }
@@ -260,7 +280,9 @@ impl Command {
             return Err(CommandError::ArgsNotObject);
         }
         let tagged = serde_json::json!({ "cmd": cmd, "args": args });
-        serde_json::from_value(tagged).map_err(|e| CommandError::BadArgs(format!("{cmd}: {e}")))
+        // The text of `serde` quotes the value it refused, whole.
+        serde_json::from_value(tagged)
+            .map_err(|e| CommandError::BadArgs(format!("{cmd}: {}", clip(&e.to_string()))))
     }
 }
 
@@ -894,7 +916,7 @@ pub struct StatusResult {
     pub sessions: Vec<SessionInfo>,
     pub latest_seq: u64,
     pub epoch: String,
-    /// `true`: more sessions, engines, alerts or heavy holders exist than are shown (the caps of
+    /// `true`: more sessions, alerts or heavy holders exist than are shown (the caps of
     /// section 4.4). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
