@@ -82,11 +82,11 @@ function manifest() {
   let file = null;
   for (const l of text.split(/\r?\n/)) {
     const cells = l.split('|').map((c) => c.trim());
-    if (cells.length < 6 || !/^\d|^все|^\d+ случаев/.test(cells[2] || '')) continue;
+    if (cells.length < 6 || !/^\d|^\u0432\u0441\u0435|^\d+ \u0441\u043b\u0443\u0447\u0430\u0435\u0432/.test(cells[2] || '')) continue;
     const head = /^([\w.-]+) \((\d+)\)$/.exec(cells[1]);
     if (head) file = out[head[1]] = { n: Number(head[2]), lines: new Set() };
     if (!file) continue;
-    if (/^\d/.test(cells[2]) && !/случаев/.test(cells[2])) for (const x of cells[2].split(/,\s*/)) file.lines.add(Number(x));
+    if (/^\d/.test(cells[2]) && !/\u0441\u043b\u0443\u0447\u0430\u0435\u0432/.test(cells[2])) for (const x of cells[2].split(/,\s*/)) file.lines.add(Number(x));
   }
   return out;
 }

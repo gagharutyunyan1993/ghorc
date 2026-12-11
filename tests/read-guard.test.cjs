@@ -98,7 +98,7 @@ test('the lead can read an ordinary text file', () => {
 });
 
 test('garbage on stdin: exit 0, empty output', () => {
-  if (HOOK_BIN) return binGarbage('read-guard.cjs'); // ghorc 2 (О2): a deny on PreToolUse, empty elsewhere
+  if (HOOK_BIN) return binGarbage('read-guard.cjs'); // ghorc 2 (O2): a deny on PreToolUse, empty elsewhere
   const r = runScript('read-guard.cjs', 'not json {{{');
   assert.equal(r.code, 0);
   assert.equal(r.out, '');

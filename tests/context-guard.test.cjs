@@ -227,7 +227,7 @@ test('unread watchdog alerts are shown on the prompt (and marked read)', () => {
 });
 
 test('garbage input and unknown events never fail the session', () => {
-  if (HOOK_BIN) binGarbage('context-guard.cjs'); // ghorc 2 (О2): a deny on PreToolUse, empty elsewhere
+  if (HOOK_BIN) binGarbage('context-guard.cjs'); // ghorc 2 (O2): a deny on PreToolUse, empty elsewhere
   else assert.equal(runScript('context-guard.cjs', '###').code, 0);
   assert.equal(runScript('context-guard.cjs', { hook_event_name: 'Notification', session_id: 'x', cwd: tmpProject({}) }).out, '');
 });

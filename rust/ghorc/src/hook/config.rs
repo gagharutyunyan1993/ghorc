@@ -16,7 +16,7 @@ pub const BACKTRACK_LIMIT: usize = 100_000;
 /// class is a backspace; `.` stops at `\n \r U+2028 U+2029`; an escaped punctuation or non-ASCII
 /// character is that character (`\<` is not a word boundary); `{` that is not a quantifier is a
 /// literal; `--` in a class is a range end, not a set difference (as `&&` and `~~`); `\s` is
-/// the Unicode class plus U+FEFF minus U+0085, as in JS. Refused (config error, О19): an escaped
+/// the Unicode class plus U+FEFF minus U+0085, as in JS. Refused (config error, O19): an escaped
 /// letter that JS reads as itself but Rust as something else (`\a \e \z \A \p{..} \c..`), `\0`
 /// before a digit, a short `\x`/`\u`, and `{,n}` (JS: literal text; Rust: a quantifier).
 /// `ascii_b`: `\b \B` as `(?-u:\b)` (the `regex` crate; `fancy-regex` refuses it and keeps the
@@ -472,7 +472,7 @@ pub fn problems(data: &Value) -> Vec<String> {
     out
 }
 
-/// Compiles every `heavyCommands` pattern; a bad one is a problem (О19).
+/// Compiles every `heavyCommands` pattern; a bad one is a problem (O19).
 fn heavy_problems(data: &Value, out: &mut Vec<String>) {
     let Some(arr) = data.get("heavyCommands").and_then(Value::as_array) else {
         return;
@@ -993,7 +993,7 @@ mod tests {
         // JS meaning, not Unicode: a Cyrillic letter is not \w, an Arabic-Indic digit is not \d
         let p = Pattern::compile("^\\w+\\d\\b", true).unwrap();
         assert!(p.is_match("ab1 ").unwrap());
-        assert!(!p.is_match("я1 ").unwrap());
+        assert!(!p.is_match("\u{44f}1 ").unwrap());
         assert!(!p.is_match("a\u{0663} ").unwrap());
     }
 

@@ -34,7 +34,7 @@ test('requireLeadEnv: lead without GHORC_ROLE=lead is denied', () => {
   const cwd = tmpProject({ ...CFG, heavyGuard: { requireLeadEnv: true } });
   const r = runScript('heavy-check-guard.cjs', bash(cwd, 'make full'), { env: { GHORC_ROLE: '' } });
   if (HOOK_BIN) {
-    // ghorc 2 (О18): requireLeadEnv is not enforced, the main session runs heavy commands; SessionStart names the key
+    // ghorc 2 (O18): requireLeadEnv is not enforced, the main session runs heavy commands; SessionStart names the key
     assert.equal(isDeny(r), false);
     const s = runScript('heavy-check-guard.cjs', { hook_event_name: 'SessionStart', session_id: sid(), cwd });
     assert.match(s.out, /^ghorc: enabled but not enforced by ghorc 2: heavyGuard\.requireLeadEnv$/m);
@@ -44,7 +44,7 @@ test('requireLeadEnv: lead without GHORC_ROLE=lead is denied', () => {
 test('requireLeadEnv: GHORC_ROLE=lead lets the lead through', () => {
   const cwd = tmpProject({ ...CFG, heavyGuard: { requireLeadEnv: true } });
   const r = runScript('heavy-check-guard.cjs', bash(cwd, 'make full'), { env: { GHORC_ROLE: 'lead' } });
-  assert.equal(isDeny(r), false); // ghorc 2 (О18): the same answer, GHORC_ROLE is not read
+  assert.equal(isDeny(r), false); // ghorc 2 (O18): the same answer, GHORC_ROLE is not read
 });
 
 test('no project config: everything is allowed', () => {

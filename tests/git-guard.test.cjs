@@ -143,7 +143,7 @@ test('a deny is appended to the denial log; garbage on stdin does not crash', (t
     const log = fs.readFileSync(path.join(TEST_TMP, 'denials.log'), 'utf8');
     assert.match(log, new RegExp(`${s.slice(0, 8)} git-guard git-guard \\(force push\\)`));
   }
-  if (HOOK_BIN) binGarbage('git-guard.cjs'); // ghorc 2 (О2): a deny on PreToolUse, empty elsewhere
+  if (HOOK_BIN) binGarbage('git-guard.cjs'); // ghorc 2 (O2): a deny on PreToolUse, empty elsewhere
   else assert.equal(runScript('git-guard.cjs', '###').code, 0);
   assert.equal(guard(cwd, 'git push origin main', 'Read').out, '');
   if (lacks) t.skip(lacks);
