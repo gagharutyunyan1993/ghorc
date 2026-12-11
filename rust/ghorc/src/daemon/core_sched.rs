@@ -142,7 +142,7 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 
     /// Why `item` cannot start now, in the order the reasons are reported: machine slots, the
-    /// project's limit, the heavy slot, free memory (the threshold plus the limit of the item).
+    /// project's limit, the heavy slot, free memory (the larger of the threshold and the limit of the item).
     fn block(&self, item: &Item, usage: &Usage) -> Option<WaitReason> {
         if usage.used >= self.opts.slots {
             return Some(WaitReason::MachineSlots);
@@ -156,7 +156,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         if item.class() == SlotClass::Heavy && usage.heavy >= self.opts.heavy_slots {
             return Some(WaitReason::HeavySlot);
         }
-        let need = self.min_free_mib.saturating_add(item.limit_mib());
+        let need = self.min_free_mib.max(item.limit_mib());
         (usage.free_mib.is_some_and(|free| free < need)).then_some(WaitReason::Memory)
     }
 

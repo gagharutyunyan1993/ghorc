@@ -374,23 +374,24 @@ fn waiting_for_memory<S: Store>(c: &Core<S, Quiet>, n: usize) -> usize {
     ids.filter(|id| waits(id.clone())).count()
 }
 
-/// Free memory must cover the threshold plus the limit of the attempt, less what the attempts
-/// started a moment ago will still take: separate requests one after another start no more than
-/// fit (50 GiB free, 24 GiB threshold, 8000 MiB each: three), and after a minute the
-/// measurement is trusted again.
+/// Free memory less what the attempts started a moment ago will still take must cover the
+/// larger of the threshold and the limit of the attempt: separate requests one after another
+/// start no more than fit (25 GiB free, 24 GiB threshold, 8000 MiB each: one), and after a
+/// minute the measurement is trusted again.
 fn memory_counts_the_limit_of_each_attempt<S: Store>(make: Make<S>) {
-    let (mut c, _machine) = memory_boot(make, 50);
+    let (mut c, _machine) = memory_boot(make, 25);
     for i in 0..11 {
         call(&mut c, i, "submit", limited("p", &format!("r{i}"), 8000));
     }
-    assert_eq!(c.exec.started, ["r0", "r1", "r2"]);
-    assert_eq!(waiting_for_memory(&c, 11), 8);
+    assert_eq!(c.exec.started, ["r0"]);
+    assert_eq!(waiting_for_memory(&c, 11), 10);
     // A request that changes nothing starts nothing more.
     call(&mut c, 30, "get", json!({"project": "p", "run_id": "r5"}));
-    assert_eq!(c.exec.started.len(), 3);
-    // 60 s on, the three are in the measurement: the next three start.
+    assert_eq!(c.exec.started, ["r0"]);
+    // 60 s on, the first is in the measurement: the next one starts.
     call(&mut c, 62, "get", json!({"project": "p", "run_id": "r5"}));
-    assert_eq!(c.exec.started, ["r0", "r1", "r2", "r3", "r4", "r5"]);
+    assert_eq!(c.exec.started, ["r0", "r1"]);
+    assert_eq!(waiting_for_memory(&c, 11), 9);
 }
 
 /// The same in one pass: eleven queued while memory was short, then one request.
@@ -400,24 +401,33 @@ fn memory_counts_the_limit_in_one_pass<S: Store>(make: Make<S>) {
         call(&mut c, 0, "submit", limited("p", &format!("r{i}"), 8000));
     }
     assert!(c.exec.started.is_empty());
-    *machine.free_mib.lock().unwrap() = Some(50 * 1024);
+    *machine.free_mib.lock().unwrap() = Some(25 * 1024);
     call(&mut c, 1, "get", json!({"project": "p", "run_id": "r5"}));
-    assert_eq!(c.exec.started, ["r0", "r1", "r2"]);
-    assert_eq!(waiting_for_memory(&c, 11), 8);
+    assert_eq!(c.exec.started, ["r0"]);
+    assert_eq!(waiting_for_memory(&c, 11), 10);
+}
+
+/// The default limit (12 GiB) fits in 37 GiB free over the 24 GiB floor twice, not three times.
+fn memory_default_limit_starts_two_of_three<S: Store>(make: Make<S>) {
+    let (mut c, _machine) = memory_boot(make, 37);
+    for i in 0..3 {
+        call(&mut c, i, "submit", run_args("p", &format!("r{i}")));
+    }
+    assert_eq!(c.exec.started, ["r0", "r1"]);
+    assert_eq!(waiting_for_memory(&c, 3), 1);
+    assert_eq!(
+        state_of(&c, "p", "r2").wait_reason,
+        Some(WaitReason::Memory)
+    );
 }
 
 fn memory_waits_for_the_limit_of_the_attempt<S: Store>(make: Make<S>) {
-    // 25 GiB free over a 24 GiB threshold: 1000 MiB fit, 60000 MiB and the default do not.
+    // 25 GiB free over a 24 GiB threshold: 1000 MiB fit, 60000 MiB does not.
     let (mut c, _machine) = memory_boot(make, 25);
     call(&mut c, 0, "submit", limited("p", "big", 60_000));
-    call(&mut c, 0, "submit", run_args("p", "default"));
     call(&mut c, 0, "submit", limited("p", "small", 1000));
     assert_eq!(
         state_of(&c, "p", "big").wait_reason,
-        Some(WaitReason::Memory)
-    );
-    assert_eq!(
-        state_of(&c, "p", "default").wait_reason,
         Some(WaitReason::Memory)
     );
     assert_eq!(state_of(&c, "p", "small").state, RunState::Running);
@@ -479,7 +489,7 @@ fn a_threshold_over_half_of_the_memory_is_halved<S: Store>(make: Make<S>) {
     // 10 GiB free over an 8 GiB threshold: 1000 MiB start (the whole 24 GiB would hold it).
     call(&mut c, 0, "submit", limited("p", "a", 1000));
     assert_eq!(state_of(&c, "p", "a").state, RunState::Running);
-    call(&mut c, 0, "submit", limited("p", "b", 3000));
+    call(&mut c, 0, "submit", limited("p", "b", 10_000));
     assert_eq!(state_of(&c, "p", "b").wait_reason, Some(WaitReason::Memory));
     // A threshold within half of the memory, or none, is left alone and says nothing.
     for floor in [8 * 1024, 0] {
@@ -843,6 +853,7 @@ both!(
     memory_counts_the_limit_of_each_attempt,
     memory_counts_the_limit_in_one_pass,
     memory_waits_for_the_limit_of_the_attempt,
+    memory_default_limit_starts_two_of_three,
     a_late_tick_does_not_start_in_the_past,
     a_threshold_over_half_of_the_memory_is_halved,
     lease_ends_with_its_wrapper,
