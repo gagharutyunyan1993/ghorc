@@ -3,6 +3,10 @@
 // p95 of `ghorc hook PreToolUse` (docs/v2/hooks-plan.md, section 7). No dependencies: spawnSync of the binary without a
 // shell (the exec form of Claude Code), time from the start to the exit by process.hrtime.bigint(), one run after another.
 //   node tests/v2/bench-hook.cjs --bin <ghorc.exe> --config <ghorc.json> [--n 500] [--warm 20] [--cold 0] [--out <file>]
+//     [--argv 'hook PreToolUse'] [--inputs a,b] [--chain <scripts dir> --scripts x.cjs,y.cjs]
+// --argv: the arguments of every run (--argv --version for the bare start). --chain: instead of --bin, the 1.1.x hooks of one
+// call, `node <dir>/<script>` one after another with the same stdin; the time is the sum per call. --baseline <exe>: before
+// every timed run the baseline exe runs on the same input, so both see the same load; `margin` = p95(bin) - p95(baseline).
 // Inputs: Bash `npm test` and Read of a project file in a project with the given config, Bash `ls` in a project without
 // one. --cold N: N copies of the binary under new names, one run each (replay 2). On Windows the machine load (CPU %, the
 // count of claude/node/cargo processes) is sampled before and after the runs, outside the timed part.
@@ -12,12 +16,12 @@ const os = require('node:os');
 const path = require('node:path');
 
 function args(argv) {
-  const o = { n: 500, warm: 20, cold: 0 };
+  const o = { n: 500, warm: 20, cold: 0, argv: 'hook PreToolUse' };
   for (let i = 0; i < argv.length; i += 2) {
     const k = argv[i].replace(/^--/, '');
     o[k] = ['n', 'warm', 'cold'].includes(k) ? Number(argv[i + 1]) : argv[i + 1];
   }
-  if (!o.bin || !o.config) {
+  if ((!o.bin && !o.chain) || !o.config) {
     console.error('usage: bench-hook.cjs --bin <ghorc.exe> --config <ghorc.json> [--n 500] [--warm 20] [--cold 0] [--out <file>]');
     process.exit(2);
   }
@@ -68,24 +72,48 @@ function main() {
     'read-file': { cwd: proj, stdin: call(proj, 'Read', { file_path: path.join(proj, 'README.md') }) },
     'bash-ls-no-config': { cwd: bare, stdin: call(bare, 'Bash', { command: 'ls' }) },
   };
+  const argv = String(o.argv).split(' ').filter(Boolean);
+  const runs = (bin) => (o.chain ? String(o.scripts).split(',').map((f) => [process.execPath, [path.join(o.chain, f)]]) : [[bin, argv]]);
   const once = (bin, x) => {
-    const t0 = process.hrtime.bigint();
-    const r = spawnSync(bin, ['hook', 'PreToolUse'], { input: x.stdin, cwd: x.cwd, env, encoding: 'utf8', shell: false, windowsHide: true });
-    const ms = Number(process.hrtime.bigint() - t0) / 1e6;
-    if (r.status !== 0 || r.error) throw new Error(`run failed: status ${r.status} ${r.error || ''} ${r.stderr}`);
-    return { ms, out: r.stdout };
+    let ms = 0;
+    let out = '';
+    for (const [cmd, a] of runs(bin)) {
+      const t0 = process.hrtime.bigint();
+      const r = spawnSync(cmd, a, { input: x.stdin, cwd: x.cwd, env, encoding: 'utf8', shell: false, windowsHide: true });
+      ms += Number(process.hrtime.bigint() - t0) / 1e6;
+      if (r.status !== 0 || r.error) throw new Error(`run failed: status ${r.status} ${r.error || ''} ${r.stderr}`);
+      out += r.stdout;
+    }
+    return { ms, out };
   };
-  const result = { bin: o.bin, config: o.config, n: o.n, warm: o.warm, at: new Date().toISOString(), host: { cpus: os.cpus().length, model: os.cpus()[0] && os.cpus()[0].model }, loadBefore: load(), inputs: {} };
+  const timeOf = (exe, x) => {
+    const t0 = process.hrtime.bigint();
+    spawnSync(exe, argv, { input: x.stdin, cwd: x.cwd, env, shell: false, windowsHide: true });
+    return Number(process.hrtime.bigint() - t0) / 1e6;
+  };
+  const result = { bin: o.chain ? `node ${o.chain}: ${o.scripts}` : `${o.bin} ${o.argv}`, config: o.config, n: o.n, warm: o.warm, at: new Date().toISOString(), host: { cpus: os.cpus().length, model: os.cpus()[0] && os.cpus()[0].model }, loadBefore: load(), inputs: {} };
+  const only = o.inputs ? String(o.inputs).split(',') : null;
   for (const [name, x] of Object.entries(inputs)) {
-    for (let i = 0; i < o.warm; i++) once(o.bin, x);
+    if (only && !only.includes(name)) continue;
+    for (let i = 0; i < o.warm; i++) {
+      if (o.baseline) timeOf(o.baseline, x);
+      once(o.bin, x);
+    }
     const ms = [];
+    const base = [];
     let out = '';
     for (let i = 0; i < o.n; i++) {
+      if (o.baseline) base.push(timeOf(o.baseline, x));
       const r = once(o.bin, x);
       ms.push(r.ms);
       out = r.out;
     }
     result.inputs[name] = { ...stats(ms), output: out.slice(0, 120) };
+    if (o.baseline) {
+      const b = stats(base);
+      result.inputs[name].baseline = b;
+      result.inputs[name].margin = { p50: Math.round((result.inputs[name].p50 - b.p50) * 100) / 100, p95: Math.round((result.inputs[name].p95 - b.p95) * 100) / 100 };
+    }
   }
   if (o.cold > 0) {
     const ms = [];

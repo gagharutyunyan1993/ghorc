@@ -197,7 +197,7 @@ pub fn decide(
         let _ = state.session.set(sid.to_string());
     }
     let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let cfg = config::load(&file);
+        let cfg = config::load(&file, Some(&state.tmp));
         match event {
             "PreToolUse" => pre_tool_use(input, &cfg, var),
             "SessionStart" => session_start(&cfg),
@@ -294,7 +294,7 @@ pub fn log_denial(tmp: &Path, sid: &str, script: &str, reason: &str) {
 
 /// `privateReady` (`tmp.cjs:58-91`): the directory is made 0700 when missing and must be a real
 /// directory, not a link; on unix ours-only (a group- or world-writable one is repaired, as 1.1.x).
-fn private_dir(dir: &Path) -> bool {
+pub(crate) fn private_dir(dir: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -338,7 +338,7 @@ fn open_plain(file: &Path) -> std::io::Result<std::fs::File> {
     let f = opts.open(file)?;
     let m = f.metadata()?;
     let refused = || std::io::Error::other("not a regular file");
-    if !m.is_file() || m.file_type().is_symlink() {
+    if !m.is_file() || m.file_type().is_symlink() || links(&f, &m) != Some(1) {
         return Err(refused());
     }
     #[cfg(unix)]
@@ -350,6 +350,51 @@ fn open_plain(file: &Path) -> std::io::Result<std::fs::File> {
         }
     }
     Ok(f)
+}
+
+/// The hard link count of an open file: a second name is a link planted to another file.
+fn links(f: &std::fs::File, m: &std::fs::Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let _ = f;
+        use std::os::unix::fs::MetadataExt;
+        Some(m.nlink())
+    }
+    #[cfg(windows)]
+    {
+        let _ = m;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        // SAFETY: a zeroed plain-data struct, filled by the call for a handle this File owns.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) };
+        (ok != 0).then_some(u64::from(info.nNumberOfLinks))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (f, m);
+        Some(1)
+    }
+}
+
+/// Writes `file` whole (a fresh `create_new` part, then a rename) in a private directory only.
+pub(crate) fn write_private(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if !file.parent().is_some_and(private_dir) {
+        return Err(std::io::Error::other("not a private directory"));
+    }
+    let part = file.with_extension(format!("part.{}", std::process::id()));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part)
+        .and_then(|mut f| f.write_all(bytes))
+        .and_then(|()| std::fs::rename(&part, file));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    written
 }
 
 fn append_capped(file: &Path, line: &str, cap: u64) -> std::io::Result<()> {
@@ -365,19 +410,7 @@ fn append_capped(file: &Path, line: &str, cap: u64) -> std::io::Result<()> {
                 .iter()
                 .position(|&b| b == b'\n')
                 .map_or(buf.len(), |i| cut + i + 1);
-            let part = file.with_extension(format!("log.{}", std::process::id()));
-            let written = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&part)
-                .and_then(|mut f| f.write_all(&buf[cut..]));
-            match written.and_then(|()| std::fs::rename(&part, file)) {
-                Ok(()) => {}
-                Err(e) => {
-                    let _ = std::fs::remove_file(&part);
-                    return Err(e);
-                }
-            }
+            write_private(file, &buf[cut..])?;
         }
         _ => {}
     }
@@ -562,6 +595,15 @@ mod tests {
             let link = tmp.join("link").join("denials.log");
             std::fs::create_dir_all(link.parent().unwrap()).unwrap();
             // a file symlink needs developer mode or admin: without the right the case is not testable here
+            let hard = tmp.join("hard").join("denials.log");
+            std::fs::create_dir_all(hard.parent().unwrap()).unwrap();
+            std::fs::hard_link(&victim, &hard).unwrap();
+            log_denial(hard.parent().unwrap(), "s", "x", "y");
+            assert_eq!(
+                std::fs::read_to_string(&victim).unwrap(),
+                "keep",
+                "a hard link is refused"
+            );
             if std::os::windows::fs::symlink_file(&victim, &link).is_ok() {
                 log_denial(link.parent().unwrap(), "s", "x", "y");
                 assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");

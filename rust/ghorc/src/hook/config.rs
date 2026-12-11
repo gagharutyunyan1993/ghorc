@@ -11,6 +11,79 @@ const MAX_UP: usize = 64;
 /// Backtracking limit of the `fancy-regex` fallback; past it a match is "cannot decide".
 pub const BACKTRACK_LIMIT: usize = 100_000;
 
+/// Rewrites the escapes whose meaning differs between JS and the Rust crates to their JS meaning
+/// (plan, section 3): `\d \w \b` are ASCII in JS; `\b` in a class is a backspace. `\s` stays the
+/// Unicode class: it differs from JS only on U+0085 and U+FEFF, and an explicit JS list under `i`
+/// costs more to compile than the whole pattern set. Everything else passes through. `ascii_b`: `\b` as `(?-u:\b)` (the `regex` crate;
+/// `fancy-regex` refuses it and keeps the Unicode `\b`, which differs only next to a non-ASCII letter).
+/// than Unicode classes under the `i` flag.
+pub fn js_classes(src: &str, ascii_b: bool) -> String {
+    let mut out = String::with_capacity(src.len() + 16);
+    let mut chars = src.chars();
+    let mut in_class = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let Some(e) = chars.next() else {
+                    out.push('\\');
+                    break;
+                };
+                let set = match e {
+                    'd' | 'D' => Some("0-9"),
+                    'w' | 'W' => Some("A-Za-z0-9_"),
+                    _ => None,
+                };
+                match (set, in_class) {
+                    (Some(set), false) => {
+                        let neg = if e.is_ascii_uppercase() { "^" } else { "" };
+                        out.push_str(&format!("[{neg}{set}]"));
+                    }
+                    (Some(set), true) if e.is_ascii_lowercase() => out.push_str(set),
+                    (Some(set), true) => out.push_str(&format!("[^{set}]")),
+                    (None, false) if ascii_b && (e == 'b' || e == 'B') => {
+                        out.push_str(&format!("(?-u:\\{e})"));
+                    }
+                    (None, true) if e == 'b' => out.push_str("\\x08"),
+                    (None, _) => {
+                        out.push('\\');
+                        out.push(e);
+                    }
+                }
+            }
+            '[' if !in_class => {
+                // JS: `[]` matches nothing, `[^]` any character; a `]` right after `[` closes the class
+                let rest = chars.as_str();
+                if let Some(r) = rest.strip_prefix(']') {
+                    out.push_str("[^\\x00-\\x{10FFFF}]");
+                    chars = r.chars();
+                } else if let Some(r) = rest.strip_prefix("^]") {
+                    out.push_str("[\\x00-\\x{10FFFF}]");
+                    chars = r.chars();
+                } else {
+                    in_class = true;
+                    out.push(c);
+                    if let Some(r) = rest.strip_prefix('^') {
+                        out.push('^');
+                        chars = r.chars();
+                    }
+                }
+            }
+            // Rust class set operators (`&&`, `~~`) and nested classes are plain characters in JS
+            '&' | '~' if in_class => {
+                out.push('\\');
+                out.push(c);
+            }
+            '[' => out.push_str("\\["),
+            ']' if in_class => {
+                in_class = false;
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// A compiled `heavyCommands` (or `isolation.allowTools`) pattern: `regex` first, `fancy-regex`
 /// only for a pattern `regex` refused (lookaround).
 pub enum Pattern {
@@ -21,16 +94,17 @@ pub enum Pattern {
 impl Pattern {
     /// `case_insensitive` is the JS `i` flag.
     pub fn compile(src: &str, case_insensitive: bool) -> Result<Pattern, String> {
-        let plain = regex::RegexBuilder::new(src)
+        let plain = regex::RegexBuilder::new(&js_classes(src, true))
             .case_insensitive(case_insensitive)
             .build();
         match plain {
             Ok(re) => Ok(Pattern::Plain(re)),
             Err(plain_err) => {
+                let js = js_classes(src, false);
                 let src = if case_insensitive {
-                    format!("(?i){src}")
+                    format!("(?i){js}")
                 } else {
-                    src.to_string()
+                    js
                 };
                 fancy_regex::RegexBuilder::new(&src)
                     .backtrack_limit(BACKTRACK_LIMIT)
@@ -66,8 +140,8 @@ pub struct Config {
     /// The parsed file (`Null` when it is not JSON).
     pub raw: Value,
     pub agent_guard: bool,
-    /// The patterns that compiled (H2 matches them).
-    pub heavy: Vec<Pattern>,
+    /// `heavyCommands`, compiled on first use (P4, H2).
+    pub heavy: HeavySet,
 }
 
 fn non_blank(v: Option<String>) -> Option<String> {
@@ -301,11 +375,10 @@ pub fn problems(data: &Value) -> Vec<String> {
     out
 }
 
-/// Compiles every `heavyCommands` pattern; a bad one is a problem (О19) and is left out.
-fn heavy(data: &Value, out: &mut Vec<String>) -> Vec<Pattern> {
-    let mut list = Vec::new();
+/// Compiles every `heavyCommands` pattern; a bad one is a problem (О19).
+fn heavy_problems(data: &Value, out: &mut Vec<String>) {
     let Some(arr) = data.get("heavyCommands").and_then(Value::as_array) else {
-        return list;
+        return;
     };
     for (i, p) in arr.iter().enumerate() {
         match p.as_str() {
@@ -313,40 +386,235 @@ fn heavy(data: &Value, out: &mut Vec<String>) -> Vec<Pattern> {
             Some("") => out.push(format!(
                 "heavyCommands[{i}]: an empty pattern matches everything"
             )),
-            Some(src) => match Pattern::compile(src, true) {
-                Ok(re) => list.push(re),
-                Err(e) => out.push(format!("heavyCommands[{i}]: regex does not compile ({e})")),
-            },
+            Some(src) => {
+                if let Err(e) = Pattern::compile(src, true) {
+                    out.push(format!("heavyCommands[{i}]: regex does not compile ({e})"));
+                }
+            }
         }
     }
-    list
 }
 
-/// Reads and checks the config file found by [`find_config`].
-pub fn load(file: &Path) -> Config {
+/// `src` without its lookaround groups (`(?=`, `(?!`, `(?<=`, `(?<!`): a lookaround is a zero-width
+/// condition, so the pattern without it matches every text the full pattern matches. `None` when
+/// there is nothing to strip or the groups do not balance.
+pub fn strip_lookaround(src: &str) -> Option<String> {
+    let b = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let (mut i, mut start, mut stripped) = (0, 0, false);
+    let mut in_class = false;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 1,
+            b'[' => in_class = true,
+            b']' => in_class = false,
+            b'(' if !in_class => {
+                let rest = &src[i..];
+                let look = ["(?=", "(?!", "(?<=", "(?<!"]
+                    .iter()
+                    .any(|p| rest.starts_with(p));
+                if look {
+                    let end = group_end(b, i)?;
+                    out.push_str(&src[start..i]);
+                    start = end + 1;
+                    i = end;
+                    stripped = true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push_str(&src[start..]);
+    stripped.then_some(out)
+}
+
+/// Index of the `)` closing the group opened at `open`.
+fn group_end(b: &[u8], open: usize) -> Option<usize> {
+    let (mut depth, mut i, mut in_class) = (0usize, open, false);
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 1,
+            b'[' => in_class = true,
+            b']' => in_class = false,
+            b'(' if !in_class => depth += 1,
+            b')' if !in_class => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// One `heavyCommands` pattern as compiled on demand.
+enum Lazy {
+    Plain(regex::Regex),
+    /// Lookaround: the stripped pattern first (cheap `regex`), `fancy-regex` only when it matches.
+    Fancy {
+        src: String,
+        relaxed: Option<regex::Regex>,
+        full: std::cell::OnceCell<Option<Pattern>>,
+    },
+}
+
+/// The `heavyCommands` of a config. Nothing is compiled until a command is checked (P4), and a
+/// lookaround pattern goes to `fancy-regex` only when its stripped form matched; so a call that
+/// checks no command compiles nothing. A pattern that does not compile is skipped: the config is
+/// invalid then, and P4 works with the patterns that do (plan, section 4).
+#[derive(Default)]
+pub struct HeavySet {
+    src: Vec<String>,
+    lazy: Vec<std::cell::OnceCell<Option<Lazy>>>,
+}
+
+fn plain(src: &str) -> Option<regex::Regex> {
+    regex::RegexBuilder::new(&js_classes(src, true))
+        .case_insensitive(true)
+        .build()
+        .ok()
+}
+
+impl HeavySet {
+    pub fn new(raw: &Value) -> HeavySet {
+        let src: Vec<String> = raw
+            .get("heavyCommands")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        let lazy = src.iter().map(|_| std::cell::OnceCell::new()).collect();
+        HeavySet { src, lazy }
+    }
+
+    pub fn len(&self) -> usize {
+        self.src.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.src.is_empty()
+    }
+
+    /// Whether pattern `i` matches `text`; `Err` when the backtracking limit was hit.
+    pub fn is_match(&self, i: usize, text: &str) -> Result<bool, String> {
+        let lazy = self.lazy[i].get_or_init(|| {
+            let src = &self.src[i];
+            Some(match plain(src) {
+                Some(re) => Lazy::Plain(re),
+                None => Lazy::Fancy {
+                    src: src.clone(),
+                    relaxed: strip_lookaround(src).and_then(|r| plain(&r)),
+                    full: std::cell::OnceCell::new(),
+                },
+            })
+        });
+        match lazy {
+            None => Ok(false),
+            Some(Lazy::Plain(re)) => Ok(re.is_match(text)),
+            Some(Lazy::Fancy { src, relaxed, full }) => {
+                if relaxed.as_ref().is_some_and(|r| !r.is_match(text)) {
+                    return Ok(false);
+                }
+                match full.get_or_init(|| Pattern::compile(src, true).ok()) {
+                    Some(p) => p.is_match(text),
+                    None => Ok(false),
+                }
+            }
+        }
+    }
+
+    /// The first pattern that matches `text`.
+    pub fn first_match(&self, text: &str) -> Result<Option<usize>, String> {
+        for i in 0..self.len() {
+            if self.is_match(i, text)? {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Key of a verdict in the validity cache: the file, its mtime and size, and this binary.
+fn cache_key(file: &Path) -> Option<Value> {
+    let m = fs::metadata(file).ok()?;
+    let mtime = m
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(serde_json::json!({"m": mtime.to_string(), "s": m.len(), "v": crate::VERSION}))
+}
+
+/// The first fatal problem of the file, from `<tmp>/config-valid-2.json` when the key matches,
+/// else by the full check (which compiles every pattern), then stored. A cache that cannot be
+/// read is a miss; one that cannot be written is skipped.
+fn validity(file: &Path, raw: &Value, tmp: Option<&Path>) -> Option<String> {
+    let full = || {
+        let mut found = problems(raw);
+        heavy_problems(raw, &mut found);
+        found.into_iter().next()
+    };
+    let (Some(tmp), Some(key)) = (tmp, cache_key(file)) else {
+        return full();
+    };
+    let cache_file = tmp.join("config-valid-2.json");
+    let name = file.to_string_lossy().into_owned();
+    let mut cache = fs::read(&cache_file)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    if let Some(hit) = cache.get(&name)
+        && hit.get("key") == Some(&key)
+    {
+        match hit.get("reason") {
+            Some(Value::Null) => return None,
+            Some(Value::String(r)) => return Some(r.clone()),
+            _ => {}
+        }
+    }
+    let reason = full();
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    cache.insert(name, serde_json::json!({"key": key, "reason": reason}));
+    let _ = super::write_private(&cache_file, Value::Object(cache).to_string().as_bytes());
+    reason
+}
+
+/// Reads and checks the config file found by [`find_config`]; `tmp` holds the validity cache
+/// (`None`: always the full check).
+pub fn load(file: &Path, tmp: Option<&Path>) -> Config {
     let root = file
         .parent()
         .and_then(Path::parent)
         .map(Path::to_path_buf)
         .unwrap_or_default();
-    let (raw, mut found) = match fs::read(file) {
-        Err(e) => (Value::Null, vec![format!("cannot read: {e}")]),
+    let (raw, invalid) = match fs::read(file) {
+        Err(e) => (Value::Null, Some(format!("cannot read: {e}"))),
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
             let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
             match serde_json::from_str::<Value>(text) {
-                Ok(v) => (v, Vec::new()),
-                Err(e) => (Value::Null, vec![format!("invalid JSON: {e}")]),
+                Ok(v) => {
+                    let invalid = validity(file, &v, tmp);
+                    (v, invalid)
+                }
+                Err(e) => (Value::Null, Some(format!("invalid JSON: {e}"))),
             }
         }
     };
-    if found.is_empty() {
-        found = problems(&raw);
-    }
-    let heavy = heavy(&raw, &mut found);
-    let invalid = found.into_iter().next();
     let agent_guard = invalid.is_some()
         || raw.pointer("/agentGuard/enabled").and_then(Value::as_bool) != Some(false);
+    let heavy = HeavySet::new(&raw);
     Config {
         root,
         invalid,
@@ -539,16 +807,8 @@ mod tests {
     #[test]
     fn heavy_patterns_regex_fancy_and_bad() {
         let mut p = Vec::new();
-        let list = heavy(
-            &json!({"heavyCommands": ["\\bnpm\\s+test\\b", "live\\.mjs\\b(?!.*--plan\\b)", "([", "", 5]}),
-            &mut p,
-        );
-        assert_eq!(list.len(), 2);
-        assert!(matches!(list[0], Pattern::Plain(_)));
-        assert!(matches!(list[1], Pattern::Fancy(_)));
-        assert!(list[0].is_match("NPM  test").unwrap());
-        assert!(list[1].is_match("node LIVE.mjs --x").unwrap());
-        assert!(!list[1].is_match("node live.mjs --plan").unwrap());
+        let raw = json!({"heavyCommands": ["\\bnpm\\s+test\\b", "live\\.mjs\\b(?!.*--plan\\b)", "([", "", 5]});
+        heavy_problems(&raw, &mut p);
         assert!(
             p[0].starts_with("heavyCommands[2]: regex does not compile"),
             "{p:?}"
@@ -558,13 +818,58 @@ mod tests {
             "heavyCommands[3]: an empty pattern matches everything"
         );
         assert_eq!(p[2], "heavyCommands[4]: not a string");
+        assert!(matches!(
+            Pattern::compile("\\bnpm\\b", true),
+            Ok(Pattern::Plain(_))
+        ));
+        assert!(matches!(
+            Pattern::compile("a(?!b)", true),
+            Ok(Pattern::Fancy(_))
+        ));
+        let set = HeavySet::new(&raw);
+        assert_eq!(set.len(), 3, "strings only, the empty one left out");
+        assert!(set.is_match(0, "NPM  test").unwrap());
+        assert!(set.is_match(1, "node LIVE.mjs --x").unwrap());
+        assert!(!set.is_match(1, "node live.mjs --plan").unwrap());
+        assert!(
+            !set.is_match(1, "ls").unwrap(),
+            "the stripped form refuses, no fancy-regex"
+        );
+        assert!(!set.is_match(2, "([").unwrap(), "a bad pattern is skipped");
+        assert_eq!(set.first_match("x live.mjs").unwrap(), Some(1));
+        assert_eq!(set.first_match("ls").unwrap(), None);
+    }
+
+    #[test]
+    fn strip_lookaround_and_js_classes() {
+        assert_eq!(strip_lookaround("a(?=b)c(?!d(e))f").as_deref(), Some("acf"));
+        assert_eq!(
+            strip_lookaround("x(?<=y)(?<!z)(?<n>w)").as_deref(),
+            Some("x(?<n>w)")
+        );
+        assert_eq!(strip_lookaround("[(?=]x\\(?!y)").as_deref(), None);
+        assert_eq!(strip_lookaround("a(?!b").as_deref(), None);
+        assert_eq!(
+            js_classes("\\d\\W[\\w\\D\\b]\\b\\s", true),
+            "[0-9][^A-Za-z0-9_][A-Za-z0-9_[^0-9]\\x08](?-u:\\b)\\s"
+        );
+        assert_eq!(
+            js_classes("[]x[^]\\b", false),
+            "[^\\x00-\\x{10FFFF}]x[\\x00-\\x{10FFFF}]\\b"
+        );
+        assert_eq!(js_classes("[a&&b~~[c]\\/", true), "[a\\&\\&b\\~\\~\\[c]\\/");
+        // JS meaning, not Unicode: a Cyrillic letter is not \w, an Arabic-Indic digit is not \d
+        let p = Pattern::compile("^\\w+\\d\\b", true).unwrap();
+        assert!(p.is_match("ab1 ").unwrap());
+        assert!(!p.is_match("я1 ").unwrap());
+        assert!(!p.is_match("a\u{0663} ").unwrap());
     }
 
     #[test]
     fn load_reports_the_first_problem_and_keeps_agent_guard_on() {
         let d = tmp("load");
         let f = with_config(&d, "{\"agentGuard\":{\"enabled\":false}}");
-        let c = load(&f);
+        let c = load(&f, None);
         assert!(c.invalid.is_none());
         assert!(!c.agent_guard);
         assert_eq!(c.root, d);
@@ -572,11 +877,47 @@ mod tests {
             &d,
             "{\"agentGuard\":{\"enabled\":false},\"heavyCommands\":[\"([\"]}",
         );
-        let c = load(&f);
+        let c = load(&f, None);
         assert!(c.invalid.unwrap().starts_with("heavyCommands[0]"));
         assert!(c.agent_guard, "an invalid config runs P6 with its default");
         with_config(&d, "{ not json");
-        assert!(load(&f).invalid.unwrap().starts_with("invalid JSON"));
+        assert!(load(&f, None).invalid.unwrap().starts_with("invalid JSON"));
+    }
+
+    #[test]
+    fn validity_cache_hit_miss_and_garbage() {
+        let d = tmp("cache");
+        let cache = d.join("tmp");
+        let f = with_config(&d, "{\"heavyCommands\":[\"x(?!y)\"]}");
+        assert!(load(&f, Some(&cache)).invalid.is_none());
+        let file = cache.join("config-valid-2.json");
+        let mut v: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let name = f.to_string_lossy().into_owned();
+        v[&name]["reason"] = json!("planted");
+        fs::write(&file, v.to_string()).unwrap();
+        assert_eq!(
+            load(&f, Some(&cache)).invalid.as_deref(),
+            Some("planted"),
+            "a hit skips the check"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&f, "{\"heavyCommands\":[\"([\"]}").unwrap();
+        assert!(
+            load(&f, Some(&cache))
+                .invalid
+                .unwrap()
+                .starts_with("heavyCommands[0]"),
+            "another key: full check"
+        );
+        fs::write(&file, "{ bad").unwrap();
+        assert!(
+            load(&f, Some(&cache))
+                .invalid
+                .unwrap()
+                .starts_with("heavyCommands[0]"),
+            "garbage: full check"
+        );
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

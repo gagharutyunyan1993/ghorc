@@ -84,7 +84,7 @@ mod tests {
             invalid: None,
             raw: json!({}),
             agent_guard: on,
-            heavy: Vec::new(),
+            heavy: Default::default(),
         }
     }
 
