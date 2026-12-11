@@ -73,10 +73,13 @@ pub struct SqliteStore {
 
 impl SqliteStore {
     /// Opens the database (WAL), creates schema version 1 in an empty one and a new `epoch`
-    /// with it. A database of another schema version is refused untouched.
+    /// with it. The file is looked at first: a database of another schema version, or any
+    /// non-empty database that is not ours, is refused with nothing changed in it (not the
+    /// header, not a table); WAL is switched on only after that.
     pub fn open(path: &Path, event_window: usize, now_ms: u64) -> Result<SqliteStore> {
         let conn = db(Connection::open(path))?;
         db(conn.busy_timeout(Duration::from_secs(5)))?;
+        Self::inspect(&conn)?;
         let mode: String =
             db(conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0)))?;
         if !mode.eq_ignore_ascii_case("wal") {
@@ -93,30 +96,45 @@ impl SqliteStore {
         })
     }
 
+    /// What the file holds, by reading only: `None` for an empty database, the epoch for ours.
+    /// Anything else is an error.
+    fn inspect(conn: &Connection) -> Result<Option<String>> {
+        let objects: i64 =
+            db(conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0)))?;
+        if objects == 0 {
+            return Ok(None);
+        }
+        let has_meta: bool = db(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
+            [],
+            |r| r.get(0),
+        ))?;
+        if !has_meta {
+            return Err(StoreError(
+                "not a ghorc database: it has no meta table".into(),
+            ));
+        }
+        let version: Option<i64> = db(conn
+            .query_row("SELECT value FROM meta WHERE name = 'schema'", [], |r| {
+                r.get(0)
+            })
+            .optional())?;
+        if version != Some(SCHEMA_VERSION) {
+            return Err(StoreError(format!(
+                "database schema is {version:?}, this daemon reads {SCHEMA_VERSION}"
+            )));
+        }
+        let epoch = conn.query_row("SELECT value FROM meta WHERE name = 'epoch'", [], |r| {
+            r.get(0)
+        });
+        db(epoch).map(Some)
+    }
+
     fn migrate(conn: &Connection, now_ms: u64) -> Result<String> {
         db(conn.execute_batch("BEGIN IMMEDIATE"))?;
         let made = (|| -> Result<String> {
-            let has_meta: bool = db(conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'meta')",
-                [],
-                |r| r.get(0),
-            ))?;
-            if has_meta {
-                let version: Option<i64> = db(conn
-                    .query_row("SELECT value FROM meta WHERE name = 'schema'", [], |r| {
-                        r.get(0)
-                    })
-                    .optional())?;
-                if version != Some(SCHEMA_VERSION) {
-                    return Err(StoreError(format!(
-                        "database schema is {version:?}, this daemon reads {SCHEMA_VERSION}"
-                    )));
-                }
-                let epoch =
-                    conn.query_row("SELECT value FROM meta WHERE name = 'epoch'", [], |r| {
-                        r.get(0)
-                    });
-                return db(epoch);
+            if let Some(epoch) = Self::inspect(conn)? {
+                return Ok(epoch);
             }
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -292,7 +310,7 @@ impl Store for SqliteStore {
         self.pairs(sql, [int(ms)])
     }
 
-    fn push_event(&mut self, event: &Event) -> Result<()> {
+    fn write_event(&mut self, event: &Event) -> Result<()> {
         let sql = "INSERT INTO events(seq, data) VALUES (?1, ?2)";
         self.write(sql, params![int(event.seq), to_json(event)?])?;
         let drop_to = event.seq.saturating_sub(self.event_window as u64);
@@ -341,7 +359,7 @@ impl Store for SqliteStore {
         Ok(self.write(&sql, [id])? > 0)
     }
 
-    fn add_start(&mut self, n: u64, at_ms: u64) -> Result<()> {
+    fn write_start(&mut self, n: u64, at_ms: u64) -> Result<()> {
         let old = int(at_ms.saturating_sub(START_KEEP_MS));
         self.write("DELETE FROM starts WHERE at_ms < ?1", [old])?;
         let sql = "INSERT OR REPLACE INTO starts(n, at_ms) VALUES (?1, ?2)";

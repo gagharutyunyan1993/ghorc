@@ -1,6 +1,6 @@
 //! Storage of the daemon: the data of the stand-in (`mock.rs`) behind one trait.
 //!
-//! `Store` has two kinds of methods. The primitives (`run`, `put_run`, `push_event`, `doc_*`,
+//! `Store` has two kinds of methods. The primitives (`run`, `put_run`, `write_event`, `doc_*`,
 //! `bump`, ...) are what an implementation provides: `MemoryStore` for the stand-in and the
 //! tests, `SqliteStore` (WAL) for the daemon. The domain methods (`submit_run`, `begin_start`,
 //! `mark_running`, `finish_run`, `start_daemon`, `prune`, ...) are written here once, over the
@@ -26,6 +26,9 @@ use crate::proto::*;
 pub const KEEP_MS: u64 = 30 * 24 * 3600 * 1000;
 /// Daemon starts are remembered this long (`restarts_24h`).
 pub const START_KEEP_MS: u64 = 24 * 3600 * 1000;
+/// A queued run waits at most this long, whatever `start_within_s` says (plan, section 6.1):
+/// the store never keeps a deadline further off than seven days.
+pub const START_WITHIN_CAP_S: u64 = 7 * 24 * 3600;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError(pub String);
@@ -50,7 +53,55 @@ impl From<serde_json::Error> for StoreError {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test hook: `push_event` fails on this thread, to prove `emit` leaves no gap in `seq`.
+    pub(crate) static FAIL_PUSH_EVENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// Unix milliseconds of a time written by `rfc3339` (`2026-12-11T09:30:00.120Z`).
+fn parse_rfc3339(text: &str) -> Option<u64> {
+    let b = text.as_bytes();
+    let fixed = b.len() == 24
+        && [
+            (4, b'-'),
+            (7, b'-'),
+            (10, b'T'),
+            (13, b':'),
+            (16, b':'),
+            (19, b'.'),
+            (23, b'Z'),
+        ]
+        .iter()
+        .all(|&(i, c)| b[i] == c);
+    if !fixed {
+        return None;
+    }
+    let num = |from: usize, to: usize| -> Option<i64> {
+        let part = &text[from..to];
+        if !part.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    };
+    let (year, month, day) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (hour, min, sec, milli) = (num(11, 13)?, num(14, 16)?, num(17, 19)?, num(20, 23)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    // Days since 1970-01-01 from a civil date (proleptic Gregorian), the inverse of `rfc3339`.
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3600 + min * 60 + sec;
+    u64::try_from(secs * 1000 + milli).ok()
+}
 
 pub(crate) fn to_json<T: Serialize>(v: &T) -> Result<String> {
     Ok(serde_json::to_string(v)?)
@@ -208,6 +259,16 @@ pub struct DaemonStart {
     pub expired: u32,
 }
 
+/// What `submit_run` found, read in the same transaction that wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Submit {
+    /// The key was free: the run is stored as `queued`.
+    Created,
+    /// The key is taken already (by a run, a closed mark or a pruned record); nothing changed.
+    /// The row is the key as it stood in that transaction.
+    Exists(KeyRow),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Pruned {
     pub runs: u32,
@@ -282,8 +343,8 @@ pub trait Store: Sized {
     /// Keys whose closed mark was set before `ms`.
     fn keys_closed_before(&self, ms: u64) -> Result<Vec<(String, String)>>;
 
-    /// Stores an event and drops the ones that fell out of the window.
-    fn push_event(&mut self, event: &Event) -> Result<()>;
+    /// Stores an event and drops the ones that fell out of the window. Use `push_event`.
+    fn write_event(&mut self, event: &Event) -> Result<()>;
     /// Events with `seq > after`, ascending, at most `limit`.
     fn events_after(&self, after: u64, limit: usize) -> Result<Vec<Event>>;
     /// First stored `seq`; one past the last one when nothing is stored.
@@ -295,8 +356,9 @@ pub trait Store: Sized {
     fn doc_put(&mut self, doc: Doc, id: &str, text: &str) -> Result<()>;
     fn doc_del(&mut self, doc: Doc, id: &str) -> Result<bool>;
 
-    /// Remembers a daemon start (number `n`) and forgets the ones older than a day.
-    fn add_start(&mut self, n: u64, at_ms: u64) -> Result<()>;
+    /// Remembers a daemon start (number `n`) and forgets the ones older than a day. Use
+    /// `add_start`.
+    fn write_start(&mut self, n: u64, at_ms: u64) -> Result<()>;
     fn starts_since(&self, ms: u64) -> Result<u32>;
 
     // ------------------------------------------------------------ typed documents
@@ -365,26 +427,55 @@ pub trait Store: Sized {
         Ok(self.query_runs(&q)?.len() as u32)
     }
 
-    /// Writes the next event and returns its `seq`.
-    fn emit(&mut self, now_ms: u64, body: EventBody) -> Result<u64> {
-        let seq = self.bump(Counter::Seq)?;
-        let at = rfc3339(now_ms);
-        self.push_event(&Event { seq, at, body })?;
-        Ok(seq)
+    /// Stores an event and drops the ones that fell out of the window, as one transaction.
+    fn push_event(&mut self, event: &Event) -> Result<()> {
+        self.atomic(|s| {
+            #[cfg(test)]
+            if FAIL_PUSH_EVENT.get() {
+                return Err(StoreError("push_event fails (test)".into()));
+            }
+            s.write_event(event)
+        })
     }
 
-    /// Takes the key and stores a `queued` run. `false`: the key is taken already (by a run,
-    /// a closed mark or a pruned record) and nothing changed.
+    /// Remembers a daemon start, as one transaction.
+    fn add_start(&mut self, n: u64, at_ms: u64) -> Result<()> {
+        self.atomic(|s| s.write_start(n, at_ms))
+    }
+
+    /// Writes the next event and returns its `seq`. The counter and the event are one
+    /// transaction, so a failure between them leaves no gap in `seq`.
+    fn emit(&mut self, now_ms: u64, body: EventBody) -> Result<u64> {
+        self.atomic(|s| {
+            let seq = s.bump(Counter::Seq)?;
+            let at = rfc3339(now_ms);
+            s.push_event(&Event { seq, at, body })?;
+            Ok(seq)
+        })
+    }
+
+    /// Takes the key and stores a `queued` run; the answer comes from the same transaction
+    /// (`Submit`). The moment a queued run expires is worked out here, from `submitted_at` and
+    /// `start_within_s` (at most `START_WITHIN_CAP_S`), and from nowhere else.
     fn submit_run(
         &mut self,
         rec: RunRecord,
         env: Option<EnvSpec>,
         stdin: Option<StdinRef>,
-        expire_at_ms: Option<u64>,
-    ) -> Result<bool> {
+    ) -> Result<Submit> {
+        let expire_at_ms = match rec.start_within_s {
+            None => None,
+            Some(within) => {
+                let from = parse_rfc3339(&rec.submitted_at).ok_or_else(|| {
+                    StoreError(format!("submitted_at is not a time: {}", rec.submitted_at))
+                })?;
+                let secs = within.min(START_WITHIN_CAP_S);
+                Some(from.saturating_add(secs * 1000))
+            }
+        };
         self.atomic(|s| {
-            if s.key(&rec.project, &rec.run_id)?.is_some() {
-                return Ok(false);
+            if let Some(key) = s.key(&rec.project, &rec.run_id)? {
+                return Ok(Submit::Exists(key));
             }
             let key = KeyRow {
                 fingerprint: Some(rec.fingerprint.clone()),
@@ -403,7 +494,7 @@ pub trait Store: Sized {
                 stdin,
             };
             s.put_run(&row)?;
-            Ok(true)
+            Ok(Submit::Created)
         })
     }
 

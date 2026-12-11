@@ -125,7 +125,7 @@ impl Store for MemoryStore {
             .collect())
     }
 
-    fn push_event(&mut self, event: &Event) -> Result<()> {
+    fn write_event(&mut self, event: &Event) -> Result<()> {
         self.state.events.insert(event.seq, event.clone());
         while self.state.events.len() > self.event_window {
             self.state.events.pop_first();
@@ -174,7 +174,7 @@ impl Store for MemoryStore {
         Ok(self.state.docs.remove(&(doc, id.to_string())).is_some())
     }
 
-    fn add_start(&mut self, n: u64, at_ms: u64) -> Result<()> {
+    fn write_start(&mut self, n: u64, at_ms: u64) -> Result<()> {
         let keep_from = at_ms.saturating_sub(START_KEEP_MS);
         self.state.starts.retain(|(_, at)| *at >= keep_from);
         self.state.starts.push((n, at_ms));

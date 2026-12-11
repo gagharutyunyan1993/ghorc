@@ -80,7 +80,7 @@ fn rec(project: &str, run_id: &str) -> RunRecord {
 }
 
 fn submit<S: Store>(s: &mut S, run_id: &str) -> bool {
-    s.submit_run(rec("p", run_id), None, None, None).unwrap()
+    s.submit_run(rec("p", run_id), None, None).unwrap() == Submit::Created
 }
 
 fn row<S: Store>(s: &S, run_id: &str) -> RunRow {
@@ -160,9 +160,10 @@ fn start_order<S: Store>(make: Make<S>) {
         inherit: vec!["PATH".into()],
         ..Default::default()
     };
-    assert!(
-        s.submit_run(rec("p", "a"), Some(env.clone()), None, Some(9))
-            .unwrap()
+    assert_eq!(
+        s.submit_run(rec("p", "a"), Some(env.clone()), None)
+            .unwrap(),
+        Submit::Created
     );
     assert_eq!(row(&s, "a").env, Some(env));
     assert!(
@@ -283,7 +284,7 @@ fn events_are_gapless<S: Store>(make: Make<S>) {
 fn atomic_undoes_everything<S: Store>(make: Make<S>) {
     let mut s = make(100);
     let failing = s.atomic(|s| {
-        s.submit_run(rec("p", "a"), None, None, None)?;
+        s.submit_run(rec("p", "a"), None, None)?;
         s.emit(
             1,
             EventBody::DaemonState {
@@ -297,9 +298,9 @@ fn atomic_undoes_everything<S: Store>(make: Make<S>) {
     assert!(s.run("p", "a").unwrap().is_none() && s.key("p", "a").unwrap().is_none());
     assert_eq!((s.latest_seq().unwrap(), s.alerts().unwrap().len()), (0, 0));
     let nested = s.atomic(|s| {
-        s.submit_run(rec("p", "a"), None, None, None)?;
+        s.submit_run(rec("p", "a"), None, None)?;
         let inner = s.atomic(|s| {
-            s.submit_run(rec("p", "b"), None, None, None)?;
+            s.submit_run(rec("p", "b"), None, None)?;
             Err::<(), _>(StoreError("inner".into()))
         });
         assert!(inner.is_err());
@@ -310,7 +311,7 @@ fn atomic_undoes_everything<S: Store>(make: Make<S>) {
     );
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = s.atomic(|s| -> Result<()> {
-            s.submit_run(rec("p", "c"), None, None, None)?;
+            s.submit_run(rec("p", "c"), None, None)?;
             panic!("boom");
         });
     }));
@@ -324,13 +325,10 @@ fn restart_pass<S: Store>(make: Make<S>) {
     let mut s = make(100);
     for id in ["a", "b", "c", "d", "e", "f"] {
         let mut r = rec("p", id);
-        r.start_within_s = Some(5);
-        let expire = match id {
-            "b" => Some(500),
-            "c" => Some(5000),
-            _ => None,
-        };
-        s.submit_run(r, None, None, expire).unwrap();
+        // "a" has no deadline; "b" is due at 5000, "c" at 8000.
+        r.start_within_s = (id != "a").then_some(5);
+        r.submitted_at = rfc3339(if id == "c" { 3000 } else { 0 });
+        s.submit_run(r, None, None).unwrap();
     }
     for id in ["d", "e", "f"] {
         s.begin_start("p", id).unwrap();
@@ -338,7 +336,7 @@ fn restart_pass<S: Store>(make: Make<S>) {
     s.mark_running("p", "e", 10, 1, "D").unwrap();
     s.mark_running("p", "f", 10, 2, "D").unwrap();
     s.finish_run("p", "f", 20, Outcome::Succeeded).unwrap();
-    let start = s.start_daemon(1000).unwrap();
+    let start = s.start_daemon(6000).unwrap();
     assert_eq!(
         start,
         DaemonStart {
@@ -368,25 +366,25 @@ fn restart_pass<S: Store>(make: Make<S>) {
     );
     assert_eq!(state("e").1, Some(stopped));
     assert_eq!(state("f").1, Some(Outcome::Succeeded));
-    assert_eq!(row(&s, "d").rec.finished_at, Some(rfc3339(1000)));
+    assert_eq!(row(&s, "d").rec.finished_at, Some(rfc3339(6000)));
     let tail = kinds(&s).split_off(kinds(&s).len() - 3);
     assert_eq!(tail, ["run_finished"; 3]);
     assert!(
         !s.begin_start("p", "d").unwrap(),
         "no second start of an interrupted run"
     );
-    assert_eq!(s.restarts_24h(1000).unwrap(), 1);
+    assert_eq!(s.restarts_24h(6000).unwrap(), 1);
     assert_eq!(
-        s.start_daemon(2000).unwrap(),
+        s.start_daemon(7000).unwrap(),
         DaemonStart {
             start_no: 2,
             interrupted: 0,
             expired: 0
         }
     );
-    assert_eq!(s.restarts_24h(2000).unwrap(), 2);
+    assert_eq!(s.restarts_24h(7000).unwrap(), 2);
     assert_eq!(
-        s.restarts_24h(1001 + START_KEEP_MS).unwrap(),
+        s.restarts_24h(6001 + START_KEEP_MS).unwrap(),
         1,
         "old starts fall out"
     );
@@ -429,7 +427,7 @@ fn queries<S: Store>(make: Make<S>) {
     let mut s = make(100);
     submit(&mut s, "a");
     submit(&mut s, "b");
-    s.submit_run(rec("q", "c"), None, None, None).unwrap();
+    s.submit_run(rec("q", "c"), None, None).unwrap();
     s.finish_run("p", "b", 1, Outcome::Succeeded).unwrap();
     let ids = |q: RunQuery| -> Vec<String> {
         s.query_runs(&q)
@@ -517,6 +515,135 @@ fn documents<S: Store>(make: Make<S>) {
     assert_eq!(kinds(&s), ["alert_raised", "alert_cleared"]);
 }
 
+fn emit_leaves_no_gap<S: Store>(make: Make<S>) {
+    let body = || EventBody::DaemonState {
+        state: DaemonState::Running,
+    };
+    let mut s = make(100);
+    assert_eq!(s.emit(1, body()).unwrap(), 1);
+    // The counter moves, then the event cannot be stored: nothing of it may stay.
+    FAIL_PUSH_EVENT.set(true);
+    assert!(s.emit(2, body()).is_err());
+    let late = Event {
+        seq: 9,
+        at: rfc3339(2),
+        body: body(),
+    };
+    assert!(s.push_event(&late).is_err());
+    FAIL_PUSH_EVENT.set(false);
+    assert_eq!(s.latest_seq().unwrap(), 1, "the counter did not move");
+    assert_eq!(s.emit(3, body()).unwrap(), 2);
+    let events = s.events_after(0, 100).unwrap();
+    let seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, [1, 2], "no hole in seq");
+    // The same through a domain method: a failed run_started leaves the run `starting`.
+    submit(&mut s, "a");
+    s.begin_start("p", "a").unwrap();
+    FAIL_PUSH_EVENT.set(true);
+    assert!(s.mark_running("p", "a", 4, 1, "D").is_err());
+    FAIL_PUSH_EVENT.set(false);
+    assert_eq!(row(&s, "a").rec.state, RunState::Starting);
+    assert_eq!(s.latest_seq().unwrap(), 2);
+}
+
+fn queue_expiry_is_computed<S: Store>(make: Make<S>) {
+    let mut s = make(100);
+    let mut put = |id: &str, within: Option<u64>, at: u64| {
+        let mut r = rec("p", id);
+        r.start_within_s = within;
+        r.submitted_at = rfc3339(at);
+        s.submit_run(r, None, None).unwrap();
+        row(&s, id).expire_at_ms
+    };
+    let cap = START_WITHIN_CAP_S * 1000;
+    assert_eq!(
+        put("a", Some(1), 1000),
+        Some(2000),
+        "submitted_at + start_within_s"
+    );
+    assert_eq!(put("b", None, 1000), None, "no start_within_s: no deadline");
+    assert_eq!(put("c", Some(0), 1000), Some(1000));
+    assert_eq!(
+        put("d", Some(u64::MAX), 1000),
+        Some(1000 + cap),
+        "seven days at most"
+    );
+    assert_eq!(put("e", Some(START_WITHIN_CAP_S), 5), Some(5 + cap));
+    // The case of the review: a deadline of one second is honoured after a restart.
+    let start = s.start_daemon(2000).unwrap();
+    assert_eq!(start.expired, 2, "a and c");
+    assert_eq!(
+        row(&s, "a").rec.outcome,
+        Some(Outcome::Expired { start_within_s: 1 })
+    );
+    assert_eq!(row(&s, "b").rec.state, RunState::Queued);
+    assert_eq!(row(&s, "d").rec.state, RunState::Queued);
+    let mut bad = rec("p", "f");
+    bad.start_within_s = Some(1);
+    bad.submitted_at = "yesterday".into();
+    assert!(s.submit_run(bad, None, None).is_err());
+    assert!(
+        s.key("p", "f").unwrap().is_none(),
+        "a refused submit takes no key"
+    );
+}
+
+fn submit_answers_from_its_transaction<S: Store>(make: Make<S>) {
+    let mut s = make(100);
+    let created = s.submit_run(rec("p", "a"), None, None).unwrap();
+    assert_eq!(created, Submit::Created);
+    let key = |fp: Option<&str>, closed, pruned| KeyRow {
+        fingerprint: fp.map(String::from),
+        closed_at_ms: closed,
+        pruned,
+    };
+    let again = s.submit_run(rec("p", "a"), None, None).unwrap();
+    assert_eq!(again, Submit::Exists(key(Some("fp-a"), None, false)));
+    s.close_key("p", "gone", 100).unwrap();
+    assert_eq!(
+        s.submit_run(rec("p", "gone"), None, None).unwrap(),
+        Submit::Exists(key(None, Some(100), false))
+    );
+    s.finish_run("p", "a", 200, Outcome::Succeeded).unwrap();
+    s.prune(200 + KEEP_MS + 1).unwrap();
+    assert_eq!(
+        s.submit_run(rec("p", "a"), None, None).unwrap(),
+        Submit::Exists(key(Some("fp-a"), None, true))
+    );
+    assert!(
+        s.run("p", "a").unwrap().is_none(),
+        "a refused submit stores nothing"
+    );
+}
+
+/// Protocol 1 is frozen: a run that was `running` when the daemon stopped is
+/// `interrupted/daemon_stopped` (pr:484-495), also when a cancel was written for it; a
+/// `starting` one is `daemon_restart`. The cancel request stays on the record.
+fn restart_ignores_a_written_cancel<S: Store>(make: Make<S>) {
+    let mut s = make(100);
+    for id in ["run", "start"] {
+        submit(&mut s, id);
+        s.begin_start("p", id).unwrap();
+    }
+    s.mark_running("p", "run", 10, 1, "D").unwrap();
+    assert!(
+        s.request_cancel("p", "run", 11, Some("why".into()))
+            .unwrap()
+    );
+    assert!(s.request_cancel("p", "start", 11, None).unwrap());
+    assert_eq!(s.start_daemon(100).unwrap().interrupted, 2);
+    let stopped = Outcome::Interrupted {
+        reason: InterruptReason::DaemonStopped,
+    };
+    let restart = Outcome::Interrupted {
+        reason: InterruptReason::DaemonRestart,
+    };
+    assert_eq!(row(&s, "run").rec.outcome, Some(stopped));
+    assert_eq!(row(&s, "start").rec.outcome, Some(restart));
+    assert!(row(&s, "run").rec.cancel_requested_at.is_some());
+    assert!(row(&s, "run").env.is_none() && row(&s, "run").finished_ms == Some(100));
+}
+
 macro_rules! both {
     ($($name:ident),* $(,)?) => {
         mod memory {
@@ -548,6 +675,10 @@ both!(
     prune_keeps_keys,
     queries,
     documents,
+    emit_leaves_no_gap,
+    queue_expiry_is_computed,
+    submit_answers_from_its_transaction,
+    restart_ignores_a_written_cancel,
 );
 
 // ---------------------------------------------------------------- SQLite only
@@ -624,6 +755,63 @@ fn another_schema_is_refused_untouched() {
     assert_eq!(v, 2);
 }
 
+/// Bytes 18-19 of a database file are the file format versions: 1 means a rollback journal,
+/// 2 means WAL. What we refuse must come out byte for byte as it went in.
+#[test]
+fn a_database_that_is_not_ours_is_refused_untouched() {
+    let dir = TempDir::new();
+    let make = |name: &str, sql: &str| {
+        let path = dir.0.join(name);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        conn.execute_batch(sql).unwrap();
+        drop(conn);
+        path
+    };
+    let other_schema = "CREATE TABLE meta(name TEXT PRIMARY KEY, value NOT NULL) WITHOUT ROWID; \
+                        INSERT INTO meta VALUES ('schema', 2), ('epoch', 'e');";
+    let foreign = "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); \
+                   INSERT INTO notes(body) VALUES ('keep me');";
+    let cases = [
+        (
+            "other-schema.db",
+            make("other-schema.db", other_schema),
+            "schema",
+        ),
+        ("foreign.db", make("foreign.db", foreign), "meta"),
+    ];
+    for (name, path, word) in cases {
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(
+            before[18..20],
+            [1, 1],
+            "{name}: starts in rollback-journal mode"
+        );
+        let err = SqliteStore::open(&path, 10, 1).err().expect("refused");
+        assert!(err.0.contains(word), "{name}: {err}");
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(
+            after[18..20],
+            [1, 1],
+            "{name}: header bytes 18-19 are untouched"
+        );
+        assert_eq!(after, before, "{name}: the file is byte for byte the same");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let objects: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(objects, 1, "{name}: no table of ours was added");
+    }
+    // An empty file is still ours to make.
+    let empty = dir.0.join("empty.db");
+    std::fs::write(&empty, b"").unwrap();
+    let s = SqliteStore::open(&empty, 10, 1).unwrap();
+    assert_eq!(s.journal_mode().unwrap(), "wal");
+}
+
 #[test]
 fn a_panic_leaves_no_open_transaction() {
     let dir = TempDir::new();
@@ -673,14 +861,15 @@ fn script<S: Store>(s: &mut S, mark: &mut dyn FnMut(&S)) {
     }
     let mut expiring = rec("p", "d");
     expiring.start_within_s = Some(1);
+    expiring.submitted_at = rfc3339(1500);
     let env = EnvSpec {
         inherit: vec!["PATH".into()],
         ..Default::default()
     };
     step!(s.start_daemon(1000));
-    step!(s.submit_run(rec("p", "a"), Some(env), None, None));
+    step!(s.submit_run(rec("p", "a"), Some(env), None));
     step!(s.set_wait_reason("p", "a", WaitReason::MachineSlots, 1100));
-    step!(s.submit_run(rec("p", "b"), None, None, None));
+    step!(s.submit_run(rec("p", "b"), None, None));
     step!(s.begin_start("p", "a"));
     step!(s.mark_running("p", "a", 1200, 77, "D"));
     step!(s.request_cancel("p", "a", 1300, Some("r".into())));
@@ -688,7 +877,7 @@ fn script<S: Store>(s: &mut S, mark: &mut dyn FnMut(&S)) {
     step!(s.begin_start("p", "b"));
     step!(s.start_daemon(2000));
     step!(s.close_key("p", "gone", 2100));
-    step!(s.submit_run(expiring, None, None, Some(2500)));
+    step!(s.submit_run(expiring, None, None));
     step!(s.start_daemon(3000));
     step!(s.raise_alert(&alert("alert-1"), 3100));
     step!(s.clear_alert("alert-1", 3200));
