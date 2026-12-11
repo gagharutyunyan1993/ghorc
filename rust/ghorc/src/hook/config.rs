@@ -541,8 +541,12 @@ impl HeavySet {
     }
 }
 
-/// Key of a verdict in the validity cache: the file, its mtime and size, and this binary.
-fn cache_key(file: &Path) -> Option<Value> {
+/// Key of a verdict in the validity cache: the file, its mtime and size, a hash of the bytes that
+/// were checked, and this binary. A verdict is bound to the content, not only to the metadata.
+fn cache_key(file: &Path, bytes: &[u8]) -> Option<Value> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    bytes.hash(&mut h);
     let m = fs::metadata(file).ok()?;
     let mtime = m
         .modified()
@@ -550,24 +554,30 @@ fn cache_key(file: &Path) -> Option<Value> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_nanos();
-    Some(serde_json::json!({"m": mtime.to_string(), "s": m.len(), "v": crate::VERSION}))
+    Some(serde_json::json!({
+        "m": mtime.to_string(),
+        "s": m.len(),
+        "h": format!("{:016x}", h.finish()),
+        "v": crate::VERSION
+    }))
 }
 
 /// The first fatal problem of the file, from `<tmp>/config-valid-2.json` when the key matches,
-/// else by the full check (which compiles every pattern), then stored. A cache that cannot be
-/// read is a miss; one that cannot be written is skipped.
-fn validity(file: &Path, raw: &Value, tmp: Option<&Path>) -> Option<String> {
+/// else by the full check (which compiles every pattern), then stored. The cache is read only
+/// from a private directory and never through a link; one that cannot be read is a miss, one that
+/// cannot be written is skipped.
+fn validity(file: &Path, bytes: &[u8], raw: &Value, tmp: Option<&Path>) -> Option<String> {
     let full = || {
         let mut found = problems(raw);
         heavy_problems(raw, &mut found);
         found.into_iter().next()
     };
-    let (Some(tmp), Some(key)) = (tmp, cache_key(file)) else {
+    let (Some(tmp), Some(key)) = (tmp, cache_key(file, bytes)) else {
         return full();
     };
     let cache_file = tmp.join("config-valid-2.json");
     let name = file.to_string_lossy().into_owned();
-    let mut cache = fs::read(&cache_file)
+    let mut cache = super::read_private(&cache_file)
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .and_then(|v| v.as_object().cloned())
@@ -605,7 +615,7 @@ pub fn load(file: &Path, tmp: Option<&Path>) -> Config {
             let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
             match serde_json::from_str::<Value>(text) {
                 Ok(v) => {
-                    let invalid = validity(file, &v, tmp);
+                    let invalid = validity(file, &bytes, &v, tmp);
                     (v, invalid)
                 }
                 Err(e) => (Value::Null, Some(format!("invalid JSON: {e}"))),
@@ -899,6 +909,22 @@ mod tests {
             load(&f, Some(&cache)).invalid.as_deref(),
             Some("planted"),
             "a hit skips the check"
+        );
+        // same size and mtime, other bytes: the content hash misses
+        let mtime = fs::metadata(&f).unwrap().modified().unwrap();
+        fs::write(&f, "{\"heavyCommands\":[\"x(?!y(\"]}").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&f)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert!(
+            load(&f, Some(&cache))
+                .invalid
+                .unwrap()
+                .starts_with("heavyCommands[0]"),
+            "same metadata, other content: full check"
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(&f, "{\"heavyCommands\":[\"([\"]}").unwrap();

@@ -330,6 +330,22 @@ pub(crate) fn private_dir(dir: &Path) -> bool {
 fn open_plain(file: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.append(true).create(true);
+    open_checked(file, opts)
+}
+
+/// Reads `file` whole from a private directory, with the checks of [`open_plain`]: no link, one name.
+pub(crate) fn read_private(file: &Path) -> std::io::Result<Vec<u8>> {
+    if !file.parent().is_some_and(private_dir) {
+        return Err(std::io::Error::other("not a private directory"));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    let mut bytes = Vec::new();
+    open_checked(file, opts)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn open_checked(file: &Path, mut opts: std::fs::OpenOptions) -> std::io::Result<std::fs::File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;

@@ -3,9 +3,14 @@
 
 fn main() {
     let path = std::env::args().nth(1).expect("table.json");
-    let t: serde_json::Value = serde_json::from_slice(&std::fs::read(path).expect("read")).expect("json");
+    let t: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path).expect("read")).expect("json");
     let strs = |k: &str| -> Vec<String> {
-        t[k].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect()
+        t[k].as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
     };
     let (pats, texts, expect) = (strs("patterns"), strs("texts"), strs("expect"));
     let set = ghorc::hook::config::HeavySet::new(&serde_json::json!({ "heavyCommands": pats }));
