@@ -8,7 +8,8 @@
 //! here: the mock creates no process.
 //!
 //! `hold` leases share the slots and the queue with runs; the mock does not watch the wrapper's
-//! `pid`, a lease ends only with `unhold`.
+//! `pid`, a lease ends only with `unhold`. A `hold` without `pid_created_at` gets the request
+//! time: the mock does not read process times.
 //!
 //! Time is an argument (`now_ms`, Unix milliseconds), so the state machine is testable without
 //! waiting. Runs are finished lazily: every request first brings the state up to its own time,
@@ -44,6 +45,9 @@ pub struct MockOptions {
     pub proto: u32,
     /// Command name -> how many more replies to swallow.
     pub drop_reply: BTreeMap<String, u32>,
+    /// Machine ceiling of `limits.memory_mib` (a daemon setting); above it `submit` is
+    /// `invalid_request`. No ceiling by default.
+    pub memory_ceiling_mib: u64,
 }
 
 impl Default for MockOptions {
@@ -55,6 +59,7 @@ impl Default for MockOptions {
             event_window: 1000,
             proto: PROTO,
             drop_reply: BTreeMap::new(),
+            memory_ceiling_mib: u64::MAX,
         }
     }
 }
@@ -135,29 +140,31 @@ fn fitting<T: Serialize>(items: &[T]) -> usize {
     items.len()
 }
 
-/// Environment rules of section 5.2: names compare without regard to case, a bare `*` is
-/// refused, `GHORC_*` cannot be set, `ANTHROPIC*` needs `allow_anthropic`.
+/// Environment rules of section 5.2: a name is printable ASCII without `=` and compares
+/// without regard to ASCII case, a bare `*` is refused, `GHORC_*` cannot be set, `ANTHROPIC*`
+/// needs `allow_anthropic`, `set` holds at most 32 KiB.
 fn check_env(env: Option<&EnvSpec>) -> Result<(), ErrorBody> {
     let Some(env) = env else { return Ok(()) };
     let allow = env.allow_anthropic == Some(true);
     for name in &env.inherit {
-        let upper = name.to_ascii_uppercase();
-        let stem = upper.strip_suffix('*').unwrap_or(&upper);
-        if stem.is_empty() || stem.contains('*') || stem.contains('=') {
+        let stem = name.strip_suffix('*').unwrap_or(name);
+        if !env_name_ok(stem) || stem.contains('*') {
             return Err(invalid(
                 format!(
-                    "env.inherit: {name:?} is not a name or NAME_* prefix; a bare * is refused"
+                    "env.inherit: {name:?} is not a name or NAME_* prefix (printable ASCII \
+                     without =); a bare * is refused"
                 ),
                 "env.inherit",
             ));
         }
-        if stem.starts_with(ENV_GHORC_PREFIX) {
+        let upper = stem.to_ascii_uppercase();
+        if upper.starts_with(ENV_GHORC_PREFIX) {
             return Err(invalid(
                 "env.inherit: GHORC_* is set by ghorc",
                 "env.inherit",
             ));
         }
-        if !upper.ends_with('*') && upper.starts_with(ENV_ANTHROPIC_PREFIX) && !allow {
+        if !name.ends_with('*') && upper.starts_with(ENV_ANTHROPIC_PREFIX) && !allow {
             return Err(invalid(
                 format!("env.inherit: {name} needs env.allow_anthropic"),
                 "env.inherit",
@@ -165,11 +172,16 @@ fn check_env(env: Option<&EnvSpec>) -> Result<(), ErrorBody> {
         }
     }
     let mut seen = BTreeSet::new();
-    for name in env.set.keys() {
-        let upper = name.to_ascii_uppercase();
-        if name.is_empty() || name.contains('=') {
-            return Err(invalid(format!("env.set: bad name {name:?}"), "env.set"));
+    let mut bytes = 0;
+    for (name, value) in &env.set {
+        if !env_name_ok(name) {
+            return Err(invalid(
+                format!("env.set: {name:?} is not a name (printable ASCII without =)"),
+                "env.set",
+            ));
         }
+        bytes += name.len() + value.len();
+        let upper = name.to_ascii_uppercase();
         if !seen.insert(upper.clone()) {
             return Err(invalid(
                 format!("env.set: {name} given twice (names ignore case)"),
@@ -185,6 +197,46 @@ fn check_env(env: Option<&EnvSpec>) -> Result<(), ErrorBody> {
                 "env.set",
             ));
         }
+    }
+    if bytes > defaults::ENV_SET_MAX_BYTES {
+        return Err(invalid(
+            format!(
+                "env.set: {bytes} bytes of names and values, at most {}",
+                defaults::ENV_SET_MAX_BYTES
+            ),
+            "env.set",
+        ));
+    }
+    Ok(())
+}
+
+/// Size caps of section 5.1: the record of the largest accepted request fits into a frame.
+fn check_sizes(req: &RunRequest) -> Result<(), ErrorBody> {
+    let over = |field: &str, size: usize, max: usize, unit: &str| {
+        invalid(format!("{field} is {size} {unit}, at most {max}"), field)
+    };
+    if req.project.len() > defaults::PROJECT_MAX_BYTES {
+        let n = req.project.len();
+        return Err(over("project", n, defaults::PROJECT_MAX_BYTES, "bytes"));
+    }
+    if req.run_id.len() > defaults::RUN_ID_MAX_BYTES {
+        let n = req.run_id.len();
+        return Err(over("run_id", n, defaults::RUN_ID_MAX_BYTES, "bytes"));
+    }
+    if let Some(task) = &req.task
+        && task.len() > defaults::TASK_MAX_BYTES
+    {
+        return Err(over("task", task.len(), defaults::TASK_MAX_BYTES, "bytes"));
+    }
+    // The terminating null counts, as for CreateProcess.
+    let line = command_line(&req.cmd).encode_utf16().count() + 1;
+    if line > defaults::CMD_LINE_MAX_UNITS {
+        let max = defaults::CMD_LINE_MAX_UNITS;
+        return Err(over("cmd", line, max, "UTF-16 units as a command line"));
+    }
+    let cwd = req.cwd.encode_utf16().count();
+    if cwd > defaults::CWD_MAX_UNITS {
+        return Err(over("cwd", cwd, defaults::CWD_MAX_UNITS, "UTF-16 units"));
     }
     Ok(())
 }
@@ -353,12 +405,12 @@ impl Mock {
             Command::Unhold(a) => {
                 let before = self.leases.len();
                 self.leases.retain(|l| l.lease.key != a.key);
-                let released = self.leases.len() < before;
-                if released {
+                let unheld = self.leases.len() < before;
+                if unheld {
                     self.schedule(now);
                     self.advance(now);
                 }
-                to_value(&UnholdResult { released })
+                to_value(&UnholdResult { unheld })
             }
         }
     }
@@ -620,26 +672,10 @@ impl Mock {
 
     // ------------------------------------------------------------ commands
 
+    /// Order (section 5.3): the key first, then the checks of the request and of the daemon
+    /// settings. A stored key answers as before even after a setting (a machine ceiling) was
+    /// lowered between a lost answer and its repeat, and while draining.
     fn submit(&mut self, now: u64, req: RunRequest, raw: &Value) -> Result<Value, ErrorBody> {
-        if req.project.is_empty() {
-            return Err(invalid("project is empty", "project"));
-        }
-        if req.run_id.is_empty() {
-            return Err(invalid("run_id is empty", "run_id"));
-        }
-        if req.cmd.is_empty() || req.cmd[0].is_empty() {
-            return Err(invalid("cmd is empty", "cmd"));
-        }
-        if !std::path::Path::new(&req.cwd).is_absolute() {
-            return Err(invalid("cwd must be an absolute path", "cwd"));
-        }
-        if req.start_within_s == Some(0) {
-            return Err(invalid(
-                "start_within_s must be at least 1",
-                "start_within_s",
-            ));
-        }
-        check_env(req.env.as_ref())?;
         let fingerprint = fingerprint(raw);
         let key = (req.project.clone(), req.run_id.clone());
         if self.closed.contains(&key) {
@@ -652,7 +688,6 @@ impl Mock {
             )
             .with_details(json!({ "project": key.0, "run_id": key.1, "closed": true })));
         }
-        // An existing key answers first, also while draining: repeating a submit is safe.
         if let Some(i) = self
             .runs
             .iter()
@@ -677,6 +712,37 @@ impl Mock {
                 created: false,
                 run: stored.clone(),
             });
+        }
+        if req.project.is_empty() {
+            return Err(invalid("project is empty", "project"));
+        }
+        if req.run_id.is_empty() {
+            return Err(invalid("run_id is empty", "run_id"));
+        }
+        if req.cmd.is_empty() || req.cmd[0].is_empty() {
+            return Err(invalid("cmd is empty", "cmd"));
+        }
+        if !std::path::Path::new(&req.cwd).is_absolute() {
+            return Err(invalid("cwd must be an absolute path", "cwd"));
+        }
+        if req.start_within_s == Some(0) {
+            return Err(invalid(
+                "start_within_s must be at least 1",
+                "start_within_s",
+            ));
+        }
+        check_sizes(&req)?;
+        check_env(req.env.as_ref())?;
+        if let Some(mib) = req.limits.as_ref().and_then(|l| l.memory_mib)
+            && mib > self.opts.memory_ceiling_mib
+        {
+            return Err(invalid(
+                format!(
+                    "limits.memory_mib {mib} is above the machine ceiling {}",
+                    self.opts.memory_ceiling_mib
+                ),
+                "limits.memory_mib",
+            ));
         }
         if self.draining {
             return Err(
@@ -917,10 +983,11 @@ impl Mock {
             return Err(invalid("label is empty", "label"));
         }
         if let Some(l) = self.leases.iter().find(|l| l.lease.key == a.key) {
+            // A repeat without `pid_created_at` means the time the daemon read at the first hold.
             let same = l.lease.class == a.class
                 && l.lease.label == a.label
                 && l.lease.pid == a.pid
-                && l.lease.pid_created_at == a.pid_created_at;
+                && a.pid_created_at.is_none_or(|t| t == l.lease.pid_created_at);
             if !same {
                 return Err(ErrorBody::new(
                     ErrorCode::Conflict,
@@ -948,7 +1015,7 @@ impl Mock {
                 class: a.class,
                 label: a.label,
                 pid: a.pid,
-                pid_created_at: a.pid_created_at,
+                pid_created_at: a.pid_created_at.unwrap_or(now),
                 state: LeaseState::Waiting,
                 wait_reason: None,
                 requested_at: rfc3339(now),

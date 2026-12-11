@@ -1,0 +1,19 @@
+{
+  "proto": 1,
+  "id": "c-0108",
+  "cmd": "submit",
+  "args": {
+    "project": "demo",
+    "run_id": "t11-a1",
+    "task": "t11",
+    "cmd": [
+      "claude",
+      "-p"
+    ],
+    "cwd": "D:/work/demo/wt/t11-a1",
+    "stdin": {
+      "path": "D:/work/demo/.state/inputs/t11-a1.prompt.md"
+    },
+    "timeout_s": 3600
+  }
+}

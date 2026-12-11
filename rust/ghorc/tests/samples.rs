@@ -22,6 +22,13 @@ const ERRORS: [ErrorCode; 8] = [
     ErrorCode::Internal,
 ];
 
+/// More samples of one code: `error-<name>.request.json` and `.response.json`, and the flag
+/// in `details` that tells the case.
+const ERROR_VARIANTS: [(&str, ErrorCode, &str); 2] = [
+    ("conflict-closed", ErrorCode::Conflict, "closed"),
+    ("conflict-pruned", ErrorCode::Conflict, "pruned"),
+];
+
 fn samples_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/v2/samples")
 }
@@ -97,48 +104,61 @@ fn command_samples_round_trip() {
 fn error_samples_round_trip() {
     for code in ERRORS {
         let code_name = serde_json::to_value(code).unwrap();
-        let code_name = code_name.as_str().unwrap();
-        let req_name = format!("error-{code_name}.request.json");
-        let req_value = load(&req_name);
-        // The envelope of every request sample reads, whatever its version and args.
-        let req: Request = roundtrip(&req_name, &req_value);
-        match code {
-            // args do not match the contract
-            ErrorCode::InvalidRequest => {
-                assert!(req.command().is_err(), "{req_name}: args must not parse")
-            }
-            // another version: its cmd and args need not be ours (`hold {}` is not)
-            ErrorCode::VersionMismatch => {
-                assert_ne!(req.proto, PROTO, "{req_name}: proto");
-                assert!(
-                    req.command().is_err(),
-                    "{req_name}: shows args of another version"
-                );
-            }
-            _ => {
-                req.command()
-                    .unwrap_or_else(|e| panic!("{req_name}: args do not parse: {e}"));
-            }
-        }
+        error_sample(code_name.as_str().unwrap(), code);
+    }
+    for (name, code, flag) in ERROR_VARIANTS {
+        let details = error_sample(name, code).details.expect("details");
+        assert_eq!(
+            details[flag],
+            Value::Bool(true),
+            "error-{name}: details.{flag}"
+        );
+    }
+}
 
-        let resp_name = format!("error-{code_name}.response.json");
-        let resp: Response<Value> = roundtrip(&resp_name, &load(&resp_name));
-        let err = resp
-            .clone()
-            .into_result()
-            .expect_err("error sample must be an error");
-        assert_eq!(err.code, code, "{resp_name}: code");
-        assert_eq!(err.retry, code.retry(), "{resp_name}: retry class");
-        // The id of a readable envelope is echoed in every error, invalid_request included.
-        assert_eq!(resp.id.as_deref(), Some(req.id.as_str()), "{resp_name}: id");
-        if code == ErrorCode::CursorExpired {
+/// Checks `error-<code_name>.request.json` and `.response.json`; returns the error.
+fn error_sample(code_name: &str, code: ErrorCode) -> ErrorBody {
+    let req_name = format!("error-{code_name}.request.json");
+    let req_value = load(&req_name);
+    // The envelope of every request sample reads, whatever its version and args.
+    let req: Request = roundtrip(&req_name, &req_value);
+    match code {
+        // args do not match the contract
+        ErrorCode::InvalidRequest => {
+            assert!(req.command().is_err(), "{req_name}: args must not parse")
+        }
+        // another version: its cmd and args need not be ours (`hold {}` is not)
+        ErrorCode::VersionMismatch => {
+            assert_ne!(req.proto, PROTO, "{req_name}: proto");
             assert!(
-                err.details
-                    .as_ref()
-                    .is_some_and(|d| d["oldest_seq"].is_u64())
+                req.command().is_err(),
+                "{req_name}: shows args of another version"
             );
         }
+        _ => {
+            req.command()
+                .unwrap_or_else(|e| panic!("{req_name}: args do not parse: {e}"));
+        }
     }
+
+    let resp_name = format!("error-{code_name}.response.json");
+    let resp: Response<Value> = roundtrip(&resp_name, &load(&resp_name));
+    let err = resp
+        .clone()
+        .into_result()
+        .expect_err("error sample must be an error");
+    assert_eq!(err.code, code, "{resp_name}: code");
+    assert_eq!(err.retry, code.retry(), "{resp_name}: retry class");
+    // The id of a readable envelope is echoed in every error, invalid_request included.
+    assert_eq!(resp.id.as_deref(), Some(req.id.as_str()), "{resp_name}: id");
+    if code == ErrorCode::CursorExpired {
+        assert!(
+            err.details
+                .as_ref()
+                .is_some_and(|d| d["oldest_seq"].is_u64())
+        );
+    }
+    err
 }
 
 #[test]
@@ -152,6 +172,10 @@ fn every_sample_is_covered() {
         let n = serde_json::to_value(code).unwrap();
         expected.push(format!("error-{}.request.json", n.as_str().unwrap()));
         expected.push(format!("error-{}.response.json", n.as_str().unwrap()));
+    }
+    for (name, _, _) in ERROR_VARIANTS {
+        expected.push(format!("error-{name}.request.json"));
+        expected.push(format!("error-{name}.response.json"));
     }
     expected.sort();
     let mut found: Vec<String> = fs::read_dir(samples_dir())

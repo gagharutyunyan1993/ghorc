@@ -611,6 +611,12 @@ fn env_names_ignore_case_and_anthropic_needs_consent() {
         json!({"set": {"Anthropic_Api_Key": "x"}}),
         json!({"set": {"ghorc_run_id": "x"}}),
         json!({"set": {"Path": "a", "PATH": "b"}}),
+        // Not ASCII: Windows would fold the dotless i (U+0131) into I and let the key through.
+        json!({"set": {"ANTHROP\u{131}C_API_KEY": "x"}}),
+        json!({"inherit": ["ANTHROP\u{131}C_API_KEY"]}),
+        json!({"set": {"A=B": "x"}}),
+        json!({"set": {"NAME\n": "x"}}),
+        json!({"set": {"BIG": "v".repeat(32 * 1024)}}),
     ];
     for (n, env) in bad.into_iter().enumerate() {
         let mut args = run_args(&format!("e{n}"), "1");
@@ -631,7 +637,7 @@ fn hold_shares_the_heavy_slot_with_runs_in_one_order() {
     let mut m = mock(3);
     let hold = |key: &str, pid: u32| {
         json!({"class": "heavy", "label": "cargo test", "pid": pid,
-               "pid_created_at": "2026-12-11T09:31:39.850Z", "key": key})
+               "pid_created_at": 1_796_981_499_850_u64, "key": key})
     };
     let mut h1 = run_args("h1", "50");
     h1["slot"] = json!("heavy");
@@ -663,12 +669,12 @@ fn hold_shares_the_heavy_slot_with_runs_in_one_order() {
     assert_eq!(st["result"]["slots"]["used"], 1);
     // Unhold hands the slot to h2; a second unhold finds nothing.
     assert_eq!(
-        call(&mut m, 60, "unhold", json!({"key": "k1"}))["result"]["released"],
+        call(&mut m, 60, "unhold", json!({"key": "k1"}))["result"]["unheld"],
         true
     );
     assert_eq!(get(&mut m, 60, "h2")["started_at"], rfc3339(T0 + 60_000));
     assert_eq!(
-        call(&mut m, 61, "unhold", json!({"key": "k1"}))["result"]["released"],
+        call(&mut m, 61, "unhold", json!({"key": "k1"}))["result"]["unheld"],
         false
     );
     // Drain: a new lease is refused, the queue stays.
@@ -679,25 +685,149 @@ fn hold_shares_the_heavy_slot_with_runs_in_one_order() {
     );
 }
 
+/// The largest request `submit` takes: every capped field at its cap, filled with control
+/// characters, which JSON escapes to six bytes each.
+fn largest_run_args(n: usize) -> Value {
+    let ctl = |units: usize| "\u{1}".repeat(units);
+    let id = format!("{n:0>128}");
+    // One argument without spaces: the command line is the argument itself.
+    let line = defaults::CMD_LINE_MAX_UNITS - 1 - "mock:sleep 9".len() - 1;
+    json!({
+        "project": "p".repeat(defaults::PROJECT_MAX_BYTES), "run_id": id,
+        "task": ctl(defaults::TASK_MAX_BYTES),
+        "cmd": ["mock:sleep", "9", ctl(line)],
+        "cwd": format!("C:/{}", ctl(defaults::CWD_MAX_UNITS - 3)),
+        "timeout_s": 3600, "start_within_s": 10_000_000_000_000_u64, "silence_s": u64::MAX / 2,
+        "priority": i32::MIN,
+        "limits": {"memory_mib": u64::MAX, "cpu_max_percent": u32::MAX,
+                   "processes_warn": u32::MAX, "processes_max": u32::MAX,
+                   "log_max_bytes": u64::MAX},
+    })
+}
+
 #[test]
-fn a_big_list_is_cut_to_the_frame_and_says_so() {
+fn records_at_the_caps_fit_and_a_big_list_is_cut_to_the_frame() {
     let mut m = mock(1);
-    for i in 0..12 {
-        let mut args = run_args(&format!("big{i}"), "1000");
-        args["task"] = json!("t".repeat(100_000));
-        submit(&mut m, 0, args);
+    for n in 0..12 {
+        let r = submit(&mut m, 0, largest_run_args(n));
+        assert_eq!(r["created"], true);
     }
-    let r = call(&mut m, 0, "list", json!({"limit": 1000}));
+    // Cancel with the longest reason: the largest outcome a record can carry.
+    let reason = "\u{1}".repeat(defaults::CANCEL_REASON_MAX_CHARS);
+    let first = largest_run_args(0);
+    let r = call(
+        &mut m,
+        1,
+        "cancel",
+        json!({"project": first["project"], "run_id": first["run_id"], "reason": reason}),
+    );
+    assert_eq!(r["ok"], true);
+    let one = m
+        .handle(
+            T0 + 1000,
+            &frame(
+                PROTO,
+                "get",
+                json!({"project": first["project"], "run_id": first["run_id"]}),
+            ),
+        )
+        .unwrap();
+    // The bound of protocol.md section 5.1: a record at the caps stays far below the frame.
+    assert!(
+        one.len() < MAX_FRAME_BYTES / 2,
+        "record of {} bytes",
+        one.len()
+    );
+    let frame = m
+        .handle(T0 + 1000, &frame(PROTO, "list", json!({"limit": 1000})))
+        .unwrap();
+    assert!(
+        frame.len() < MAX_FRAME_BYTES,
+        "list of {} bytes",
+        frame.len()
+    );
+    let r: Value = serde_json::from_slice(&frame).unwrap();
     let runs = r["result"]["runs"].as_array().unwrap().len();
     assert!((1..12).contains(&runs), "{runs} runs");
     assert_eq!(r["result"]["truncated"], true);
-    let frame = m
-        .handle(T0, &frame(PROTO, "list", json!({"limit": 1000})))
-        .unwrap();
-    assert!(frame.len() < MAX_FRAME_BYTES);
     // Events always move on: at least one per call.
-    let r = call(&mut m, 0, "events", json!({"after": 0, "limit": 5000}));
+    let r = call(&mut m, 1, "events", json!({"after": 0, "limit": 5000}));
     assert!(!r["result"]["events"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn submit_over_a_cap_is_invalid_request_naming_the_field() {
+    let mut m = mock(1);
+    let cases = [
+        ("task", json!("t".repeat(defaults::TASK_MAX_BYTES + 1))),
+        // 129 bytes of UTF-8 in 65 characters
+        ("project", json!("\u{e9}".repeat(64) + "x")),
+        ("run_id", json!("r".repeat(defaults::RUN_ID_MAX_BYTES + 1))),
+        (
+            "cwd",
+            json!(format!("C:/{}", "d".repeat(defaults::CWD_MAX_UNITS))),
+        ),
+        // Quotes double in the command line: 16 384 quotes are 32 768 units with escapes.
+        ("cmd", json!(["mock:sleep", "\"".repeat(16_384)])),
+    ];
+    for (field, value) in cases {
+        let mut args = run_args("cap", "1");
+        args[field] = value;
+        let r = call(&mut m, 0, "submit", args);
+        assert_eq!(error_code(&r), "invalid_request", "{field}");
+        assert_eq!(r["error"]["details"]["field"], field);
+    }
+    // At the cap passes.
+    let mut args = run_args("cap", "1");
+    args["task"] = json!("\u{e9}".repeat(defaults::TASK_MAX_BYTES / 2));
+    submit(&mut m, 0, args);
+    assert_eq!(
+        command_line(&[
+            "a b".into(),
+            String::new(),
+            r#"c\"d"#.into(),
+            r"e\".into(),
+            r"f g\".into()
+        ]),
+        r#""a b" "" c\\\"d e\ "f g\\""#
+    );
+}
+
+#[test]
+fn a_stored_key_answers_before_the_machine_ceilings() {
+    let mut m = mock(1);
+    let mut args = run_args("c1", "100");
+    args["limits"] = json!({"memory_mib": 4096});
+    m.opts.memory_ceiling_mib = 8192;
+    let first = submit(&mut m, 0, args.clone());
+    // The ceiling is lowered between a lost answer and its repeat: the repeat finds its key.
+    m.opts.memory_ceiling_mib = 2048;
+    let again = submit(&mut m, 1, args.clone());
+    assert_eq!(again["created"], false);
+    assert_eq!(again["run"], get(&mut m, 1, "c1"));
+    assert_eq!(first["run"]["fingerprint"], again["run"]["fingerprint"]);
+    // A new key above the ceiling is refused.
+    args["run_id"] = json!("c2");
+    let r = call(&mut m, 2, "submit", args);
+    assert_eq!(error_code(&r), "invalid_request");
+    assert_eq!(r["error"]["details"]["field"], "limits.memory_mib");
+}
+
+#[test]
+fn hold_without_pid_created_at_takes_the_daemon_time_and_compares_exactly() {
+    let mut m = mock(2);
+    let hold = json!({"class": "normal", "label": "build", "pid": 7, "key": "k"});
+    let r = call(&mut m, 5, "hold", hold.clone());
+    assert_eq!(r["result"]["lease"]["pid_created_at"], T0 + 5000);
+    // A poll without the field, or with the same value, is the same lease.
+    assert_eq!(call(&mut m, 6, "hold", hold.clone())["ok"], true);
+    let mut same = hold.clone();
+    same["pid_created_at"] = json!(T0 + 5000);
+    assert_eq!(call(&mut m, 6, "hold", same)["ok"], true);
+    // One millisecond off is another process.
+    let mut other = hold;
+    other["pid_created_at"] = json!(T0 + 5001);
+    assert_eq!(error_code(&call(&mut m, 6, "hold", other)), "conflict");
 }
 
 #[test]

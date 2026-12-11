@@ -46,6 +46,19 @@ pub mod defaults {
     pub const LOGS_MAX_BYTES_MAX: u64 = 512 * 1024;
     /// Longest `cancel.reason`, in characters; it is visible in events and on the board.
     pub const CANCEL_REASON_MAX_CHARS: usize = 200;
+    /// `submit` size caps, so that the largest run record fits into a frame with room to spare
+    /// (`docs/v2/protocol.md`, section 5.1). `project` and `run_id`: UTF-8 bytes each.
+    pub const PROJECT_MAX_BYTES: usize = 128;
+    pub const RUN_ID_MAX_BYTES: usize = 128;
+    /// `task`: UTF-8 bytes.
+    pub const TASK_MAX_BYTES: usize = 256;
+    /// `cmd` joined into one command line ([`super::command_line`]): UTF-16 units together with
+    /// the terminating null, the limit of `CreateProcess`.
+    pub const CMD_LINE_MAX_UNITS: usize = 32_767;
+    /// `cwd`: UTF-16 units.
+    pub const CWD_MAX_UNITS: usize = 32_767;
+    /// `env.set`: UTF-8 bytes of all names and values together.
+    pub const ENV_SET_MAX_BYTES: usize = 32 * 1024;
     /// A full run record is kept at least this long; key and fingerprint are kept forever.
     pub const RECORD_KEEP_DAYS: u64 = 30;
     /// A session without any report for this long is shown as `lost` (setting `session_ttl`).
@@ -73,6 +86,53 @@ pub const ENV_BASE: [&str; 9] = [
 pub const ENV_ANTHROPIC_PREFIX: &str = "ANTHROPIC";
 /// Names with this prefix (any case) are set by ghorc and cannot be overridden.
 pub const ENV_GHORC_PREFIX: &str = "GHORC_";
+
+/// `cmd` joined into one command line by the MSVCRT rules (`CommandLineToArgvW`, section 5.1):
+/// an argument with a space or a tab, or an empty one, is quoted; a `"` is escaped with a
+/// backslash; backslashes before a `"` and before the closing quote are doubled.
+pub fn command_line(cmd: &[String]) -> String {
+    let mut line = String::new();
+    for (n, arg) in cmd.iter().enumerate() {
+        if n > 0 {
+            line.push(' ');
+        }
+        let quote = arg.is_empty() || arg.contains([' ', '\t']);
+        if quote {
+            line.push('"');
+        }
+        let mut backslashes = 0;
+        for c in arg.chars() {
+            match c {
+                '\\' => backslashes += 1,
+                '"' => {
+                    line.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                    line.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    line.extend(std::iter::repeat_n('\\', backslashes));
+                    line.push(c);
+                    backslashes = 0;
+                }
+            }
+        }
+        let tail = if quote { backslashes * 2 } else { backslashes };
+        line.extend(std::iter::repeat_n('\\', tail));
+        if quote {
+            line.push('"');
+        }
+    }
+    line
+}
+
+/// An environment variable name: printable ASCII (0x20-0x7E) without `=`, at least one
+/// character (section 5.2). Names compare in ASCII without regard to case.
+pub fn env_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| (0x20..=0x7e).contains(&b) && b != b'=')
+}
 
 // ---------------------------------------------------------------- envelope
 
@@ -992,8 +1052,11 @@ pub struct HoldArgs {
     pub label: String,
     /// The wrapper process itself; the lease ends when it dies.
     pub pid: u32,
-    /// Creation time of `pid`, so that a reused PID is not taken for the wrapper.
-    pub pid_created_at: String,
+    /// Creation time of `pid` in whole Unix milliseconds (FILETIME with the remainder cut off),
+    /// so that a reused PID is not taken for the wrapper; compared exactly. Absent: the daemon
+    /// reads it itself at `hold`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_created_at: Option<u64>,
     /// Idempotency key of the lease, chosen by the wrapper.
     pub key: String,
 }
@@ -1009,7 +1072,8 @@ pub struct Lease {
     pub class: SlotClass,
     pub label: String,
     pub pid: u32,
-    pub pid_created_at: String,
+    /// Unix milliseconds, as sent or as read by the daemon.
+    pub pid_created_at: u64,
     pub state: LeaseState,
     /// Present only while `waiting`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1035,8 +1099,8 @@ pub struct UnholdArgs {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnholdResult {
-    /// False: there was no lease with this key (already released, or never held).
-    pub released: bool,
+    /// False: there was no lease with this key (already ended, or never held).
+    pub unheld: bool,
 }
 
 // ---------------------------------------------------------------- CLI exit codes

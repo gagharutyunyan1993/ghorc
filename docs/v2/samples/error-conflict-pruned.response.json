@@ -1,0 +1,15 @@
+{
+  "proto": 1,
+  "id": "c-0108",
+  "ok": false,
+  "error": {
+    "code": "conflict",
+    "message": "demo/t11-a1 is kept as a key only, its record was removed; use a new run_id",
+    "retry": "never",
+    "details": {
+      "project": "demo",
+      "run_id": "t11-a1",
+      "pruned": true
+    }
+  }
+}
