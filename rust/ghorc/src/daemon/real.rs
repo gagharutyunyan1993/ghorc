@@ -11,7 +11,9 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(debug_assertions)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::check::{Reply, rfc3339};
 use super::core::{Core, Due, Executor, Launched, StartError};
@@ -44,11 +46,13 @@ struct Pending {
     held: HashMap<Key, Held>,
 }
 
-/// The sink of the executor, and the test pause (`GHORC_TEST_PHASE`).
+/// The sink of the executor, and (debug builds only) the test pause (`GHORC_TEST_PHASE`).
 pub struct Shared {
     pending: Mutex<Pending>,
     /// Test-only: stop in this phase of a start (`starting`, `suspended`, `resumed`) after
     /// writing `phase <name>` to the file, so that a test can kill the daemon exactly there.
+    /// A release build has neither this nor the variables.
+    #[cfg(debug_assertions)]
     pause: Option<(String, PathBuf)>,
 }
 
@@ -57,6 +61,10 @@ impl Shared {
         self.pending.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(not(debug_assertions))]
+    fn phase(&self, _name: &str, _pid: Option<u32>) {}
+
+    #[cfg(debug_assertions)]
     fn phase(&self, name: &str, pid: Option<u32>) {
         let Some((want, file)) = &self.pause else {
             return;
@@ -116,12 +124,12 @@ pub struct RealExec {
 
 impl RealExec {
     pub fn new(cfg: exec::Config) -> RealExec {
-        let pause = std::env::var("GHORC_TEST_PHASE")
-            .ok()
-            .zip(std::env::var_os("GHORC_TEST_PHASE_FILE").map(PathBuf::from));
         let shared = Arc::new(Shared {
             pending: Mutex::new(Pending::default()),
-            pause,
+            #[cfg(debug_assertions)]
+            pause: std::env::var("GHORC_TEST_PHASE")
+                .ok()
+                .zip(std::env::var_os("GHORC_TEST_PHASE_FILE").map(PathBuf::from)),
         });
         RealExec {
             exec: Arc::new(exec::Executor::new(cfg, shared.clone())),

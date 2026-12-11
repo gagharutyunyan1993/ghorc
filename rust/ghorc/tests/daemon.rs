@@ -286,7 +286,8 @@ fn a_second_instance_does_not_start_and_does_not_touch_the_database() {
     assert_eq!(rpc(&pipe, "hello", json!({}))["result"]["epoch"], epoch);
     let log = log_of(&home);
     assert_eq!(log.matches(" start pid=").count(), 1, "{log}");
-    assert!(log.contains("start failed: another daemon"), "{log}");
+    // The instance that lost wrote nothing into the directory.
+    assert!(!log.contains("another daemon"), "{log}");
     rpc(&pipe, "cancel", json!({"project": "p", "run_id": "long"}));
     drop(svc);
 }
@@ -336,15 +337,25 @@ fn a_flood_of_connections_neither_kills_the_service_nor_passes_the_bound() {
     let home = dir("svc-flood");
     let pipe = pipe_of("flood");
     let mut svc = start_at(&home, &pipe, &["--max-connections", "8"], &[]);
-    // Idle connections hold their places: a client over the bound is closed unanswered.
-    let idle: Vec<_> = (0..12)
-        .filter_map(|_| ghorc::pipe::connect(&pipe, Duration::from_millis(300)).ok())
+    // Idle connections hold their places. A client over the bound is held until a place is
+    // free (at `REQUEST_WAIT` of the idle ones) and then served; the next one finds the pipe
+    // busy, and neither is accepted and left to a lost reply.
+    let idle: Vec<_> = (0..8)
+        .map(|_| ghorc::pipe::connect(&pipe, Duration::from_millis(500)).expect("a place"))
         .collect();
-    std::thread::sleep(Duration::from_millis(300));
+    let hello = br#"{"proto":1,"id":"o","cmd":"hello","args":{}}"#;
+    let held = {
+        let pipe = pipe.clone();
+        std::thread::spawn(move || transport::call_with(&pipe, hello, Duration::from_secs(2), LONG))
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    let over = transport::call_with(&pipe, hello, Duration::from_millis(300), LONG);
     assert!(
-        call(&pipe, "hello", json!({})).is_err(),
-        "answered over the bound"
+        matches!(over, Err(CallError::Busy)),
+        "over the bound: {over:?}"
     );
+    let served = held.join().unwrap();
+    assert!(served.is_ok(), "the held client was not served: {served:?}");
     drop(idle);
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(200));
     let workers: Vec<_> = (0..200)
@@ -371,15 +382,56 @@ fn a_flood_of_connections_neither_kills_the_service_nor_passes_the_bound() {
     );
     rpc(&pipe, "drain", json!({}));
     assert_eq!(wait_exit(&mut svc, 20), Some(0));
-    let log = log_of(&home);
-    let peak: usize = log
-        .split("peak_connections=")
-        .nth(1)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    assert!((1..=8).contains(&peak), "peak {peak}\n{log}");
+}
+
+/// 32 silent clients that come back at once hold every place; the engine still gets through
+/// (a place is free at least every `REQUEST_WAIT`), and a client over the bound is told the pipe
+/// is busy, never "closed before the response".
+#[test]
+fn silent_clients_do_not_cut_the_engine_off() {
+    let home = dir("svc-squat");
+    let pipe = pipe_of("squat");
+    let mut svc = start_at(&home, &pipe, &[], &[]);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let squatters: Vec<_> = (0..32)
+        .map(|_| {
+            let (pipe, stop) = (pipe.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut busy = 0;
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Ok(mut p) = ghorc::pipe::connect(&pipe, Duration::from_secs(2)) {
+                        p.set_timeout(Duration::from_secs(20));
+                        let _ = std::io::Read::read(&mut p, &mut [0u8; 16]);
+                    } else {
+                        busy += 1;
+                    }
+                }
+                busy
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+    let hello = br#"{"proto":1,"id":"e","cmd":"hello","args":{}}"#;
+    let (mut ok, mut lost) = (0, 0);
+    for _ in 0..10 {
+        match transport::call(&pipe, hello) {
+            Ok(_) => ok += 1,
+            Err(CallError::Lost(_)) => lost += 1,
+            Err(_) => {}
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let waited: i32 = squatters.into_iter().map(|s| s.join().unwrap()).sum();
+    println!("engine: ok {ok}, lost {lost}; squatters shut out {waited}");
+    assert!(
+        ok >= 5,
+        "the engine hardly got through: ok {ok}, lost {lost}, squatters shut out {waited}"
+    );
+    assert_eq!(lost, 0, "a client was accepted and left unanswered");
+    assert_eq!(rpc(&pipe, "hello", json!({}))["ok"], true);
+    rpc(&pipe, "drain", json!({}));
+    assert_eq!(wait_exit(&mut svc, 20), Some(0));
 }
 
 /// Kills the service once `phase` is reached, checks that no process of the attempt is left
@@ -454,16 +506,19 @@ fn killed_in(name: &str, phase: Option<&str>, min: usize, reason: &str) {
     drop(again);
 }
 
+#[cfg(debug_assertions)] // the pause is in debug builds only
 #[test]
 fn killed_after_the_intent_before_the_process() {
     killed_in("kill-starting", Some("starting"), 0, "daemon_restart");
 }
 
+#[cfg(debug_assertions)] // the pause is in debug builds only
 #[test]
 fn killed_between_create_and_resume() {
     killed_in("kill-suspended", Some("suspended"), 1, "daemon_restart");
 }
 
+#[cfg(debug_assertions)] // the pause is in debug builds only
 #[test]
 fn killed_right_after_the_resume() {
     killed_in("kill-resumed", Some("resumed"), 1, "daemon_restart");
@@ -527,7 +582,6 @@ fn the_stop_event_ends_the_accept_loop() {
     stop.set();
     assert_eq!(serving.join().unwrap(), Ok(Exit::Stopped));
     assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
-    assert!(conns.peak.load(std::sync::atomic::Ordering::SeqCst) >= 1);
     assert!(matches!(
         call(&pipe, "hello", json!({})),
         Err(CallError::NoDaemon)

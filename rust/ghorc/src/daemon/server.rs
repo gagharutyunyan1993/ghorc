@@ -28,8 +28,13 @@ use crate::transport::{self, Conns, Handler, Incoming};
 const CLOCK: Duration = Duration::from_millis(250);
 /// Events kept in the database.
 const EVENT_WINDOW: usize = 10_000;
-/// Connections served at the same time; the rest are closed unanswered.
+/// Connections served at the same time; another client waits for a place (the pipe is busy).
 pub const MAX_CONNECTIONS: usize = 32;
+/// After the last outcome of a `drain` the trees get this long to leave their Job; then the
+/// service leaves anyway (the Job kills what is left when it closes).
+const DRAIN_TREES_WAIT: Duration = Duration::from_secs(60);
+/// The write-ahead log is folded into the database and emptied this often.
+const CHECKPOINT_EVERY: Duration = Duration::from_secs(300);
 const LOG_MAX_BYTES: u64 = 1 << 20;
 const USAGE: &str = "usage: ghorc daemon [--home DIR] [--pipe NAME] [--slots N] [--max-connections N] [--min-free-memory-mib N]";
 
@@ -206,21 +211,38 @@ fn lock(core: &Shared) -> std::sync::MutexGuard<'_, Core<SqliteStore, RealExec>>
     core.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether a `drain` is over, and with how many trees still alive: `None` while attempts run or
+/// queue or trees have not had `DRAIN_TREES_WAIT` yet since the last outcome. `since` is the
+/// moment the last outcome was seen.
+fn drain_over(
+    drained: bool,
+    trees: usize,
+    since: &mut Option<Instant>,
+    now: Instant,
+) -> Option<usize> {
+    if !drained {
+        return None;
+    }
+    let first = *since.get_or_insert(now);
+    (trees == 0 || now.duration_since(first) >= DRAIN_TREES_WAIT).then_some(trees)
+}
+
 /// Runs the service until `stop` is set or a `drain` runs dry. Everything that goes wrong
 /// before the first request is an `Err` with one line; the database is not opened if another
 /// instance holds the directory.
 pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Exit, String> {
+    let created = !o.home.exists();
     std::fs::create_dir_all(&o.home)
         .map_err(|e| format!("cannot create the state directory: {e}"))?;
+    // The lock comes first: an instance that loses writes nothing and changes no access.
+    let mut instance = Instance::take(&o.home)?;
+    instance.lock_file(&o.home)?;
+    super::acl::secure_dir(&o.home, created)?;
     let log = Arc::new(ServiceLog::new(o.home.join("service.log"), LOG_MAX_BYTES));
     let fail = |m: String| {
         log.line(&format!("start failed: {m}"));
         m
     };
-    let mut instance = Instance::take(&o.home).map_err(fail)?;
-    super::acl::protect_dir(&o.home)
-        .map_err(|e| fail(format!("cannot protect the state directory: {e}")))?;
-    instance.lock_file(&o.home).map_err(fail)?;
     let clock = Arc::new(Clock::default());
     let db = o.home.join("ghorc.db");
     let store = SqliteStore::open(&db, EVENT_WINDOW, clock.now())
@@ -254,6 +276,7 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         let (core, stop, log, clock) = (core.clone(), stop.clone(), log.clone(), clock.clone());
         let (drained, quit) = (drained.clone(), quit.clone());
         std::thread::spawn(move || {
+            let (mut since, mut checkpointed) = (None, Instant::now());
             while !quit.load(Ordering::SeqCst) {
                 std::thread::sleep(CLOCK);
                 exec.tick(SystemTime::now());
@@ -270,15 +293,29 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
                     if let Err(e) = result {
                         say(&format!("tick failed: {e}"));
                     }
-                    c.drained().unwrap_or(false) && exec.live_count() == 0
+                    if checkpointed.elapsed() >= CHECKPOINT_EVERY {
+                        checkpointed = Instant::now();
+                        if let Err(e) = c.store.checkpoint() {
+                            say(&format!("checkpoint failed: {e}"));
+                        }
+                    }
+                    drain_over(
+                        c.drained().unwrap_or(false),
+                        exec.live_count(),
+                        &mut since,
+                        Instant::now(),
+                    )
                 }));
                 match step {
-                    Ok(true) => {
+                    Ok(Some(trees)) => {
+                        if trees > 0 {
+                            log.line(&format!("drain: {trees} tree(s) still alive; leaving"));
+                        }
                         drained.store(true, Ordering::SeqCst);
                         stop.set();
                         return;
                     }
-                    Ok(false) => {}
+                    Ok(None) => {}
                     Err(_) => log.line("the clock step panicked; going on"),
                 }
             }
@@ -308,14 +345,36 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         std::thread::sleep(Duration::from_millis(10));
     }
     let _ = clockwork.join();
-    let peak = conns.peak.load(Ordering::SeqCst);
     let how = if drained.load(Ordering::SeqCst) {
         Exit::Drained
     } else {
         Exit::Stopped
     };
-    log.line(&format!("stop {how:?} peak_connections={peak}"));
+    log.line(&format!("stop {how:?}"));
     served
         .map(|()| how)
         .map_err(|e| format!("the pipe failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_drain_waits_for_the_trees_for_a_minute_at_most() {
+        let t0 = Instant::now();
+        let mut since = None;
+        // Attempts still run or queue: not over, and the wait has not begun.
+        assert_eq!(drain_over(false, 2, &mut since, t0), None);
+        assert!(since.is_none());
+        // The last outcome, trees still alive: wait.
+        assert_eq!(drain_over(true, 2, &mut since, t0), None);
+        let late = t0 + DRAIN_TREES_WAIT - Duration::from_secs(1);
+        assert_eq!(drain_over(true, 2, &mut since, late), None);
+        // Trees gone in time: over, clean.
+        assert_eq!(drain_over(true, 0, &mut since, late), Some(0));
+        // A tree that never leaves: over after the minute, with the count.
+        let end = t0 + DRAIN_TREES_WAIT;
+        assert_eq!(drain_over(true, 1, &mut since, end), Some(1));
+    }
 }

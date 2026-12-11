@@ -79,6 +79,10 @@ impl Stop {
     pub fn set(&self) {
         unsafe { SetEvent(self.0) };
     }
+
+    pub fn is_set(&self) -> bool {
+        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+    }
 }
 
 impl Drop for Stop {
@@ -431,41 +435,33 @@ impl PipeListener {
         Pipe::from_handle(handle)
     }
 
-    /// Waits for the next client. Exactly one instance waits for clients at a time; the
-    /// replacement is created as soon as this one is connected (or broken), before it is handed
-    /// out or closed, so the name never disappears (a client would see "no daemon") and a client
-    /// never lands on an instance nobody waits on.
+    /// Waits for the next client, or until `stop` is set. While a client is being served there is
+    /// a replacement instance waiting, so the name never disappears (a client would see "no
+    /// daemon") and a client never lands on an instance nobody waits on. `spare` is asked once a
+    /// client is connected: if it says no, no replacement is made, the pipe is busy for everybody
+    /// else until the next call (the caller holds this client until it can serve it).
     ///
     /// A client that connected and left before the server got to it (`ERROR_NO_DATA`,
     /// `ERROR_BROKEN_PIPE`, `ERROR_PIPE_NOT_CONNECTED`) only costs that instance: it is closed
-    /// and the wait goes on. Errors are returned only when a new instance cannot be created.
-    pub fn accept(&mut self) -> io::Result<Pipe> {
+    /// and the wait goes on. An unknown error is reported, not retried; `Err`: an instance
+    /// cannot be created.
+    pub fn accept_until(&mut self, stop: &Stop, spare: &dyn Fn() -> bool) -> io::Result<Accept> {
         loop {
-            match self.accept_step(None)? {
-                Accept::Client(pipe) => return Ok(pipe),
-                // Not a known client-side cause: do not spin.
-                _ => std::thread::sleep(Duration::from_millis(10)),
+            if self.next.is_none() {
+                self.next = Some(self.create(false)?);
             }
-        }
-    }
-
-    /// As `accept`, but `stop` ends the wait, and an unknown error is reported, not retried.
-    /// `Err`: a new instance cannot be created.
-    pub fn accept_until(&mut self, stop: &Stop) -> io::Result<Accept> {
-        self.accept_step(Some(stop))
-    }
-
-    fn accept_step(&mut self, stop: Option<&Stop>) -> io::Result<Accept> {
-        loop {
             let pipe = self.next.as_mut().expect("listener has an instance");
-            pipe.abort = stop.map_or(null_mut(), |s| s.0);
+            pipe.abort = stop.0;
             let connected = connect_instance(pipe);
             pipe.abort = null_mut();
             if matches!(&connected, Err(e) if e.kind() == io::ErrorKind::Interrupted) {
                 return Ok(Accept::Stopped);
             }
-            let fresh = self.create(false)?;
-            let pipe = self.next.replace(fresh).expect("listener has an instance");
+            let pipe = self.next.take().expect("listener has an instance");
+            // A client that did not make it takes no place.
+            if connected.is_err() || spare() {
+                self.next = Some(self.create(false)?);
+            }
             match connected {
                 Ok(()) => return Ok(Accept::Client(pipe)),
                 Err(e) if client_gone(&e) => drop(pipe),

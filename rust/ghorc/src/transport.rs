@@ -15,8 +15,9 @@ use crate::proto::{ENV_PIPE, ErrorBody, ErrorCode, MAX_FRAME_BYTES, PIPE_PREFIX,
 pub const CONNECT_WAIT: Duration = Duration::from_secs(2);
 /// Client waits this long for the response frame.
 pub const REPLY_WAIT: Duration = Duration::from_secs(10);
-/// Server waits this long for the request frame.
-pub const REQUEST_WAIT: Duration = Duration::from_secs(5);
+/// Server waits this long for the request frame: a client writes it as soon as it is connected,
+/// and a silent one holds a place of the bound while it waits.
+pub const REQUEST_WAIT: Duration = Duration::from_secs(1);
 
 /// Pipe of this account: `GHORC_PIPE`, else `\\.\pipe\ghorc-<USERNAME>`.
 pub fn pipe_name() -> String {
@@ -151,17 +152,6 @@ pub fn bind(pipe_name: &str) -> io::Result<Listener> {
     PipeListener::bind(pipe_name)
 }
 
-/// Serves connections forever, one thread per connection. A client that leaves early costs only
-/// its own connection (see [`PipeListener::accept`]); this returns only when a new pipe instance
-/// cannot be created.
-pub fn serve(mut listener: Listener, handler: Arc<Handler>) -> io::Result<()> {
-    loop {
-        let pipe = listener.accept()?;
-        let handler = Arc::clone(&handler);
-        thread::spawn(move || serve_connection(pipe, &*handler));
-    }
-}
-
 fn serve_connection(mut pipe: Pipe, handler: &Handler) {
     pipe.set_timeout(REQUEST_WAIT);
     let answer = match read_frame(&mut pipe) {
@@ -178,11 +168,10 @@ fn serve_connection(mut pipe: Pipe, handler: &Handler) {
     }
 }
 
-/// Connections being served now and the most there ever were.
+/// Connections being served now.
 #[derive(Default)]
 pub struct Conns {
     pub open: AtomicUsize,
-    pub peak: AtomicUsize,
 }
 
 /// A place among the open connections, given back when the thread ends, panic included.
@@ -197,9 +186,12 @@ impl Drop for Slot {
 /// Unknown accept errors in a row after which `serve_until` gives up (Q-S2-1, N2).
 pub const ACCEPT_ERRORS_MAX: u32 = 20;
 
-/// `serve` for the daemon: ends `Ok` when `stop` is set; serves at most `max` connections at a
-/// time (a connection over the limit is closed unanswered, the service goes on); every error of
-/// the accept goes to `log`, and `ACCEPT_ERRORS_MAX` in a row end it with that error.
+/// Serves connections, one thread per connection, until `stop` is set (`Ok`) or
+/// `ACCEPT_ERRORS_MAX` accept errors in a row (that error); every accept error goes to `log`. At
+/// most `max` connections at a time. One client over the bound is held (connected, not read)
+/// until a place is free, and while it is held no pipe instance waits, so every further client
+/// sees the pipe busy (`CallError::Busy` after `CONNECT_WAIT`): none is accepted and then left
+/// unanswered, and the name never disappears (the held instance and the served ones keep it).
 pub fn serve_until(
     mut listener: Listener,
     handler: Arc<Handler>,
@@ -210,16 +202,19 @@ pub fn serve_until(
 ) -> io::Result<()> {
     let mut errors = 0;
     loop {
-        let failure = match listener.accept_until(stop) {
+        // A place is free for this client: serve it and keep an instance waiting for the next.
+        let spare = || conns.open.load(Ordering::SeqCst) < max;
+        let failure = match listener.accept_until(stop, &spare) {
             Ok(Accept::Client(pipe)) => {
                 errors = 0;
-                let now = conns.open.fetch_add(1, Ordering::SeqCst) + 1;
-                let slot = Slot(Arc::clone(conns));
-                if now > max {
-                    // Over the limit: closed unanswered (`slot` and `pipe` drop here).
-                    continue;
+                while conns.open.load(Ordering::SeqCst) >= max {
+                    if stop.is_set() {
+                        return Ok(());
+                    }
+                    thread::sleep(Duration::from_millis(5));
                 }
-                conns.peak.fetch_max(now, Ordering::SeqCst);
+                conns.open.fetch_add(1, Ordering::SeqCst);
+                let slot = Slot(Arc::clone(conns));
                 let handler = Arc::clone(&handler);
                 let spawned = thread::Builder::new().spawn(move || {
                     let _slot = slot;
