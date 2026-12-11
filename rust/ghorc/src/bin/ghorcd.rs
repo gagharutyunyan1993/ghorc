@@ -4,5 +4,8 @@
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(String::as_str) == Some("doctor") {
+        std::process::exit(ghorc::autostart::main(&argv));
+    }
     std::process::exit(ghorc::daemon::server::main(&argv));
 }

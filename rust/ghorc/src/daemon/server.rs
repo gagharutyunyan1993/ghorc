@@ -117,7 +117,7 @@ impl ServerOptions {
 }
 
 /// `ghorc.exe notify telegram`, the `ghorc.exe` that sits beside this program.
-fn default_alarm_cmd() -> Vec<String> {
+pub fn default_alarm_cmd() -> Vec<String> {
     let ghorc = std::env::current_exe()
         .unwrap_or_default()
         .with_file_name("ghorc.exe");
