@@ -292,9 +292,69 @@ pub fn log_denial(tmp: &Path, sid: &str, script: &str, reason: &str) {
     let _ = append_capped(&tmp.join("denials.log"), &line, DENIAL_CAP);
 }
 
+/// `privateReady` (`tmp.cjs:58-91`): the directory is made 0700 when missing and must be a real
+/// directory, not a link; on unix ours-only (a group- or world-writable one is repaired, as 1.1.x).
+fn private_dir(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let _ = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir);
+        if let Ok(m) = std::fs::symlink_metadata(dir)
+            && m.is_dir()
+            && m.permissions().mode() & 0o022 != 0
+        {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = std::fs::create_dir_all(dir);
+    let Ok(m) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if m.permissions().mode() & 0o022 != 0 {
+            return false;
+        }
+    }
+    m.is_dir()
+}
+
+/// Opens `file` for append without following a link: on Windows the link itself is opened
+/// (`FILE_FLAG_OPEN_REPARSE_POINT`) and refused; elsewhere the opened file must be the one `lstat`
+/// sees, a regular file.
+fn open_plain(file: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.append(true).create(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let f = opts.open(file)?;
+    let m = f.metadata()?;
+    let refused = || std::io::Error::other("not a regular file");
+    if !m.is_file() || m.file_type().is_symlink() {
+        return Err(refused());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let l = std::fs::symlink_metadata(file)?;
+        if !l.is_file() || l.ino() != m.ino() || l.dev() != m.dev() {
+            return Err(refused());
+        }
+    }
+    Ok(f)
+}
+
 fn append_capped(file: &Path, line: &str, cap: u64) -> std::io::Result<()> {
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
+    if !file.parent().is_some_and(private_dir) {
+        return Ok(());
     }
     match std::fs::symlink_metadata(file) {
         Ok(m) if !m.is_file() => return Ok(()),
@@ -306,16 +366,22 @@ fn append_capped(file: &Path, line: &str, cap: u64) -> std::io::Result<()> {
                 .position(|&b| b == b'\n')
                 .map_or(buf.len(), |i| cut + i + 1);
             let part = file.with_extension(format!("log.{}", std::process::id()));
-            std::fs::write(&part, &buf[cut..])?;
-            std::fs::rename(&part, file)?;
+            let written = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&part)
+                .and_then(|mut f| f.write_all(&buf[cut..]));
+            match written.and_then(|()| std::fs::rename(&part, file)) {
+                Ok(()) => {}
+                Err(e) => {
+                    let _ = std::fs::remove_file(&part);
+                    return Err(e);
+                }
+            }
         }
         _ => {}
     }
-    std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(file)?
-        .write_all(line.as_bytes())
+    open_plain(file)?.write_all(line.as_bytes())
 }
 
 /// `new Date().toISOString()`.
@@ -489,6 +555,18 @@ mod tests {
         append_capped(&f, "last\n", 1000).unwrap();
         let len = std::fs::metadata(&f).unwrap().len();
         assert!(len <= 510, "{len}");
+        #[cfg(windows)]
+        {
+            let victim = tmp.join("victim.txt");
+            std::fs::write(&victim, "keep").unwrap();
+            let link = tmp.join("link").join("denials.log");
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            // a file symlink needs developer mode or admin: without the right the case is not testable here
+            if std::os::windows::fs::symlink_file(&victim, &link).is_ok() {
+                log_denial(link.parent().unwrap(), "s", "x", "y");
+                assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+            }
+        }
         log_denial(&tmp, "", "x", "y");
         assert!(
             std::fs::read_to_string(tmp.join("denials.log"))
