@@ -1,3 +1,6 @@
 fn main() {
-    tauri_build::build()
+    // Listed here, the commands of the app need their `allow-*` in capabilities/main.json.
+    let commands = tauri_build::AppManifest::new().commands(&["rpc", "copy_plain"]);
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(commands))
+        .expect("tauri build");
 }

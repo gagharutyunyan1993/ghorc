@@ -3,6 +3,8 @@
   "description": "The one window: tray, menu, toasts, autostart and exit from JS; nothing else.",
   "windows": ["main"],
   "permissions": [
+    "allow-rpc",
+    "allow-copy-plain",
     "core:tray:default",
     "core:menu:default",
     "core:image:default",

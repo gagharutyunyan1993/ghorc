@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["ghorc", "ghorc-app"]
+# A plain `cargo build` builds the service alone: the window would widen the features of its dependencies.
+default-members = ["ghorc"]
 
 [workspace.package]
 edition = "2024"

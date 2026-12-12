@@ -11,4 +11,5 @@ cargo tauri build --no-bundle               # the same through the Tauri CLI, fr
 ```
 
 `ghorc-app --tray` starts with the window hidden. All text of the window is in `ui/strings.json`.
-The cargo feature `measure` adds the temporary `probe` command used by `xp/app-measure.ps1`.
+The journal is `ghorc-app.log` in `GHORC_HOME` (default `%LOCALAPPDATA%\ghorc`); with `GHORC_APP_TRACE`
+set it has a line for every `rpc`.

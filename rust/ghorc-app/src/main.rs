@@ -1,16 +1,66 @@
-//! The desktop window of ghorc (docs/v2/window-plan.md). Rust only starts it; the tray, the toasts and the
-//! polling are JS in `ui/`. Closing the window hides it, so the page lives as long as the tray icon.
+//! The desktop window of ghorc (docs/v2/window-plan.md). Rust starts it, carries the two commands of the
+//! page and watches that the page is alive; the tray, the toasts and the polling are JS in `ui/`.
+//! Closing the window hides it, so the page lives as long as the tray icon.
 #![windows_subsystem = "windows"]
 
-#[cfg(feature = "measure")]
-mod probe;
+mod bridge;
+mod clip;
+mod log;
 mod strings;
+mod watch;
 
-use tauri::{AppHandle, Manager, WindowEvent};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use tauri::{
+    AppHandle, Manager, RunEvent, State, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
 use tauri_plugin_autostart::MacosLauncher;
+
+use watch::{Action, Watch};
 
 /// Start without showing the window (the autostart entry).
 const TRAY: &str = "--tray";
+/// Set to journal every `rpc`, not only the changes (measurements).
+const TRACE: &str = "GHORC_APP_TRACE";
+
+#[tauri::command]
+async fn rpc(watch: State<'_, Arc<Watch>>, method: String, params: Value) -> Result<Value, Value> {
+    if watch.seen(Instant::now()) {
+        log::write("page polls");
+    }
+    let name = method.clone();
+    let answer = bridge::send(ghorc::transport::pipe_name(), method, params).await;
+    let outcome = match &answer {
+        Ok(_) => "ok",
+        Err(e) => e["code"].as_str().unwrap_or("error"),
+    };
+    if std::env::var_os(TRACE).is_some() {
+        log::write(&format!("rpc {name} {outcome}"));
+    }
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != outcome {
+        *last = outcome.to_string();
+        log::write(&format!("service: {outcome}"));
+    }
+    answer
+}
+
+#[tauri::command]
+async fn copy_plain(window: WebviewWindow, text: String) -> Result<(), String> {
+    let owner = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+    tauri::async_runtime::spawn_blocking(move || clip::copy_plain(owner as _, &text))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(str::to_string)
+}
+
+/// The one window, as tauri.conf.json describes it; at start and when the watchdog replaces it.
+fn build_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?.build()
+}
 
 fn show(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
@@ -20,8 +70,53 @@ fn show(app: &AppHandle) {
     }
 }
 
+fn recreate(app: &AppHandle) -> tauri::Result<()> {
+    let mut visible = false;
+    if let Some(old) = app.get_webview_window("main") {
+        visible = old.is_visible()?;
+        old.destroy()?;
+    }
+    // The label is free only after the event loop has dropped the old window.
+    for _ in 0..50 {
+        if app.get_webview_window("main").is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    build_window(app)?;
+    if visible {
+        show(app);
+    }
+    Ok(())
+}
+
+fn watchdog(app: AppHandle, watch: Arc<Watch>) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let done = match watch.check(Instant::now()) {
+                Action::Wait => continue,
+                Action::Reload => {
+                    log::write("page silent: reload");
+                    app.get_webview_window("main")
+                        .map_or_else(|| recreate(&app), |w| w.reload())
+                }
+                Action::Recreate => {
+                    log::write("page silent: new window");
+                    recreate(&app)
+                }
+            };
+            if let Err(e) = done {
+                log::write(&format!("watchdog failed: {e}"));
+            }
+        }
+    });
+}
+
 fn main() {
-    let builder = tauri::Builder::default()
+    log::panic_hook();
+    let watch = Arc::new(Watch::new(Instant::now()));
+    tauri::Builder::default()
         // First, so that a second start hands over before anything else is set up.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if !args.iter().any(|a| a == TRAY) {
@@ -35,23 +130,33 @@ fn main() {
             Some(vec![TRAY]),
         ))
         .plugin(tauri_plugin_process::init())
+        .manage(watch.clone())
+        .invoke_handler(tauri::generate_handler![rpc, copy_plain])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
             }
         })
-        .setup(|app| {
-            #[cfg(feature = "measure")]
-            probe::limit(app.handle().clone());
+        .setup(move |app| {
+            log::write("start");
+            build_window(app.handle())?;
             if !std::env::args_os().any(|a| a == TRAY) {
                 show(app.handle());
             }
+            watchdog(app.handle().clone(), watch);
             Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building ghorc-app")
+        .run(|_app, event| {
+            // The watchdog destroys the only window to replace it: that must not end the app.
+            // `code` is `None` only then; `exit` from the tray menu carries one.
+            if let RunEvent::ExitRequested {
+                code: None, api, ..
+            } = event
+            {
+                api.prevent_exit();
+            }
         });
-    #[cfg(feature = "measure")]
-    let builder = builder.invoke_handler(tauri::generate_handler![probe::probe]);
-    builder
-        .run(tauri::generate_context!())
-        .expect("error while running ghorc-app");
 }

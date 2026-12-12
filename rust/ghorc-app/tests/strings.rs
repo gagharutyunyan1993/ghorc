@@ -3,7 +3,9 @@
 
 use std::path::Path;
 
-const KEYS: [&str; 5] = [
+const KEYS: [&str; 7] = [
+    "bridge.refused",
+    "log.panic",
     "app.title",
     "screen.empty",
     "tray.tooltip",
