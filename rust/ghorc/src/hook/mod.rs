@@ -170,7 +170,14 @@ pub fn main(args: &[String]) -> i32 {
     // anywhere (stdin, lookup, rules, output, the log) is "cannot decide" on PreToolUse.
     let done = std::panic::catch_unwind(AssertUnwindSafe(|| {
         let cwd = std::env::current_dir().unwrap_or_default();
-        let d = decide(&event, &mut std::io::stdin().lock(), &state, &cwd, &var);
+        let mut d = decide(&event, &mut std::io::stdin().lock(), &state, &cwd, &var);
+        // in a project with a config only: said once, at the start of the session
+        if event == "SessionStart"
+            && state.config.load(Ordering::Acquire) == 2
+            && let Some(note) = session::service_note(&crate::transport::pipe_name())
+        {
+            d = with_line(d, &note);
+        }
         finish(&out, &state, d);
         // after the decision is printed and flushed; no error here changes the answer or the exit code
         if let Some(r) = state.report.get() {
@@ -183,6 +190,15 @@ pub fn main(args: &[String]) -> i32 {
         }));
     }
     0
+}
+
+/// A `SessionStart` answer with one more line.
+fn with_line(d: Decision, line: &str) -> Decision {
+    match d {
+        Decision::Allow => Decision::Text(format!("{line}\n")),
+        Decision::Text(t) => Decision::Text(format!("{t}{line}\n")),
+        deny => deny,
+    }
 }
 
 fn read_input(stdin: &mut dyn Read) -> Result<Value, &'static str> {

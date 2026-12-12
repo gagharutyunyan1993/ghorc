@@ -290,3 +290,14 @@ pub fn schtasks(args: &[&str]) -> Output {
 pub fn task_exists(name: &str) -> bool {
     schtasks(&["/query", "/tn", name]).status.success()
 }
+
+/// A server on `pipe` that closes every connection without an answer, until the test ends.
+pub fn mute(pipe: &str) {
+    let listener = transport::bind(pipe).expect("bind");
+    std::thread::spawn(move || {
+        let conns = std::sync::Arc::new(transport::Conns::default());
+        let stop = ghorc::pipe::Stop::new().expect("stop");
+        let deaf = std::sync::Arc::new(|_: transport::Incoming| None);
+        let _ = transport::serve_until(listener, deaf, &stop, 4, &conns, &|_| {});
+    });
+}

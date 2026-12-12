@@ -4,6 +4,7 @@
 ; dev.ghorc.desktop is `identifier`.
 ; The template itself sets the AppUserModelID on the Start menu shortcut.
 !include LogicLib.nsh
+!include "${__FILEDIR__}\service-hooks.nsh"
 
 ; The template installs into %LOCALAPPDATA%\<productName>, and that is the data directory of the service
 ; (GHORC_HOME). The window goes to %LOCALAPPDATA%\Programs\ghorc-app; a directory chosen by the owner
@@ -68,6 +69,12 @@ FunctionEnd
     !insertmacro GHORC_DIR
     SetOutPath $INSTDIR
   ${EndIf}
+  !insertmacro GHORC_STOP_SERVICE
+!macroend
+
+; A removal takes the tasks of the service with it, and refuses with attempts in flight.
+!macro NSIS_HOOK_PREUNINSTALL
+  !insertmacro GHORC_STOP_SERVICE
 !macroend
 
 ; The builds that were named ghorc-app have an entry, files and shortcuts of that name. They go, except

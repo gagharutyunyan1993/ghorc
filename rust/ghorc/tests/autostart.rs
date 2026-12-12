@@ -386,6 +386,38 @@ fn a_test_prefix_cannot_be_installed_without_its_own_home_pipe_and_alarm_command
 }
 
 #[test]
+fn install_from_a_plugin_cache_is_refused_under_any_root() {
+    let prefix = format!("ghorc-test-cache-{}", std::process::id());
+    let _tasks = Tasks(prefix.clone());
+    let (home, pipe, alarm) = (dir("cache-home"), pipe_of("cache"), noop());
+    let home = home.to_string_lossy();
+    let opts = ["--prefix", &prefix, "--home", &*home, "--pipe", &pipe];
+    // The default root and a moved `CLAUDE_CONFIG_DIR`.
+    for root in [r".claude\plugins\cache", r"moved-config\Plugins\Cache"] {
+        let bin = dir("cache-root")
+            .join(root)
+            .join(r"ghorc-v2\ghorc\2.0.0-rc.1\bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for exe in [GHORC, GHORCD] {
+            let name = Path::new(exe).file_name().unwrap();
+            std::fs::copy(exe, bin.join(name)).unwrap();
+        }
+        let exe = bin.join("ghorc.exe");
+        let args = [&["install"], &opts[..], &["--alarm-cmd", &alarm]].concat();
+        let out = tool(&exe.to_string_lossy(), &args, &[]);
+        let said = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(
+            said.contains("plugin cache") && said.contains("ghorc installer"),
+            "{said}"
+        );
+        assert!(
+            !task_exists(&format!("{prefix}-daemon")) && !task_exists(&format!("{prefix}-check"))
+        );
+    }
+}
+
+#[test]
 fn uninstall_does_not_end_a_service_with_attempts_unless_forced() {
     let prefix = format!("ghorc-test-busy-{}", std::process::id());
     let _tasks = Tasks(prefix.clone());
@@ -394,11 +426,13 @@ fn uninstall_does_not_end_a_service_with_attempts_unless_forced() {
     let opts = [&opts[..], &["--pipe", &pipe, "--alarm-cmd", &alarm]].concat();
     let out = tool(GHORC, &[&["install"], &opts[..]].concat(), &[]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let _svc = start(&home, &pipe);
+    let svc = start(&home, &pipe);
     let uninstall = |extra: &[&str]| tool(GHORC, &[&["uninstall"], &opts[..], extra].concat(), &[]);
 
-    // Idle service: its tasks go without a word. Install again, then give it an attempt.
+    // Idle service: it is drained and its tasks go without a word. A new one, then an attempt.
     assert_eq!(uninstall(&[]).status.code(), Some(0));
+    drop(svc);
+    let _svc = start(&home, &pipe);
     let out = tool(GHORC, &[&["install"], &opts[..]].concat(), &[]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let stub = ["procs", "--n", "1", "--linger-ms", "60000"].map(String::from);
@@ -564,4 +598,129 @@ fn a_service_without_an_alarm_command_is_told_by_install_and_doctor() {
         said.contains("FAIL service warning: no alarm command"),
         "{said}"
     );
+}
+
+#[test]
+fn uninstall_without_a_named_pipe_asks_the_service_where_its_task_says() {
+    let prefix = format!("ghorc-test-own-{}", std::process::id());
+    let _tasks = Tasks(prefix.clone());
+    // A space and a quoted alarm command: the arguments of the task must still be read apart.
+    let (home, pipe, alarm) = (dir("own home"), pipe_of("own"), noop());
+    let opts = ["--prefix", &prefix, "--home", &home.to_string_lossy()];
+    let opts = [&opts[..], &["--alarm-cmd", &alarm, "--pipe", &pipe]].concat();
+    let install = || {
+        let out = tool(GHORC, &[&["install"], &opts[..]].concat(), &[]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+    };
+    // No `--pipe`, no `GHORC_PIPE`; the default pipe is of an account that is not there, so that a
+    // broken reading never reaches the service of the owner.
+    let uninstall = || {
+        Command::new(GHORC)
+            .args(["uninstall", "--prefix", &prefix])
+            .env_remove("GHORC_PIPE")
+            .env(
+                "USERNAME",
+                format!("ghorc-test-nobody-{}", std::process::id()),
+            )
+            .stdin(Stdio::null())
+            .output()
+            .expect("run")
+    };
+    let refused = |want: &str| {
+        let out = uninstall();
+        let said = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(said.lines().count() == 1 && said.contains(want), "{said}");
+        assert!(
+            task_exists(&format!("{prefix}-daemon")) && task_exists(&format!("{prefix}-check"))
+        );
+    };
+    install();
+    let svc = start(&home, &pipe);
+    let stub = ["procs", "--n", "1", "--linger-ms", "60000"].map(String::from);
+    let cmd = [vec![STUB.to_string()], stub.to_vec()].concat();
+    let args = json!({"project": "p", "run_id": "tree", "cmd": cmd, "cwd": home.to_string_lossy(),
+        "timeout_s": 900, "env": {"set": {"STUB_PIDS": home.join("pids").to_string_lossy()}},
+        "limits": {"memory_mib": 256, "cpu_max_percent": 50, "processes_warn": 16,
+                   "processes_max": 32, "log_max_bytes": 1048576}});
+    assert_eq!(rpc(&pipe, "submit", args)["ok"], true);
+    let in_flight = || {
+        let runs = &rpc(&pipe, "status", json!({}))["result"]["runs"];
+        runs["starting"].as_u64().unwrap() + runs["running"].as_u64().unwrap()
+    };
+    wait_for(20, "the attempt is in flight", || in_flight() == 1);
+
+    // Refused without a `drain`: the service and its attempt go on as before.
+    refused("1 attempt");
+    assert_eq!(in_flight(), 1);
+    assert_eq!(rpc(&pipe, "hello", json!({}))["result"]["state"], "running");
+
+    // Idle, it is drained on that pipe and the tasks go.
+    rpc(&pipe, "cancel", json!({"project": "p", "run_id": "tree"}));
+    wait_for(20, "the attempt has ended", || in_flight() == 0);
+    let out = uninstall();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(!task_exists(&format!("{prefix}-daemon")));
+    assert_eq!(
+        rpc(&pipe, "hello", json!({}))["result"]["state"],
+        "draining"
+    );
+    drop(svc);
+
+    // Something on the pipe of the task that answers nothing: refused, not ended.
+    install();
+    mute(&pipe);
+    refused("no answer on");
+}
+
+#[test]
+fn uninstall_takes_a_default_pipe_of_any_user_name() {
+    let prefix = format!("ghorc-test-cyr-{}", std::process::id());
+    let _tasks = Tasks(prefix.clone());
+    // `install` wants `--pipe` for a test prefix, so the task without one is made by hand.
+    let task = format!("{prefix}-daemon");
+    let run = "cmd.exe /c exit 0";
+    let made = schtasks(&[
+        "/create", "/tn", &task, "/tr", run, "/sc", "once", "/st", "00:00", "/f",
+    ]);
+    assert!(made.status.success(), "{made:?}");
+    // A Cyrillic account that is not there: nothing listens on its pipe.
+    let user = format!("ghorc-test-\u{413}\u{430}-{}", std::process::id());
+    let out = Command::new(GHORC)
+        .args(["uninstall", "--prefix", &prefix])
+        .env_remove("GHORC_PIPE")
+        .env("USERNAME", user)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(!task_exists(&task));
+}
+
+#[test]
+fn uninstall_reads_a_pipe_with_a_space_and_a_last_backslash() {
+    let prefix = format!("ghorc-test-odd-{}", std::process::id());
+    let _tasks = Tasks(prefix.clone());
+    let pipe = format!(r"{} b\", pipe_of("odd"));
+    let home = dir("odd-home");
+    let opts = ["--prefix", &prefix, "--home", &home.to_string_lossy()];
+    let alarm = noop();
+    let opts = [&opts[..], &["--alarm-cmd", &alarm, "--pipe", &pipe]].concat();
+    let out = tool(GHORC, &[&["install"], &opts[..]].concat(), &[]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    // Only a name read right finds what listens there: else the tasks would go.
+    mute(&pipe);
+    let out = Command::new(GHORC)
+        .args(["uninstall", "--prefix", &prefix])
+        .env_remove("GHORC_PIPE")
+        .env(
+            "USERNAME",
+            format!("ghorc-test-nobody-{}", std::process::id()),
+        )
+        .stdin(Stdio::null())
+        .output()
+        .expect("run");
+    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(said.contains(&format!("no answer on {pipe} (")), "{said}");
 }

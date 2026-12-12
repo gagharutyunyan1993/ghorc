@@ -18,9 +18,9 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use crate::daemon::check::{now_ms, rfc3339};
 use crate::daemon::server::{ServerOptions, default_alarm_cmd};
 use crate::daemon::{alarm, store::parse_rfc3339};
-use crate::proto::PROTO;
+use crate::proto::{ENV_PIPE, PROTO};
 use crate::run;
-use crate::transport;
+use crate::transport::{self, CallError};
 
 /// The check is silent for this long after it has called the alarm command.
 const ALARM_EVERY_MS: u64 = 60 * 60 * 1000;
@@ -58,7 +58,11 @@ pub fn main(args: &[String]) -> i32 {
                 eprintln!("ghorc install: {warning}");
             }
         }),
-        "uninstall" => uninstall(&o, &prefix, force),
+        "uninstall" => {
+            let named = passed.iter().any(|a| a == "--pipe")
+                || std::env::var_os(ENV_PIPE).is_some_and(|v| !v.is_empty());
+            uninstall(named.then_some(&o.pipe), &prefix, force)
+        }
         "doctor" if alarm => check_alarm(&o, &prefix),
         "doctor" => doctor(&o, &prefix),
         _ => Err(USAGE.to_string()),
@@ -123,6 +127,29 @@ fn quote_arg(s: &str) -> String {
     out + &"\\".repeat(slashes) + "\""
 }
 
+/// The arguments of a command line that `quote_arg` made: backslashes count only before a quote.
+fn split_args(line: &str) -> Vec<String> {
+    let (mut words, mut word, mut slashes, mut quoted) = (Vec::new(), None::<String>, 0, false);
+    // The last space ends the last word.
+    for c in line.chars().chain([' ']) {
+        if c == '\\' {
+            slashes += 1;
+            continue;
+        }
+        let kept = if c == '"' { slashes / 2 } else { slashes };
+        if kept > 0 || c == '"' {
+            *word.get_or_insert_default() += &"\\".repeat(kept);
+        }
+        match c {
+            '"' if slashes % 2 == 0 => quoted = !quoted,
+            ' ' | '\t' if !quoted => words.extend(word.take()),
+            _ => word.get_or_insert_default().push(c),
+        }
+        slashes = 0;
+    }
+    words
+}
+
 fn xml(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -183,6 +210,18 @@ fn check_args(prefix: &str, passed: &[String]) -> Vec<String> {
     out
 }
 
+/// The directory of an installed plugin is `.../plugins/cache/...` under any root (also a moved
+/// `CLAUDE_CONFIG_DIR`). An update removes it, so no task may name a program in it.
+fn in_plugin_cache(exe: &Path) -> bool {
+    let names: Vec<_> = exe
+        .components()
+        .map(|c| c.as_os_str().to_ascii_lowercase())
+        .collect();
+    names
+        .windows(2)
+        .any(|w| w[0] == "plugins" && w[1] == "cache")
+}
+
 /// Registers both tasks; again and again without an error and without a second copy (`/f`).
 fn install(prefix: &str, passed: &[String]) -> Result<(), String> {
     // A test prefix must not reach the real profile: its alarm command is the real Telegram one.
@@ -191,6 +230,14 @@ fn install(prefix: &str, passed: &[String]) -> Result<(), String> {
         return Err(format!("prefix {prefix} needs {}", flags.join(", ")));
     }
     let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
+    // Also where a junction leads.
+    let real = exe.canonicalize().unwrap_or_else(|_| exe.clone());
+    if in_plugin_cache(&exe) || in_plugin_cache(&real) {
+        return Err(format!(
+            "{} is in the plugin cache, which an update removes; run the ghorc installer, then %LOCALAPPDATA%\\Programs\\ghorc-app\\ghorc.exe install",
+            exe.display()
+        ));
+    }
     let exe = exe.with_file_name("ghorcd.exe");
     if !exe.exists() {
         return Err(format!("{} is not beside this program", exe.display()));
@@ -215,15 +262,63 @@ fn install(prefix: &str, passed: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// The `--pipe` of the daemon task, where its service listens; without one, the default.
+fn task_pipe(task: &str) -> Result<String, String> {
+    let text = schtasks(&["/query", "/xml", "/tn", task])?;
+    let Some((_, exec)) = text.split_once("<Exec>") else {
+        return Err(format!("the definition of the task {task} cannot be read"));
+    };
+    let args = exec.split_once("<Arguments>").map_or("", |(_, a)| a);
+    let args = args.split_once("</Arguments>").map_or("", |(a, _)| a);
+    // Back from `xml`, then from `quote_arg`.
+    let line = args.replace("&quot;", "\"").replace("&lt;", "<");
+    let line = line.replace("&gt;", ">").replace("&amp;", "&");
+    let mut words = split_args(&line).into_iter();
+    if !words.any(|w| w == "--pipe") {
+        return Ok(transport::pipe_name());
+    }
+    let pipe = words.next().unwrap_or_default();
+    // The console code page of `schtasks` does not keep every character.
+    match pipe.is_ascii() {
+        true => Ok(pipe),
+        false => Err(format!("the pipe of {task} cannot be read; set {ENV_PIPE}")),
+    }
+}
+
+/// Stops the service on `pipe` from taking attempts, unless it has some: then nothing is changed.
+/// Asked again after the `drain`, for an attempt that came in between.
+fn drain_idle(pipe: &str) -> Result<(), String> {
+    let ask = |cmd: &str| {
+        ask(pipe, cmd).map_err(|e| format!("no answer on {pipe} ({e}); --force ends the service"))
+    };
+    for drained in [false, true] {
+        // Nothing listens: no service.
+        let Some(status) = ask("status")? else {
+            break;
+        };
+        let n = |k: &str| status["runs"][k].as_u64().unwrap_or(0);
+        let busy = n("starting") + n("running");
+        if busy > 0 {
+            let now = ["", ", takes no new ones now"][usize::from(drained)];
+            return Err(format!(
+                "the service has {busy} attempt(s) in flight{now}; --force ends them"
+            ));
+        }
+        if !drained {
+            ask("drain")?;
+        }
+    }
+    Ok(())
+}
+
 /// Removes both tasks (one that is not there is not an error) and ends the service with its task,
-/// but not one with attempts in flight unless `force`; the data stays.
-fn uninstall(o: &ServerOptions, prefix: &str, force: bool) -> Result<(), String> {
+/// but not one with attempts in flight or one that does not answer, unless `force`; the data stays.
+/// `pipe` is the one named by the caller; else the daemon task says where its service is.
+fn uninstall(pipe: Option<&String>, prefix: &str, force: bool) -> Result<(), String> {
     let found: Vec<String> = tasks(prefix).into_iter().filter(|t| exists(t)).collect();
-    let busy = probe(&o.pipe).map_or(0, |(_, busy)| busy);
-    if busy > 0 && !found.is_empty() && !force {
-        return Err(format!(
-            "the service has {busy} attempt(s) in flight; --force ends them"
-        ));
+    let [daemon, _] = tasks(prefix);
+    if found.contains(&daemon) && !force {
+        drain_idle(&pipe.cloned().map_or_else(|| task_pipe(&daemon), Ok)?)?;
     }
     for task in &found {
         let _ = schtasks(&["/end", "/tn", task]);
@@ -236,27 +331,28 @@ fn uninstall(o: &ServerOptions, prefix: &str, force: bool) -> Result<(), String>
     Ok(())
 }
 
-/// `hello` and `status` of the service: its starts in 24 hours and its attempts in flight.
-fn probe(pipe: &str) -> Result<(u64, u64), String> {
-    let ask = |cmd: &str| -> Result<Value, String> {
-        let req = json!({"proto": PROTO, "id": "doctor", "cmd": cmd, "args": {}});
-        let wait = (Duration::from_secs(2), Duration::from_secs(5));
-        let frame = transport::call_with(pipe, req.to_string().as_bytes(), wait.0, wait.1)
-            .map_err(|e| e.to_string())?;
-        let v: Value = serde_json::from_slice(&frame).map_err(|_| "answer is not JSON")?;
-        match v["ok"] == true {
-            true => Ok(v["result"].clone()),
-            false => Err(format!("{cmd}: {}", v["error"]["code"])),
-        }
+/// One request to the service on `pipe`: its result, or `None` when nothing listens there.
+fn ask(pipe: &str, cmd: &str) -> Result<Option<Value>, String> {
+    let req = json!({"proto": PROTO, "id": "doctor", "cmd": cmd, "args": {}});
+    let wait = (Duration::from_secs(2), Duration::from_secs(5));
+    let frame = match transport::call_with(pipe, req.to_string().as_bytes(), wait.0, wait.1) {
+        Err(CallError::NoDaemon) => return Ok(None),
+        answer => answer.map_err(|e| e.to_string())?,
     };
-    ask("hello")?;
-    let status = ask("status")?;
-    let n = |v: &Value| v.as_u64().unwrap_or(0);
-    let runs = &status["runs"];
-    Ok((
-        n(&status["daemon"]["restarts_24h"]),
-        n(&runs["starting"]) + n(&runs["running"]),
-    ))
+    let v: Value = serde_json::from_slice(&frame).map_err(|_| "answer is not JSON")?;
+    match v["ok"] == true {
+        true => Ok(Some(v["result"].clone())),
+        false => Err(format!("{cmd}: {}", v["error"]["code"])),
+    }
+}
+
+/// `hello` and `status` of the service: its starts in 24 hours and, for a service of another
+/// build, what to say of it.
+fn probe(pipe: &str) -> Result<(u64, Option<String>), String> {
+    let get = |cmd| ask(pipe, cmd)?.ok_or_else(|| CallError::NoDaemon.to_string());
+    let other = crate::version_note(&get("hello")?);
+    let starts = &get("status")?["daemon"]["restarts_24h"];
+    Ok((starts.as_u64().unwrap_or(0), other))
 }
 
 /// The lines of the log of the service (it holds no secrets), the cut-off part (`service.log.1`)
@@ -298,10 +394,15 @@ fn doctor(o: &ServerOptions, prefix: &str) -> Result<(), String> {
         }
     };
     match probe(&o.pipe) {
-        Ok((n, _)) => line(
-            n <= RESTARTS_MAX,
-            format!("the service answers; {n} start(s) in 24 hours"),
-        ),
+        Ok((n, other)) => {
+            line(
+                n <= RESTARTS_MAX,
+                format!("the service answers; {n} start(s) in 24 hours"),
+            );
+            if let Some(note) = other {
+                line(false, note);
+            }
+        }
         Err(e) => line(false, format!("the service does not answer: {e}")),
     }
     for task in tasks(prefix) {
@@ -430,6 +531,35 @@ mod tests {
         assert_eq!(quote_arg("a b"), "\"a b\"");
         assert_eq!(quote_arg(r#"["x","y"]"#), r#""[\"x\",\"y\"]""#);
         assert_eq!(quote_arg("C:\\dir with\\"), "\"C:\\dir with\\\\\"");
+    }
+
+    #[test]
+    fn quoted_arguments_are_read_back() {
+        let words = [
+            "--pipe",
+            r"\\.\pipe\a b\",
+            r"\\.\pipe\ab\",
+            r#"a "b" c\\"#,
+            r#"x\"y"#,
+            "",
+            "&<>",
+        ];
+        let line = words.map(quote_arg).join(" ");
+        assert_eq!(split_args(&line), words);
+    }
+
+    #[test]
+    fn only_a_plugin_cache_directory_is_refused() {
+        let is = |p: &str| in_plugin_cache(Path::new(p));
+        assert!(is(
+            r"C:\Users\u\.claude\plugins\cache\ghorc-v2\ghorc\2.0.0\bin\ghorc.exe"
+        ));
+        assert!(is(r"\\?\D:\moved\Plugins\CACHE\m\ghorc.exe"));
+        assert!(!is(
+            r"C:\Users\u\AppData\Local\Programs\ghorc-app\ghorc.exe"
+        ));
+        assert!(!is(r"D:\plugins\ghorc\cache\ghorc.exe"));
+        assert!(!is(r"D:\my-plugins\cache\ghorc.exe"));
     }
 
     #[test]

@@ -10,5 +10,8 @@
     "claude-code", "claude-code-plugin", "orchestration", "hooks", "context-management",
     "token-cost", "statusline", "subagents", "handoff"
   ],
-  "scripts": { "test": "node scripts/test.cjs" }
+  "scripts": {
+    "test": "node scripts/test.cjs",
+    "installer": "cd rust/ghorc-app && cargo tauri build --config tauri.installer.conf.json"
+  }
 }
