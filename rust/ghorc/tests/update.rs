@@ -2,14 +2,15 @@
 //! program and the scheduler are a closure. Nothing of the account is touched.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ghorc::VERSION;
 use ghorc::pipe::Stop;
 use ghorc::transport::{Conns, Incoming, bind, serve_until};
 use ghorc::update::{
-    BUSY, Exec, INSTALLING, Plan, Step, WAITING, check, interrupted, newer, newest, run,
+    BUSY, Exec, INSTALLING, Plan, Step, WAITING, check, interrupted, newer, newest, run, window,
 };
 use serde_json::{Value, json};
 
@@ -49,7 +50,16 @@ impl Stand {
             state.version = version.to_string();
             state.draining = false;
         }
-        let listener = bind(&self.pipe).expect("bind");
+        // The instance of the service just stopped may still be closing.
+        let listener = (0..100)
+            .find_map(|_| {
+                let bound = bind(&self.pipe).ok();
+                if bound.is_none() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                bound
+            })
+            .expect("bind");
         let stop = Arc::new(Stop::new().expect("stop"));
         let (shared, stopped) = (self.state.clone(), stop.clone());
         let thread = std::thread::spawn(move || {
@@ -353,6 +363,26 @@ fn check_answers_in_one_shape_and_changes_nothing() {
     assert_eq!(answer(&p)["update"], false);
     stand.down();
     assert_eq!(answer(&p)["service"], Value::Null);
+}
+
+#[test]
+fn the_window_holds_no_output_pipe_of_the_update() {
+    const OPENS: &str = "GHORC_TEST_OPENS_WINDOW";
+    // The second process of this test: its output is a pipe, its "window" lives for 15 s.
+    if std::env::var_os(OPENS).is_some() {
+        let ping = Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\ping.exe");
+        window(Command::new(ping).args(["-n", "16", "127.0.0.1"])).expect("window");
+        return;
+    }
+    let started = Instant::now();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "the_window_holds_no_output_pipe_of_the_update"])
+        .env(OPENS, "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(10), "{waited:?}");
 }
 
 #[test]

@@ -932,6 +932,9 @@ pub struct LimitsResult {
     /// The largest `min_free_memory_mib`; absent when the machine does not tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_total_mib: Option<u64>,
+    /// In words: a value in force that is accepted and still likely a mistake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

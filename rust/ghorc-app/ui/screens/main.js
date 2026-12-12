@@ -103,7 +103,8 @@ export function createMain(host, { poller, strings, rpc, copy, storage, language
     const covered = Boolean(document.querySelector('dialog[open]')) || task.isAsking() || menu.isOpen() || setup.isShown() || settings.isShown();
     if (name !== 'escape' || !covered) event.preventDefault();
     // Escape leaves the settings screen; the other keys are for the main one.
-    if (!covered || (name === 'escape' && settings.isShown())) keys[name](argument);
+    const closesSettings = name === 'escape' && settings.isShown() && !document.querySelector('dialog[open]');
+    if (!covered || closesSettings) keys[name](argument);
   });
 
   function attention() {

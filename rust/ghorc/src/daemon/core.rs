@@ -90,6 +90,15 @@ impl Default for CoreOptions {
     }
 }
 
+/// The bounds of the limit `name` of `LIMITS`.
+pub(super) fn limit_range(name: &str, slots: u64, memory: u64) -> (u64, u64) {
+    match name {
+        "slots" => (1, SLOTS_MAX.into()),
+        "min_free_memory_mib" => (0, memory),
+        _ => (1, slots),
+    }
+}
+
 /// The process of an attempt exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Launched {
@@ -208,13 +217,27 @@ impl<S: Store, E: Executor> Core<S, E> {
         mut opts: CoreOptions,
         now_ms: u64,
     ) -> Result<Core<S, E>> {
-        let mut saved = store.saved_limits()?;
+        // What is saved never keeps the service down: it is warned about, and `set_limits` mends it.
+        let mut warnings = Vec::new();
+        let mut saved = store.saved_limits().unwrap_or_else(|e| {
+            warnings.push(format!("saved limits are unreadable: {e}"));
+            BTreeMap::new()
+        });
         saved.retain(|name, _| !opts.pinned.contains(&name.as_str()));
-        for (name, value) in &saved {
-            opts.put_limit(name, *value);
+        let memory = host.total_memory_mib().unwrap_or(u64::MAX);
+        // In the order of `LIMITS`: `slots` first, it bounds the two counts.
+        for name in LIMITS {
+            if let Some(&value) = saved.get(name) {
+                let (min, max) = limit_range(name, opts.slots.into(), memory);
+                if (min..=max).contains(&value) {
+                    opts.put_limit(name, value);
+                } else {
+                    saved.remove(name);
+                    warnings.push(format!("saved {name} = {value}: out of range, ignored"));
+                }
+            }
         }
         let boot = store.start_daemon(now_ms)?;
-        let mut warnings = Vec::new();
         let mut min_free_mib = opts.min_free_memory_mib;
         // A threshold over half of the memory would hold every attempt and lease back for good;
         // a saved one is the owner's word and stands as it is.

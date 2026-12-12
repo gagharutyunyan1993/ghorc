@@ -126,7 +126,8 @@ fn print(
         let _ = writeln!(stdout, "{raw}");
     } else if ok {
         let result = v.get("result").unwrap_or(&Value::Null);
-        if let Ok(limits) = LimitsResult::deserialize(result) {
+        let ours = inv.cmd.ends_with("limits");
+        if let (true, Ok(limits)) = (ours, LimitsResult::deserialize(result)) {
             print_limits(&limits, stdout);
             return exit::OK;
         }
@@ -171,6 +172,7 @@ fn print_limits(r: &LimitsResult, stdout: &mut dyn Write) {
     if let Some(total) = r.memory_total_mib {
         let _ = writeln!(stdout, "machine memory: {total} MiB");
     }
+    let _ = (r.warning.iter()).try_for_each(|w| writeln!(stdout, "warning: {w}"));
 }
 
 /// `config [--json]` is `limits`, `config set NAME NUMBER ... [--json]` is `set_limits`.

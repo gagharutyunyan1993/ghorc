@@ -31,6 +31,12 @@ test('without an answer of the service every field is empty and read only', () =
   }
 });
 
+test('a threshold the service warns about says so under the memory field only', () => {
+  const warned = fields({ ...answer, warning: 'x' }, strings).filter((field) => field.note.includes(strings['settings.overHalf']));
+  assert.deepEqual(warned.map((field) => field.name), ['min_free_memory_mib']);
+  assert.ok(fields(answer, strings).every((field) => !field.note.includes(strings['settings.overHalf'])));
+});
+
 test('only the changed fields are sent, memory in MiB', () => {
   assert.deepEqual(request(answer, typed(), strings), { problem: strings['settings.unchanged'] });
   const changed = { ...typed(), slots: '99', project_limit: ' 5 ', min_free_memory_mib: '1,5' };

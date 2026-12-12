@@ -364,6 +364,7 @@
   "settings.refused": "The service did not accept it: {message}",
   "settings.notNumber": "“{field}”: a number is needed, zero or more.",
   "settings.range": "“{field}”: from {min} to {max}. Nothing was changed.",
+  "settings.overHalf": "More than half of the machine memory is kept free: tasks may wait for a long time or not start at all.",
   "settings.source.default": "The default value.",
   "settings.source.saved": "A saved value.",
   "settings.source.flag": "Set by a start flag of the service, so it is not changed here. To change it here, remove the flag and restart the service.",

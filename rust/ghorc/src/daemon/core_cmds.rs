@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 
 use super::check::*;
-use super::core::{Core, Executor};
+use super::core::{Core, Executor, limit_range};
 use super::core_watch::MISSED_PERIODS;
 use super::logs::LogState;
 use super::store::*;
@@ -520,7 +520,8 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 
     pub(super) fn limits(&self) -> Reply<Value> {
-        let saved = self.store.saved_limits()?;
+        // Unreadable is as absent: the start has warned, and `set_limits` writes it anew.
+        let saved = self.store.saved_limits().unwrap_or_default();
         let o = &self.opts;
         let values = [
             u64::from(o.slots),
@@ -531,16 +532,19 @@ impl<S: Store, E: Executor> Core<S, E> {
         let limits = LIMITS.iter().zip(values).map(|(&name, value)| {
             let source = if o.pinned.contains(&name) {
                 LimitSource::Flag
-            } else if saved.contains_key(name) {
+            } else if saved.get(name) == Some(&value) {
                 LimitSource::Saved
             } else {
                 LimitSource::Default
             };
             (name.to_string(), Limit { value, source })
         });
+        let total = self.host.total_memory_mib();
+        let half = total.is_some_and(|total| self.min_free_mib > total / 2);
         to_value(&LimitsResult {
             limits: limits.collect(),
-            memory_total_mib: self.host.total_memory_mib(),
+            memory_total_mib: total,
+            warning: half.then(|| "over half of the memory is kept free: tasks may wait".into()),
         })
     }
 
@@ -563,25 +567,24 @@ impl<S: Store, E: Executor> Core<S, E> {
             .unwrap_or(u64::from(self.opts.slots));
         let memory = self.host.total_memory_mib().unwrap_or(u64::MAX);
         let current = [self.opts.heavy_slots, self.opts.project_limit].map(u64::from);
-        let ranges = [
-            ("slots", None, 1, u64::from(SLOTS_MAX)),
-            ("heavy_slots", Some(current[0]), 1, slots),
-            ("project_limit", Some(current[1]), 1, slots),
-            ("min_free_memory_mib", None, 0, memory),
-        ];
-        for (name, current, min, max) in ranges {
+        let kept_of = [None, Some(current[0]), Some(current[1]), None];
+        for (name, current) in LIMITS.into_iter().zip(kept_of) {
             // New `slots` bound the two other counts, also the ones left as they are.
             let kept = current.filter(|_| asked.contains_key("slots"));
             let Some(value) = asked.get(name).copied().or(kept) else {
                 continue;
             };
+            let (min, max) = limit_range(name, slots, memory);
             if value < min || value > max {
-                let why = format!("{name} must be from {min} to {max}, not {value}");
+                let mut why = format!("{name} must be from {min} to {max}, not {value}");
+                if !asked.contains_key(name) {
+                    why += "; lower it in the same request";
+                }
                 return Err(ErrorBody::new(ErrorCode::InvalidRequest, why)
                     .with_details(json!({ "field": name, "min": min, "max": max })));
             }
         }
-        let mut saved = self.store.saved_limits()?;
+        let mut saved = self.store.saved_limits().unwrap_or_default();
         saved.extend(asked.clone());
         self.store.atomic(|s| s.save_limits(&saved))?;
         for (name, value) in &asked {

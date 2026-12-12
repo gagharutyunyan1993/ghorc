@@ -1300,6 +1300,7 @@ fn a_refused_write_changes_nothing<S: Store>(make: Make<S>) {
         (0, "flag".to_string())
     );
     assert_eq!(before["result"]["memory_total_mib"], 1000);
+    assert_eq!(before["result"].get("warning"), None);
     for (args, field) in [
         (json!({"slots": 0}), "slots"),
         (json!({"slots": 257}), "slots"),
@@ -1347,8 +1348,10 @@ fn saved_limits_survive_a_restart_and_a_start_flag_wins() {
     assert_eq!(limit(&r, "slots"), (50, "saved".to_string()));
     assert_eq!(limit(&r, "heavy_slots"), (2, "saved".to_string()));
     assert_eq!(limit(&r, "project_limit"), (3, "default".to_string()));
-    // Over half of the memory: a saved threshold stands, the default one is halved.
+    // Over half of the memory: a saved threshold stands and is warned about.
     assert_eq!(limit(&r, "min_free_memory_mib"), (900, "saved".to_string()));
+    let warning = r["result"]["warning"].as_str().unwrap();
+    assert!(warning.contains("over half"), "{warning}");
     drop(c);
     let mut c = open(vec!["slots"], T0 + 3000);
     let r = call(&mut c, 4, "limits", json!({}));
@@ -1359,6 +1362,56 @@ fn saved_limits_survive_a_restart_and_a_start_flag_wins() {
     let r = call(&mut c, 6, "set_limits", json!({"project_limit": 4}));
     assert_eq!(limit(&r, "project_limit"), (4, "saved".to_string()));
     assert_eq!(c.store.saved_limits().unwrap()["slots"], 50);
+}
+
+#[test]
+fn saved_limits_that_cannot_stand_give_the_defaults_and_a_warning() {
+    let dir = TempDir::new();
+    let path = dir.0.join("limits.db");
+    let machine = Machine::default();
+    *machine.total_mib.lock().unwrap() = Some(1000);
+    let open = |now| {
+        let store = SqliteStore::open(&path, 100, now).unwrap();
+        let o = CoreOptions {
+            min_free_memory_mib: 100,
+            project_limit: 3,
+            ..opts(4)
+        };
+        boot(store, &machine, o, now)
+    };
+    drop(open(T0));
+    let write = |value: &str| {
+        let sql = "INSERT OR REPLACE INTO meta(name, value) VALUES ('limits', ?1)";
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(sql, [value]).unwrap();
+    };
+    for (now, broken) in [(1, r#"{"slots":"#), (2, r#"{"slots":-1}"#)] {
+        write(broken);
+        let mut c = open(T0 + now);
+        assert!(c.warnings[0].contains("unreadable"), "{:?}", c.warnings);
+        let r = call(&mut c, now, "limits", json!({}));
+        assert_eq!(limit(&r, "slots"), (4, "default".to_string()), "{broken}");
+    }
+    // `set_limits` writes over what cannot be read.
+    let mut c = open(T0 + 3);
+    let r = call(&mut c, 3, "set_limits", json!({"slots": 8}));
+    assert_eq!(limit(&r, "slots"), (8, "saved".to_string()), "{r}");
+    drop(c);
+
+    write(r#"{"slots":0,"heavy_slots":9,"project_limit":4,"min_free_memory_mib":1001}"#);
+    let mut c = open(T0 + 4);
+    assert_eq!(c.warnings.len(), 3, "{:?}", c.warnings);
+    let r = call(&mut c, 4, "limits", json!({}));
+    assert_eq!(limit(&r, "slots"), (4, "default".to_string()));
+    assert_eq!(limit(&r, "heavy_slots"), (1, "default".to_string()));
+    assert_eq!(limit(&r, "project_limit"), (4, "saved".to_string()));
+    assert_eq!(
+        limit(&r, "min_free_memory_mib"),
+        (100, "default".to_string())
+    );
+    let r = call(&mut c, 5, "set_limits", json!({"slots": 2}));
+    let why = r["error"]["message"].as_str().unwrap();
+    assert!(why.ends_with("lower it in the same request"), "{why}");
 }
 
 macro_rules! both {

@@ -21,7 +21,11 @@ export function fields(result, strings) {
         total: total === undefined ? '?' : shown('min_free_memory_mib', total),
       }),
       value: limit ? shown(name, limit.value) : '',
-      note: limit ? strings[`settings.source.${limit.source}`] : '',
+      // The service warns about the memory threshold only.
+      note: limit
+        ? [strings[`settings.source.${limit.source}`], unit(name) > 1 && result.warning ? strings['settings.overHalf'] : '']
+          .filter(Boolean).join(' ')
+        : '',
       locked: !limit || limit.source === 'flag',
     };
   });
