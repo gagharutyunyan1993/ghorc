@@ -81,7 +81,7 @@ const reply = await client.submit(request); // { kind, attempts, result: { creat
 - попытке с тяжёлыми командами ставьте `slot: "heavy"`;
 - тяжёлые команды — по одной, не параллельно из субагентов (служба это внутри попытки не проверяет).
 
-Из попытки служба принимает только чтение: `hello`, `get`, `list`, `status`, `logs`, `events`; `submit`, `cancel`,
+Из попытки служба принимает только чтение: `hello`, `get`, `list`, `status`, `logs`, `events`, `limits`; `submit`, `cancel`,
 `hold` и прочее получают `invalid_request` с `details.field: "cmd"` (§9). Это не граница безопасности (§9).
 Попытке передаются `GHORC_RUN_ID`, `GHORC_PROJECT` (§5.2) и, начиная с S6-2, `GHORC_PIPE`.
 
