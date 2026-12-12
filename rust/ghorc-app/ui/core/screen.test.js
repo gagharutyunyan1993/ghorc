@@ -285,3 +285,15 @@ test('a fresh get before the cancel: a run that started meanwhile is not removed
   assert.equal(recheck('running', { ok: false, error: { code: 'not_found' } }, NOW, t).notice.title, t['cancel.changed.title']);
   assert.deepEqual(recheck('queued', { ok: false, error: { code: 'busy' } }, NOW, t), { error: { code: 'busy' } });
 });
+
+test('before the first project the empty screen says where tasks and sessions come from', () => {
+  const { text } = screen(poll(), NOW, t).empty;
+  assert.equal(text, t['empty.noProjects']);
+  assert.ok(text.includes('ghorc submit') && text.includes('ghorc@ghorc-v2'));
+});
+
+test('the machine strip says how many tasks run and how many may at once', () => {
+  const { value } = screen(poll(), NOW, t).machine[0];
+  assert.equal(value, fill(t['machine.running'], { used: 1, total: 4 }));
+  assert.match(value, /1.*4/);
+});
