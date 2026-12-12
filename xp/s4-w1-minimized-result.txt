@@ -1,0 +1,3 @@
+browser process with the flags: 1
+states: visible=959
+poll, minimized: 958 intervals, median 1001 ms, max 2307 ms

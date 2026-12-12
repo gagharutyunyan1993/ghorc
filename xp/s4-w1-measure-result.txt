@@ -1,0 +1,6 @@
+app exited: True; tree processes left: 0 of 7 
+memory MB: first 160.8, last 174.3, max 177.5, growth 8.4 %
+processes: 7; cpu: 0.472 % of one core
+states: visible=3619
+poll over first 15 min: 900 intervals, median 1001 ms, max 1015 ms
+poll over first 60 min: 3600 intervals, median 1001 ms, max 6248 ms
