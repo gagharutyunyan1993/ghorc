@@ -1,0 +1,74 @@
+// The banner "version X is there" and the run of `ghorc update` behind its button (docs/v2/update.md).
+// No DOM: `invoke`, the storage and the time come from outside.
+import { fill } from './tray.js';
+
+export const CHECK_MS = 600_000;
+// How `ghorc update` begins its lines (rust/ghorc/src/update.rs).
+const WAITING = 'waiting for the attempts: ';
+const INSTALLING = 'installing ghorc ';
+/** The version the button was last pressed for: still offered afterwards, the update has failed. */
+const TRIED = 'update.tried';
+
+export function createUpdater({ invoke, strings, storage, now, changed = () => {}, failed = () => {} }) {
+  let version = null;
+  let service = null;
+  let asked = 0;
+  let running = false;
+  let line = '';
+
+  /** At the first answer of the service, then every ten minutes and after its version changes. */
+  async function check(serving) {
+    if (running || !serving || (serving === service && now() - asked < CHECK_MS)) return;
+    service = serving;
+    asked = now();
+    try {
+      version = await invoke('update', { service, start: false });
+      if (!version) storage.removeItem(TRIED);
+      changed();
+    } catch (e) {
+      failed(e);
+    }
+  }
+
+  async function start() {
+    if (running || !version) return;
+    running = true;
+    line = '';
+    storage.setItem(TRIED, version);
+    changed();
+    try {
+      // Nothing newer any more: the cache has changed under the banner.
+      if (!(await invoke('update', { service, start: true }))) ended();
+    } catch (e) {
+      line = String(e);
+      ended();
+    }
+  }
+
+  function heard(text) {
+    line = text;
+    changed();
+  }
+
+  /** `ghorc update` ended while the window is still there. */
+  function ended() {
+    running = false;
+    asked = 0;
+    changed();
+  }
+
+  /** `null`, or what the banner says; `button` is `null` while the update runs. */
+  function model() {
+    if (running) {
+      let text = strings['update.starting'];
+      if (line.startsWith(WAITING)) text = fill(strings['update.waiting'], { names: line.slice(WAITING.length) });
+      if (line.startsWith(INSTALLING)) text = strings['update.installing'];
+      return { text, button: null };
+    }
+    if (!version) return null;
+    const key = storage.getItem(TRIED) === version ? 'update.failed' : 'update.available';
+    return { text: `${fill(strings[key], { version })} ${line}`.trim(), button: strings['update.button'] };
+  }
+
+  return { check, start, heard, ended, model, isRunning: () => running };
+}

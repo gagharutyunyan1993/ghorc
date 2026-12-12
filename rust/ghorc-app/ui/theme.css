@@ -65,6 +65,8 @@
 body { margin: 0; background: var(--page); color: var(--text); font: var(--size) var(--font); }
 #screen { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
 .secondary { color: var(--secondary); }
+.update { display: flex; flex: none; align-items: center; justify-content: space-between; gap: var(--space); padding: var(--gap) var(--space); border-bottom: 1px solid var(--line); background: var(--selected); }
+.update[hidden] { display: none; }
 .truncated { flex: none; padding: var(--gap) var(--space); font-size: var(--size-small); }
 
 .tone-ok { color: var(--ok-text); background: var(--ok-back); }
