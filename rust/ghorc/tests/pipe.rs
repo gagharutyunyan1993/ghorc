@@ -201,7 +201,7 @@ fn start_raw(answer: fn(&str) -> Vec<u8>) -> String {
     let pipe = unique_pipe();
     let listener = transport::bind(&pipe).expect("bind");
     let handler: Arc<transport::Handler> = Arc::new(move |incoming| match incoming {
-        transport::Incoming::Frame(frame) => {
+        transport::Incoming::Frame(frame, _) => {
             let v: Value = serde_json::from_slice(frame).unwrap();
             Some(answer(v["id"].as_str().unwrap()))
         }

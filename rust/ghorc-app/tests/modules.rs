@@ -35,7 +35,7 @@ fn stand_in(name: &str, silent: bool) -> (String, Arc<AtomicUsize>) {
                 std::thread::sleep(Duration::from_secs(20));
                 return None;
             }
-            let Incoming::Frame(frame) = incoming else {
+            let Incoming::Frame(frame, _) = incoming else {
                 return None;
             };
             let request: Value = serde_json::from_slice(frame).expect("request");

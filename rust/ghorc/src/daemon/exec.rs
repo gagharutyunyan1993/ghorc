@@ -332,6 +332,23 @@ impl Executor {
         self.live().len()
     }
 
+    /// Whether `pid` is a process of a held attempt. `Err`: it cannot be told (no such running
+    /// process, or an attempt whose job is not known yet).
+    pub fn runs_in_attempt(&self, pid: u32) -> std::io::Result<bool> {
+        // A process that runs keeps its job busy, so its attempt is still held, not reaped.
+        let process = run::open_running(pid)?;
+        for l in self.live().values() {
+            // Not seen under the lock of the core, which `launch` is called under.
+            let Some(run) = &l.run else {
+                return Err(std::io::Error::other("an attempt is being started"));
+            };
+            if run.contains(&process)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The log state of a live attempt, for [`logs::read`]; `None` once it is reaped.
     pub fn log_state(&self, key: &Key) -> Option<LogState> {
         self.live().get(key).map(|l| match &l.run {

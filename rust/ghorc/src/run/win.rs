@@ -237,6 +237,16 @@ impl Job {
         buf[header..header + n].iter().map(|&p| p as u32).collect()
     }
 
+    /// Whether `process` is in this job or in a job nested in it.
+    pub fn contains(&self, process: &OwnedHandle) -> io::Result<bool> {
+        let mut in_job = 0;
+        // SAFETY: both handles are valid.
+        match unsafe { IsProcessInJob(raw(process), raw(&self.handle), &mut in_job) } {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok(in_job != 0),
+        }
+    }
+
     /// Kills every process of the tree; they exit with `code`.
     pub fn terminate(&self, code: u32) {
         // SAFETY: valid job handle.
@@ -261,6 +271,17 @@ impl Job {
     pub fn wake(&self) {
         // SAFETY: valid port; the packet carries no buffer.
         unsafe { PostQueuedCompletionStatus(raw(&self.port), 0, WAKE_KEY, std::ptr::null()) };
+    }
+}
+
+/// A process that runs now, opened for [`Job::contains`]; `Err`: it cannot be opened or has exited.
+pub fn open_running(pid: u32) -> io::Result<OwnedHandle> {
+    let h = open_checked(pid)?;
+    // SAFETY: valid process handle with SYNCHRONIZE.
+    match unsafe { WaitForSingleObject(raw(&h), 0) } {
+        WAIT_TIMEOUT => Ok(h),
+        WAIT_OBJECT_0 => Err(io::Error::other("the process has exited")),
+        _ => Err(io::Error::last_os_error()),
     }
 }
 

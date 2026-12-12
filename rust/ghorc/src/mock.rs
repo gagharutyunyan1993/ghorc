@@ -231,7 +231,7 @@ pub fn handler<S: Store + Send + 'static>(mock: Arc<Mutex<Mock<S>>>) -> Arc<tran
     Arc::new(move |incoming| {
         let mut m = mock.lock().unwrap_or_else(|e| e.into_inner());
         match incoming {
-            Incoming::Frame(frame) => m.handle(now_ms(), frame),
+            Incoming::Frame(frame, _) => m.handle(now_ms(), frame),
             Incoming::TooLarge => Some(m.too_large()),
         }
     })

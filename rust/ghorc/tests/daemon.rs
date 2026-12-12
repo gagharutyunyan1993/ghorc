@@ -722,3 +722,116 @@ fn a_silent_engine_is_told_to_the_alarm_command_and_the_token_stays_out() {
         );
     }
 }
+
+const READS: [&str; 6] = ["hello", "get", "list", "status", "logs", "events"];
+const CONTROLS: [&str; 7] = [
+    "heartbeat",
+    "session",
+    "hold",
+    "unhold",
+    "submit",
+    "cancel",
+    "drain",
+];
+
+/// The request file of `ghorc-stub client`: every command of the protocol, the reads first and
+/// `drain` last, with valid `args`; the `id` of a request is its command.
+fn client_requests(dir: &Path, name: &str) -> std::path::PathBuf {
+    let victim = json!({"project": "p", "run_id": "victim"});
+    let args = |cmd: &str| match cmd {
+        "get" | "logs" | "cancel" => victim.clone(),
+        "events" => json!({"after": 0}),
+        "heartbeat" => json!({"project": "p", "interval_s": 60, "ready": 0, "running": 0}),
+        "session" => json!({"session_id": "s", "cwd": "C:/x", "status": "working"}),
+        "hold" => json!({"class": "heavy", "label": "l", "pid": std::process::id(), "key": "k"}),
+        "unhold" => json!({"key": "k"}),
+        "submit" => json!({
+            "project": "p", "run_id": format!("from-{name}"), "cmd": [STUB, "sleep", "--ms", "1"],
+            "cwd": dir.to_string_lossy(), "timeout_s": 30,
+        }),
+        _ => json!({}),
+    };
+    let lines: Vec<String> = READS
+        .iter()
+        .chain(&CONTROLS)
+        .map(|c| json!({"proto": 1, "id": c, "cmd": c, "args": args(c)}).to_string())
+        .collect();
+    let file = dir.join(format!("{name}.requests"));
+    std::fs::write(&file, lines.join("\n")).unwrap();
+    file
+}
+
+fn answers_of(file: &Path) -> Vec<Value> {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let got: Vec<Value> = (text.lines())
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|_| panic!("{l}")))
+        .collect();
+    assert_eq!(got.len(), READS.len() + CONTROLS.len(), "{text}");
+    got
+}
+
+/// A process in the Job of a running attempt, in a nested Job too, only reads; a client outside
+/// does everything, also once the attempts that were refused have ended.
+#[test]
+fn a_client_inside_an_attempt_may_only_read() {
+    let home = dir("daemon-client");
+    let pipe = pipe_of("daemon-client");
+    let _svc = start_at(&home, &pipe, &[], &[]);
+    submit(&pipe, "victim", &home, &["sleep", "--ms", "60000"], None);
+    wait_run(&pipe, "victim", "running", |r| r["state"] == "running");
+    for (name, nested) in [("child", false), ("nested", true)] {
+        let requests = client_requests(&home, name);
+        let answers = home.join(format!("{name}.answers"));
+        let file = |p: &Path| p.to_string_lossy().into_owned();
+        let pids = file(&home.join(format!("{name}.pids")));
+        let (requests, answers_arg) = (file(&requests), file(&answers));
+        let client = ["client", &pipe, &requests, &answers_arg];
+        let mut stub: Vec<&str> = Vec::new();
+        if nested {
+            // The supervisor owns the client in a Job of its own inside the attempt's Job.
+            stub.extend(["supervise", "once", &pids, STUB]);
+        }
+        stub.extend(client);
+        let sent = submit(&pipe, name, &home, &stub, None);
+        assert_eq!(sent["ok"], true, "{sent}");
+        let run = wait_run(&pipe, name, "finished", finished);
+        assert_eq!(run["outcome"]["kind"], "succeeded", "{run}");
+        let got = answers_of(&answers);
+        for (answer, cmd) in got.iter().zip(READS.iter().chain(&CONTROLS)) {
+            assert_eq!(answer["id"], *cmd, "{name}: {answer}");
+            if READS.contains(cmd) {
+                assert_eq!(answer["ok"], true, "{name} {cmd}: {answer}");
+            } else {
+                assert_eq!(answer["ok"], false, "{name} {cmd}: {answer}");
+                assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+                let message = answer["error"]["message"].as_str().unwrap();
+                assert!(message.contains("may only read"), "{name} {cmd}: {message}");
+            }
+        }
+        // Nothing of it was done.
+        assert_eq!(get(&pipe, "victim")["state"], "running");
+        assert_eq!(get(&pipe, &format!("from-{name}")), Value::Null);
+        let status = rpc(&pipe, "hello", json!({}));
+        assert_ne!(status["result"]["state"], "draining", "{status}");
+    }
+    assert!(log_of(&home).contains("cmd=submit key=p/from-child -> invalid_request"));
+
+    // The same requests from a process of no attempt.
+    let requests = client_requests(&home, "outside");
+    let answers = home.join("outside.answers");
+    let status = Command::new(STUB)
+        .args(["client", &pipe])
+        .args([&requests, &answers])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    for (answer, cmd) in answers_of(&answers)
+        .iter()
+        .zip(READS.iter().chain(&CONTROLS))
+    {
+        assert_eq!(answer["ok"], true, "outside {cmd}: {answer}");
+    }
+}

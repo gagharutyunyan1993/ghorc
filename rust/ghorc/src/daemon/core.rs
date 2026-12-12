@@ -237,12 +237,40 @@ impl<S: Store, E: Executor> Core<S, E> {
 
     /// As `handle`, with the name of the command when the frame parsed as one.
     pub fn handle_named(&mut self, now_ms: u64, frame: &[u8]) -> (Option<&'static str>, Vec<u8>) {
+        self.handle_client(now_ms, frame, || true)
+    }
+
+    /// As `handle_named` for a client that may be bound to reading: `may_control` is asked only
+    /// about a command that changes something.
+    pub fn handle_client(
+        &mut self,
+        now_ms: u64,
+        frame: &[u8],
+        may_control: impl FnOnce() -> bool,
+    ) -> (Option<&'static str>, Vec<u8>) {
         let (id, command, args) = match self.parse(frame) {
             Ok(parsed) => parsed,
             Err((id, e)) => return (None, self.encode(Response::<Value>::failure(id, e))),
         };
         let name = command.name();
+        // The list is of the reads: a new command is refused until it is named here.
+        let reads = matches!(
+            command,
+            Command::Hello(_)
+                | Command::Get(_)
+                | Command::List(_)
+                | Command::Status(_)
+                | Command::Logs(_)
+                | Command::Events(_)
+        );
         let result = match self.tick(now_ms) {
+            Ok(()) if !reads && !may_control() => Err(invalid(
+                format!(
+                    "a process of a running attempt, or a client that could not be checked, may \
+                     only read (hello, get, list, status, logs, events): {name} is refused"
+                ),
+                "cmd",
+            )),
             Ok(()) => self.execute(now_ms, command, &args),
             Err(e) => Err(e.into()),
         };
