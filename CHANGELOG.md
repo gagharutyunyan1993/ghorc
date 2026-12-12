@@ -2,7 +2,8 @@
 
 ## 2.0.0 - 2026-12-13
 
-First stable release of ghorc 2.0, for Windows 11 only. The code is the same as 2.0.0-rc.2.
+First stable release of ghorc 2.0, for Windows 11 only. Since 2.0.0-rc.2 only texts of the window changed: an empty
+window says where tasks and sessions come from, and the task line reads "N running, up to M at once".
 
 ### Changed
 - A background service, `ghorcd`, runs and tracks the work.
