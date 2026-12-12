@@ -141,6 +141,7 @@
   "update.starting": "Updating…",
   "update.waiting": "Waiting for tasks to finish: {names}. The window will close before installing and reopen afterwards.",
   "update.installing": "Installing. The window will now close and reopen.",
+  "update.busy": "An update is already running.",
   "tray.quit": "Exit tray icon",
   "tray.autostart": "Start with Windows",
   "menu.now": "Now: {word}",

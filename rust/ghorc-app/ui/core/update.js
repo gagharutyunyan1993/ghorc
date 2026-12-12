@@ -1,20 +1,21 @@
 // The banner "version X is there" and the run of `ghorc update` behind its button (docs/v2/update.md).
-// No DOM: `invoke`, the storage and the time come from outside.
+// No DOM: `invoke` and the time come from outside.
 import { fill } from './tray.js';
 
 export const CHECK_MS = 600_000;
 // How `ghorc update` begins its lines (rust/ghorc/src/update.rs).
 const WAITING = 'waiting for the attempts: ';
 const INSTALLING = 'installing ghorc ';
-/** The version the button was last pressed for: still offered afterwards, the update has failed. */
-const TRIED = 'update.tried';
+const BUSY = 'another ghorc update is running';
 
-export function createUpdater({ invoke, strings, storage, now, changed = () => {}, failed = () => {} }) {
+export function createUpdater({ invoke, strings, now, changed = () => {}, failed = () => {} }) {
   let version = null;
   let service = null;
   let asked = 0;
   let running = false;
   let line = '';
+  /** Only the end of the process says that an update has failed. */
+  let broken = false;
 
   /** At the first answer of the service, then every ten minutes and after its version changes. */
   async function check(serving) {
@@ -23,7 +24,6 @@ export function createUpdater({ invoke, strings, storage, now, changed = () => {
     asked = now();
     try {
       version = await invoke('update', { service, start: false });
-      if (!version) storage.removeItem(TRIED);
       changed();
     } catch (e) {
       failed(e);
@@ -34,14 +34,14 @@ export function createUpdater({ invoke, strings, storage, now, changed = () => {
     if (running || !version) return;
     running = true;
     line = '';
-    storage.setItem(TRIED, version);
+    broken = false;
     changed();
     try {
       // Nothing newer any more: the cache has changed under the banner.
-      if (!(await invoke('update', { service, start: true }))) ended();
+      if (!(await invoke('update', { service, start: true }))) ended(0);
     } catch (e) {
       line = String(e);
-      ended();
+      ended(1);
     }
   }
 
@@ -52,9 +52,10 @@ export function createUpdater({ invoke, strings, storage, now, changed = () => {
     changed();
   }
 
-  /** `ghorc update` ended while the window is still there. */
-  function ended() {
+  /** `ghorc update` ended with `code` while the window is still there. */
+  function ended(code) {
     running = false;
+    broken = code !== 0;
     asked = 0;
     changed();
   }
@@ -68,8 +69,10 @@ export function createUpdater({ invoke, strings, storage, now, changed = () => {
       return { text, button: null };
     }
     if (!version) return null;
-    const key = storage.getItem(TRIED) === version ? 'update.failed' : 'update.available';
-    return { text: `${fill(strings[key], { version })} ${line}`.trim(), button: strings['update.button'] };
+    const button = strings['update.button'];
+    if (line === BUSY) return { text: strings['update.busy'], button };
+    const key = broken ? 'update.failed' : 'update.available';
+    return { text: `${fill(strings[key], { version })} ${line}`.trim(), button };
   }
 
   return { check, start, heard, ended, model, isRunning: () => running };

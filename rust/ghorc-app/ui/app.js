@@ -101,7 +101,6 @@ if (sessionStorage.getItem(REOPEN_KEY)) {
 const updater = createUpdater({
   invoke,
   strings,
-  storage: localStorage,
   now: Date.now,
   changed: () => banner.update(updater.model()),
   failed: (e) => console.error(e),
@@ -110,7 +109,7 @@ const banner = createBanner({ start: () => updater.start() });
 document.getElementById('screen').prepend(banner.node);
 // The lines of `ghorc update`, and its end when it did not come to the installer (update.rs).
 window.__TAURI__.event.listen('update', (event) => updater.heard(event.payload));
-window.__TAURI__.event.listen('update-end', () => updater.ended());
+window.__TAURI__.event.listen('update-end', (event) => updater.ended(event.payload));
 // Rust shows the window itself on a second start of the app (main.rs, `show`).
 window.__TAURI__.event.listen('shown', () => poller.shown().catch((e) => console.error(e)));
 

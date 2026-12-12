@@ -18,6 +18,8 @@ pub fn update(app: AppHandle, service: String, start: bool) -> Result<Option<Str
     if start {
         let mut child = Command::new(bin.join("ghorc.exe"))
             .args(["update", "--yes", "--relaunch-window"])
+            // Not the directory of the window: the installer would inherit it and keep it busy.
+            .current_dir(&bin)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

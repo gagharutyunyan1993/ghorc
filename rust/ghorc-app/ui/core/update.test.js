@@ -7,18 +7,16 @@ const strings = JSON.parse(readFileSync(new URL('../strings.ru.json', import.met
 
 function setup(offered) {
   const calls = [];
-  const kept = new Map();
   const world = { offered, time: 1_000 };
   const updater = createUpdater({
     strings,
     now: () => world.time,
-    storage: { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k) },
     invoke: async (name, args) => {
       calls.push([name, args.service, args.start]);
       return world.offered;
     },
   });
-  return { updater, calls, world, kept };
+  return { updater, calls, world };
 }
 
 test('the cache is asked at the first answer, then every ten minutes and after another version', async () => {
@@ -52,8 +50,7 @@ test('the banner offers the version, then says whom the update waits for', async
 });
 
 test('a page loaded anew learns from the next line that the update still runs', async () => {
-  const { updater, calls, kept } = setup('2.1.0');
-  kept.set('update.tried', '2.1.0');
+  const { updater, calls } = setup('2.1.0');
   updater.heard('waiting for the attempts: demo/build');
   assert.equal(updater.isRunning(), true);
   assert.match(updater.model().text, /demo\/build/);
@@ -62,33 +59,41 @@ test('a page loaded anew learns from the next line that the update still runs', 
   assert.equal(calls.length, 0);
 });
 
-test('a run that ends with the window still there leaves the reason and the button', async () => {
-  const { updater, kept } = setup('2.1.0');
+test('a run that ends with a failure leaves the reason and the button', async () => {
+  const { updater } = setup('2.1.0');
   await updater.check('2.0.0');
   await updater.start();
   updater.heard('not updated: no answer');
-  updater.ended();
+  const failed = strings['update.failed'].replace('{version}', '2.1.0');
+  assert.equal(updater.model().button, null);
+  updater.ended(3);
   assert.equal(updater.isRunning(), false);
-  assert.match(updater.model().text, /not updated: no answer$/);
-  assert.equal(updater.model().button, strings['update.button']);
-  assert.equal(kept.get('update.tried'), '2.1.0');
+  assert.deepEqual(updater.model(), { text: `${failed} not updated: no answer`, button: strings['update.button'] });
 });
 
-test('the window started again after a failed update says so; after a done one nothing is left', async () => {
-  const again = setup('2.1.0');
-  again.kept.set('update.tried', '2.1.0');
-  await again.updater.check('2.0.0');
-  assert.equal(again.updater.model().text, strings['update.failed'].replace('{version}', '2.1.0'));
-  const done = setup(null);
-  done.kept.set('update.tried', '2.1.0');
-  await done.updater.check('2.1.0');
-  assert.equal(done.kept.size, 0);
-  assert.equal(done.updater.model(), null);
+test('only the end of the process says that the update has failed', async () => {
+  const available = strings['update.available'].replace('{version}', '2.1.0');
+  const fresh = setup('2.1.0');
+  // A window started again while or after an update knows nothing of it.
+  await fresh.updater.check('2.0.0');
+  assert.equal(fresh.updater.model().text, available);
+  await fresh.updater.start();
+  fresh.updater.ended(0);
+  assert.equal(fresh.updater.model().text, available);
+});
+
+test('a second run says that an update is already going on', async () => {
+  const { updater } = setup('2.1.0');
+  await updater.check('2.0.0');
+  await updater.start();
+  updater.heard('another ghorc update is running');
+  updater.ended(75);
+  assert.deepEqual(updater.model(), { text: strings['update.busy'], button: strings['update.button'] });
 });
 
 test('the banner speaks English from the English table', async () => {
   const en = JSON.parse(readFileSync(new URL('../strings.en.json', import.meta.url)));
-  const updater = createUpdater({ strings: en, now: () => 0, storage: { getItem: () => null, removeItem: () => {} }, invoke: async () => '2.1.0' });
+  const updater = createUpdater({ strings: en, now: () => 0, invoke: async () => '2.1.0' });
   await updater.check('2.0.0');
   assert.deepEqual(updater.model(), { text: 'Version 2.1.0 is available.', button: 'Update' });
 });

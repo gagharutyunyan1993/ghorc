@@ -8,7 +8,9 @@ use std::time::Duration;
 use ghorc::VERSION;
 use ghorc::pipe::Stop;
 use ghorc::transport::{Conns, Incoming, bind, serve_until};
-use ghorc::update::{Exec, INSTALLING, Plan, Step, WAITING, check, newer, newest, run};
+use ghorc::update::{
+    BUSY, Exec, INSTALLING, Plan, Step, WAITING, check, interrupted, newer, newest, run,
+};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -17,6 +19,8 @@ struct State {
     draining: bool,
     /// How many more `list` calls show the attempt.
     busy: u32,
+    /// The answer of `drain` is lost; `true` in `.1`: it was applied all the same.
+    drain_lost: Option<bool>,
     asked: Vec<String>,
 }
 
@@ -61,7 +65,10 @@ impl Stand {
                     "hello" => json!({"daemon_version": s.version,
                         "state": if s.draining { "draining" } else { "running" }}),
                     "drain" => {
-                        s.draining = true;
+                        s.draining = s.drain_lost.unwrap_or(true);
+                        if s.drain_lost.is_some() {
+                            return Some(b"lost".to_vec());
+                        }
                         json!({})
                     }
                     "list" if s.busy > 0 => {
@@ -105,6 +112,7 @@ fn setup(name: &str) -> PathBuf {
 
 fn plan(stand: &Stand, name: &str) -> Plan {
     Plan {
+        lock: format!(r"Local\ghorc-update-test-{}-{name}", std::process::id()),
         pipe: stand.pipe.clone(),
         setup: setup(name),
         dir: PathBuf::from("Z:/nowhere"),
@@ -122,6 +130,9 @@ fn update(p: &Plan, stand: &mut Stand, code: i32, starts: &str) -> (i32, String,
     let (mut lines, mut steps) = (Vec::new(), Vec::new());
     let exec: &mut Exec = &mut |step| {
         steps.push(format!("{step:?}"));
+        if !matches!(step, Step::Window) {
+            assert_eq!(interrupted(0), 1, "Ctrl+C is not ignored");
+        }
         match step {
             Step::Installer(_) => {
                 assert_eq!(stand.state.lock().unwrap().busy, 0, "attempts in flight");
@@ -205,6 +216,83 @@ fn a_service_left_drained_is_started_again() {
         "{lines:?}"
     );
     assert_eq!(hello(&stand)["state"], "running");
+}
+
+#[test]
+fn a_second_update_leaves_at_once_and_touches_nothing() {
+    let mut stand = Stand::new("twice", "1.0.0");
+    let p = plan(&stand, "twice");
+    let other = Plan {
+        lock: p.lock.clone(),
+        ..plan(&stand, "twice")
+    };
+    let mut inner = Vec::new();
+    let exec: &mut Exec = &mut |step| {
+        if let Step::Installer(_) = step {
+            let asked = stand.state.lock().unwrap().asked.len();
+            let none: &mut Exec = &mut |step| panic!("{step:?}");
+            let code = run(&other, none, &mut |line| inner.push(line));
+            assert_eq!(code, ghorc::proto::exit::LATER);
+            assert_eq!(stand.state.lock().unwrap().asked.len(), asked);
+            stand.down();
+        } else {
+            stand.up(VERSION);
+        }
+        Ok(0)
+    };
+    assert_eq!(run(&p, exec, &mut |_| {}), 0);
+    assert_eq!(inner, [BUSY]);
+    // The first one has ended: the name is free again.
+    assert_eq!(update(&p, &mut stand, 0, VERSION).0, 0);
+}
+
+#[test]
+fn a_lost_answer_of_drain_is_asked_about() {
+    let mut stand = Stand::new("lost", "1.0.0");
+    let p = plan(&stand, "lost");
+    stand.state.lock().unwrap().drain_lost = Some(false);
+    let (code, out, steps) = update(&p, &mut stand, 0, VERSION);
+    assert!(out.starts_with("not updated: "), "{out}");
+    assert_eq!(code, ghorc::proto::exit::LATER);
+    assert!(steps.is_empty());
+
+    stand.state.lock().unwrap().drain_lost = Some(true);
+    let (code, out, steps) = update(&p, &mut stand, 0, VERSION);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(steps, ["Installer(false)", STARTED]);
+}
+
+#[test]
+fn a_drained_service_of_this_version_is_said_to_leave() {
+    let mut stand = Stand::new("leaves", VERSION);
+    let p = plan(&stand, "leaves");
+    stand.state.lock().unwrap().draining = true;
+    let (code, out, steps) = update(&p, &mut stand, 0, VERSION);
+    assert_eq!(code, 0);
+    assert!(out.contains("schtasks /run /tn ghorc-daemon"), "{out}");
+    assert!(steps.is_empty());
+}
+
+#[test]
+fn a_service_that_does_not_come_back_is_told_what_to_run() {
+    for (failed, words) in [(1, "ghorc-setup.exe again"), (3, "schtasks /run")] {
+        let name = format!("gone{failed}");
+        let mut stand = Stand::new(&name, "1.0.0");
+        let p = Plan {
+            wait: Duration::from_millis(20),
+            ..plan(&stand, &name)
+        };
+        let mut lines = Vec::new();
+        let exec: &mut Exec = &mut |step| {
+            if let Step::Installer(_) = step {
+                stand.down();
+                return Ok(failed);
+            }
+            Ok(1)
+        };
+        assert_eq!(run(&p, exec, &mut |line| lines.push(line)), 1);
+        assert!(lines.last().unwrap().contains(words), "{lines:?}");
+    }
 }
 
 #[test]

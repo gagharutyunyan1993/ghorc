@@ -108,7 +108,7 @@ fn exists(task: &str) -> bool {
 }
 
 /// One argument as the command line of Windows reads it back.
-fn quote_arg(s: &str) -> String {
+pub(crate) fn quote_arg(s: &str) -> String {
     if !s.is_empty() && !s.contains([' ', '\t', '"']) {
         return s.to_string();
     }
