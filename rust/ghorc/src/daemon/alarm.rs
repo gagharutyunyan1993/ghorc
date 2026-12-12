@@ -173,6 +173,9 @@ impl Alarm {
         log: &dyn Fn(&str),
     ) -> Result<()> {
         self.reap(core, log)?;
+        if self.cmd.is_empty() {
+            return Ok(()); // no command: nothing is noted on the alert
+        }
         self.called
             .retain(|_, at| now < at.saturating_add(self.repeat_ms));
         for mut a in core.store.alerts()? {

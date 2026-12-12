@@ -8,7 +8,7 @@ const ASLEEP_MS = 10_000;
 /** Finished runs keep their deadlines: they must not count as work still going. */
 const ACTIVE = ['queued', 'starting', 'running'];
 
-export function createPoller({ rpc, now, isVisible, onChange = () => {} }) {
+export function createPoller({ rpc, now, isVisible, onChange = () => {}, onEvent = () => {} }) {
   const state = {
     snapshot: null,
     okAt: null,
@@ -84,7 +84,10 @@ export function createPoller({ rpc, now, isVisible, onChange = () => {} }) {
       state.tasks.clear();
     }
     if (!result) return;
-    result.events.forEach(apply);
+    for (const event of result.events) {
+      apply(event);
+      onEvent(event);
+    }
     cursor = { after: result.events.at(-1)?.seq ?? cursor.after, epoch: result.epoch };
   }
 

@@ -1,6 +1,6 @@
 // What the main screen shows, built from what the poller holds (merged.md 3, decisions 3-5). No DOM: the
 // components only put these values into elements.
-import { level } from './level.js';
+import { alarmLine, level } from './level.js';
 import { clock, fill, problemKey } from './tray.js';
 
 export const FILTERS = ['all', 'attention', 'running', 'sessions', 'queued', 'finished'];
@@ -316,10 +316,11 @@ function verdict(answer, stopped, attention, now, t) {
         ? fill(t['verdict.stallIdle'], { ...first, time: clock(first.from) })
         : fill(t[problemKey(first)] ?? t['problem.other'], first),
     );
-    if (first.at) card.lines.push(fill(t['verdict.sent'], { time: clock(time(first.at)) }));
+    const alarm = alarmLine(first.notified, t);
+    if (alarm) card.lines.push(alarm);
     if (first.raised) card.right = fill(t['verdict.alarmSince'], { time: clock(first.raised) });
-    // The design has no advice for a service that keeps falling.
-    if (first.kind !== 'restarts') {
+    // The design has no advice for a service that keeps falling or a queue that is stuck.
+    if (first.kind !== 'restarts' && first.kind !== 'queue_stuck') {
       card.button = { action: 'help', label: t['verdict.help'] };
       card.help = fill(t[first.project ? 'verdict.helpProject' : 'verdict.helpService'], first);
     }

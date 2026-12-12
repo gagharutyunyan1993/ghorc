@@ -304,6 +304,9 @@ fn call_alarm(o: &ServerOptions, kind: &str, why: &str) -> Result<(), String> {
     let alert = json!({"kind": kind, "project": "", "message": why,
                        "since": rfc3339(now_ms()), "count": 1});
     let cmd = o.alarm_cmd.clone().unwrap_or_else(default_alarm_cmd);
+    if cmd.is_empty() {
+        return Err("no alarm command: pass --alarm-cmd".into());
+    }
     let daemon: Vec<(String, String)> = std::env::vars().collect();
     let env = run::build_env(None, "ghorc", "doctor", &daemon);
     let start =
