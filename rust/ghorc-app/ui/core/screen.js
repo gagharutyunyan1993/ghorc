@@ -254,7 +254,7 @@ function machine(snapshot, since, t) {
   const { slots, daemon, machine: m } = snapshot;
   const heavy = slots.heavy.holders.map((h) => (h.run_id ? `${h.project} · ${h.run_id}` : h.label));
   const items = [
-    { id: 'slots', label: t['machine.slots'], short: t['machine.slotsShort'], value: fill(t['machine.of'], { used: slots.used, total: slots.total }) },
+    { id: 'slots', label: t['machine.slots'], short: t['machine.slotsShort'], value: fill(t['machine.running'], { used: slots.used, total: slots.total }) },
     { id: 'heavy', label: t['machine.heavy'], value: heavy.join(', ') || t['machine.noHeavy'] },
   ];
   if (m) {
