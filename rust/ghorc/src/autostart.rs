@@ -212,7 +212,7 @@ fn check_args(prefix: &str, passed: &[String]) -> Vec<String> {
 
 /// The directory of an installed plugin is `.../plugins/cache/...` under any root (also a moved
 /// `CLAUDE_CONFIG_DIR`). An update removes it, so no task may name a program in it.
-fn in_plugin_cache(exe: &Path) -> bool {
+pub(crate) fn in_plugin_cache(exe: &Path) -> bool {
     let names: Vec<_> = exe
         .components()
         .map(|c| c.as_os_str().to_ascii_lowercase())
@@ -262,18 +262,27 @@ fn install(prefix: &str, passed: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// The `--pipe` of the daemon task, where its service listens; without one, the default.
-fn task_pipe(task: &str) -> Result<String, String> {
+/// The program of a task and its arguments, as `register` wrote them.
+pub(crate) fn task_exec(task: &str) -> Result<(String, Vec<String>), String> {
     let text = schtasks(&["/query", "/xml", "/tn", task])?;
     let Some((_, exec)) = text.split_once("<Exec>") else {
         return Err(format!("the definition of the task {task} cannot be read"));
     };
-    let args = exec.split_once("<Arguments>").map_or("", |(_, a)| a);
-    let args = args.split_once("</Arguments>").map_or("", |(a, _)| a);
-    // Back from `xml`, then from `quote_arg`.
-    let line = args.replace("&quot;", "\"").replace("&lt;", "<");
-    let line = line.replace("&gt;", ">").replace("&amp;", "&");
-    let mut words = split_args(&line).into_iter();
+    let field = |tag: &str| {
+        let value = exec.split_once(&format!("<{tag}>")).map_or("", |(_, a)| a);
+        let value = value
+            .split_once(&format!("</{tag}>"))
+            .map_or("", |(a, _)| a);
+        // Back from `xml`.
+        let value = value.replace("&quot;", "\"").replace("&lt;", "<");
+        value.replace("&gt;", ">").replace("&amp;", "&")
+    };
+    Ok((field("Command"), split_args(&field("Arguments"))))
+}
+
+/// The `--pipe` of the daemon task, where its service listens; without one, the default.
+fn task_pipe(task: &str) -> Result<String, String> {
+    let mut words = task_exec(task)?.1.into_iter();
     if !words.any(|w| w == "--pipe") {
         return Ok(transport::pipe_name());
     }
@@ -289,7 +298,8 @@ fn task_pipe(task: &str) -> Result<String, String> {
 /// Asked again after the `drain`, for an attempt that came in between.
 fn drain_idle(pipe: &str) -> Result<(), String> {
     let ask = |cmd: &str| {
-        ask(pipe, cmd).map_err(|e| format!("no answer on {pipe} ({e}); --force ends the service"))
+        ask(pipe, cmd, json!({}))
+            .map_err(|e| format!("no answer on {pipe} ({e}); --force ends the service"))
     };
     for drained in [false, true] {
         // Nothing listens: no service.
@@ -332,8 +342,8 @@ fn uninstall(pipe: Option<&String>, prefix: &str, force: bool) -> Result<(), Str
 }
 
 /// One request to the service on `pipe`: its result, or `None` when nothing listens there.
-fn ask(pipe: &str, cmd: &str) -> Result<Option<Value>, String> {
-    let req = json!({"proto": PROTO, "id": "doctor", "cmd": cmd, "args": {}});
+pub(crate) fn ask(pipe: &str, cmd: &str, args: Value) -> Result<Option<Value>, String> {
+    let req = json!({"proto": PROTO, "id": "doctor", "cmd": cmd, "args": args});
     let wait = (Duration::from_secs(2), Duration::from_secs(5));
     let frame = match transport::call_with(pipe, req.to_string().as_bytes(), wait.0, wait.1) {
         Err(CallError::NoDaemon) => return Ok(None),
@@ -349,7 +359,7 @@ fn ask(pipe: &str, cmd: &str) -> Result<Option<Value>, String> {
 /// `hello` and `status` of the service: its starts in 24 hours and, for a service of another
 /// build, what to say of it.
 fn probe(pipe: &str) -> Result<(u64, Option<String>), String> {
-    let get = |cmd| ask(pipe, cmd)?.ok_or_else(|| CallError::NoDaemon.to_string());
+    let get = |cmd| ask(pipe, cmd, json!({}))?.ok_or_else(|| CallError::NoDaemon.to_string());
     let other = crate::version_note(&get("hello")?);
     let starts = &get("status")?["daemon"]["restarts_24h"];
     Ok((starts.as_u64().unwrap_or(0), other))

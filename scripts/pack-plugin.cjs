@@ -10,7 +10,9 @@
 //   tree-a/                    branch `release/2.0` of way A: the plugin and a marketplace with "source": "./"
 //   tree-g/                    the same branch of way G: a marketplace with the zip URL (--url) and its sha256
 // The binary must report VERSION: cargo builds it with that version in rust/Cargo.toml.
-// Usage: node scripts/pack-plugin.cjs --release VERSION [--out DIR] [--bin ghorc.exe] [--url ZIP-URL]
+// The installer of the same build goes beside it as bin/ghorc-setup.exe, for `ghorc update` (docs/v2/update.md):
+// its file name carries the version, ghorc_VERSION_x64-setup.exe.
+// Usage: node scripts/pack-plugin.cjs --release VERSION [--out DIR] [--bin ghorc.exe] [--setup FILE] [--url ZIP-URL]
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -163,16 +165,23 @@ const readme = (version) => `# ghorc ${version}
 ghorc 2.0 is for Windows 11 only. First run the installer of the same release (the service and the window), then add the
 plugin: the marketplace \`${MARKETPLACE}\` from the branch \`${BRANCH}\`, the plugin \`ghorc@${MARKETPLACE}\`.
 
+Later releases: update the plugin, then press "update" in the window or run its \`ghorc update\`; the installer it
+runs is \`bin/ghorc-setup.exe\` of the plugin.
+
 Only one of \`ghorc@ghorc\` (1.1.x) and \`ghorc@${MARKETPLACE}\` may be enabled. To go back:
 \`claude plugin disable ghorc@${MARKETPLACE} --scope user\`, then \`claude plugin enable ghorc@ghorc --scope user\`.
 `;
 
-async function release({ version, out, bin = BIN, url, reported = binaryVersion } = {}) {
+async function release({ version, out, bin = BIN, setup, url, reported = binaryVersion } = {}) {
   if (!/^\d+\.\d+\.\d+(-rc\.\d+)?$/.test(version || '')) throw new Error(`not a release version (X.Y.Z or X.Y.Z-rc.N): ${version}`);
   out = path.resolve(out || path.join(REPO, 'dist', version));
   if (!fs.existsSync(bin)) throw new Error(`no binary ${bin}: build it with cargo build --release -p ghorc`);
   const found = await reported(path.resolve(bin));
   if (found !== version) throw new Error(`${bin} is version ${found}, not ${version}: set the version in rust/Cargo.toml and build again`);
+  const setupName = `ghorc_${version}_x64-setup.exe`;
+  setup = setup || path.join(REPO, 'rust', 'target', 'release', 'bundle', 'nsis', setupName);
+  if (path.basename(setup) !== setupName) throw new Error(`the installer of ${version} is ${setupName}, not ${path.basename(setup)}`);
+  if (!fs.existsSync(setup)) throw new Error(`no installer ${setup}: build it with npm run installer`);
   const git = spawnSync('git', ['ls-files', '-z', '--', ...RELEASE_PARTS], { cwd: REPO, encoding: 'utf8', maxBuffer: 1 << 26 });
   if (git.status !== 0) throw new Error(`git ls-files failed: ${git.stderr || git.error}`);
   const manifest = { ...readJson(path.join(REPO, PARTS[0])), version };
@@ -184,6 +193,7 @@ async function release({ version, out, bin = BIN, url, reported = binaryVersion 
   for (const f of git.stdout.split('\0').filter((f) => f && !RELEASE_SKIP.has(f))) files.set(f, fs.readFileSync(path.join(REPO, f)));
   files.set(PARTS[0], Buffer.from(json(manifest)));
   files.set('bin/ghorc.exe', fs.readFileSync(bin));
+  files.set('bin/ghorc-setup.exe', fs.readFileSync(setup));
   files.set('README.md', Buffer.from(readme(version)));
   const sorted = [...files].sort(([a], [b]) => (a < b ? -1 : 1));
 
@@ -221,14 +231,14 @@ module.exports = { pack, release, missingCommands, VERSION };
 if (require.main === module) {
   const args = process.argv.slice(2);
   const options = {};
-  const keys = { '--out': 'out', '--bin': 'bin', '--release': 'version', '--url': 'url' };
+  const keys = { '--out': 'out', '--bin': 'bin', '--setup': 'setup', '--release': 'version', '--url': 'url' };
   let usage = false;
   for (let i = 0; i < args.length; i += 2) {
     if (!keys[args[i]] || !args[i + 1]) usage = true;
     else options[keys[args[i]]] = args[i + 1];
   }
-  if (usage || (options.url && !options.version)) {
-    console.error('usage: node scripts/pack-plugin.cjs [--release VERSION [--url ZIP-URL]] [--out DIR] [--bin ghorc.exe]');
+  if (usage || ((options.url || options.setup) && !options.version)) {
+    console.error('usage: node scripts/pack-plugin.cjs [--release VERSION [--setup FILE] [--url ZIP-URL]] [--out DIR] [--bin ghorc.exe]');
     process.exit(2);
   }
   const done = options.version
