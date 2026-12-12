@@ -343,7 +343,7 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
                         }
                     }
                     drain_over(
-                        c.drained().unwrap_or(false),
+                        c.drained(clock.now()).unwrap_or(false),
                         exec.live_count(),
                         &mut since,
                         Instant::now(),
