@@ -1,5 +1,5 @@
-// The polling of the service (window-plan.md, section 2): `status` every second, `events` with a
-// cursor every two, `list` only while the window is visible. No DOM; time and `rpc` come from outside.
+// The polling of the service (window-plan.md, section 2): `status` every second while the window is
+// visible and every two while hidden, `events` with a cursor every two, `list` only while visible. No DOM; time and `rpc` come from outside.
 import { runKey } from './level.js';
 
 export const TICK_MS = 1_000;
@@ -118,8 +118,10 @@ export function createPoller({ rpc, now, isVisible, onChange = () => {} }) {
       for (const key of ['okAt', 'startedAt', 'mismatchAt']) if (state[key] !== null) state[key] += slept;
     }
     ticked = t;
-    const jobs = [once(status)];
-    if (count++ % 2 === 0) jobs.push(once(events), once(list));
+    const second = count++ % 2 === 0;
+    const jobs = [];
+    if (visible || second) jobs.push(once(status));
+    if (second) jobs.push(once(events), once(list));
     return Promise.all(jobs);
   }
 

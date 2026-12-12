@@ -33,13 +33,13 @@ const status = (over = {}) => ({
 const defaults = (method) =>
   method === 'status' ? status() : method === 'events' ? { events: [], epoch: 'e1' } : { runs: [] };
 
-test('status every second, events every two, list only while the window is visible', async () => {
+test('hidden: status and events every two seconds; visible: status every second, and the list', async () => {
   const { world, run, made } = setup();
   await run(10);
-  assert.deepEqual([made('status').length, made('events').length, made('list').length], [10, 4, 0]);
+  assert.deepEqual([made('status').length, made('events').length, made('list').length], [5, 4, 0]);
   world.visible = true;
   await run(10);
-  assert.equal(made('list').length, 5);
+  assert.deepEqual([made('status').length, made('list').length], [15, 5]);
 });
 
 test('a hidden window is asked about rarely; the page showing it starts the list at once', async () => {
@@ -62,6 +62,19 @@ test('a hidden window is asked about rarely; the page showing it starts the list
   assert.equal(methods.filter((m) => m === 'list').length, 1);
 });
 
+test('the status interval is 2 s while hidden and 1 s while visible', async () => {
+  const { world, run, poller } = setup();
+  const times = [];
+  world.answers.status = () => void times.push(world.t);
+  const gaps = () => [...new Set(times.splice(0).map((t, i, all) => t - all[i - 1]).slice(1))];
+  await run(60);
+  assert.deepEqual(gaps(), [2000]);
+  poller.shown();
+  world.visible = true;
+  await run(20);
+  assert.deepEqual(gaps(), [1000]);
+});
+
 test('the cursor starts at latest_seq, follows the events and jumps after cursor_expired', async () => {
   const { world, run, made, poller } = setup();
   world.answers.events = ({ after }) =>
@@ -80,7 +93,12 @@ test('the cursor starts at latest_seq, follows the events and jumps after cursor
   await run(2);
   assert.deepEqual(made('events').at(-1), { after: 40, epoch: 'e1' });
   world.answers.status = () => ({ ok: true, result: status({ epoch: 'e2', latest_seq: 3 }) });
-  await run(3);
+  // The service refuses a cursor of the old database, as it does when both are asked in one tick.
+  world.answers.events = ({ epoch }) =>
+    epoch === 'e2'
+      ? { ok: true, result: { events: [], epoch: 'e2' } }
+      : { ok: false, error: { code: 'cursor_expired', details: { latest_seq: 3, epoch: 'e2' } } };
+  await run(4);
   assert.deepEqual(made('events').at(-1), { after: 3, epoch: 'e2' });
 });
 
@@ -112,8 +130,10 @@ test('version_mismatch is "updating"; an answer clears it', async () => {
 
 test('a call in flight is not repeated, and a sleeping machine is not a silent service', async () => {
   const { world, poller, made, run } = setup();
-  await run(1);
+  await run(2);
   world.answers.status = () => new Promise(() => {});
+  // Two ticks on which `status` is due, the first still in flight.
+  poller.tick();
   poller.tick();
   poller.tick();
   assert.equal(made('status').length, 2);
