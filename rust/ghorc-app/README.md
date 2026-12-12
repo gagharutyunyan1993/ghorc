@@ -14,3 +14,7 @@ cargo tauri build                           # the NSIS installer for the current
 `ghorc-app --tray` starts with the window hidden. All text of the window is in `ui/strings.json`.
 The journal is `ghorc-app.log` in `GHORC_HOME` (default `%LOCALAPPDATA%\ghorc`); with `GHORC_APP_TRACE`
 set it has a line for every `rpc`.
+
+The installer puts the window into `%LOCALAPPDATA%\Programs\ghorc-app`; Start menu and toasts name it
+`ghorc` (`productName`), the exe stays `ghorc-app.exe` (`ghorc.exe` is the CLI). An uninstall removes
+the files, the shortcut, the autostart entry and the WebView2 profile; an update keeps the last two.

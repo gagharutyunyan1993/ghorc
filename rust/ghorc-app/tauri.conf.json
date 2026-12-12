@@ -1,5 +1,6 @@
 {
-  "productName": "ghorc-app",
+  "productName": "ghorc",
+  "mainBinaryName": "ghorc-app",
   "identifier": "dev.ghorc.desktop",
   "build": { "frontendDist": "ui" },
   "app": {
