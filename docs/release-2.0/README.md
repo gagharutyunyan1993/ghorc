@@ -13,10 +13,10 @@ ghorc 2.0 — только для Windows 11. Фоновая служба ста
    предупреждает, нажмите «Подробнее → Выполнить в любом случае».
 2. Из каталога `%LOCALAPPDATA%\Programs\ghorc-app` выполните `.\ghorc.exe install`, затем
    `schtasks /run /tn ghorc-daemon` и проверьте `.\ghorc.exe hello`: `daemon_version` должна быть {{version}}.
-3. Добавьте маркетплейс `{{marketplace}}` из ветки `{{branch}}` и выполните
-   `claude plugin install ghorc@{{marketplace}}`.
+3. Добавьте маркетплейс `{{marketplace}}`: `claude plugin marketplace add gagharutyunyan1993/ghorc#{{branch}}`,
+   затем `claude plugin install ghorc@{{marketplace}}`.
 
-Включена только одна из записей: `ghorc@ghorc` (1.1.x) или `ghorc@{{marketplace}}`. Если `ghorc@ghorc` включён
+Включайте только одну из записей: `ghorc@ghorc` (1.1.x) или `ghorc@{{marketplace}}`. Если `ghorc@ghorc` включён
 настройками проекта, отключите его там: они сильнее пользовательских.
 
 Откат: `claude plugin disable ghorc@{{marketplace}} --scope user`, затем
@@ -59,8 +59,8 @@ ghorc 2.0 is for Windows 11 only. A background service queues, starts and watche
    you, choose "More info → Run anyway".
 2. In `%LOCALAPPDATA%\Programs\ghorc-app` run `.\ghorc.exe install`, then `schtasks /run /tn ghorc-daemon`, and check
    with `.\ghorc.exe hello` that `daemon_version` is {{version}}.
-3. Add the marketplace `{{marketplace}}` from the branch `{{branch}}`, then run
-   `claude plugin install ghorc@{{marketplace}}`.
+3. Add the marketplace `{{marketplace}}`: `claude plugin marketplace add gagharutyunyan1993/ghorc#{{branch}}`,
+   then `claude plugin install ghorc@{{marketplace}}`.
 
 Keep only one of `ghorc@ghorc` (1.1.x) and `ghorc@{{marketplace}}` enabled. If a project's settings enable
 `ghorc@ghorc`, turn it off there, as they override your user settings.
