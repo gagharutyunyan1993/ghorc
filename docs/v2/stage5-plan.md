@@ -14,11 +14,11 @@
   (code.claude.com/docs/en/plugins/loading, «Name conflicts»; …/plugins/cli-reference).
 - [Д2] В `claude -p --output-format stream-json --verbose` событие `system`/`init` перечисляет загруженные `plugins`,
   `skills` и `apiKeySource` (…/plugins/org «Confirm the rollout»; …/agent-sdk/typescript `ApiKeySource`).
-- [Д3] `apiKeySource` бывает `ANTHROPIC_API_KEY`, `apiKeyHelper`, `/login managed key`, `none`; вход через claude.ai — `none`.
+- [Д3] `apiKeySource` бывает `ANTHROPIC_API_KEY`, `apiKeyHelper`, `/login managed key`, `none`; вход по подписке Claude — `none`.
 - [Д4] Хук с `args` запускается без оболочки, `${CLAUDE_PLUGIN_ROOT}` подставляется в `command` и в `args`;
   `onFailure: "block"` — с v2.1.295 (…/hooks, «Exec form», «Command hook fields»).
-- [Д5] Коннекторы claude.ai выключаются `ENABLE_CLAUDEAI_MCP_SERVERS=false` или настройкой `disableClaudeAiConnectors:
-  true` в любом файле настроек; на серверы из `--mcp-config` это не действует (…/mcp «Disable claude.ai connectors»,
+- [Д5] Коннекторы веб-аккаунта Claude выключаются `ENABLE_CLAUDEAI_MCP_SERVERS=false` или настройкой `disableClaudeAiConnectors:
+  true` в любом файле настроек; на серверы из `--mcp-config` это не действует (…/mcp «Disable … connectors»,
   …/settings-reference, …/env-vars).
 - [Д6] `enabledPlugins` проекта старше пользовательского, `settings.local.json` старше проекта, managed старше всех
   (…/plugins/loading «Find where a plugin is enabled», …/settings-reference `enabledPlugins`).
