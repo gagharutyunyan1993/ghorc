@@ -5,7 +5,6 @@ export const STALE_MS = 5_000;
 export const UNREACHABLE_MS = 30_000;
 export const DEAD_MS = 300_000;
 const HEARTBEAT_RED_MS = 240_000;
-const IDLE_MS = 600_000;
 
 const time = (iso) => (iso ? Date.parse(iso) : NaN);
 const minutes = (ms) => Math.max(0, Math.floor(ms / 60_000));
@@ -19,10 +18,10 @@ function problem(alert, snapshot, tasks, now) {
   const since = time(alert.since);
   const base = { kind: alert.kind, project: alert.project ?? '', at: alert.notified?.last_at ?? null };
   switch (alert.kind) {
+    // `since` of the service is when the condition began, not when the alert was raised.
     case 'engine_idle':
-      return { ...base, red: true, minutes: minutes(now - since + IDLE_MS) };
     case 'queue_stuck':
-      return { ...base, red: true, minutes: minutes(now - since) + 1 };
+      return { ...base, red: true, minutes: minutes(now - since) };
     case 'engine_heartbeat_missed': {
       const engine = snapshot.engines?.find((e) => e.project === alert.project);
       const silent = now - (time(engine?.last_heartbeat_at) || since - HEARTBEAT_RED_MS);
@@ -73,8 +72,9 @@ export function level(state, now) {
   const answer = (name, dots = false) => ({ level: name, dots, age, okAt: state.okAt, seen });
   if (state.mismatchAt !== null && now - state.mismatchAt < DEAD_MS) return answer('updating');
   if (age >= DEAD_MS) {
-    const planned = seen?.closing && seen.counts.running === 0;
-    return answer(planned ? 'unreachable' : 'dead');
+    // A service that was closing and then went away has left as planned, whatever still ran in
+    // the last snapshot: it exits right after its last task, too soon to be seen with none.
+    return answer(seen?.closing ? 'unreachable' : 'dead');
   }
   if (age >= UNREACHABLE_MS) return answer('unreachable');
   if (!seen) return answer('starting', age >= STALE_MS);

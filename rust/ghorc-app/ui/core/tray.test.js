@@ -8,6 +8,8 @@ const strings = JSON.parse(readFileSync(new URL('../strings.json', import.meta.u
 
 function fakes() {
   const log = [];
+  // A test may replace a step of the tray to make it slow or fail.
+  const hooks = { built: 0 };
   let on = false;
   let menu;
   const autostart = {
@@ -16,23 +18,23 @@ function fakes() {
     isEnabled: async () => on,
   };
   const handle = {
-    setIcon: async () => log.push('setIcon'),
-    setTooltip: async (text) => log.push(`tooltip ${text}`),
+    setIcon: async () => { await hooks.setIcon?.(); log.push('setIcon'); },
+    setTooltip: async (text) => { await hooks.setTooltip?.(); log.push(`tooltip ${text}`); },
     setMenu: async () => log.push('setMenu'),
   };
   const api = {
     TrayIcon: {
       removeById: async () => log.push('remove'),
-      new: async () => { log.push('tray'); return handle; },
+      new: async () => { await hooks.new?.(); log.push('tray'); return handle; },
     },
-    Menu: { new: async ({ items }) => { menu = items; return { close: async () => log.push('close') }; } },
+    Menu: { new: async ({ items }) => { menu = items; hooks.built++; return { close: async () => log.push('close') }; } },
     Image: { new: async (rgba, w) => ({ w }) },
   };
   const tray = createTray({
     api, autostart, strings, open: () => {}, quit: () => log.push('quit'), look: () => ({ dark: true, scale: 1 }),
   });
   const item = (id) => menu.find((i) => i.id?.startsWith(`${id}-`));
-  return { log, tray, autostart, item };
+  return { log, hooks, tray, autostart, item };
 }
 
 const picture = { icon: 'ok', dots: false, tooltip: 'a', now: 'n', was: null, items: [] };
@@ -66,6 +68,35 @@ test('the autostart item switches the entry and the mark', async () => {
   await new Promise((done) => setImmediate(done));
   assert.equal(await autostart.isEnabled(), true);
   assert.equal(item('autostart').checked, true);
+});
+
+test('a rebuild asked for while an update runs is not lost', async () => {
+  const { tray, autostart, item, hooks } = fakes();
+  await tray.update(picture);
+  let release;
+  hooks.setTooltip = () => new Promise((done) => { release = done; });
+  const running = tray.update({ ...picture, tooltip: 'b' });
+  await new Promise((done) => setImmediate(done));
+  await autostart.enable();
+  const refreshed = tray.refreshMenu();
+  release();
+  await Promise.all([running, refreshed]);
+  assert.equal(item('autostart').checked, true);
+});
+
+test('a menu that could not be put on the tray is closed', async () => {
+  const { tray, hooks, log } = fakes();
+  const fail = () => Promise.reject(new Error('no tray'));
+  const closed = () => log.filter((line) => line === 'close').length;
+  hooks.new = fail;
+  await tray.update(picture);
+  await tray.update(picture);
+  assert.deepEqual([hooks.built, closed()], [2, 2]);
+  delete hooks.new;
+  await tray.update(picture);
+  hooks.setIcon = fail;
+  await tray.update({ ...picture, icon: 'stall', now: 'm' });
+  assert.deepEqual([hooks.built, closed()], [4, 3]);
 });
 
 test('autostart is set at the first start only', async () => {
