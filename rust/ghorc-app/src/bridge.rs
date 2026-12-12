@@ -1,5 +1,5 @@
-//! The one way from the page to the service (window-plan.md, section 2): five read-or-cancel methods
-//! of protocol 1, their keys and page sizes checked here, sent over the owner-checked pipe of `ghorc`.
+//! The one way from the page to the service (window-plan.md, section 2): seven methods of protocol 1
+//! (reads, `cancel`, `set_limits`), their keys and page sizes checked here, sent over the owner-checked pipe of `ghorc`.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -9,7 +9,15 @@ use serde_json::{Value, json};
 
 use crate::strings;
 
-const METHODS: [&str; 5] = ["status", "events", "list", "logs", "cancel"];
+const METHODS: [&str; 7] = [
+    "status",
+    "events",
+    "list",
+    "logs",
+    "cancel",
+    "limits",
+    "set_limits",
+];
 /// Together under 5 s, so that a silent service is an error and not a waiting page.
 const CONNECT_WAIT: Duration = Duration::from_secs(1);
 const REPLY_WAIT: Duration = Duration::from_secs(3);
