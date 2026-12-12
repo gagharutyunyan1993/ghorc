@@ -34,7 +34,8 @@ const EVENT_WINDOW: usize = 10_000;
 pub const MAX_CONNECTIONS: usize = 32;
 /// After the last outcome of a `drain` the trees get this long to leave their Job; then the
 /// service leaves anyway (the Job kills what is left when it closes).
-const DRAIN_TREES_WAIT: Duration = Duration::from_secs(60);
+/// A run whose tree is stuck is written `finished` this long after its outcome, too.
+pub(super) const DRAIN_TREES_WAIT: Duration = Duration::from_secs(60);
 /// The write-ahead log is folded into the database and emptied this often.
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(300);
 const LOG_MAX_BYTES: u64 = 1 << 20;

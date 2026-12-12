@@ -737,6 +737,7 @@ fn writes_need_atomic<S: Store>(make: Make<S>) {
         expire_at_ms: None,
         finished_ms: None,
         cancel_reason: None,
+        decided: None,
         env: None,
         stdin: None,
     };

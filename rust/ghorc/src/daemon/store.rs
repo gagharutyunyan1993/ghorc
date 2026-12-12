@@ -155,6 +155,9 @@ pub struct RunRow {
     pub finished_ms: Option<u64>,
     /// Reason given to the first `cancel` that reached a started run.
     pub cancel_reason: Option<String>,
+    /// The outcome of a started run that is not `finished` yet (its tree is not gone). No
+    /// client sees it; the restart pass takes it over. Absent in a row of an older daemon.
+    pub decided: Option<Outcome>,
     /// Kept until the run finishes: a queued run may start after a daemon restart.
     pub env: Option<EnvSpec>,
     pub stdin: Option<StdinRef>,
@@ -524,6 +527,7 @@ pub trait Store: Sized {
                 expire_at_ms,
                 finished_ms: None,
                 cancel_reason: None,
+                decided: None,
                 env,
                 stdin,
             };
@@ -700,7 +704,8 @@ pub trait Store: Sized {
     /// A daemon starts (section 1.7 of the plan, section 5.4 of the protocol), in one
     /// transaction and before any request: counts the start, `starting` -> `interrupted` /
     /// `daemon_restart`, `running` -> `interrupted` / `daemon_stopped` (either one with a cancel
-    /// written before: `cancelled`, as `finish_run` does), a queued run past
+    /// written before: `cancelled`, as `finish_run` does; else with an outcome decided before:
+    /// that outcome), a queued run past
     /// `start_within_s` -> `expired`; `finished_at` is `now_ms`. Other queued runs stay.
     fn start_daemon(&mut self, now_ms: u64) -> Result<DaemonStart> {
         self.atomic(|s| {
@@ -723,12 +728,12 @@ pub trait Store: Sized {
                     RunState::Starting | RunState::Running if cancelled => Outcome::Cancelled {
                         reason: row.cancel_reason.clone(),
                     },
-                    RunState::Starting => Outcome::Interrupted {
+                    RunState::Starting => row.decided.take().unwrap_or(Outcome::Interrupted {
                         reason: InterruptReason::DaemonRestart,
-                    },
-                    RunState::Running => Outcome::Interrupted {
+                    }),
+                    RunState::Running => row.decided.take().unwrap_or(Outcome::Interrupted {
                         reason: InterruptReason::DaemonStopped,
-                    },
+                    }),
                     _ => match row.expire_at_ms {
                         Some(at) if at <= now_ms => Outcome::Expired {
                             start_within_s: row.rec.start_within_s.unwrap_or(0),
