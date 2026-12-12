@@ -17,6 +17,7 @@ export function createPoller({ rpc, now, isVisible, onChange = () => {} }) {
     drainingSince: null,
     tasks: new Map(),
     list: null,
+    finished: null,
   };
   let cursor = null;
   let ticked = null;
@@ -103,6 +104,9 @@ export function createPoller({ rpc, now, isVisible, onChange = () => {} }) {
         silent_since: run.silent_since,
       });
     }
+    // Asked apart, so old finished runs never push an unfinished one out of the answer.
+    const done = await call('list', { states: ['finished'] });
+    if (done.result) state.finished = done.result;
   }
 
   // One call of a kind at a time: a slow service is not asked twice.
