@@ -150,8 +150,11 @@ fn main() -> ExitCode {
             let count = opts.get("count").copied();
             let mut i = 0u64;
             while count.is_none_or(|c| i < c) {
-                println!("tick {i}");
-                i += 1;
+                // `--batch` lines per pause: a flood at a known rate.
+                for _ in 0..opt("batch", 1) {
+                    println!("tick {i}");
+                    i += 1;
+                }
                 sleep(ms(opt("every-ms", 100)));
             }
         }

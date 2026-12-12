@@ -7,7 +7,7 @@ import { sessionChip } from '../core/screen.js';
 import { fill } from '../core/tray.js';
 
 /** The output is read at most this often while the panel is on the screen (A31). */
-const REFRESH_MS = 250;
+const REFRESH_MS = 1_000;
 const NO_ANSWER = ['no_daemon', 'busy', 'lost'];
 
 export function createTask({ poller, strings, rpc, copy, now, render, closed }) {
