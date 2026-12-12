@@ -117,7 +117,8 @@ test('icons: every state at every size, distinct, also in high contrast', () => 
   assert.deepEqual([1, 1.25, 1.5, 2, 3].map(iconSize), [16, 20, 24, 32, 32]);
   for (const contrast of [false, true]) {
     for (const size of SIZES) {
-      const states = STATES.filter((s) => s !== 'app');
+      // In high contrast `ok` and the sign differ by their shapes, there is no colour to tell them by.
+      const states = contrast ? STATES : STATES.filter((s) => s !== 'app');
       const all = new Set(states.map((s) => Buffer.from(pixels(s, size, { contrast })).toString('base64')));
       assert.equal(all.size, states.length);
       assert.notDeepEqual(pixels('ok', size, { contrast, dots: true }), pixels('ok', size, { contrast }));
@@ -152,7 +153,7 @@ test('icons: the generated files are what the masters make', async () => {
 test('icons: the masters are plain flat shapes with few colours', () => {
   const src = new URL('../../icons/src/', import.meta.url);
   const names = readdirSync(src, { recursive: true }).map(String).filter((n) => n.endsWith('.svg'));
-  assert.equal(names.length, 16);
+  assert.equal(names.length, 17);
   for (const name of names) {
     const text = readFileSync(new URL(name.replaceAll('\\', '/'), src), 'utf8').replace(/<!--[\s\S]*?-->/g, '');
     const tags = new Set([...text.matchAll(/<([A-Za-z]+)/g)].map((m) => m[1]));

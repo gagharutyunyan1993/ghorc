@@ -1,6 +1,6 @@
 # ghorc-app
 
-![ghorc](../../docs/v2/logo.png)
+![ghorc](icons/logo.png)
 
 The desktop window of ghorc (Tauri 2): tray icon, toasts and screens. Plan: `docs/v2/window-plan.md`.
 
