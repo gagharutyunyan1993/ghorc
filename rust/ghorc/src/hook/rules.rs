@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use super::config::Config;
 use super::shell::{self, Command, Verdict};
 use super::{Decision, cannot_decide};
+use crate::daemon::server::IN_ATTEMPT;
 use crate::proto::{ENV_PIPE, PROTO};
 
 /// The rules in plan order; the first deny is the answer. `tmp` is the ghorc temporary directory,
@@ -99,7 +100,14 @@ fn in_attempt(var: &dyn Fn(&str) -> Option<String>) -> bool {
     crate::transport::call_with(&pipe, request.to_string().as_bytes(), wait, wait)
         .ok()
         .and_then(|a| serde_json::from_slice::<Value>(&a).ok())
-        .is_some_and(|a| a["error"]["code"] == "invalid_request")
+        .is_some_and(|a| refused_as_attempt(&a))
+}
+
+/// A client the daemon could not check gets the same code, so the text decides.
+fn refused_as_attempt(answer: &Value) -> bool {
+    let error = &answer["error"];
+    let text = error["message"].as_str().unwrap_or_default();
+    error["code"] == "invalid_request" && text.starts_with(IN_ATTEMPT)
 }
 
 /// JS truthiness of an input field.
@@ -169,6 +177,17 @@ mod tests {
             agent_guard: on,
             heavy: Default::default(),
         }
+    }
+
+    #[test]
+    fn an_unchecked_client_is_not_an_attempt() {
+        let answer = |who: &str| {
+            json!({"error": {"code": "invalid_request",
+                "message": format!("{who} may only read: unhold is refused")}})
+        };
+        assert!(refused_as_attempt(&answer(IN_ATTEMPT)));
+        let unchecked = answer("a client that could not be checked");
+        assert!(!refused_as_attempt(&unchecked));
     }
 
     #[test]

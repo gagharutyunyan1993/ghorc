@@ -171,6 +171,18 @@ fn p4_slot_wrapper_hides_only_with_slot_heavy() {
 }
 
 #[test]
+fn p4_denial_names_no_missing_command() {
+    let c = cfg(json!({"heavyCommands": ["^make full"]}), None);
+    let Verdict::Deny(why) = heavy(&read("make full", false), &c, true) else {
+        panic!("not denied");
+    };
+    assert!(
+        why.contains("to the lead") && !why.contains("ghorc run"),
+        "{why}"
+    );
+}
+
+#[test]
 fn p4_invalid_config_denies_everyone_the_valid_and_builtin_patterns() {
     let c = cfg(
         json!({"heavyCommands": ["^make full", "(", "^z\\d"]}),

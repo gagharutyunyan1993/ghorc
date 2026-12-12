@@ -244,14 +244,23 @@ fn log_request(log: &ServiceLog, frame: &[u8], name: Option<&str>, answer: &[u8]
     log.line(&format!("req id={id} cmd={cmd} key={key} -> {code}"));
 }
 
+/// Who is refused a change. The hook tells an attempt's process by the first one.
+pub(crate) const IN_ATTEMPT: &str = "a process of a running attempt";
+const UNCHECKED: &str = "a client that could not be checked";
+
 /// Whether the client of the pipe may change anything: not a process of a running attempt
-/// (stage 5, B1). A client that cannot be checked may not, and the log says why.
-fn may_control(exec: &exec::Executor, client: std::io::Result<u32>, log: &ServiceLog) -> bool {
+/// (stage 5, B1). A client that cannot be checked may not either, and the log says why.
+fn may_control(
+    exec: &exec::Executor,
+    client: std::io::Result<u32>,
+    log: &ServiceLog,
+) -> Result<(), &'static str> {
     match client.and_then(|pid| exec.runs_in_attempt(pid)) {
-        Ok(inside) => !inside,
+        Ok(false) => Ok(()),
+        Ok(true) => Err(IN_ATTEMPT),
         Err(e) => {
             log.line(&format!("client not checked, read only: {e}"));
-            false
+            Err(UNCHECKED)
         }
     }
 }
@@ -446,14 +455,11 @@ mod tests {
         let log = ServiceLog::new(file.clone(), LOG_MAX_BYTES);
         let ex = exec::Executor::new(exec::Config::new(dir.join("runs")), Arc::new(Quiet));
         // Ourselves: a running process, no attempt.
-        assert!(may_control(&ex, Ok(std::process::id()), &log));
+        assert_eq!(may_control(&ex, Ok(std::process::id()), &log), Ok(()));
         // No PID, and a PID that names no process (they are multiples of 4).
-        assert!(!may_control(
-            &ex,
-            Err(std::io::Error::other("no pid")),
-            &log
-        ));
-        assert!(!may_control(&ex, Ok(u32::MAX), &log));
+        let no_pid = Err(std::io::Error::other("no pid"));
+        assert_eq!(may_control(&ex, no_pid, &log), Err(UNCHECKED));
+        assert_eq!(may_control(&ex, Ok(u32::MAX), &log), Err(UNCHECKED));
         let text = std::fs::read_to_string(&file).unwrap();
         assert_eq!(
             text.matches("client not checked, read only: ").count(),

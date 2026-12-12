@@ -84,7 +84,7 @@ fn deny_heavy(invalid: bool) -> Verdict {
         "heavy-command rules cannot be trusted while the config is invalid: fix .claude/ghorc.json (ghorc check-config)."
             .to_string()
     } else {
-        "only the lead runs heavy checks; an agent runs one as ghorc run --slot heavy -- <command>."
+        "only the lead runs heavy checks: hand the command to the lead (or to a ghorc attempt with slot heavy)."
             .to_string()
     })
 }

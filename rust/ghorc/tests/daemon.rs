@@ -836,7 +836,6 @@ fn a_client_inside_an_attempt_may_only_read() {
     }
 }
 
-/// The record of `id`, read with no pause the moment its end shows, by state or by event.
 /// `ghorc hook PreToolUse` on a heavy command of a subagent: in the Job of an attempt it passes
 /// with no lease; outside, a forged `GHORC_RUN_ID` changes nothing and a lease is still given.
 #[test]
@@ -895,6 +894,7 @@ fn a_heavy_command_needs_no_lease_inside_an_attempt_only() {
     assert_eq!(held["result"]["lease"]["state"], "held", "{held}");
 }
 
+/// The record of `id`, read with no pause the moment its end shows, by state or by event.
 fn record_at_its_end(pipe: &str, id: &str) -> Value {
     let end = Instant::now() + LONG;
     loop {
