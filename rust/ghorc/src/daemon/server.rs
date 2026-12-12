@@ -298,7 +298,8 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
     let db = o.home.join("ghorc.db");
     let store = SqliteStore::open(&db, EVENT_WINDOW, clock.now())
         .map_err(|e| fail(format!("database: {e}")))?;
-    let real = RealExec::new(exec::Config::new(o.home.join("runs")));
+    let mut real = RealExec::new(exec::Config::new(o.home.join("runs")));
+    real.pipe = Some(o.pipe.clone());
     let exec = Arc::clone(&real.exec);
     let attempts = Arc::clone(&real.exec);
     let host = SystemHost;

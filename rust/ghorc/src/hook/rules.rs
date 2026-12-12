@@ -2,12 +2,14 @@
 //! port of `agent-guard.cjs`, with O16 and O17), P7 (`read_guard`).
 
 use std::path::Path;
+use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::config::Config;
 use super::shell::{self, Command, Verdict};
 use super::{Decision, cannot_decide};
+use crate::proto::{ENV_PIPE, PROTO};
 
 /// The rules in plan order; the first deny is the answer. `tmp` is the ghorc temporary directory,
 /// `proc_cwd` the directory of this process (a relative `cwd` of the input is read from it).
@@ -73,11 +75,31 @@ fn command_rules(
     }
     match shell::heavy(&c, cfg, sub) {
         Verdict::Pass => {}
+        // an attempt took its slot at `submit` and may not `hold` another one (S6-2)
+        Verdict::Deny(_) if cfg.invalid.is_none() && in_attempt(var) => {}
         Verdict::Deny(why) => return Some(Decision::Deny(4, "heavy-check-guard", why)),
         Verdict::Undecided(what) => return Some(cannot_decide(&what)),
     }
     let why = shell::git(&c, git.as_deref()?)?;
     Some(Decision::Deny(5, "git-guard", why))
+}
+
+/// Whether this process is one of a running attempt. Anybody can set `GHORC_RUN_ID`, so the daemon
+/// is asked: it holds the attempt's Job and refuses its processes a change (B1). The request frees
+/// a lease nobody has. No `GHORC_PIPE` (the daemon sets it in an attempt) or no answer: not one.
+fn in_attempt(var: &dyn Fn(&str) -> Option<String>) -> bool {
+    let set = |k: &str| var(k).filter(|v| !v.is_empty());
+    let (Some(_), Some(pipe)) = (set("GHORC_RUN_ID"), set(ENV_PIPE)) else {
+        return false;
+    };
+    let key = format!("hook-probe-{}", std::process::id());
+    let request = json!({"proto": PROTO, "id": key, "cmd": "unhold", "args": {"key": key}});
+    // both waits end before the hook's own deadline
+    let wait = Duration::from_millis(500);
+    crate::transport::call_with(&pipe, request.to_string().as_bytes(), wait, wait)
+        .ok()
+        .and_then(|a| serde_json::from_slice::<Value>(&a).ok())
+        .is_some_and(|a| a["error"]["code"] == "invalid_request")
 }
 
 /// JS truthiness of an input field.

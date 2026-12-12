@@ -837,6 +837,64 @@ fn a_client_inside_an_attempt_may_only_read() {
 }
 
 /// The record of `id`, read with no pause the moment its end shows, by state or by event.
+/// `ghorc hook PreToolUse` on a heavy command of a subagent: in the Job of an attempt it passes
+/// with no lease; outside, a forged `GHORC_RUN_ID` changes nothing and a lease is still given.
+#[test]
+fn a_heavy_command_needs_no_lease_inside_an_attempt_only() {
+    let home = dir("daemon-heavy");
+    let pipe = pipe_of("daemon-heavy");
+    let _svc = start_at(&home, &pipe, &[], &[]);
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::write(
+        home.join(".claude").join("ghorc.json"),
+        json!({"heavyCommands": ["^npm\\s+test\\b"]}).to_string(),
+    )
+    .unwrap();
+    let input = home.join("input.json");
+    let call = json!({"tool_name": "Bash", "tool_input": {"command": "npm test"},
+        "agent_id": "a", "cwd": home.to_string_lossy()});
+    std::fs::write(&input, call.to_string()).unwrap();
+    let ghorc = env!("CARGO_BIN_EXE_ghorc");
+    let tmp = home.to_string_lossy();
+    let sent = rpc(
+        &pipe,
+        "submit",
+        json!({"project": "p", "run_id": "hook", "cmd": [ghorc, "hook", "PreToolUse"],
+            "cwd": home.to_string_lossy(), "timeout_s": 30, "slot": "heavy",
+            "stdin": {"path": input.to_string_lossy()},
+            "env": {"set": {"TEMP": tmp, "TMP": tmp}}}),
+    );
+    assert_eq!(sent["ok"], true, "{sent}");
+    let run = wait_run(&pipe, "hook", "finished", finished);
+    assert_eq!(run["outcome"]["kind"], "succeeded", "{run}");
+    assert_eq!(run["log"]["stdout_bytes"], 0, "{run}");
+    let log = log_of(&home);
+    assert!(log.contains("cmd=unhold key=hook-probe-"), "{log}");
+
+    for forged in [false, true] {
+        let mut cmd = Command::new(ghorc);
+        cmd.args(["hook", "PreToolUse"])
+            .env_remove("GHORC_RUN_ID")
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .envs([("TEMP", &*tmp), ("TMP", &*tmp), ("GHORC_PIPE", &*pipe)])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::fs::File::open(&input).unwrap());
+        if forged {
+            cmd.env("GHORC_RUN_ID", "hook");
+        }
+        let out = cmd.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("\"deny\""), "forged={forged}: {text}");
+        assert!(text.contains("heavy checks"), "forged={forged}: {text}");
+    }
+    let held = rpc(
+        &pipe,
+        "hold",
+        json!({"class": "heavy", "label": "l", "pid": std::process::id(), "key": "k"}),
+    );
+    assert_eq!(held["result"]["lease"]["state"], "held", "{held}");
+}
+
 fn record_at_its_end(pipe: &str, id: &str) -> Value {
     let end = Instant::now() + LONG;
     loop {
