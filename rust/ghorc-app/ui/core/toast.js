@@ -82,7 +82,8 @@ export function createToaster(t) {
   }
 
   function tellNew(p) {
-    add('stall', t['toast.stall.title'], [stallLine(p), alarmLine(p.notified, t)], 'stall', { sound: 'Default' });
+    const more = { sound: 'Default', fresh: true };
+    add('stall', t['toast.stall.title'], [stallLine(p), alarmLine(p.notified, t)], 'stall', more);
   }
 
   /** The project answers: its heartbeat is neither missed nor stopped. A stall of no project always may go. */
@@ -164,7 +165,9 @@ export function createToaster(t) {
 
   function summary(toasts) {
     const count = (kind) => toasts.filter((x) => x.kind === kind).length;
-    const [first, ...more] = toasts.filter((x) => x.kind === 'stall');
+    // A new stall goes before a repeated one: its project must be named.
+    const stalled = toasts.filter((x) => x.kind === 'stall').sort((a, b) => Boolean(b.fresh) - Boolean(a.fresh));
+    const [first, ...more] = stalled;
     const rest = [
       count('silent') && plural(t, 'toast.sum.silent', count('silent')),
       count('waiting') && plural(t, 'toast.sum.waiting', count('waiting')),
@@ -204,7 +207,7 @@ export function createToaster(t) {
     tellRipe(now);
     if (!pending.length) return [];
     if (now - sentAt < GROUP_MS && !pending.some((x) => x.kind === 'stall')) return [];
-    const { kind, ...one } = pending[0];
+    const { kind, fresh, ...one } = pending[0];
     const out = pending.length > 1 ? summary(pending) : one;
     pending = [];
     sentAt = now;

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { ico, pixels, SIZES, STATES } from './draw.js';
-import { createTray, firstRun, iconSize } from './tray.js';
+import { createTray, view, firstRun, iconSize } from './tray.js';
 
 const strings = JSON.parse(readFileSync(new URL('../strings.json', import.meta.url)));
 
@@ -121,4 +121,15 @@ test('icons: every state at every size, distinct, and the ICO files are what dra
     const file = readFileSync(new URL(`../../icons/${name}.ico`, import.meta.url));
     assert.ok(file.equals(Buffer.from(ico(state))), `${name}.ico is stale: run scripts/make-app-icons.cjs`);
   }
+});
+
+test('a long code with a stale picture drops the note, not the name of the project', () => {
+  const notified = { count: 1, last_at: '2026-01-10T12:00:00Z', last_exit_code: -1073741819 };
+  const first = { kind: 'engine_idle', project: 'marketplace', minutes: 600, red: true, notified };
+  const seen = { level: 'stall', counts: {}, waiting: [], closing: {}, problems: [first] };
+  const out = view({ level: 'stall', dots: true, age: 42_000, okAt: 0, seen }, strings);
+  assert.ok(out.tooltip.includes('(marketplace, 600'), out.tooltip);
+  assert.ok(out.tooltip.includes('-1073741819'), out.tooltip);
+  assert.ok(out.tooltip.length <= 127, out.tooltip);
+  assert.equal(out.dots, true);
 });

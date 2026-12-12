@@ -255,3 +255,13 @@ test('soon after a toast the rest waits and comes together; a stall does not wai
 test('every button of a toast has a text', () => {
   for (const type of actionTypes(t)) for (const action of type.actions) assert.ok(action.title);
 });
+
+test('a repeat and a new stall in one tick: the summary names the new project', () => {
+  const { step } = setup();
+  stall(step, 1, { alerts: [idle('vids')] });
+  const both = [idle('vids'), idle('docs')];
+  step(20, { alerts: both });
+  const [toast] = step(22, { alerts: [idle('vids', 2), idle('docs')] });
+  assert.ok(toast.body.startsWith('docs: '), toast.body);
+  assert.equal(toast.fresh, undefined);
+});
