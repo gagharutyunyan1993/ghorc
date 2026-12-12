@@ -47,9 +47,14 @@ jobs:
       - run: cargo test -p ghorc-app
       - run: cargo tauri build --no-bundle
         working-directory: rust/ghorc-app
+
+  licenses:
+    runs-on: ubuntu-latest # the action is a container action: Linux runners only
+    steps:
+      - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          manifest-path: rust/Cargo.toml
+          manifest-path: rust/Cargo.toml # the Windows target is set in rust/deny.toml
           command: check licenses
 
   test:
