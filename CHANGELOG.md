@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.0 - 2026-12-13
+
+First stable release of ghorc 2.0, for Windows 11 only. The code is the same as 2.0.0-rc.2.
+
+### Changed
+- A background service, `ghorcd`, runs and tracks the work.
+- The native `ghorc.exe` replaces the JS hooks of 1.1.x.
+- A desktop window, `ghorc-app`, comes with the installer.
+- The plugin has its own marketplace entry, `ghorc-v2` (`ghorc@ghorc-v2`), apart from the 1.1.x one.
+
 ## 2.0.0-rc.2 - 2026-12-13
 
 Second pre-release candidate of ghorc 2.0, for Windows 11 only.
