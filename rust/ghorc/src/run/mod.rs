@@ -11,6 +11,7 @@ mod output;
 mod win;
 
 use std::fs::File;
+use std::os::windows::io::OwnedHandle;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::proto::{EffectiveLimits, KillLimit, Outcome, StartFailure, command_line};
 
 pub use cmd::{EnvVars, build_env, resolve_program};
-pub use win::{creation_time, is_alive};
+pub use win::{creation_time, is_alive, open_running};
 
 use output::{Reader, Stream};
 use win::{Child, Job, Message};
@@ -391,6 +392,11 @@ impl Run {
     /// True if the cancel won.
     pub fn cancel(&self, reason: Option<String>) -> bool {
         self.shared.settle(Outcome::Cancelled { reason })
+    }
+
+    /// Whether `process` ([`open_running`]) is in the job of this run, nested jobs included.
+    pub fn contains(&self, process: &OwnedHandle) -> std::io::Result<bool> {
+        self.shared.job.contains(process)
     }
 
     /// Changes the hard CPU ceiling of the tree, percent of the machine.

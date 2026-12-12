@@ -135,8 +135,8 @@ pub fn call_with(
 
 /// What the server got from one connection.
 pub enum Incoming<'a> {
-    /// A complete request frame, without `\n`.
-    Frame(&'a [u8]),
+    /// A complete request frame, without `\n`, and the PID of the client.
+    Frame(&'a [u8], io::Result<u32>),
     /// The request frame was over the size limit.
     TooLarge,
 }
@@ -155,7 +155,7 @@ pub fn bind(pipe_name: &str) -> io::Result<Listener> {
 fn serve_connection(mut pipe: Pipe, handler: &Handler) {
     pipe.set_timeout(REQUEST_WAIT);
     let answer = match read_frame(&mut pipe) {
-        Ok(frame) => handler(Incoming::Frame(&frame)),
+        Ok(frame) => handler(Incoming::Frame(&frame, pipe.client_pid())),
         Err(FrameError::TooLarge) => handler(Incoming::TooLarge),
         // The client never finished its frame (silent past `REQUEST_WAIT`, or gone): nothing to
         // answer, the connection is closed.

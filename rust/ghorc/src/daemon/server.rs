@@ -243,6 +243,18 @@ fn log_request(log: &ServiceLog, frame: &[u8], name: Option<&str>, answer: &[u8]
     log.line(&format!("req id={id} cmd={cmd} key={key} -> {code}"));
 }
 
+/// Whether the client of the pipe may change anything: not a process of a running attempt
+/// (stage 5, B1). A client that cannot be checked may not, and the log says why.
+fn may_control(exec: &exec::Executor, client: std::io::Result<u32>, log: &ServiceLog) -> bool {
+    match client.and_then(|pid| exec.runs_in_attempt(pid)) {
+        Ok(inside) => !inside,
+        Err(e) => {
+            log.line(&format!("client not checked, read only: {e}"));
+            false
+        }
+    }
+}
+
 type Shared = Arc<Mutex<Core<SqliteStore, RealExec>>>;
 
 fn lock(core: &Shared) -> std::sync::MutexGuard<'_, Core<SqliteStore, RealExec>> {
@@ -287,6 +299,7 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         .map_err(|e| fail(format!("database: {e}")))?;
     let real = RealExec::new(exec::Config::new(o.home.join("runs")));
     let exec = Arc::clone(&real.exec);
+    let attempts = Arc::clone(&real.exec);
     let host = SystemHost;
     let opts = CoreOptions {
         pipe: o.pipe.clone(),
@@ -379,8 +392,9 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         Arc::new(move |incoming| {
             let mut c = lock(&core);
             match incoming {
-                Incoming::Frame(frame) => {
-                    let (name, answer) = c.handle_named(clock.now(), frame);
+                Incoming::Frame(frame, client) => {
+                    let checked = || may_control(&attempts, client, &log);
+                    let (name, answer) = c.handle_client(clock.now(), frame, checked);
                     log_request(&log, frame, name, &answer);
                     Some(answer)
                 }
@@ -412,6 +426,42 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_that_cannot_be_checked_may_only_read() {
+        struct Quiet;
+        impl exec::Sink for Quiet {
+            fn running(&self, _: &exec::Key, _: crate::run::Started, _: SystemTime) {}
+            fn outcome(&self, _: &exec::Key, _: &crate::proto::Outcome) -> Result<(), String> {
+                Ok(())
+            }
+            fn watch(&self, _: &exec::Key, _: exec::Watch) {}
+            fn finished(&self, _: &exec::Key, _: &crate::run::Snapshot) {}
+        }
+        let dir = std::env::temp_dir().join(format!("ghorc-client-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("service.log");
+        let log = ServiceLog::new(file.clone(), LOG_MAX_BYTES);
+        let ex = exec::Executor::new(exec::Config::new(dir.join("runs")), Arc::new(Quiet));
+        // Ourselves: a running process, no attempt.
+        assert!(may_control(&ex, Ok(std::process::id()), &log));
+        // No PID, and a PID that names no process (they are multiples of 4).
+        assert!(!may_control(
+            &ex,
+            Err(std::io::Error::other("no pid")),
+            &log
+        ));
+        assert!(!may_control(&ex, Ok(u32::MAX), &log));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            text.matches("client not checked, read only: ").count(),
+            2,
+            "{text}"
+        );
+        assert!(text.contains("no pid"), "{text}");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
 
     #[test]
     fn a_drain_waits_for_the_trees_for_a_minute_at_most() {

@@ -29,8 +29,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    WaitNamedPipeW,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, ResetEvent, SetEvent,
@@ -104,6 +105,16 @@ pub enum Accept {
 unsafe impl Send for Pipe {}
 
 impl Pipe {
+    /// The process that opened the client end of this server instance.
+    pub fn client_pid(&self) -> io::Result<u32> {
+        let mut pid = 0;
+        // SAFETY: a pipe handle of our own and a valid out-pointer.
+        match unsafe { GetNamedPipeClientProcessId(self.handle, &mut pid) } {
+            0 => Err(last_error()),
+            _ => Ok(pid),
+        }
+    }
+
     fn from_handle(handle: HANDLE) -> io::Result<Pipe> {
         // Manual-reset event, reused for every operation of this pipe.
         let event = unsafe { CreateEventW(null(), 1, 0, null()) };
