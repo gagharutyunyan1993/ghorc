@@ -1,0 +1,6 @@
+serde_json v1.0.157
+├── serde_json feature "default"
+│   └── ghorc v2.0.0-alpha.0 (D:\Projects\ghorc-v2\.claude\worktrees\s4-w1\rust\ghorc)
+│       └── ghorc feature "default" (command-line)
+└── serde_json feature "std"
+    └── serde_json feature "default" (*)

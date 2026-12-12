@@ -1,0 +1,23 @@
+/* The only file with colours, fonts and spacing. */
+:root {
+  --bg: #f3f3f3;
+  --text: #1a1a1a;
+  --font: "Segoe UI Variable", "Segoe UI", sans-serif;
+  --space: 16px;
+  color-scheme: light dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #202020;
+    --text: #f2f2f2;
+  }
+}
+
+body {
+  margin: 0;
+  padding: var(--space);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+}

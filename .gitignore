@@ -16,3 +16,4 @@ evals/**/results/
 /.claude/ghorc.json
 /.claude/worktrees/
 /.claude/settings.local.json
+/rust/ghorc-app/gen/
