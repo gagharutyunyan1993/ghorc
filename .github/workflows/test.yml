@@ -24,6 +24,14 @@ jobs:
       - run: cargo clippy --workspace --exclude ghorc-app --all-targets -- -D warnings
       - run: cargo build --workspace --exclude ghorc-app
       - run: cargo test --workspace --exclude ghorc-app
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Pilot check against a debug service
+        working-directory: .
+        env:
+          GHORC_S6_REQUIRE: "1"
+        run: node --test tests/s6-pilot-check.test.cjs
 
   app:
     runs-on: windows-latest
