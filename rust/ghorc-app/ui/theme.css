@@ -21,3 +21,18 @@ body {
   color: var(--text);
   font-family: var(--font);
 }
+
+dialog {
+  max-width: 420px;
+  border-radius: 8px;
+  border: 1px solid var(--text);
+  background: var(--bg);
+  color: var(--text);
+  padding: var(--space);
+}
+
+dialog button {
+  font: inherit;
+  padding: 6px var(--space);
+  border-radius: 4px;
+}

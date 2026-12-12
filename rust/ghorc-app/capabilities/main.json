@@ -8,6 +8,7 @@
     "core:tray:default",
     "core:menu:default",
     "core:image:default",
+    "core:resources:default",
     "core:event:default",
     "core:window:allow-show",
     "core:window:allow-hide",

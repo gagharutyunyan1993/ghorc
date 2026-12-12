@@ -7,6 +7,9 @@ const SILENT: Duration = Duration::from_secs(30);
 /// A longer gap between two checks is the machine asleep, not the page.
 const ASLEEP: Duration = Duration::from_secs(10);
 const RELOADS: u32 = 2;
+/// From this many new windows in a row without an `rpc` on, the wait doubles, up to `SILENT_MAX`.
+const BACK_OFF_AFTER: u32 = 3;
+const SILENT_MAX: Duration = Duration::from_secs(300);
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -20,6 +23,8 @@ struct State {
     since: Instant,
     checked: Instant,
     reloads: u32,
+    /// New windows in a row without an `rpc`.
+    replaced: u32,
     /// No `rpc` yet since the start or the last action.
     waiting: bool,
 }
@@ -32,6 +37,7 @@ impl Watch {
             since: now,
             checked: now,
             reloads: 0,
+            replaced: 0,
             waiting: true,
         }))
     }
@@ -41,6 +47,7 @@ impl Watch {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.since = now;
         state.reloads = 0;
+        state.replaced = 0;
         std::mem::replace(&mut state.waiting, false)
     }
 
@@ -50,7 +57,8 @@ impl Watch {
             state.since = now;
         }
         state.checked = now;
-        if now.saturating_duration_since(state.since) <= SILENT {
+        let doubled = (state.replaced + 1).saturating_sub(BACK_OFF_AFTER).min(4);
+        if now.saturating_duration_since(state.since) <= SILENT_MAX.min(SILENT * (1 << doubled)) {
             return Action::Wait;
         }
         state.since = now;
@@ -60,6 +68,7 @@ impl Watch {
             Action::Reload
         } else {
             state.reloads = 0;
+            state.replaced = state.replaced.saturating_add(1);
             Action::Recreate
         }
     }

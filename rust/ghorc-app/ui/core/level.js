@@ -1,0 +1,82 @@
+// The level of the window from what the poller holds (merged.md 4 and 1: decisions 10, 11; A1, F11).
+// Order: stall > no answer > attention > closing > ok.
+
+export const STALE_MS = 5_000;
+export const UNREACHABLE_MS = 30_000;
+export const DEAD_MS = 300_000;
+const HEARTBEAT_RED_MS = 240_000;
+const IDLE_MS = 600_000;
+
+const time = (iso) => (iso ? Date.parse(iso) : NaN);
+const minutes = (ms) => Math.max(0, Math.floor(ms / 60_000));
+
+export const runKey = (project, run) => `${project}\n${run}`;
+
+/** `project` of a session, else the last part of its folder. */
+const sessionName = (s) => s.project || String(s.cwd).split(/[\\/]/).filter(Boolean).pop() || s.session_id;
+
+function problem(alert, snapshot, tasks, now) {
+  const since = time(alert.since);
+  const base = { kind: alert.kind, project: alert.project ?? '', at: alert.notified?.last_at ?? null };
+  switch (alert.kind) {
+    case 'engine_idle':
+      return { ...base, red: true, minutes: minutes(now - since + IDLE_MS) };
+    case 'queue_stuck':
+      return { ...base, red: true, minutes: minutes(now - since) + 1 };
+    case 'engine_heartbeat_missed': {
+      const engine = snapshot.engines?.find((e) => e.project === alert.project);
+      const silent = now - (time(engine?.last_heartbeat_at) || since - HEARTBEAT_RED_MS);
+      return { ...base, red: silent >= HEARTBEAT_RED_MS, minutes: minutes(silent) };
+    }
+    default: {
+      const task = tasks.get(runKey(alert.project, alert.run_id)) ?? {};
+      return {
+        ...base,
+        red: false,
+        task: task.task || alert.run_id || '',
+        minutes: minutes(now - (time(task.silent_since) || since)),
+      };
+    }
+  }
+}
+
+/** What the last good snapshot says, whatever its age. */
+function read(state, now) {
+  const { snapshot, tasks, drainingSince } = state;
+  const sessions = (snapshot.sessions ?? []).filter((s) => s.status !== 'ended' && s.status !== 'lost');
+  const problems = (snapshot.alerts ?? []).map((a) => problem(a, snapshot, tasks, now));
+  const restarts = snapshot.daemon.restarts_24h;
+  if (restarts > 1) problems.push({ kind: 'restarts', red: restarts >= 3, count: restarts });
+  problems.sort((a, b) => Number(b.red) - Number(a.red));
+  const runs = snapshot.runs;
+  const draining = snapshot.daemon.state === 'draining';
+  let left = null;
+  if (draining) {
+    const deadlines = [...tasks.values()].map((t) => time(t.deadline_at)).filter((t) => t > now);
+    if (deadlines.length) left = Math.ceil((Math.max(...deadlines) - now) / 60_000);
+  }
+  let level = draining ? 'draining' : 'ok';
+  if (problems.length) level = 'attention';
+  if (problems.some((p) => p.red)) level = 'stall';
+  return {
+    level,
+    problems,
+    waiting: sessions.filter((s) => s.status === 'waiting_permission').map(sessionName),
+    counts: { running: runs.running + runs.starting, queued: runs.queued, sessions: sessions.length },
+    closing: draining ? { since: drainingSince, left } : null,
+  };
+}
+
+export function level(state, now) {
+  const seen = state.snapshot ? read(state, now) : null;
+  const age = now - (state.okAt ?? state.startedAt);
+  const answer = (name, dots = false) => ({ level: name, dots, age, okAt: state.okAt, seen });
+  if (state.mismatchAt !== null && now - state.mismatchAt < DEAD_MS) return answer('updating');
+  if (age >= DEAD_MS) {
+    const planned = seen?.closing && seen.counts.running === 0;
+    return answer(planned ? 'unreachable' : 'dead');
+  }
+  if (age >= UNREACHABLE_MS) return answer('unreachable');
+  if (!seen) return answer('starting', age >= STALE_MS);
+  return answer(seen.level, age >= STALE_MS);
+}

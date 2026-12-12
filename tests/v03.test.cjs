@@ -196,6 +196,7 @@ const CYRILLIC_ALLOWED = [
   /^agents\/(red-team-critic|evidence-scout)\.md:\d+:description: /,
   /^(docs\/v2|xp)\//, // v2 working docs, translated or removed before the merge into main
   /^rust\/ghorc-app\/ui\/strings\.json:/, // the string table of the window, permanent
+  /\.ico:\d+:/, // binary icons: their bytes can read as Cyrillic
 ];
 
 test('no Cyrillic anywhere in the repository files, except the allowlist', () => {

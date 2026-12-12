@@ -102,6 +102,62 @@ fn anything_else_is_refused_without_a_call() {
 }
 
 #[test]
+fn params_over_one_mib_are_refused_before_the_pipe() {
+    let (pipe, calls) = stand_in("large", false);
+    let args = json!({"project": "p", "run_id": "r", "reason": "x".repeat(1024 * 1024)});
+    assert_eq!(
+        send(&pipe, "cancel", args).expect_err("large")["code"],
+        "refused"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn the_journal_cuts_the_method_and_tells_a_refusal_from_the_service() {
+    assert_eq!(bridge::clip_name("status"), "status");
+    assert_eq!(bridge::clip_name(&"x".repeat(1000)).len(), 64);
+    assert_eq!(bridge::clip_name(&format!("a{}", "é".repeat(40))).len(), 63);
+    let mut last = String::new();
+    assert_eq!(
+        bridge::journal("ok", &mut last).as_deref(),
+        Some("service: ok")
+    );
+    assert_eq!(bridge::journal("ok", &mut last), None);
+    assert_eq!(
+        bridge::journal("refused", &mut last).as_deref(),
+        Some("refused")
+    );
+    assert_eq!(bridge::journal("ok", &mut last), None);
+}
+
+#[test]
+fn new_windows_in_vain_back_off_to_five_minutes_until_an_rpc() {
+    let start = Instant::now();
+    let watch = Watch::new(start);
+    let mut at = 0;
+    let mut waits = Vec::new();
+    let mut since = 0;
+    while waits.len() < 24 {
+        at += 1;
+        if watch.check(start + Duration::from_secs(at)) != Action::Wait {
+            waits.push(at - since);
+            since = at;
+        }
+    }
+    // Three windows (three actions each) at 30 s, then 60, 120, 240 and no more than 300.
+    let per_window: Vec<u64> = waits.chunks(3).map(|c| c[0]).collect();
+    assert_eq!(per_window, [31, 31, 31, 61, 121, 241, 301, 301]);
+    watch.seen(start + Duration::from_secs(at));
+    assert_eq!(
+        watch.check(start + Duration::from_secs(at + 1)),
+        Action::Wait
+    );
+    let back =
+        (at + 2..at + 40).find(|s| watch.check(start + Duration::from_secs(*s)) != Action::Wait);
+    assert_eq!(back, Some(at + 31));
+}
+
+#[test]
 fn a_silent_service_is_an_error_within_five_seconds() {
     let (pipe, calls) = stand_in("silent", true);
     let from = Instant::now();

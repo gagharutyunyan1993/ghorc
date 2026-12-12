@@ -1,0 +1,227 @@
+// The tray icon, its tooltip and menu (merged.md 4). `view` is pure; `createTray` drives the plugins it is
+// given. No DOM.
+import { pixels, SIZES } from './draw.js';
+
+export const TOOLTIP_MAX = 127;
+const NAME_MAX = 40;
+const ITEMS_MAX = 3;
+export const TRAY_ID = 'ghorc';
+
+export function fill(template, values = {}) {
+  return template.replace(/\{(\w+)\}/g, (_, key) => values[key]);
+}
+
+/** Cut in the middle with an ellipsis, on whole characters; `max` counts UTF-16 units as Windows does. */
+export function middle(text, max) {
+  if (text.length <= max) return text;
+  const chars = Array.from(text);
+  let head = '';
+  let tail = '';
+  for (let i = 0, j = chars.length - 1; i <= j; ) {
+    const fromHead = head.length <= tail.length;
+    const next = fromHead ? chars[i] : chars[j];
+    if (head.length + tail.length + next.length > max - 1) break;
+    if (fromHead) {
+      head += next;
+      i++;
+    } else {
+      tail = next + tail;
+      j--;
+    }
+  }
+  return `${head}…${tail}`;
+}
+
+export function clock(ms) {
+  const d = new Date(ms);
+  return [d.getHours(), d.getMinutes()].map((n) => String(n).padStart(2, '0')).join(':');
+}
+
+function problemText(p, strings) {
+  const names = { project: middle(p.project ?? '', NAME_MAX), task: middle(p.task ?? '', NAME_MAX) };
+  return fill(strings[`problem.${p.kind}`] ?? strings['problem.other'], { ...p, ...names });
+}
+
+/** `[head, rest]` of the tooltip from the last snapshot; "updating…" goes after the head. */
+function sentences(seen, strings) {
+  const head = strings[`head.${seen.level}`];
+  const rest = [];
+  const { counts, waiting, closing, problems } = seen;
+  const [first, ...more] = problems;
+  if (seen.level === 'stall' || seen.level === 'attention') {
+    rest.push(problemText(first, strings));
+    if (more.length) rest.push(fill(strings['tip.more'], { count: more.length }));
+    if (first.at) rest.push(fill(strings['tip.sent'], { time: clock(Date.parse(first.at)) }));
+    else if (waiting.length) rest.push(fill(strings['tip.waitingCount'], { count: waiting.length }));
+  } else if (seen.level === 'draining') {
+    if (closing.left === null) rest.push(fill(strings['tip.runningOnly'], counts));
+    else rest.push(fill(strings['tip.running'], counts), fill(strings['tip.left'], closing));
+  } else if (waiting.length) {
+    rest.push(fill(strings['tip.waiting'], { name: middle(waiting[0], NAME_MAX) }));
+  } else if (counts.running || counts.queued) {
+    rest.push(fill(strings['tip.counts'], counts));
+  } else {
+    rest.push(strings['tip.empty']);
+  }
+  const since = seen.level === 'draining' && closing.since !== null;
+  return [since ? fill(strings['head.drainingSince'], { time: clock(closing.since) }) : head, rest.join(' ')];
+}
+
+export function view({ level, dots, age, okAt, seen }, strings) {
+  const seconds = Math.floor(age / 1000);
+  const minutes = Math.floor(age / 60_000);
+  const was = seen && ['unreachable', 'dead'].includes(level)
+    ? fill(strings['tip.was'], { word: strings[`word.${seen.level}`], time: clock(okAt) })
+    : null;
+  let icon = level;
+  let tooltip;
+  let now;
+  if (level === 'updating') {
+    tooltip = strings['tip.updating'];
+    now = strings['word.updating'];
+  } else if (level === 'unreachable' || level === 'dead') {
+    icon = level === 'dead' ? 'stall' : 'unreachable';
+    tooltip = level === 'dead'
+      ? fill(strings['tip.dead'], { minutes })
+      : minutes < 2
+        ? fill(strings['tip.unreachableS'], { seconds })
+        : fill(strings['tip.unreachableM'], { minutes });
+    now = level === 'dead' ? fill(strings['now.dead'], { minutes }) : strings['word.unreachable'];
+    if (was) tooltip += ` ${was}`;
+  } else if (!seen) {
+    icon = 'unreachable';
+    tooltip = dots ? fill(strings['tip.startingS'], { seconds }) : strings['tip.starting'];
+    now = strings['word.starting'];
+  } else {
+    let [head, rest] = sentences(seen, strings);
+    if (dots) head += ` ${fill(strings['tip.stale'], { seconds })}`;
+    tooltip = `${head}. ${rest}`.trim();
+    now = strings[`word.${level}`];
+  }
+  const items = (seen?.problems ?? []).slice(0, ITEMS_MAX).map((p) => problemText(p, strings));
+  for (const name of (seen?.waiting ?? []).slice(0, ITEMS_MAX)) {
+    items.push(fill(strings['tip.waiting'], { name: middle(name, NAME_MAX) }));
+  }
+  return {
+    icon,
+    dots,
+    tooltip: middle(tooltip, TOOLTIP_MAX),
+    now: fill(strings['menu.now'], { word: now }),
+    was,
+    items: level === 'updating' ? [] : items,
+  };
+}
+
+export const iconSize = (scale) => SIZES.find((s) => s >= Math.round(16 * scale)) ?? SIZES.at(-1);
+
+/**
+ * `api` has `TrayIcon`, `Menu`, `Image` of Tauri; `autostart` has `enable`, `disable`, `isEnabled`;
+ * `look()` returns `{dark, scale}`. `update` may be called at any rate: only changes reach the plugins.
+ */
+export function createTray({ api, autostart, strings, open, quit, look, failed = () => {} }) {
+  const images = new Map();
+  let tray = null;
+  let menu = null;
+  let shown = {};
+  let latest = null;
+  let running = null;
+  // The mark of the autostart item, asked only when the menu is built: not on every update.
+  let checked = false;
+
+  async function image(icon, dots) {
+    const { dark, scale } = look();
+    const size = iconSize(scale);
+    const key = `${icon} ${size} ${dark} ${dots}`;
+    if (!images.has(key)) images.set(key, await api.Image.new(pixels(icon, size, { dark, dots }), size, size));
+    return { key, image: images.get(key) };
+  }
+
+  async function toggle() {
+    if (await autostart.isEnabled()) await autostart.disable();
+    else await autostart.enable();
+    await refreshMenu();
+  }
+
+  // Ids are never reused: closing the old menu drops the handlers of its ids, also those of a new menu.
+  let built = 0;
+  async function buildMenu(v) {
+    const own = (id) => `${id}-${built}`;
+    built++;
+    checked = await autostart.isEnabled().catch(() => false);
+    const info = (id, text) => ({ id: own(id), text, enabled: false });
+    const separator = { item: 'Separator' };
+    return api.Menu.new({
+      items: [
+        { id: own('open'), text: strings['tray.open'], action: open },
+        info('now', v.now),
+        ...(v.was ? [info('was', v.was)] : []),
+        ...v.items.map((text, i) => ({ id: own(`item${i}`), text, action: open })),
+        separator,
+        { id: own('autostart'), text: strings['tray.autostart'], checked, action: () => toggle().catch(failed) },
+        { id: own('quit'), text: strings['tray.quit'], action: quit },
+      ],
+    });
+  }
+
+  async function apply(v) {
+    const picture = await image(v.icon, v.dots);
+    const menuKey = JSON.stringify([v.now, v.was, v.items]);
+    let next = null;
+    if (menuKey !== shown.menu) next = await buildMenu(v);
+    if (!tray) {
+      // The tray lives in Rust: a reload of the page must remove the old icon first.
+      await api.TrayIcon.removeById(TRAY_ID).catch(() => {});
+      tray = await api.TrayIcon.new({
+        id: TRAY_ID,
+        icon: picture.image,
+        tooltip: v.tooltip,
+        menu: next,
+        showMenuOnLeftClick: false,
+        action: (event) => {
+          if (event.type === 'Click' && event.button === 'Left' && event.buttonState === 'Up') open();
+        },
+      });
+    } else {
+      if (picture.key !== shown.icon) await tray.setIcon(picture.image);
+      if (v.tooltip !== shown.tooltip) await tray.setTooltip(v.tooltip);
+      if (next) await tray.setMenu(next);
+    }
+    if (next) {
+      await menu?.close();
+      menu = next;
+    }
+    shown = { icon: picture.key, tooltip: v.tooltip, menu: menuKey };
+  }
+
+  // One update at a time; while it runs only the newest view waits.
+  function update(v) {
+    latest = v;
+    running ??= (async () => {
+      let done = null;
+      while (done !== latest || shown.menu === null) {
+        done = latest;
+        await apply(done);
+      }
+    })()
+      .catch(failed)
+      .finally(() => {
+        running = null;
+      });
+    return running;
+  }
+
+  /** The entry was changed past the menu: build it again. */
+  function refreshMenu() {
+    shown.menu = null;
+    return latest ? update(latest) : Promise.resolve();
+  }
+
+  return { update, refreshMenu };
+}
+
+/** The autostart entry is set once, at the first start; a later "off" of the owner stays. */
+export async function firstRun(storage, autostart) {
+  if (storage.getItem('autostart.first') !== null) return;
+  await autostart.enable();
+  storage.setItem('autostart.first', 'done');
+}

@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use ghorc::proto::{PROTO, Request, defaults};
+use ghorc::proto::{MAX_FRAME_BYTES, PROTO, Request, defaults};
 use ghorc::transport::{CallError, call_with};
 use serde_json::{Value, json};
 
@@ -35,8 +35,9 @@ fn allowed(method: &str, args: &Value) -> bool {
 /// The response frame of the service as it is; `Err` is `{code, message?}` when there is none.
 fn call(pipe: &str, method: String, args: Value) -> Result<Value, Value> {
     static ID: AtomicU64 = AtomicU64::new(1);
+    let refused = || json!({"code": "refused", "message": strings::get("bridge.refused")});
     if !allowed(&method, &args) {
-        return Err(json!({"code": "refused", "message": strings::get("bridge.refused")}));
+        return Err(refused());
     }
     let request = Request {
         proto: PROTO,
@@ -46,6 +47,9 @@ fn call(pipe: &str, method: String, args: Value) -> Result<Value, Value> {
     };
     let lost = |why: String| json!({"code": "lost", "message": why});
     let frame = serde_json::to_vec(&request).map_err(|e| lost(e.to_string()))?;
+    if frame.len() > MAX_FRAME_BYTES {
+        return Err(refused());
+    }
     let answer =
         call_with(pipe, &frame, CONNECT_WAIT, REPLY_WAIT).map_err(|error| match error {
             CallError::NoDaemon => json!({"code": "no_daemon"}),
@@ -53,6 +57,26 @@ fn call(pipe: &str, method: String, args: Value) -> Result<Value, Value> {
             CallError::Lost(why) => lost(why),
         })?;
     serde_json::from_slice(&answer).map_err(|e| lost(e.to_string()))
+}
+
+/// The method name of the page as the journal takes it: at most 64 bytes.
+pub fn clip_name(name: &str) -> &str {
+    let end = (0..=name.len().min(64))
+        .rev()
+        .find(|i| name.is_char_boundary(*i));
+    &name[..end.unwrap_or(0)]
+}
+
+/// The journal line of an outcome: a refusal is the page's, every change of the service's is noted once.
+pub fn journal(outcome: &str, last: &mut String) -> Option<String> {
+    if outcome == "refused" {
+        return Some("refused".to_string());
+    }
+    if last == outcome {
+        return None;
+    }
+    *last = outcome.to_string();
+    Some(format!("service: {outcome}"))
 }
 
 /// `call` on the blocking pool: the main thread never waits for the pipe.

@@ -1,0 +1,132 @@
+// The polling of the service (window-plan.md, section 2): `status` every second, `events` with a
+// cursor every two, `list` only while the window is visible. No DOM; time and `rpc` come from outside.
+import { runKey } from './level.js';
+
+export const TICK_MS = 1_000;
+/** A longer gap between two ticks is the machine asleep, not the service silent. */
+const ASLEEP_MS = 10_000;
+
+export function createPoller({ rpc, now, isVisible, onChange = () => {} }) {
+  const state = {
+    snapshot: null,
+    okAt: null,
+    startedAt: now(),
+    mismatchAt: null,
+    drainingSince: null,
+    tasks: new Map(),
+    list: null,
+  };
+  let cursor = null;
+  let ticked = null;
+  let count = 0;
+  const busy = new Set();
+
+  async function call(method, params) {
+    try {
+      const frame = await rpc(method, params);
+      if (frame?.ok) return { result: frame.result };
+      return { code: frame?.error?.code ?? 'lost', details: frame?.error?.details };
+    } catch (e) {
+      return { code: e?.code ?? 'lost' };
+    }
+  }
+
+  function note(project, run, fields) {
+    const key = runKey(project, run);
+    state.tasks.set(key, { ...state.tasks.get(key), ...fields });
+  }
+
+  function apply(event) {
+    switch (event.kind) {
+      case 'run_queued':
+        note(event.project, event.run_id, { task: event.task });
+        break;
+      case 'run_started':
+        note(event.project, event.run_id, { deadline_at: event.deadline_at });
+        break;
+      case 'run_silent':
+        note(event.project, event.run_id, { silent_since: event.silent_since });
+        break;
+      case 'run_finished':
+        state.tasks.delete(runKey(event.project, event.run_id));
+        break;
+      case 'daemon_state':
+        if (event.state === 'draining') state.drainingSince = Date.parse(event.at);
+        break;
+    }
+  }
+
+  async function status() {
+    const { result, code } = await call('status', {});
+    if (code === 'version_mismatch') state.mismatchAt = now();
+    if (!result) return;
+    state.snapshot = result;
+    state.okAt = now();
+    state.mismatchAt = null;
+    if (result.daemon.state !== 'draining') state.drainingSince = null;
+    else state.drainingSince ??= now();
+    if (cursor?.epoch !== result.epoch) {
+      // Another database: the numbers of the old one mean nothing.
+      cursor = { after: result.latest_seq, epoch: result.epoch };
+      state.tasks.clear();
+    }
+  }
+
+  async function events() {
+    if (!cursor) return;
+    const { result, code, details } = await call('events', { after: cursor.after, epoch: cursor.epoch });
+    if (code === 'cursor_expired') cursor = { after: details.latest_seq, epoch: details.epoch };
+    if (!result) return;
+    result.events.forEach(apply);
+    cursor = { after: result.events.at(-1)?.seq ?? cursor.after, epoch: result.epoch };
+  }
+
+  // A hidden window is asked about every ten seconds only: each question is a call into Rust.
+  let visible = false;
+
+  async function list() {
+    if (visible || (count - 1) % 10 === 0) visible = await isVisible();
+    if (!visible) return;
+    const { result } = await call('list', {});
+    if (!result) return;
+    state.list = result;
+    for (const run of result.runs) {
+      note(run.project, run.run_id, {
+        task: run.task,
+        deadline_at: run.deadline_at,
+        silent_since: run.silent_since,
+      });
+    }
+  }
+
+  // One call of a kind at a time: a slow service is not asked twice.
+  async function once(job) {
+    if (busy.has(job)) return;
+    busy.add(job);
+    try {
+      await job();
+      onChange(state);
+    } finally {
+      busy.delete(job);
+    }
+  }
+
+  function tick() {
+    const t = now();
+    if (ticked !== null && t - ticked > ASLEEP_MS) {
+      const slept = t - ticked - TICK_MS;
+      for (const key of ['okAt', 'startedAt', 'mismatchAt']) if (state[key] !== null) state[key] += slept;
+    }
+    ticked = t;
+    const jobs = [once(status)];
+    if (count++ % 2 === 0) jobs.push(once(events), once(list));
+    return Promise.all(jobs);
+  }
+
+  /** The page has just shown the window itself. */
+  const shown = () => {
+    visible = true;
+  };
+
+  return { state, tick, shown };
+}

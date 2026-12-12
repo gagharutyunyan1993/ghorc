@@ -1,20 +1,21 @@
-# Measurement of docs/v2/window-plan.md section 3 ("Замеры"): the hidden window (--tray).
-# Memory: sum of private bytes over the tree ghorc-app.exe + its msedgewebview2.exe. CPU: share of one core.
-# Poll: intervals between the lines of the `probe` command (build with --features measure).
-# This script ends no process: the measure build exits by itself after GHORC_MEASURE_SECS.
+# Measurement of docs/v2/window-plan.md section 3: the hidden window (--tray) with the real polling and a
+# debug service. Memory: sum of private bytes over ghorc-app.exe + its msedgewebview2.exe. CPU: share of
+# one core. Poll: intervals between the `rpc status` lines of the window journal (GHORC_APP_TRACE).
+# Nothing is killed: the app gets WM_ENDSESSION (app-end.ps1, it exits with 0), the service is drained.
 param(
     [Parameter(Mandatory)][string]$Exe,
+    [Parameter(Mandatory)][string]$Bin,
     [Parameter(Mandatory)][string]$Out,
-    [int]$Minutes = 60,
-    [int]$SampleSec = 30
+    [int]$Minutes = 30,
+    [int]$SampleSec = 10
 )
 $ErrorActionPreference = 'Stop'
-New-Item -ItemType Directory -Force $Out | Out-Null
-$probe = Join-Path $Out 'probe.txt'
-$samples = Join-Path $Out 'samples.csv'
-foreach ($f in $probe, $samples) { if (Test-Path $f) { Remove-Item -LiteralPath $f } }
-$env:GHORC_MEASURE_FILE = $probe
-$env:GHORC_MEASURE_SECS = $Minutes * 60 + 20
+. "$PSScriptRoot\app-win.ps1"
+if (Test-Path $Out) { throw "$Out exists: give a new directory" }
+New-Item -ItemType Directory -Force "$Out\home" | Out-Null
+$env:GHORC_HOME = "$Out\home"
+$env:GHORC_PIPE = "\\.\pipe\ghorc-app-measure-$PID"
+$env:GHORC_APP_TRACE = '1'
 
 function Get-Tree([int]$Root) {
     $all = Get-CimInstance Win32_Process
@@ -26,9 +27,13 @@ function Get-Tree([int]$Root) {
     $ids
 }
 
+$service = Start-Process "$Bin\ghorcd.exe" -PassThru -WindowStyle Hidden
+Start-Sleep 2
 $app = Start-Process -FilePath $Exe -ArgumentList '--tray' -PassThru
 $start = Get-Date
 $cpu = @{}
+$kind = @{}
+$samples = "$Out\samples.csv"
 'sec,processes,privateMB,cpuSec' | Set-Content $samples
 while (((Get-Date) - $start).TotalMinutes -lt $Minutes) {
     Start-Sleep -Seconds $SampleSec
@@ -39,32 +44,43 @@ while (((Get-Date) - $start).TotalMinutes -lt $Minutes) {
         if (-not $p) { continue }
         $bytes += $p.PrivateMemorySize64; $n++
         $cpu[$id] = $p.TotalProcessorTime.TotalSeconds
+        if (-not $kind[$id]) {
+            $line = (Get-CimInstance Win32_Process -Filter "ProcessId=$id").CommandLine
+            $kind[$id] = if ($line -match '--type=([a-z-]+)') { $matches[1] } elseif ($id -eq $app.Id) { 'app' } else { 'browser' }
+        }
     }
-    $sec = [int]((Get-Date) - $start).TotalSeconds
+    $sec = [math]::Round(((Get-Date) - $start).TotalSeconds, 1)
     $total = ($cpu.Values | Measure-Object -Sum).Sum
     "$sec,$n,$([math]::Round($bytes / 1MB, 1)),$([math]::Round($total, 2))" | Add-Content $samples
 }
+$visible = [W]::IsWindowVisible([W]::Find($app.Id))
 $tree = @(Get-Tree $app.Id)
-$app.WaitForExit(120000) | Out-Null
+& "$PSScriptRoot\app-end.ps1" -Id $app.Id
+"cpu seconds by process: $(($cpu.Keys | ForEach-Object { "$($kind[$_])=$([math]::Round($cpu[$_], 2))" }) -join ' ')"
 Start-Sleep 5
 $left = @($tree | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
-"app exited: $($app.HasExited); tree processes left: $($left.Count) of $($tree.Count) $($left -join ',')"
+& "$Bin\ghorc.exe" drain | Out-Null
+$service.WaitForExit(30000) | Out-Null
+"window visible at the end: $visible; app exited: $($app.HasExited); tree left: $($left.Count) of $($tree.Count) $($left -join ','); service exited: $($service.HasExited)"
 
 $rows = @(Import-Csv $samples)
 # Memory and CPU after the first minute (start-up excluded).
-$idle = @($rows | Where-Object { [int]$_.sec -ge 60 })
+$idle = @($rows | Where-Object { [double]$_.sec -ge 60 })
 $first = [double]$idle[0].privateMB
 $last = [double]$idle[-1].privateMB
 $max = ($idle | ForEach-Object { [double]$_.privateMB } | Measure-Object -Maximum).Maximum
-$cpuPct = 100 * ([double]$idle[-1].cpuSec - [double]$idle[0].cpuSec) / ([int]$idle[-1].sec - [int]$idle[0].sec)
+$mean = 100 * ([double]$idle[-1].cpuSec - [double]$idle[0].cpuSec) / ([double]$idle[-1].sec - [double]$idle[0].sec)
 "memory MB: first $first, last $last, max $max, growth $([math]::Round(100 * ($last - $first) / $first, 1)) %"
-"processes: $($idle[-1].processes); cpu: $([math]::Round($cpuPct, 3)) % of one core"
+$windows = @(foreach ($i in 0..($idle.Count - 1)) {
+    $from = $idle[$i]
+    $to = $idle | Where-Object { [double]$_.sec -ge [double]$from.sec + 600 } | Select-Object -First 1
+    if ($to) { 100 * ([double]$to.cpuSec - [double]$from.cpuSec) / ([double]$to.sec - [double]$from.sec) }
+})
+"processes: $($idle[-1].processes); cpu, % of one core: mean $([math]::Round($mean, 3)), worst 10 min $([math]::Round(($windows | Measure-Object -Maximum).Maximum, 3))"
 
-$lines = @(Get-Content $probe)
-$t = @($lines | ForEach-Object { [int64]($_ -split ' ')[0] })
-"states: $(($lines | ForEach-Object { ($_ -split ' ')[1] } | Group-Object | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' ')"
-foreach ($window in 15, $Minutes) {
-    $d = @(@(for ($i = 1; $i -lt $t.Count; $i++) { if ($t[$i] - $t[0] -le $window * 60000) { $t[$i] - $t[$i - 1] } }) |
-        Sort-Object)
-    "poll over first $window min: $($d.Count) intervals, median $($d[[int][math]::Floor($d.Count / 2)]) ms, max $($d[-1]) ms"
-}
+$lines = @(Get-ChildItem "$Out\home\ghorc-app.log*" | Sort-Object Name -Descending | ForEach-Object { Get-Content $_.FullName })
+"journal: $(($lines | ForEach-Object { ($_ -split ' ', 3)[2] } | Group-Object | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join '; ')"
+$t = @($lines | Where-Object { $_ -match ' rpc status ' } |
+    ForEach-Object { [DateTimeOffset]::Parse(($_ -split ' ')[0]).ToUnixTimeMilliseconds() })
+$d = @(@(for ($i = 1; $i -lt $t.Count; $i++) { $t[$i] - $t[$i - 1] }) | Sort-Object)
+"status intervals: $($d.Count), median $($d[[int][math]::Floor($d.Count / 2)]) ms, max $($d[-1]) ms"

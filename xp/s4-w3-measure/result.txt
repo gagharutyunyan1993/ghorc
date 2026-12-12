@@ -1,0 +1,5 @@
+run 1 (isVisible every 2 s): memory MB first 164.2, last 178.2, max 178.8, growth 8.5 %; cpu mean 0.655 %, worst 10 min 0.769 %
+  status intervals: 1900, median 1001 ms, max 1778 ms; rpc status ok=1901, events ok=950
+run 2 (hidden window asked every 10 s): memory MB first 167, last 179.1, max 180.5, growth 7.2 %; cpu mean 0.518 %, worst 10 min 0.573 %
+  status intervals: 1866, median 1002 ms, max 1177 ms; rpc status ok=1867, events ok=933
+  cpu seconds by process: browser 4.2, app 2.8, renderer 2.75, gpu-process 0.34, others 0.13
