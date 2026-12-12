@@ -116,9 +116,9 @@ jobs:
           # docs/v2 and xp: v2 working docs, translated or removed before the merge into main
           # rust/ghorc-app/ui/strings.ru.json: the Russian string table of the window, a permanent exception (not translated away)
           # docs/release-2.0/README.md: the README of the release is in two languages, a permanent exception
-          # *.ico: binary, their bytes can read as Cyrillic
+          # *.ico and the README picture logo.png: binary, their bytes can read as Cyrillic
           set +e
-          hits=$(git grep -nP '[\x{0400}-\x{04FF}]' -- . ':!.github' ':(exclude,glob)evals/**/prompt.md' ':(exclude)docs/v2/' ':(exclude)xp/' ':(exclude)rust/ghorc-app/ui/strings.ru.json' ':(exclude)docs/release-2.0/README.md' ':(exclude,glob)**/*.ico')
+          hits=$(git grep -nP '[\x{0400}-\x{04FF}]' -- . ':!.github' ':(exclude,glob)evals/**/prompt.md' ':(exclude)docs/v2/' ':(exclude)xp/' ':(exclude)rust/ghorc-app/ui/strings.ru.json' ':(exclude)docs/release-2.0/README.md' ':(exclude,glob)**/*.ico' ':(exclude)rust/ghorc-app/icons/logo.png')
           status=$?
           set -e
           if [ "$status" -gt 1 ]; then

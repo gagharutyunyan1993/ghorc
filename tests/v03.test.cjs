@@ -198,6 +198,7 @@ const CYRILLIC_ALLOWED = [
   /^rust\/ghorc-app\/ui\/strings\.ru\.json:/, // the string table of the window, permanent
   /^docs\/release-2\.0\/README\.md:/, // the README of the release, in two languages, permanent
   /^[^:]+\.ico:\d+:/, // binary icons: their bytes can read as Cyrillic
+  /^rust\/ghorc-app\/icons\/logo\.png:\d+:/, // the README picture, binary as well
 ];
 
 test('the icon exception is for the file name, not for a line that mentions one', () => {

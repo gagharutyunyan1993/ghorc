@@ -148,7 +148,7 @@ export const iconSize = (scale) => SIZES.find((s) => s >= Math.round(16 * scale)
 
 /**
  * `api` has `TrayIcon`, `Menu`, `Image` of Tauri; `autostart` has `enable`, `disable`, `isEnabled`;
- * `look()` returns `{dark, scale}`. `update` may be called at any rate: only changes reach the plugins.
+ * `look()` returns `{dark, scale, contrast}`. `update` may be called at any rate: only changes reach the plugins.
  */
 export function createTray({ api, autostart, strings, open, quit, setup = () => {}, look, failed = () => {} }) {
   const images = new Map();
@@ -163,10 +163,10 @@ export function createTray({ api, autostart, strings, open, quit, setup = () => 
   let asks = 0;
 
   async function image(icon, dots) {
-    const { dark, scale } = look();
+    const { dark, scale, contrast = false } = look();
     const size = iconSize(scale);
-    const key = `${icon} ${size} ${dark} ${dots}`;
-    if (!images.has(key)) images.set(key, await api.Image.new(pixels(icon, size, { dark, dots }), size, size));
+    const key = `${icon} ${size} ${dark} ${dots} ${contrast}`;
+    if (!images.has(key)) images.set(key, await api.Image.new(pixels(icon, size, { dark, dots, contrast }), size, size));
     return { key, image: images.get(key) };
   }
 

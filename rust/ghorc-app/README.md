@@ -1,5 +1,7 @@
 # ghorc-app
 
+![ghorc](icons/logo.png)
+
 The desktop window of ghorc (Tauri 2): tray icon, toasts and screens. Plan: `docs/v2/window-plan.md`.
 
 Build tool: `tauri-cli` **2.13.0** (the CI job `app` pins the same version).
@@ -10,6 +12,8 @@ cargo build -p ghorc-app --release          # the exe, no installer
 cargo tauri build --no-bundle               # the same through the Tauri CLI, from this directory
 npm run installer   # from the repository root: the NSIS installer with the service (rust/target/release/bundle/nsis)
 ```
+
+The icons are drawn as SVG in `icons/src`; `npm run icons` (repository root) makes every icon file from them.
 
 `ghorc-app --tray` starts with the window hidden. All text of the window is in `ui/strings.ru.json` and `ui/strings.en.json` (same keys); the language is that of
 Windows unless chosen on the setup screen. After a change of an `installer.*` string run `node nsis-strings.mjs`.

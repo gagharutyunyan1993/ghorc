@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- The sign from 48 px. -->
+  <rect x="64" y="16" width="128" height="48" rx="16" fill="#2F7DE1"/>
+  <rect x="16" y="128" width="64" height="64" rx="32" fill="#14919B"/>
+  <rect x="16" y="160" width="64" height="80" fill="#14919B"/>
+  <rect x="96" y="96" width="64" height="64" rx="32" fill="#14919B"/>
+  <rect x="96" y="128" width="64" height="112" fill="#14919B"/>
+  <rect x="176" y="128" width="64" height="64" rx="32" fill="#14919B"/>
+  <rect x="176" y="160" width="64" height="80" fill="#14919B"/>
+</svg>
