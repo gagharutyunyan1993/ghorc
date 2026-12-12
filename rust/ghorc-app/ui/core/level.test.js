@@ -63,7 +63,7 @@ test('attention: a silent run', () => {
 test('stall: idle engine with the alarm sent, stuck queue, lost engine, restarts', () => {
   const { v } = at(snapshot({ alerts: [silent, idle] }));
   assert.equal(v.icon, 'stall');
-  const sent = t('tip.sent', { time: clock(NOW) });
+  const sent = t('alarm.started', { time: clock(NOW) });
   const first = t('problem.engine_idle', { project: 'vids', minutes: 10 });
   assert.equal(v.tooltip, `${s['head.stall']}. ${first} ${t('tip.more', { count: 1 })} ${sent}`);
   const stuck = at(snapshot({ alerts: [{ kind: 'queue_stuck', since: ago(1) }] })).v;
@@ -136,7 +136,7 @@ test('a long label is cut to what is left, the words of the phrase stay whole', 
   const project = 'abcdefghij'.repeat(4);
   const { v } = at(snapshot({ alerts: [{ ...idle, project }, silent] }));
   const [before, after] = t('problem.engine_idle', { project: '|', minutes: 10 }).split('|');
-  const end = `${after} ${t('tip.more', { count: 1 })} ${t('tip.sent', { time: clock(NOW) })}`;
+  const end = `${after} ${t('tip.more', { count: 1 })} ${t('alarm.started', { time: clock(NOW) })}`;
   assert.ok(v.tooltip.startsWith(`${s['head.stall']}. ${before}abc`), v.tooltip);
   assert.ok(v.tooltip.endsWith(`hij${end}`), v.tooltip);
   assert.equal(v.tooltip.length, TOOLTIP_MAX);
@@ -168,5 +168,18 @@ test('every string the modules ask for is in the table', () => {
   for (const file of ['level.js', 'tray.js', '../app.js']) {
     const code = readFileSync(new URL(file, import.meta.url), 'utf8');
     for (const [, key] of code.matchAll(/(?:strings\[|, )'(\w+\.[\w.]+)'/g)) assert.ok(s[key], `${file}: ${key}`);
+  }
+});
+
+test('the tray says what became of the alarm command; a failed one keeps all its words', () => {
+  const tip = (notified, project = 'vids') => at(snapshot({ alerts: [{ ...idle, project, notified }, silent] })).v.tooltip;
+  const call = (code) => ({ count: 1, last_at: ago(0), last_exit_code: code });
+  assert.ok(tip(call(0)).endsWith(t('alarm.sent', { time: clock(NOW) })), tip(call(0)));
+  assert.ok(!tip(undefined).includes(s['alarm.started'].split(' {')[0]), tip(undefined));
+  for (const project of ['vids', 'abcdefghij'.repeat(4)]) {
+    const text = tip(call(-1), project);
+    assert.ok(text.endsWith(t('alarm.failed', { code: -1 })), text);
+    assert.ok(text.length <= TOOLTIP_MAX, `${text.length}`);
+    assert.ok(text.includes(project.slice(0, 3)), text);
   }
 });

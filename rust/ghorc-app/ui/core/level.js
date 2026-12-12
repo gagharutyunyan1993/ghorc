@@ -1,5 +1,6 @@
 // The level of the window from what the poller holds (merged.md 4 and 1: decisions 10, 11; A1, F11).
 // Order: stall > no answer > attention > closing > ok.
+import { clock, fill } from './tray.js';
 
 export const STALE_MS = 5_000;
 export const UNREACHABLE_MS = 30_000;
@@ -15,6 +16,19 @@ const minutes = (ms) => Math.max(0, Math.floor(ms / 60_000));
 
 export const runKey = (project, run) => `${project}\n${run}`;
 
+/**
+ * What became of the alarm command, by `notified` of the alert: the only words of the toast, the screen
+ * and the tray about it. `null` without `notified`: the protocol does not tell a service with no command
+ * from an alert raised again. `repeated`: a command that went well is told by the number of calls.
+ */
+export function alarmLine(notified, t, repeated = false) {
+  if (!notified) return null;
+  const { count, last_at, last_exit_code: code } = notified;
+  if (code === 0 && repeated) return fill(t[`toast.again.sent.${new Intl.PluralRules('ru').select(count)}`], { count });
+  const key = code === undefined || code === null ? 'alarm.started' : code === 0 ? 'alarm.sent' : 'alarm.failed';
+  return fill(t[key], { time: clock(Date.parse(last_at)), code });
+}
+
 /** `project` of a session, else the last part of its folder. */
 const sessionName = (s) => s.project || String(s.cwd).split(/[\\/]/).filter(Boolean).pop() || s.session_id;
 
@@ -23,7 +37,9 @@ function problem(alert, snapshot, tasks, now) {
   const base = {
     kind: alert.kind,
     project: alert.project ?? '',
-    at: alert.notified?.last_at ?? null,
+    notified: alert.notified ?? null,
+    sent: alert.notified?.count ?? 0,
+    run: alert.run_id,
     raised: since + (RAISED_AFTER_MS[alert.kind] ?? 0),
   };
   switch (alert.kind) {

@@ -8,6 +8,7 @@ Build tool: `tauri-cli` **2.13.0** (the CI job `app` pins the same version).
 cargo install tauri-cli --version 2.13.0 --locked
 cargo build -p ghorc-app --release          # the exe, no installer
 cargo tauri build --no-bundle               # the same through the Tauri CLI, from this directory
+cargo tauri build                           # the NSIS installer for the current user (target/release/bundle/nsis)
 ```
 
 `ghorc-app --tray` starts with the window hidden. All text of the window is in `ui/strings.json`.

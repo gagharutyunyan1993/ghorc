@@ -1,6 +1,7 @@
 // The tray icon, its tooltip and menu (merged.md 4). `view` is pure; `createTray` drives the plugins it is
 // given. No DOM.
 import { pixels, SIZES } from './draw.js';
+import { alarmLine } from './level.js';
 
 export const TOOLTIP_MAX = 127;
 const NAME_MAX = 40;
@@ -57,10 +58,16 @@ function sentences(seen, strings, max) {
   const { counts, waiting, closing, problems } = seen;
   const [first, ...more] = problems;
   if (seen.level === 'stall' || seen.level === 'attention') {
+    const alarm = seen.level === 'stall' ? alarmLine(first.notified, strings) : null;
+    // A command that failed has a long phrase: the head then names the stall in short (merged.md 4).
+    if (alarm && (first.notified.last_exit_code ?? 0) !== 0) {
+      const key = first.project ? 'head.stallShort' : 'head.stallShortNoProject';
+      return [fill(strings[key], { project: middle(first.project, max), minutes: first.minutes }), alarm];
+    }
     rest.push(problemText(first, strings, max));
     if (more.length) rest.push(fill(strings['tip.more'], { count: more.length }));
-    if (first.at && seen.level === 'stall') {
-      rest.push(fill(strings['tip.sent'], { time: clock(Date.parse(first.at)) }));
+    if (alarm) {
+      rest.push(alarm);
     } else if (waiting.length) {
       const form = PLURAL.select(waiting.length);
       rest.push(fill(strings[`tip.waitingCount.${form}`], { count: waiting.length }));

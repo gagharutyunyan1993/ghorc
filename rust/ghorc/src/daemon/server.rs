@@ -38,7 +38,7 @@ const DRAIN_TREES_WAIT: Duration = Duration::from_secs(60);
 /// The write-ahead log is folded into the database and emptied this often.
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(300);
 const LOG_MAX_BYTES: u64 = 1 << 20;
-const USAGE: &str = "usage: ghorc daemon [--home DIR] [--pipe NAME] [--slots N] [--max-connections N] [--min-free-memory-mib N]\n  [--alarm-cmd JSON_ARRAY] [--alarm-repeat-s N] [--stuck-after-s N] [--idle-after-s N]";
+const USAGE: &str = "usage: ghorc daemon [--home DIR] [--pipe NAME] [--slots N] [--max-connections N] [--min-free-memory-mib N]\n  [--alarm-cmd JSON_ARRAY] [--alarm-repeat-s N] [--stuck-after-s N] [--idle-after-s N]\n  --alarm-cmd defaults to `ghorc notify telegram` only without --home and GHORC_HOME; else there is none";
 
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
@@ -48,7 +48,7 @@ pub struct ServerOptions {
     pub max_connections: usize,
     /// Free memory below which nothing starts; `None`: the default of the core.
     pub min_free_memory_mib: Option<u64>,
-    /// The alarm command, program first; `None`: `ghorc.exe notify telegram` beside this program.
+    /// The alarm command, program first; `None`: `ghorc.exe notify telegram` beside it; empty: none.
     pub alarm_cmd: Option<Vec<String>>,
     /// The alarm command is called again this often while the alert burns; 0: once.
     pub alarm_repeat_s: u64,
@@ -111,6 +111,11 @@ impl ServerOptions {
                 "--idle-after-s" => o.idle_after_s = number(true)?,
                 other => return Err(format!("unknown option {other}\n{USAGE}")),
             }
+        }
+        // The default takes the token from the profile: not for a `--home` or `GHORC_HOME` service.
+        let env_home = std::env::var_os(ENV_HOME).is_some_and(|h| !h.is_empty());
+        if o.alarm_cmd.is_none() && (env_home || args.iter().step_by(2).any(|a| a == "--home")) {
+            o.alarm_cmd = Some(Vec::new());
         }
         Ok(o)
     }
@@ -296,6 +301,9 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         ..CoreOptions::default()
     };
     let alarm_cmd = o.alarm_cmd.clone().unwrap_or_else(default_alarm_cmd);
+    if alarm_cmd.is_empty() {
+        log.line("no alarm command: --home or GHORC_HOME is set and --alarm-cmd is not");
+    }
     let mut alarm = Alarm::new(alarm_cmd, o.home.join("alarm"), o.alarm_repeat_s * 1000);
     let mut awake = KeepAwake::new(system_call);
     // The restart pass (plan 1.7) runs inside `Core::new`, before the pipe exists.

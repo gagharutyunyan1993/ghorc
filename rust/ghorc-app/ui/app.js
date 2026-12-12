@@ -2,6 +2,7 @@
 import { shortcut } from './core/keys.js';
 import { level } from './core/level.js';
 import { createPoller, TICK_MS } from './core/poll.js';
+import { actionTypes, createToaster, deliver } from './core/toast.js';
 import { createTray, firstRun, view } from './core/tray.js';
 import { createMain } from './screens/main.js';
 
@@ -12,7 +13,7 @@ const { invoke } = window.__TAURI__.core;
 const { TrayIcon } = window.__TAURI__.tray;
 const { Menu } = window.__TAURI__.menu;
 const { Image } = window.__TAURI__.image;
-const { autostart, process } = window.__TAURI__;
+const { autostart, process, notification } = window.__TAURI__;
 const appWindow = window.__TAURI__.window.getCurrentWindow();
 
 const darkTheme = window.matchMedia('(prefers-color-scheme: dark)');
@@ -59,16 +60,32 @@ const rpc = (method, params) => invoke('rpc', { method, params });
 const copy = (text) => {
   if (text) invoke('copy_plain', { text }).catch((e) => console.error(e));
 };
+const toaster = createToaster(strings);
+// Buttons are shown and clicks reported only while a listener exists.
+const listening = Promise.all([
+  notification.registerActionTypes(actionTypes(strings)),
+  notification.onAction(({ actionId }) => {
+    if (actionId !== 'hide') open().catch((e) => console.error(e));
+  }),
+]).catch((e) => console.error(e));
+
 const poller = createPoller({
   rpc,
   now: Date.now,
   isVisible: () => appWindow.isVisible(),
   onChange: () => main.render(),
+  onEvent: (event) => toaster.event(event),
 });
 const main = createMain(document.getElementById('screen'), { poller, strings, rpc, copy, storage: localStorage });
 
 function refresh() {
-  tray.update(view(level(poller.state, Date.now()), strings));
+  const now = Date.now();
+  const answer = level(poller.state, now);
+  tray.update(view(answer, strings));
+  const toasts = toaster.tick(poller.state, answer, now);
+  listening
+    .then(() => deliver(toasts, appWindow, (toast) => notification.sendNotification(toast)))
+    .catch((e) => console.error(e));
   main.render();
 }
 
