@@ -237,7 +237,7 @@ impl<S: Store, E: Executor> Core<S, E> {
 
     /// As `handle`, with the name of the command when the frame parsed as one.
     pub fn handle_named(&mut self, now_ms: u64, frame: &[u8]) -> (Option<&'static str>, Vec<u8>) {
-        self.handle_client(now_ms, frame, || true)
+        self.handle_client(now_ms, frame, || Ok(()))
     }
 
     /// As `handle_named` for a client that may be bound to reading: `may_control` is asked only
@@ -246,7 +246,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         &mut self,
         now_ms: u64,
         frame: &[u8],
-        may_control: impl FnOnce() -> bool,
+        may_control: impl FnOnce() -> std::result::Result<(), &'static str>,
     ) -> (Option<&'static str>, Vec<u8>) {
         let (id, command, args) = match self.parse(frame) {
             Ok(parsed) => parsed,
@@ -264,14 +264,16 @@ impl<S: Store, E: Executor> Core<S, E> {
                 | Command::Events(_)
         );
         let result = match self.tick(now_ms) {
-            Ok(()) if !reads && !may_control() => Err(invalid(
-                format!(
-                    "a process of a running attempt, or a client that could not be checked, may \
-                     only read (hello, get, list, status, logs, events): {name} is refused"
-                ),
-                "cmd",
-            )),
-            Ok(()) => self.execute(now_ms, command, &args),
+            Ok(()) => match (!reads).then(may_control) {
+                Some(Err(who)) => Err(invalid(
+                    format!(
+                        "{who} may only read (hello, get, list, status, logs, events): {name} is \
+                         refused"
+                    ),
+                    "cmd",
+                )),
+                _ => self.execute(now_ms, command, &args),
+            },
             Err(e) => Err(e.into()),
         };
         let response = match result {

@@ -148,6 +148,8 @@ pub struct RealExec {
     pub exec: Arc<exec::Executor>,
     shared: Arc<Shared>,
     daemon_env: Vec<(String, String)>,
+    /// The daemon's pipe, told to attempts as `GHORC_PIPE`: their hooks ask it (S6-2).
+    pub pipe: Option<String>,
 }
 
 impl RealExec {
@@ -163,6 +165,7 @@ impl RealExec {
             exec: Arc::new(exec::Executor::new(cfg, shared.clone())),
             shared,
             daemon_env: std::env::vars().collect(),
+            pipe: None,
         }
     }
 }
@@ -179,12 +182,13 @@ impl Executor for RealExec {
             return Ok(launched);
         }
         self.shared.phase("starting", None);
-        let env = run::build_env(
+        let mut env = run::build_env(
             row.env.as_ref(),
             &rec.project,
             &rec.run_id,
             &self.daemon_env,
         );
+        env.extend(self.pipe.clone().map(|p| (ENV_PIPE.to_string(), p)));
         let launched = self.exec.launch(Launch {
             key: key.clone(),
             cmd: rec.cmd.clone(),
