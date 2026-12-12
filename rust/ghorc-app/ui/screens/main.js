@@ -27,7 +27,7 @@ export function createMain(host, { poller, strings, rpc, copy, storage, now = Da
   const table = createTable({
     strings,
     open: openRow,
-    remove: (key) => task.ask(key),
+    remove: (key) => task.ask(key, () => table.focusRow(key)),
     menu(key, at, back) {
       const record = task.record(key);
       if (!record) return;
@@ -36,7 +36,7 @@ export function createMain(host, { poller, strings, rpc, copy, storage, now = Da
           openRow(key);
           task.node.focus();
         } else if (action === 'copy') copy(record.type === 'run' ? record.value.run_id : record.value.session_id);
-        else task.ask(key);
+        else task.ask(key, back);
       }, back);
     },
   });
@@ -81,8 +81,9 @@ export function createMain(host, { poller, strings, rpc, copy, storage, now = Da
   document.addEventListener('keydown', (event) => {
     const [name, argument] = shortcut(event) ?? [];
     if (!keys[name]) return;
-    // Escape closes the question itself; F5 must never reload the page, question or not.
-    const covered = task.isAsking() || menu.isOpen() || setup.isShown();
+    // Escape closes the top question itself (the quit one of app.js too), and only it; F5 must never
+    // reload the page, question or not.
+    const covered = Boolean(document.querySelector('dialog[open]')) || task.isAsking() || menu.isOpen() || setup.isShown();
     if (name !== 'escape' || !covered) event.preventDefault();
     if (!covered) keys[name](argument);
   });

@@ -11,15 +11,22 @@ export function createCancelDialog({ strings }) {
     el('form', { method: 'dialog' }, title, body, warning, el('div', { class: 'dialog-buttons' }, keep, confirm)));
   document.body.append(dialog);
   let done = null;
+  let back = null;
   dialog.addEventListener('close', () => {
     const then = done;
     done = null;
+    // The row the question came from may have been drawn anew meanwhile: the focus goes to the new one.
+    const active = document.activeElement;
+    if (back && (!active || active === document.body || dialog.contains(active))) back();
+    back = null;
     if (dialog.returnValue === 'confirm') then?.();
   });
 
   return {
-    ask(question, agreed) {
+    /** `returned`: puts the focus back where the question came from, if it was lost. */
+    ask(question, agreed, returned = null) {
       if (dialog.open) return;
+      back = returned;
       title.textContent = question.title;
       body.textContent = question.body;
       keep.textContent = question.keep;
@@ -42,6 +49,16 @@ export function createCancelDialog({ strings }) {
       warning.textContent = '';
       done = null;
       keep.focus();
+    },
+    /** Only the notice, without a question before it: the run changed as it was being cancelled. */
+    tell(notice, returned = null) {
+      if (dialog.open) return;
+      back = returned;
+      confirm.hidden = false;
+      done = null;
+      dialog.returnValue = '';
+      dialog.showModal();
+      this.changed(notice);
     },
     stale(isStale) {
       if (confirm.hidden) return;

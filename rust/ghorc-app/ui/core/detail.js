@@ -10,6 +10,9 @@ const mb = (bytes) => num(bytes / (1024 * 1024));
 /** From this exit code on Windows means a fault, read in hex. */
 const NTSTATUS = 0x80000000;
 
+/** The key of a run's row and record; the parts may hold spaces, never a line break. */
+export const runKey = (run) => `run\n${run.project}\n${run.run_id}`;
+
 /** Data the window cannot trust: nothing may be cancelled on it. */
 export const stale = (answer) =>
   answer.dots || ['unreachable', 'dead', 'updating', 'starting'].includes(answer.level);
@@ -89,7 +92,7 @@ export function runDetail(run, { runs, snapshot, lost }, now, t) {
   const kind = t[run.slot === 'heavy' ? 'panel.heavyRun' : 'panel.normalRun'];
   const chip = chipOf(run, now, t);
   return {
-    key: `run ${run.project} ${run.run_id}`,
+    key: runKey(run),
     chip: lost ? { ...chip, label: fill(t['state.was'], { state: chip.label }) } : chip,
     title: `${run.project} · ${task(run)}`,
     subtitle: [run.run_id, kind, run.priority === undefined ? null : fill(t['panel.priorityShort'], { value: run.priority })]
@@ -145,6 +148,19 @@ export function changed(kind, run, now, t) {
   const state = run ? chipOf(run, now, t).label : t['cancel.gone'];
   const body = !run || run.state === 'finished' || run.cancel_requested_at ? 'cancel.changed.done' : 'cancel.changed.body';
   return { title: t['cancel.changed.title'], body: fill(t[body], { state }), ok: t['cancel.changed.ok'] };
+}
+
+/**
+ * After a fresh `get` (`frame`), just before the cancel of a run asked about as `kind`: `{ go: true }` while it
+ * still holds; else the notice of the question and the run as it is now; `{ error }` when there is no answer.
+ */
+export function recheck(kind, frame, now, t) {
+  // Gone from the service: there is nothing to cancel any more.
+  if (frame?.error?.code === 'not_found') return { notice: changed(kind, null, now, t) };
+  if (!frame?.ok) return { error: frame?.error ?? { code: 'lost' } };
+  const { run } = frame.result;
+  const notice = changed(kind, run, now, t);
+  return notice ? { notice, run } : { go: true, run };
 }
 
 /** The entries of the menu of a row; `action` is what the page does, a row without one is a note. */

@@ -17,7 +17,41 @@ const ANSI = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[ -/]*[0
 const CONTROL = /[\x00-\x08\x0a-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
 
 const encoder = new TextEncoder();
-const bytes = (text) => encoder.encode(text).length;
+/**
+ * The bytes `text` took in the file, as near as the text tells. The service decodes the log lossily: a
+ * byte that is not UTF-8 (cp866, cp1251) comes as one U+FFFD, so it counts as one byte. Never more than the
+ * truth; the real positions come from `offset` and `next_offset` of the replies (`append`, `prepend`).
+ */
+export function bytes(text) {
+  return encoder.encode(text).length - 2 * bad(text);
+}
+
+const bad = (text) => text.match(/\ufffd/g)?.length ?? 0;
+
+/**
+ * The sizes of `texts`, each `bytes(text) + extra[i]`, made to add up to `total`, the bytes the service
+ * read for them. Bytes the text does not tell were lost at its U+FFFD, so they go there, in proportion.
+ */
+function fit(texts, extra, total) {
+  const sizes = texts.map((text, i) => bytes(text) + extra[i]);
+  const lost = total - sizes.reduce((sum, n) => sum + n, 0);
+  if (lost <= 0 || !sizes.length) return sizes;
+  const weights = texts.map(bad);
+  const all = weights.reduce((sum, n) => sum + n, 0);
+  if (!all) {
+    sizes[sizes.length - 1] += lost;
+    return sizes;
+  }
+  let share = 0;
+  let given = 0;
+  for (let i = 0; i < sizes.length; i++) {
+    share += (lost * weights[i]) / all;
+    const n = Math.round(share) - given;
+    sizes[i] += n;
+    given += n;
+  }
+  return sizes;
+}
 
 /** What a CR leaves on the line: the text written last. */
 function lastWritten(raw) {
@@ -38,7 +72,7 @@ export function clean(raw) {
  * not ended yet. The `id` of a line grows downwards and never repeats.
  */
 export function createStream() {
-  return { lines: [], rest: '', start: 0, end: 0, next: 0, size: 0, loaded: false, behind: false, truncated: false, complete: false, newest: 0, oldest: 0 };
+  return { lines: [], rest: '', restBytes: 0, start: 0, end: 0, next: 0, size: 0, loaded: false, behind: false, truncated: false, complete: false, newest: 0, oldest: 0 };
 }
 
 function note(stream, reply) {
@@ -53,60 +87,75 @@ export function trim(stream, limit) {
   for (const line of stream.lines.splice(0, over)) stream.start += line.bytes;
 }
 
-function push(stream, raws, limit) {
+/** `sizes`: the bytes of each line in the file, its end of line included. */
+function push(stream, raws, sizes, limit) {
   // Lines that would be dropped at once are only counted.
   const skip = Math.max(0, raws.length - limit);
   if (skip) {
     for (const line of stream.lines) stream.start += line.bytes;
     stream.lines = [];
     for (let i = 0; i < skip; i++) {
-      const n = bytes(raws[i]) + 1;
+      const n = sizes[i];
       stream.start += n;
       stream.end += n;
     }
   }
   for (let i = skip; i < raws.length; i++) {
-    const n = bytes(raws[i]) + 1;
+    const n = sizes[i];
     stream.lines.push({ id: ++stream.newest, text: clean(raws[i]), bytes: n });
     stream.end += n;
   }
   trim(stream, limit);
 }
 
-/** The whole chunk `data` at byte `from`, less the line it begins in the middle of. */
-function whole(data, from) {
+/** The whole chunk `data` of bytes `from..to`, less the line it begins in the middle of. */
+function whole(data, from, to) {
   const cut = from > 0 ? data.indexOf('\n') : -1;
   // A line longer than the chunk is shown from where the chunk starts.
   if (cut < 0 || cut === data.length - 1) return { data, start: from };
-  return { data: data.slice(cut + 1), start: from + bytes(data.slice(0, cut + 1)) };
+  const parts = [data.slice(0, cut + 1), data.slice(cut + 1)];
+  return { data: parts[1], start: from + fit(parts, [0, 0], to - from)[0] };
 }
 
 /** A reply to `tail_bytes`: the stream starts over. */
 export function tail(stream, reply, limit = MAX_LINES) {
-  const { data, start } = whole(reply.data, reply.offset);
+  const { data, start } = whole(reply.data, reply.offset, reply.next_offset);
   stream.lines = [];
   stream.rest = '';
+  stream.restBytes = 0;
   stream.start = start;
   stream.end = start;
   stream.loaded = true;
-  append(stream, { ...reply, data }, limit);
+  append(stream, { ...reply, offset: start, data }, limit);
 }
 
 /** A reply to a read at `next`. */
 export function append(stream, reply, limit = MAX_LINES) {
-  const parts = (stream.rest + reply.data).split('\n');
+  const old = stream.rest;
+  const parts = (old + reply.data).split('\n');
   stream.rest = parts.pop();
-  push(stream, parts, limit);
+  const read = reply.next_offset - reply.offset;
+  if (!parts.length) stream.restBytes += read;
+  else {
+    // The bytes of the chunk are known exactly; the part of the first line read before is known already.
+    const texts = [parts[0].slice(old.length), ...parts.slice(1), stream.rest];
+    const sizes = fit(texts, texts.map((_, i) => (i < parts.length ? 1 : 0)), read);
+    sizes[0] += stream.restBytes;
+    stream.restBytes = sizes.pop();
+    push(stream, parts, sizes, limit);
+  }
   // A line that never ends (a progress bar of CRs) must not grow without bound.
   if (stream.rest.length > 4 * LINE_MAX) {
     const written = lastWritten(stream.rest);
     if (written.length > 4 * LINE_MAX) {
-      push(stream, [stream.rest], limit);
-      stream.end -= 1;
+      push(stream, [stream.rest], [stream.restBytes], limit);
       stream.rest = '';
+      stream.restBytes = 0;
     } else {
-      stream.end += bytes(stream.rest) - bytes(written);
+      const kept = Math.min(bytes(written), stream.restBytes);
+      stream.end += stream.restBytes - kept;
       stream.rest = written;
+      stream.restBytes = kept;
     }
   }
   note(stream, reply);
@@ -126,26 +175,27 @@ export function backRequest(stream) {
 export function prepend(stream, reply, limit = MAX_LINES) {
   // A short answer would leave a hole above the first line.
   if (reply.next_offset !== stream.start) return 0;
-  const { data, start } = whole(reply.data, reply.offset);
+  const { data, start } = whole(reply.data, reply.offset, reply.next_offset);
   const parts = data.split('\n');
   if (parts.at(-1) === '') parts.pop();
-  const older = parts.slice(-limit);
-  const lines = older.map((raw, i) => ({ id: stream.oldest - older.length + i, text: clean(raw), bytes: bytes(raw) + 1 }));
-  stream.oldest -= older.length;
+  const sizes = fit(parts, parts.map(() => 1), reply.next_offset - start);
+  const keep = Math.min(limit, parts.length);
+  const from = parts.length - keep;
+  const lines = parts.slice(from).map((raw, i) => ({ id: stream.oldest - keep + i, text: clean(raw), bytes: sizes[from + i] }));
+  stream.oldest -= keep;
   stream.lines.unshift(...lines);
-  stream.start = start;
-  if (parts.length > older.length) {
-    for (const raw of parts.slice(0, parts.length - older.length)) stream.start += bytes(raw) + 1;
-  }
+  // Counted back from the end of the reply, which is where the first line shown began.
+  stream.start = reply.next_offset - lines.reduce((sum, line) => sum + line.bytes, 0);
   const over = stream.lines.length - limit;
   if (over > 0) {
     for (const line of stream.lines.splice(limit, over)) stream.end -= line.bytes;
     stream.rest = '';
+    stream.restBytes = 0;
     stream.next = stream.end;
     stream.complete = false;
   }
   note(stream, reply);
-  return older.length;
+  return keep;
 }
 
 /** The service writes the log sizes of a run at its end only: while it runs, the reads know them. */
@@ -168,7 +218,7 @@ export function shown(stream) {
 export function createJournal({ rpc, project, run_id, onChange = () => {} }) {
   const streams = { stdout: createStream(), stderr: createStream() };
   let follow = true;
-  let busy = false;
+  let running = null;
   let reads = 0;
   let failed = false;
 
@@ -194,14 +244,16 @@ export function createJournal({ rpc, project, run_id, onChange = () => {} }) {
     return fresh || before !== `${stream.newest} ${stream.rest.length} ${stream.complete}`;
   }
 
-  async function once(job) {
-    if (busy) return;
-    busy = true;
-    try {
-      if (await job()) onChange();
-    } finally {
-      busy = false;
-    }
+  function once(job) {
+    if (running) return running;
+    running = (async () => {
+      try {
+        if (await job()) onChange();
+      } finally {
+        running = null;
+      }
+    })();
+    return running;
   }
 
   const refresh = () =>
@@ -240,9 +292,11 @@ export function createJournal({ rpc, project, run_id, onChange = () => {} }) {
       onChange();
       return refresh();
     },
-    older(name) {
+    async older(name) {
       follow = false;
       onChange();
+      // A click while a read is on its way waits for it rather than being lost.
+      while (running) await running.catch(() => {});
       return once(async () => {
         const args = backRequest(streams[name]);
         if (!args) return false;

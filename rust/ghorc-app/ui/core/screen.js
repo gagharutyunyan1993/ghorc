@@ -1,7 +1,7 @@
 // What the main screen shows, built from what the poller holds (merged.md 3, decisions 3-5). No DOM: the
 // components only put these values into elements.
 import { alarmLine, DEAD_MS, level } from './level.js';
-import { stale } from './detail.js';
+import { runKey, stale } from './detail.js';
 import { clock, clockSeconds, fill, problemKey } from './tray.js';
 
 export const FILTERS = ['all', 'attention', 'running', 'sessions', 'queued', 'finished'];
@@ -97,7 +97,7 @@ export function waitReason(run, runs, snapshot, t) {
 
 function runRow(run, now, t, why) {
   const row = {
-    key: `run ${run.project} ${run.run_id}`,
+    key: runKey(run),
     project: run.project,
     task: run.task || run.run_id,
     number: run.run_id,
@@ -213,7 +213,7 @@ function lostGroups(all, answer, t) {
     silent: t['cell.none'],
   });
   const last = [
-    ...attention.rows.filter((r) => r.key.startsWith('run ')).map(was('running')),
+    ...attention.rows.filter((r) => r.key.startsWith('run\n')).map(was('running')),
     ...running.rows.map(was('running')),
     ...queued.rows.map(was('queued')),
   ];
@@ -390,7 +390,9 @@ function verdict(answer, stopped, attention, now, t) {
     const { since, left, late } = seen.closing;
     const values = { time: since === null ? clock(now) : clock(since), running: seen.counts.running, left };
     card.text = fill(t[left === null ? 'verdict.draining' : 'verdict.drainingLeft'], values);
-    if (late && since !== null) card.text = fill(t['verdict.drainingLate'], { time: span(now - since, t) });
+    // Nothing left to wait for: no "up to", the service is about to go.
+    if (!values.running) card.text = fill(t['verdict.drainingEmpty'], values);
+    else if (late && since !== null) card.text = fill(t['verdict.drainingLate'], { time: span(now - since, t) });
   } else if (name === 'stall') {
     const [first] = seen.problems;
     card.lines.push(
@@ -433,7 +435,7 @@ function projectsShort(snapshot, t) {
 
 /** What a row stands for, by its key: the panel and the menu read it. */
 function records(snapshot, runs) {
-  const map = new Map(runs.map((r) => [`run ${r.project} ${r.run_id}`, { type: 'run', value: r }]));
+  const map = new Map(runs.map((r) => [runKey(r), { type: 'run', value: r }]));
   for (const s of snapshot?.sessions ?? []) map.set(`session ${s.session_id}`, { type: 'session', value: s });
   return map;
 }
@@ -465,6 +467,8 @@ export function screen(poll, now, t) {
     stale: stale(answer),
     records: records(snapshot, runs ?? []),
     runs: runs ?? [],
+    /** The time the data is shown at: the last answer while the service is silent. */
+    at,
   };
   if (!snapshot) return model;
   model.machine = lost ? lostMachine(answer, t) : machine(snapshot, poll.drainingSince, t);

@@ -1,7 +1,7 @@
 // The open row: its panel, the output of the run, the cancel question (artboards Task, Queue, Cancel).
 import { createCancelDialog } from '../components/cancel.js';
 import { createPanel } from '../components/panel.js';
-import { cancellable, changed, question, runDetail, sessionDetail } from '../core/detail.js';
+import { cancellable, changed, question, recheck, runDetail, sessionDetail } from '../core/detail.js';
 import { createJournal, sized } from '../core/journal.js';
 import { sessionChip } from '../core/screen.js';
 import { fill } from '../core/tray.js';
@@ -41,9 +41,11 @@ export function createTask({ poller, strings, rpc, copy, now, render, closed }) 
     if (!found) return;
     const value = found.value;
     const lost = model.lost;
+    // While the service is silent the panel stays at its last answer, as the rows do.
+    const at = model.at ?? now();
     const detail = found.type === 'run'
-      ? runDetail(sized(value, journal), { runs: model.runs, snapshot: poll.snapshot, lost }, now(), strings)
-      : sessionDetail(value, sessionChip(value, strings), now(), strings);
+      ? runDetail(sized(value, journal), { runs: model.runs, snapshot: poll.snapshot, lost }, at, strings)
+      : sessionDetail(value, sessionChip(value, strings), at, strings);
     if (detail.journal && !journal) {
       const mine = createJournal({ rpc, project: value.project, run_id: value.run_id, onChange: () => mine === journal && output() });
       journal = mine;
@@ -77,16 +79,18 @@ export function createTask({ poller, strings, rpc, copy, now, render, closed }) 
     return true;
   }
 
-  function ask(of) {
+  function ask(of, back = null) {
     const found = record(of);
     if (found?.type !== 'run' || model.stale) return;
     const q = question(found.value, now(), strings);
     if (!q) return;
-    asked = { key: of, kind: q.kind, value: found.value };
-    dialog.ask(q, () => cancel(asked));
+    asked = { key: of, kind: q.kind, value: found.value, back };
+    dialog.ask(q, () => cancel(asked), back);
   }
 
-  async function cancel({ key: of, kind }) {
+  const call = (method, params) => rpc(method, params).catch((e) => ({ ok: false, error: e }));
+
+  async function cancel({ key: of, kind, back }) {
     const found = record(of);
     // Asked again: the answer came after the question.
     if (!found || model.stale || cancellable(found.value) !== kind) return;
@@ -94,9 +98,13 @@ export function createTask({ poller, strings, rpc, copy, now, render, closed }) 
     message = null;
     answering = true;
     render();
-    const frame = await rpc('cancel', { project, run_id }).catch((e) => ({ ok: false, error: e }));
+    // The list may be a second old: a run that has started since must not be cancelled as a queued one.
+    const fresh = recheck(kind, await call('get', { project, run_id }), now(), strings);
+    if (fresh.run) poller.put(fresh.run);
+    const frame = fresh.go ? await call('cancel', { project, run_id }) : { ok: !fresh.error, error: fresh.error };
     answering = false;
-    if (frame.ok) poller.put(frame.result.run);
+    if (fresh.notice) dialog.tell(fresh.notice, back);
+    else if (frame.ok) poller.put(frame.result.run);
     else {
       const code = frame.error?.code ?? 'lost';
       const text = NO_ANSWER.includes(code) ? strings['cancel.noAnswer'] : fill(strings['cancel.failed'], { code });

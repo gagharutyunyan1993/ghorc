@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { recheck } from './detail.js';
 import { level } from './level.js';
 import { plural, screen, select, span } from './screen.js';
 import { clock, fill, view } from './tray.js';
@@ -248,4 +249,39 @@ test('the verdict says what became of the alarm command, and nothing without not
     assert.equal(lines({ count: 1, last_at: ago(0), last_exit_code: code })[1], line);
   }
   assert.equal(lines(undefined).length, 1);
+});
+
+test('a closing with nothing left running says the service is about to go, with no "up to"', () => {
+  const state = poll({ runs: [] });
+  state.snapshot.daemon.state = 'draining';
+  state.snapshot.runs = { running: 0, starting: 0, queued: 0, silent: 0 };
+  state.drainingSince = NOW - 60_000;
+  // A deadline left over from a run that has gone.
+  state.tasks.set('vids\na-1', { deadline_at: ago(-1200) });
+  const { text } = screen(state, NOW, t).verdict;
+  assert.equal(text, fill(t['verdict.drainingEmpty'], { time: clock(NOW - 60_000) }));
+});
+
+test('the time of the panel is that of the last answer while the service is silent', () => {
+  const state = { ...poll({ runs: [run('a-1', 'running', { started_at: ago(600) })] }), okAt: NOW - 420_000 };
+  assert.equal(screen(state, NOW, t).at, NOW - 420_000);
+  assert.equal(screen(poll(), NOW, t).at, NOW);
+});
+
+test('the keys of runs whose names hold spaces do not meet', () => {
+  const runs = [run('c', 'queued', { project: 'a b' }), run('b c', 'queued', { project: 'a' })];
+  const { records } = screen(poll({ runs }), NOW, t);
+  assert.equal([...records.values()].filter((r) => r.type === 'run').length, 2);
+});
+
+test('a fresh get before the cancel: a run that started meanwhile is not removed from the queue', () => {
+  const queued = run('a-2', 'queued');
+  const started = run('a-2', 'running', { started_at: ago(1) });
+  assert.deepEqual(recheck('queued', { ok: true, result: { run: queued } }, NOW, t), { go: true, run: queued });
+  const moved = recheck('queued', { ok: true, result: { run: started } }, NOW, t);
+  assert.equal(moved.go, undefined);
+  assert.equal(moved.notice.title, t['cancel.changed.title']);
+  assert.equal(moved.run, started);
+  assert.equal(recheck('running', { ok: false, error: { code: 'not_found' } }, NOW, t).notice.title, t['cancel.changed.title']);
+  assert.deepEqual(recheck('queued', { ok: false, error: { code: 'busy' } }, NOW, t), { error: { code: 'busy' } });
 });

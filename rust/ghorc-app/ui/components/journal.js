@@ -52,7 +52,9 @@ export function createJournalView({ strings, older, away, end }) {
     node,
     update(journal) {
       let lines = 0;
-      for (const { name, node: stream, box, more } of parts) {
+      // Every block takes its size first: a block shown or hidden later moves the end of the others, and
+      // the scroll that makes would stop following.
+      const places = parts.map(({ name, node: stream, box, more }) => {
         const data = journal.streams[name];
         const list = shown(data);
         lines += list.length;
@@ -65,12 +67,15 @@ export function createJournalView({ strings, older, away, end }) {
         const left = String(Math.ceil(data.start / 1024));
         const text = fill(strings['journal.more'], { size: left });
         if (more.textContent !== text) more.textContent = text;
-        if (journal.follow) box.scrollTop = box.scrollHeight;
-        else if (anchor?.isConnected) box.scrollTop = anchor.offsetTop - offset;
-      }
+        return { box, anchor, offset };
+      });
       const state = journal.failed ? 'journal.failed' : journal.streams.stdout.loaded ? 'journal.empty' : 'journal.loading';
       empty.textContent = strings[state];
       empty.hidden = !journal.failed && lines > 0;
+      for (const { box, anchor, offset } of places) {
+        if (journal.follow) box.scrollTop = box.scrollHeight;
+        else if (anchor?.isConnected) box.scrollTop = anchor.offsetTop - offset;
+      }
     },
     /** The selected text, when the selection is in the output. */
     selection() {
