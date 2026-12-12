@@ -500,3 +500,41 @@ fn the_scheduler_starts_the_service_and_its_end_leaves_no_orphans() {
     }
     assert!(gone, "the service outlived its uninstall");
 }
+
+#[test]
+fn a_service_without_an_alarm_command_is_told_by_install_and_doctor() {
+    use ghorc::autostart::no_alarm_warning;
+    use ghorc::daemon::server::ServerOptions;
+    let args =
+        |a: &[&str]| ServerOptions::parse(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    // `install` itself is not run: without `--alarm-cmd` only the real tasks take it.
+    let bare = args(&["--home", "x"]).unwrap();
+    assert!(
+        no_alarm_warning(&bare)
+            .unwrap()
+            .contains("NO ALARM COMMAND")
+    );
+    let set = args(&["--home", "x", "--alarm-cmd", &noop()]).unwrap();
+    assert_eq!(no_alarm_warning(&set), None);
+
+    let (home, pipe) = (dir("silent-home"), pipe_of("silent"));
+    let mut c = Command::new(GHORCD);
+    c.args(["--home", &home.to_string_lossy(), "--pipe", &pipe]);
+    c.args(["--min-free-memory-mib", "0"]);
+    c.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _svc = Svc(c.spawn().expect("spawn ghorcd"), pipe.clone());
+    wait_for(30, "ghorcd answers", || {
+        call(&pipe, "hello", json!({})).is_ok()
+    });
+
+    let args = ["doctor", "--home", &home.to_string_lossy(), "--pipe", &pipe];
+    let out = tool(GHORC, &args, &[("USERPROFILE", &dir("silent-profile"))]);
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        said.contains("FAIL service warning: no alarm command"),
+        "{said}"
+    );
+}

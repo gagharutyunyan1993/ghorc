@@ -53,7 +53,11 @@ pub fn main(args: &[String]) -> i32 {
         return 2;
     };
     let result = match verb.as_str() {
-        "install" => install(&prefix, &passed),
+        "install" => install(&prefix, &passed).inspect(|()| {
+            if let Some(warning) = no_alarm_warning(&o) {
+                eprintln!("ghorc install: {warning}");
+            }
+        }),
         "uninstall" => uninstall(&o, &prefix, force),
         "doctor" if alarm => check_alarm(&o, &prefix),
         "doctor" => doctor(&o, &prefix),
@@ -66,6 +70,12 @@ pub fn main(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// What `install` says when the service it registers has no way to tell of a stall.
+pub fn no_alarm_warning(o: &ServerOptions) -> Option<&'static str> {
+    let none = o.alarm_cmd.as_ref().is_some_and(Vec::is_empty);
+    none.then_some("WARNING: NO ALARM COMMAND: a stall will be told to nobody; pass --alarm-cmd")
 }
 
 fn tasks(prefix: &str) -> [String; 2] {
