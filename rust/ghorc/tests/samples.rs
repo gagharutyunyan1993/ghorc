@@ -332,7 +332,7 @@ fn defaults_match_the_contract() {
     assert_eq!(defaults::RECORD_KEEP_DAYS, 30);
     assert_eq!(defaults::SESSION_TTL_S, 12 * 3600);
     assert_eq!(defaults::SESSION_LOST_KEEP_S, 24 * 3600);
-    assert_eq!(defaults::ENGINE_STOPPING_KEEP_S, 24 * 3600);
+    assert_eq!(defaults::ENGINE_FORGET_S, 24 * 3600);
     assert_eq!(defaults::HEARTBEAT_INTERVAL_MIN_S, 1);
     assert_eq!(defaults::HEARTBEAT_INTERVAL_MAX_S, 3600);
     assert_eq!(defaults::ERROR_VALUE_MAX_BYTES, 256);

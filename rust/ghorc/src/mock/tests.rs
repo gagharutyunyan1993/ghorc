@@ -1271,15 +1271,12 @@ fn a_new_project_over_64_heartbeat_records_is_refused() {
     let st = call(&mut m, 0, "status", json!({}));
     assert_eq!(st["result"]["engines"].as_array().unwrap().len(), 64);
     assert!(st["result"].get("truncated").is_none());
-    // `missed` records stay, however old.
-    let r = call(&mut m, 100 * 86_400, "heartbeat", heartbeat("new", 10));
-    assert_eq!(error_code(&r), "invalid_request");
 }
 
 #[test]
-fn a_stopping_record_is_removed_after_a_day_without_a_heartbeat() {
+fn a_record_is_removed_after_a_day_without_a_heartbeat() {
     let mut m = mock(1);
-    let keep = defaults::ENGINE_STOPPING_KEEP_S;
+    let keep = defaults::ENGINE_FORGET_S;
     for n in 0..defaults::ENGINES_MAX {
         let mut args = heartbeat(&format!("p{n}"), 10);
         if n == 0 {
@@ -1287,6 +1284,7 @@ fn a_stopping_record_is_removed_after_a_day_without_a_heartbeat() {
         }
         assert_eq!(call(&mut m, 0, "heartbeat", args)["ok"], true, "{n}");
     }
+    assert_eq!(call(&mut m, 1, "heartbeat", heartbeat("p1", 10))["ok"], true);
     let r = call(&mut m, keep, "heartbeat", heartbeat("new", 10));
     assert_eq!(error_code(&r), "invalid_request");
     assert!(m.store.engine("p0").unwrap().is_some());
@@ -1294,6 +1292,11 @@ fn a_stopping_record_is_removed_after_a_day_without_a_heartbeat() {
     let r = call(&mut m, keep + 1, "heartbeat", heartbeat("new", 10));
     assert_eq!(r["ok"], true);
     assert!(!m.store.engine("p0").unwrap().is_some());
-    assert!(m.store.engine("p1").unwrap().is_some(), "only the stopping one goes");
-    assert_eq!(m.latest_seq().unwrap(), seq, "removed without an event");
+    let left = m.store.engines().unwrap();
+    let mut left: Vec<&str> = left.iter().map(|e| e.project.as_str()).collect();
+    left.sort_unstable();
+    assert_eq!(left, ["new", "p1"], "only the refreshed one stays");
+    // p2..p63 had an alert, `p0` was stopping and `p1` is still recorded.
+    let cleared = defaults::ENGINES_MAX as u64 - 2;
+    assert_eq!(m.latest_seq().unwrap(), seq + cleared, "only the alerts are cleared");
 }

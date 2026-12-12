@@ -325,7 +325,7 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 
     /// A session `lost` for SESSION_LOST_KEEP_S is gone (section 4.5), and so is a heartbeat
-    /// record left in `stopping` (section 4.3).
+    /// record with no heartbeat for ENGINE_FORGET_S (section 4.3).
     fn forget_stale(&mut self, now: u64) -> Result<()> {
         let keep_ms = (defaults::SESSION_TTL_S + defaults::SESSION_LOST_KEEP_S) * 1000;
         for s in self.store.sessions()? {
@@ -334,9 +334,9 @@ impl<S: Store, E: Executor> Core<S, E> {
                     .atomic(|st| st.remove_session(&s.info.session_id))?;
             }
         }
-        let keep_ms = defaults::ENGINE_STOPPING_KEEP_S * 1000;
+        let keep_ms = defaults::ENGINE_FORGET_S * 1000;
         for e in self.store.engines()? {
-            if e.stopping && now.saturating_sub(e.last_ms) > keep_ms {
+            if now.saturating_sub(e.last_ms) > keep_ms {
                 self.store.atomic(|st| st.remove_engine(&e.project))?;
             }
         }
