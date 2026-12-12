@@ -8,7 +8,14 @@ const NAME_MAX = 40;
 const NAME_MIN = 12;
 const ITEMS_MAX = 3;
 export const TRAY_ID = 'ghorc';
-const PLURAL = new Intl.PluralRules('ru');
+const PLURALS = {};
+
+/** The plural form of the table's language: `one`, `few` or `many` (the `other` of English is `many`). */
+export function form(t, count) {
+  const code = t['lang.code'];
+  const found = (PLURALS[code] ??= new Intl.PluralRules(code)).select(count);
+  return found === 'other' ? 'many' : found;
+}
 
 export function fill(template, values = {}) {
   return template.replace(/\{(\w+)\}/g, (_, key) => values[key]);
@@ -43,13 +50,13 @@ export function clock(ms) {
 export const clockSeconds = (ms) => `${clock(ms)}:${String(new Date(ms).getSeconds()).padStart(2, '0')}`;
 
 /** The key of a problem's phrase: a service that keeps falling (red) has its own words. */
-export function problemKey(p) {
-  return p.kind === 'restarts' && p.red ? `problem.restartsRed.${PLURAL.select(p.count)}` : `problem.${p.kind}`;
+export function problemKey(p, strings) {
+  return p.kind === 'restarts' && p.red ? `problem.restartsRed.${form(strings, p.count)}` : `problem.${p.kind}`;
 }
 
 function problemText(p, strings, max = NAME_MAX) {
   const names = { project: middle(p.project ?? '', max), task: middle(p.task ?? '', max) };
-  return fill(strings[problemKey(p)] ?? strings['problem.other'], { ...p, ...names });
+  return fill(strings[problemKey(p, strings)] ?? strings['problem.other'], { ...p, ...names });
 }
 
 /** `[head, rest]` of the tooltip from the last snapshot; "updating…" goes after the head. */
@@ -70,8 +77,7 @@ function sentences(seen, strings, max) {
     if (alarm) {
       rest.push(alarm);
     } else if (waiting.length) {
-      const form = PLURAL.select(waiting.length);
-      rest.push(fill(strings[`tip.waitingCount.${form}`], { count: waiting.length }));
+      rest.push(fill(strings[`tip.waitingCount.${form(strings, waiting.length)}`], { count: waiting.length }));
     }
   } else if (seen.level === 'draining') {
     if (closing.left === null) rest.push(fill(strings['tip.runningOnly'], counts));

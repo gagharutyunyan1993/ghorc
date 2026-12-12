@@ -4,8 +4,8 @@ import { readFileSync } from 'node:fs';
 import { level, runKey } from './level.js';
 import { clock, fill, middle, TOOLTIP_MAX, view } from './tray.js';
 
-// Expected texts are built from the table: no Cyrillic outside strings.json.
-const s = JSON.parse(readFileSync(new URL('../strings.json', import.meta.url)));
+// Expected texts are built from the table: no Cyrillic outside strings.ru.json.
+const s = JSON.parse(readFileSync(new URL('../strings.ru.json', import.meta.url)));
 const t = (key, values) => fill(s[key], values);
 const NOW = Date.parse('2026-12-11T15:20:00.000Z');
 const ago = (min) => new Date(NOW - min * 60_000).toISOString();

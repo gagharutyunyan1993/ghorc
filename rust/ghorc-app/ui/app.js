@@ -1,5 +1,6 @@
 // The page: it lives as long as the tray icon. The main screen is screens/main.js.
 import { shortcut } from './core/keys.js';
+import { LANG_KEY, REOPEN_KEY, pick } from './core/lang.js';
 import { level } from './core/level.js';
 import { createPoller, TICK_MS } from './core/poll.js';
 import { actionTypes, createToaster, deliver } from './core/toast.js';
@@ -8,8 +9,22 @@ import { createMain } from './screens/main.js';
 import { createBanner } from './components/update.js';
 import { createUpdater } from './core/update.js';
 
-// Set by Rust (strings.rs) from strings.json before this module runs.
-const strings = window.GHORC_STRINGS;
+// Both tables and the display language of Windows are set by Rust (strings.rs) before this module runs.
+const tables = window.GHORC_STRINGS;
+const strings = tables[pick(localStorage.getItem(LANG_KEY), window.GHORC_OS_LANG)];
+document.documentElement.lang = strings['lang.code'];
+
+/** A new choice reloads the page: window, tray and toasts are built again from the other table. */
+const language = {
+  saved: localStorage.getItem(LANG_KEY) ?? 'system',
+  names: Object.fromEntries(Object.entries(tables).map(([code, table]) => [code, table['lang.self']])),
+  choose(value) {
+    if (value === 'system') localStorage.removeItem(LANG_KEY);
+    else localStorage.setItem(LANG_KEY, value);
+    sessionStorage.setItem(REOPEN_KEY, '1');
+    location.reload();
+  },
+};
 
 const { invoke } = window.__TAURI__.core;
 const { TrayIcon } = window.__TAURI__.tray;
@@ -78,7 +93,11 @@ const poller = createPoller({
   onChange: () => main.render(),
   onEvent: (event) => toaster.event(event),
 });
-const main = createMain(document.getElementById('screen'), { poller, strings, rpc, copy, storage: localStorage });
+const main = createMain(document.getElementById('screen'), { poller, strings, rpc, copy, storage: localStorage, language });
+if (sessionStorage.getItem(REOPEN_KEY)) {
+  sessionStorage.removeItem(REOPEN_KEY);
+  main.showSetup(true);
+}
 const updater = createUpdater({
   invoke,
   strings,

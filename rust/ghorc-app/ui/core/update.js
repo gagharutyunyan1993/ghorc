@@ -47,6 +47,8 @@ export function createUpdater({ invoke, strings, storage, now, changed = () => {
 
   function heard(text) {
     line = text;
+    // A page loaded anew (a change of the language) has forgotten the run: these lines say it goes on.
+    running ||= text.startsWith(WAITING) || text.startsWith(INSTALLING);
     changed();
   }
 

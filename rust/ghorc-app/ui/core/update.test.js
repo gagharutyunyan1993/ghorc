@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { CHECK_MS, createUpdater } from './update.js';
 
-const strings = JSON.parse(readFileSync(new URL('../strings.json', import.meta.url)));
+const strings = JSON.parse(readFileSync(new URL('../strings.ru.json', import.meta.url)));
 
 function setup(offered) {
   const calls = [];
@@ -51,6 +51,17 @@ test('the banner offers the version, then says whom the update waits for', async
   assert.equal(updater.model().text, strings['update.installing']);
 });
 
+test('a page loaded anew learns from the next line that the update still runs', async () => {
+  const { updater, calls, kept } = setup('2.1.0');
+  kept.set('update.tried', '2.1.0');
+  updater.heard('waiting for the attempts: demo/build');
+  assert.equal(updater.isRunning(), true);
+  assert.match(updater.model().text, /demo\/build/);
+  assert.equal(updater.model().button, null);
+  await updater.start();
+  assert.equal(calls.length, 0);
+});
+
 test('a run that ends with the window still there leaves the reason and the button', async () => {
   const { updater, kept } = setup('2.1.0');
   await updater.check('2.0.0');
@@ -73,4 +84,11 @@ test('the window started again after a failed update says so; after a done one n
   await done.updater.check('2.1.0');
   assert.equal(done.kept.size, 0);
   assert.equal(done.updater.model(), null);
+});
+
+test('the banner speaks English from the English table', async () => {
+  const en = JSON.parse(readFileSync(new URL('../strings.en.json', import.meta.url)));
+  const updater = createUpdater({ strings: en, now: () => 0, storage: { getItem: () => null, removeItem: () => {} }, invoke: async () => '2.1.0' });
+  await updater.check('2.0.0');
+  assert.deepEqual(updater.model(), { text: 'Version 2.1.0 is available.', button: 'Update' });
 });

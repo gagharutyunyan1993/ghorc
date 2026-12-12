@@ -343,5 +343,13 @@
   "projects.away": "Проекты не на связи: {names}",
   "footer.lost": "Последний ответ {time} · отмена выключена",
   "footer.closeShort": "Окно можно закрыть.",
-  "verdict.drainingLate": "Закрытие затянулось: идёт уже {time} — дольше самого долгого срока."
+  "verdict.drainingLate": "Закрытие затянулось: идёт уже {time} — дольше самого долгого срока.",
+  "lang.code": "ru",
+  "lang.self": "Русский",
+  "lang.label": "Язык",
+  "lang.system": "Как в системе",
+  "format.decimal": ",",
+  "installer.notStopped": "Служба ghorc не остановлена, файлы не изменены:",
+  "installer.runAgain": "Запустите снова, когда её задачи закончатся.",
+  "installer.stillRunning": "ghorcd.exe всё ещё работает: выполните `ghorc drain`, дождитесь окончания и запустите снова. Задания службы уже удалены: после обновления выполните `ghorc install`."
 }

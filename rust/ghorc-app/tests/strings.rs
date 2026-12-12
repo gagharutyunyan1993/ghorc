@@ -1,4 +1,4 @@
-//! All text of the window lives in `ui/strings.json`: Cyrillic anywhere else in `src/` or `ui/` fails,
+//! All text of the window lives in `ui/strings.{ru,en}.json`: Cyrillic outside the Russian one in `src/` or `ui/` fails,
 //! and so does a missing key.
 
 use std::path::Path;
@@ -18,7 +18,7 @@ fn scan(dir: &Path, seen: &mut usize, found: &mut Vec<String>) {
         let path = entry.expect("entry").path();
         if path.is_dir() {
             scan(&path, seen, found);
-        } else if path.file_name().is_none_or(|n| n != "strings.json") {
+        } else if path.file_name().is_none_or(|n| n != "strings.ru.json") {
             *seen += 1;
             let bytes = std::fs::read(&path).expect("read");
             let text = String::from_utf8_lossy(&bytes);
@@ -30,7 +30,7 @@ fn scan(dir: &Path, seen: &mut usize, found: &mut Vec<String>) {
 }
 
 #[test]
-fn cyrillic_is_only_in_the_string_table() {
+fn cyrillic_is_only_in_the_russian_table() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let (mut seen, mut found) = (0, Vec::new());
     for dir in ["src", "ui"] {
@@ -41,10 +41,14 @@ fn cyrillic_is_only_in_the_string_table() {
 }
 
 #[test]
-fn the_table_has_every_key_the_window_needs() {
-    let table: serde_json::Value =
-        serde_json::from_str(include_str!("../ui/strings.json")).expect("strings.json");
-    for key in KEYS {
-        assert!(table[key].is_string(), "no string for {key}");
+fn both_tables_have_every_key_the_window_needs() {
+    for text in [
+        include_str!("../ui/strings.ru.json"),
+        include_str!("../ui/strings.en.json"),
+    ] {
+        let table: serde_json::Value = serde_json::from_str(text).expect("strings");
+        for key in KEYS {
+            assert!(table[key].is_string(), "no string for {key}");
+        }
     }
 }
