@@ -4,7 +4,7 @@
 // they are unset, and refuses to start ghorc when the environment it would pass lacks them or names others, or when the
 // arguments carry a foreign --pipe or --home.
 // Usage: node xp/s5-ghorc.mjs <ghorc arguments...>
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 export const PIPE = '\\\\.\\pipe\\ghorc-s5';
@@ -50,6 +50,15 @@ export function runGhorc(args, { env = s5Env(), exe = EXE, ...options } = {}) {
   const why = refusal(env, args);
   if (why) return { status: 2, refused: why };
   return spawnSync(exe, args, { env, stdio: 'inherit', ...options });
+}
+
+/** Starts ghorc and leaves it running without a console window (the debug daemon); same refusals as runGhorc. */
+export function startGhorc(args, { env = s5Env(), exe = EXE, ...options } = {}) {
+  const why = refusal(env, args);
+  if (why) return { refused: why };
+  const child = spawn(exe, args, { env, stdio: 'ignore', ...options, detached: true, windowsHide: true });
+  child.unref();
+  return { child };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
