@@ -17,3 +17,15 @@ pub mod transport;
 
 /// Version of this binary.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// What a client says when `hello` came from a service of another build than this program.
+pub fn version_note(hello: &serde_json::Value) -> Option<String> {
+    let daemon = hello["daemon_version"].as_str().unwrap_or("?");
+    let theirs = &hello["proto"];
+    (daemon != VERSION || *theirs != proto::PROTO).then(|| {
+        format!(
+            "the ghorc service is version {daemon} (proto {theirs}), this program is {VERSION} (proto {}): update the service or the plugin",
+            proto::PROTO
+        )
+    })
+}

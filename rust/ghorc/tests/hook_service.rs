@@ -1,0 +1,139 @@
+//! S6-1: the hook and the CLI without the service and with a service of another build. The service
+//! is a stand-in on a test pipe that answers `hello`; the guards answer the same in every case.
+
+mod common;
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use common::*;
+use ghorc::proto::PROTO;
+use ghorc::transport::{self, Conns, Incoming};
+use serde_json::{Value, json};
+
+const GHORC: &str = env!("CARGO_BIN_EXE_ghorc");
+
+/// Name of the pipe, the service on it (version, proto), what the start of a session says.
+type Case = (
+    &'static str,
+    Option<(&'static str, u32)>,
+    &'static [&'static str],
+);
+
+/// Answers every request with a `hello` result of `version` and `proto`, until the test ends.
+fn service(pipe: &str, version: &'static str, proto: u32) {
+    let listener = transport::bind(pipe).expect("bind");
+    let answer = move |_: Incoming| {
+        let result = json!({"daemon_version": version, "proto": proto});
+        let envelope = json!({"proto": proto, "id": "x", "ok": true, "result": result});
+        Some(envelope.to_string().into_bytes())
+    };
+    std::thread::spawn(move || {
+        let conns = Arc::new(Conns::default());
+        let stop = ghorc::pipe::Stop::new().expect("stop");
+        let _ = transport::serve_until(listener, Arc::new(answer), &stop, 4, &conns, &|_| {});
+    });
+}
+
+/// `ghorc hook <event>` in `project`; its stdout.
+fn hook(event: &str, input: Value, project: &Path, pipe: &str) -> String {
+    let mut child = Command::new(GHORC)
+        .args(["hook", event])
+        .current_dir(project)
+        .env("GHORC_PIPE", pipe)
+        .env("GHORC_TMP", project.join("tmp"))
+        .env_remove("GHORC_RUN_ID")
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hook");
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.to_string().as_bytes()).unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn without_the_service_or_with_another_build_the_start_says_so_and_the_guards_stay() {
+    let project = dir("note-project");
+    std::fs::create_dir_all(project.join(".claude")).unwrap();
+    let config = json!({"heavyCommands": ["cargo test"]}).to_string();
+    std::fs::write(project.join(".claude").join("ghorc.json"), config).unwrap();
+    let bash = |command: &str, agent: bool| {
+        let mut v = json!({"session_id": "s1", "tool_name": "Bash",
+                           "tool_input": {"command": command}});
+        if agent {
+            v["agent_id"] = json!("a1");
+        }
+        v
+    };
+
+    let cases: [Case; 4] = [
+        ("note-none", None, &["not running", "install"]),
+        (
+            "note-old",
+            Some(("0.0.1", PROTO)),
+            &["version 0.0.1", "(proto 1)"],
+        ),
+        (
+            "note-proto",
+            Some((ghorc::VERSION, PROTO + 1)),
+            &["(proto 2)"],
+        ),
+        ("note-same", Some((ghorc::VERSION, PROTO)), &[]),
+    ];
+    for (name, served, said) in cases {
+        let pipe = pipe_of(name);
+        if let Some((version, proto)) = served {
+            service(&pipe, version, proto);
+        }
+        let start = hook("SessionStart", json!({"session_id": "s1"}), &project, &pipe);
+        match said.is_empty() {
+            true => assert_eq!(start, "", "{name}"),
+            false => {
+                assert_eq!(start.lines().count(), 1, "{name}: {start}");
+                assert!(
+                    start.contains(ghorc::VERSION),
+                    "{name}: our version: {start}"
+                );
+                for part in said {
+                    assert!(start.contains(part), "{name}: {start}");
+                }
+            }
+        }
+        let pre =
+            |command: &str, agent: bool| hook("PreToolUse", bash(command, agent), &project, &pipe);
+        assert_eq!(pre("echo hi", true), "", "{name}: an ordinary command");
+        assert_eq!(pre("cargo test", false), "", "{name}: the lead's heavy one");
+        let denied = pre("cargo test", true);
+        assert!(denied.contains("\"deny\""), "{name}: {denied}");
+    }
+}
+
+#[test]
+fn hello_and_doctor_name_both_versions_of_another_build() {
+    let pipe = pipe_of("note-cli");
+    service(&pipe, "0.0.1", PROTO);
+    let home = dir("note-home");
+    let env = [("GHORC_PIPE", Path::new(&pipe))];
+    let out = tool(GHORC, &["hello"], &env);
+    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        said.contains("warning") && said.contains("0.0.1") && said.contains(ghorc::VERSION),
+        "{said}"
+    );
+    let args = ["doctor", "--home", &home.to_string_lossy(), "--pipe", &pipe];
+    let out = tool(GHORC, &args, &[("USERPROFILE", &home)]);
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        said.contains("FAIL the ghorc service is version 0.0.1"),
+        "{said}"
+    );
+}

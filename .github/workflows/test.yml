@@ -44,8 +44,12 @@ jobs:
       - run: cargo install tauri-cli --version ${{ env.TAURI_CLI_VERSION }} --locked
       - run: cargo clippy -p ghorc-app --all-targets -- -D warnings
       - run: cargo test -p ghorc-app
-      - run: cargo tauri build --no-bundle
+      - run: cargo tauri build --config tauri.installer.conf.json
         working-directory: rust/ghorc-app
+      - name: Installer files
+        shell: bash
+        working-directory: .
+        run: node scripts/check-installer.cjs rust/target/release/bundle/nsis/*.exe
 
       - name: Window page tests
         shell: bash

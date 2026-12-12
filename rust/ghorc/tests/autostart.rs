@@ -386,6 +386,38 @@ fn a_test_prefix_cannot_be_installed_without_its_own_home_pipe_and_alarm_command
 }
 
 #[test]
+fn install_from_a_plugin_cache_is_refused_under_any_root() {
+    let prefix = format!("ghorc-test-cache-{}", std::process::id());
+    let _tasks = Tasks(prefix.clone());
+    let (home, pipe, alarm) = (dir("cache-home"), pipe_of("cache"), noop());
+    let home = home.to_string_lossy();
+    let opts = ["--prefix", &prefix, "--home", &*home, "--pipe", &pipe];
+    // The default root and a moved `CLAUDE_CONFIG_DIR`.
+    for root in [r".claude\plugins\cache", r"moved-config\Plugins\Cache"] {
+        let bin = dir("cache-root")
+            .join(root)
+            .join(r"ghorc-v2\ghorc\2.0.0-rc.1\bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for exe in [GHORC, GHORCD] {
+            let name = Path::new(exe).file_name().unwrap();
+            std::fs::copy(exe, bin.join(name)).unwrap();
+        }
+        let exe = bin.join("ghorc.exe");
+        let args = [&["install"], &opts[..], &["--alarm-cmd", &alarm]].concat();
+        let out = tool(&exe.to_string_lossy(), &args, &[]);
+        let said = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(
+            said.contains("plugin cache") && said.contains("ghorc installer"),
+            "{said}"
+        );
+        assert!(
+            !task_exists(&format!("{prefix}-daemon")) && !task_exists(&format!("{prefix}-check"))
+        );
+    }
+}
+
+#[test]
 fn uninstall_does_not_end_a_service_with_attempts_unless_forced() {
     let prefix = format!("ghorc-test-busy-{}", std::process::id());
     let _tasks = Tasks(prefix.clone());

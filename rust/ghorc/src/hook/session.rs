@@ -17,6 +17,8 @@ const BUSY_WAIT: Duration = Duration::from_millis(50);
 /// Request and answer together: status events, and `PreToolUse` (the hot path).
 const TOTAL: Duration = Duration::from_millis(150);
 const TOTAL_HOT: Duration = Duration::from_millis(30);
+/// `hello` of `SessionStart`: inside the 2 s of the decision.
+const HELLO: (Duration, Duration) = (Duration::from_millis(100), Duration::from_millis(500));
 /// Field limits of the protocol (4.7): the hook cuts, so that `ended` is never refused whole.
 const MESSAGE_MAX: usize = 2048;
 const CWD_MAX: usize = 1024;
@@ -131,6 +133,23 @@ fn sweep(tmp: &Path) {
             && std::fs::remove_dir_all(e.path()).is_ok()
         {
             removed += 1;
+        }
+    }
+}
+
+/// The line `SessionStart` adds when the service is not there or is of another build. Text only:
+/// the guards work without the service. A busy pipe is a service that is there.
+pub fn service_note(pipe: &str) -> Option<String> {
+    let hello = json!({"proto": PROTO, "id": "hook", "cmd": "hello", "args": {}});
+    match transport::call_with(pipe, hello.to_string().as_bytes(), HELLO.0, HELLO.1) {
+        Err(transport::CallError::Busy) => None,
+        Err(e) => Some(format!(
+            "ghorc: the ghorc service is not running ({e}), this program is {}: run the ghorc installer, then %LOCALAPPDATA%\\Programs\\ghorc-app\\ghorc.exe install. The guards work without it.",
+            crate::VERSION
+        )),
+        Ok(frame) => {
+            let answer: Value = serde_json::from_slice(&frame).unwrap_or_default();
+            crate::version_note(&answer["result"]).map(|n| format!("ghorc: {n}"))
         }
     }
 }

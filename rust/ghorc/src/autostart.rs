@@ -183,6 +183,18 @@ fn check_args(prefix: &str, passed: &[String]) -> Vec<String> {
     out
 }
 
+/// The directory of an installed plugin is `.../plugins/cache/...` under any root (also a moved
+/// `CLAUDE_CONFIG_DIR`). An update removes it, so no task may name a program in it.
+fn in_plugin_cache(exe: &Path) -> bool {
+    let names: Vec<_> = exe
+        .components()
+        .map(|c| c.as_os_str().to_ascii_lowercase())
+        .collect();
+    names
+        .windows(2)
+        .any(|w| w[0] == "plugins" && w[1] == "cache")
+}
+
 /// Registers both tasks; again and again without an error and without a second copy (`/f`).
 fn install(prefix: &str, passed: &[String]) -> Result<(), String> {
     // A test prefix must not reach the real profile: its alarm command is the real Telegram one.
@@ -191,6 +203,14 @@ fn install(prefix: &str, passed: &[String]) -> Result<(), String> {
         return Err(format!("prefix {prefix} needs {}", flags.join(", ")));
     }
     let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
+    // Also where a junction leads.
+    let real = exe.canonicalize().unwrap_or_else(|_| exe.clone());
+    if in_plugin_cache(&exe) || in_plugin_cache(&real) {
+        return Err(format!(
+            "{} is in the plugin cache, which an update removes; run the ghorc installer, then %LOCALAPPDATA%\\Programs\\ghorc-app\\ghorc.exe install",
+            exe.display()
+        ));
+    }
     let exe = exe.with_file_name("ghorcd.exe");
     if !exe.exists() {
         return Err(format!("{} is not beside this program", exe.display()));
@@ -219,7 +239,7 @@ fn install(prefix: &str, passed: &[String]) -> Result<(), String> {
 /// but not one with attempts in flight unless `force`; the data stays.
 fn uninstall(o: &ServerOptions, prefix: &str, force: bool) -> Result<(), String> {
     let found: Vec<String> = tasks(prefix).into_iter().filter(|t| exists(t)).collect();
-    let busy = probe(&o.pipe).map_or(0, |(_, busy)| busy);
+    let busy = probe(&o.pipe).map_or(0, |(_, busy, _)| busy);
     if busy > 0 && !found.is_empty() && !force {
         return Err(format!(
             "the service has {busy} attempt(s) in flight; --force ends them"
@@ -236,8 +256,9 @@ fn uninstall(o: &ServerOptions, prefix: &str, force: bool) -> Result<(), String>
     Ok(())
 }
 
-/// `hello` and `status` of the service: its starts in 24 hours and its attempts in flight.
-fn probe(pipe: &str) -> Result<(u64, u64), String> {
+/// `hello` and `status` of the service: its starts in 24 hours, its attempts in flight and, for a
+/// service of another build, what to say of it.
+fn probe(pipe: &str) -> Result<(u64, u64, Option<String>), String> {
     let ask = |cmd: &str| -> Result<Value, String> {
         let req = json!({"proto": PROTO, "id": "doctor", "cmd": cmd, "args": {}});
         let wait = (Duration::from_secs(2), Duration::from_secs(5));
@@ -249,13 +270,14 @@ fn probe(pipe: &str) -> Result<(u64, u64), String> {
             false => Err(format!("{cmd}: {}", v["error"]["code"])),
         }
     };
-    ask("hello")?;
+    let other = crate::version_note(&ask("hello")?);
     let status = ask("status")?;
     let n = |v: &Value| v.as_u64().unwrap_or(0);
     let runs = &status["runs"];
     Ok((
         n(&status["daemon"]["restarts_24h"]),
         n(&runs["starting"]) + n(&runs["running"]),
+        other,
     ))
 }
 
@@ -298,10 +320,15 @@ fn doctor(o: &ServerOptions, prefix: &str) -> Result<(), String> {
         }
     };
     match probe(&o.pipe) {
-        Ok((n, _)) => line(
-            n <= RESTARTS_MAX,
-            format!("the service answers; {n} start(s) in 24 hours"),
-        ),
+        Ok((n, _, other)) => {
+            line(
+                n <= RESTARTS_MAX,
+                format!("the service answers; {n} start(s) in 24 hours"),
+            );
+            if let Some(note) = other {
+                line(false, note);
+            }
+        }
         Err(e) => line(false, format!("the service does not answer: {e}")),
     }
     for task in tasks(prefix) {
@@ -382,7 +409,7 @@ fn check_alarm(o: &ServerOptions, prefix: &str) -> Result<(), String> {
                 0,
             )
         }
-        Ok((n, _)) if n > RESTARTS_MAX => (
+        Ok((n, ..)) if n > RESTARTS_MAX => (
             "daemon_restarts",
             format!("the ghorc service started {n} times in 24 hours"),
             n,
@@ -430,6 +457,20 @@ mod tests {
         assert_eq!(quote_arg("a b"), "\"a b\"");
         assert_eq!(quote_arg(r#"["x","y"]"#), r#""[\"x\",\"y\"]""#);
         assert_eq!(quote_arg("C:\\dir with\\"), "\"C:\\dir with\\\\\"");
+    }
+
+    #[test]
+    fn only_a_plugin_cache_directory_is_refused() {
+        let is = |p: &str| in_plugin_cache(Path::new(p));
+        assert!(is(
+            r"C:\Users\u\.claude\plugins\cache\ghorc-v2\ghorc\2.0.0\bin\ghorc.exe"
+        ));
+        assert!(is(r"\\?\D:\moved\Plugins\CACHE\m\ghorc.exe"));
+        assert!(!is(
+            r"C:\Users\u\AppData\Local\Programs\ghorc-app\ghorc.exe"
+        ));
+        assert!(!is(r"D:\plugins\ghorc\cache\ghorc.exe"));
+        assert!(!is(r"D:\my-plugins\cache\ghorc.exe"));
     }
 
     #[test]
