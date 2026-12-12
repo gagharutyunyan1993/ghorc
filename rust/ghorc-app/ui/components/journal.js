@@ -26,7 +26,7 @@ function sync(box, lines) {
   if (whole !== lines) box.append(line(lines.at(-1)));
 }
 
-export function createJournalView({ strings, older, away }) {
+export function createJournalView({ strings, older, away, end }) {
   const parts = ['stdout', 'stderr'].map((name) => {
     const more = el('button', { type: 'button', class: 'button more' });
     more.addEventListener('click', () => older(name));
@@ -34,6 +34,12 @@ export function createJournalView({ strings, older, away }) {
     // Any scroll away from the end stops following: the wheel, the keys, the scroll bar.
     box.addEventListener('scroll', () => {
       if (box.scrollHeight - box.scrollTop - box.clientHeight > 4) away();
+    });
+    // End: back to the end and follow again.
+    box.addEventListener('keydown', (event) => {
+      if (event.key !== 'End') return;
+      event.preventDefault();
+      end();
     });
     const title = name === 'stderr' ? el('div', { class: 'log-title secondary' }, strings['journal.stderr']) : null;
     const node = el('div', { class: `stream ${name}` }, title, more, box);

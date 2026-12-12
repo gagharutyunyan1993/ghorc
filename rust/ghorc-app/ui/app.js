@@ -1,4 +1,5 @@
 // The page: it lives as long as the tray icon. The main screen is screens/main.js.
+import { shortcut } from './core/keys.js';
 import { level } from './core/level.js';
 import { createPoller, TICK_MS } from './core/poll.js';
 import { createTray, firstRun, view } from './core/tray.js';
@@ -78,7 +79,7 @@ document.addEventListener('copy', (event) => {
 });
 
 window.addEventListener('keydown', (event) => {
-  if (event.ctrlKey && event.code === 'KeyW') {
+  if (shortcut(event)?.[0] === 'hide') {
     event.preventDefault();
     appWindow.hide();
   }

@@ -3,7 +3,7 @@ import { createCancelDialog } from '../components/cancel.js';
 import { createPanel } from '../components/panel.js';
 import { cancellable, changed, question, runDetail, sessionDetail } from '../core/detail.js';
 import { createJournal } from '../core/journal.js';
-import { chipOf, sessionChip } from '../core/screen.js';
+import { sessionChip } from '../core/screen.js';
 import { fill } from '../core/tray.js';
 
 /** The output is read at most this often while the panel is on the screen (A31). */
@@ -25,11 +25,12 @@ export function createTask({ poller, strings, rpc, copy, now, render, closed }) 
     close: () => close(),
     older: (name) => journal?.older(name),
     away: () => journal?.pause(),
+    end: () => journal?.resume(),
     follow: () => (journal?.follow ? journal.pause() : journal?.resume()),
     copy,
     cancel: () => ask(key),
   });
-  const output = () => journal && panel.journal.update(journal);
+  const output = () => journal && panel.output(journal);
 
   const record = (of) => model?.records.get(of) ?? null;
 
@@ -126,10 +127,6 @@ export function createTask({ poller, strings, rpc, copy, now, render, closed }) 
     get key() {
       return key;
     },
-    /** To the end of the output and follow it again. */
-    toEnd() {
-      journal?.resume();
-    },
     isAsking: () => dialog.isOpen(),
     /** The model of the screen, at every draw. */
     update(next) {
@@ -143,6 +140,5 @@ export function createTask({ poller, strings, rpc, copy, now, render, closed }) 
       if (notice) dialog.changed(notice);
       else dialog.stale(model.stale);
     },
-    chip: (run) => chipOf(run, now(), strings),
   };
 }

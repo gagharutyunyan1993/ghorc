@@ -118,16 +118,20 @@ export function createTable({ strings, open: openRow, menu, remove }) {
     else if (row.dataset.key) openRow(row.dataset.key);
   });
 
-  // The right button, Shift+F10 and the menu key all arrive here.
-  body.addEventListener('contextmenu', (event) => {
-    event.preventDefault();
-    const row = event.target.closest('tr');
+  /** The menu of a row, under it or where the pointer is. */
+  function openMenu(row, pointer) {
     if (!row?.dataset.key || row.dataset.group) return;
     focus(row);
     const box = row.getBoundingClientRect();
-    const at = event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : { x: box.left, y: box.bottom };
     const key = row.dataset.key;
-    menu(key, at, () => focus(rowOf(key)));
+    menu(key, pointer ?? { x: box.left, y: box.bottom }, () => focus(rowOf(key)));
+  }
+
+  // The right button and the menu key arrive here.
+  body.addEventListener('contextmenu', (event) => {
+    event.preventDefault();
+    const pointer = event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : null;
+    openMenu(event.target.closest('tr'), pointer);
   });
 
   body.addEventListener('keydown', (event) => {
@@ -143,7 +147,8 @@ export function createTable({ strings, open: openRow, menu, remove }) {
       PageDown: all[Math.min(all.length - 1, i + page(row))],
       PageUp: all[Math.max(0, i - page(row))],
     };
-    if (event.key in moves) focus(moves[event.key]);
+    if (event.key === 'F10' && event.shiftKey) openMenu(row);
+    else if (event.key in moves) focus(moves[event.key]);
     else if (row.dataset.group && ['ArrowLeft', 'ArrowRight', 'Enter'].includes(event.key)) {
       toggle(row, event.key === 'Enter' ? undefined : event.key === 'ArrowRight');
     } else if (event.key === 'ArrowLeft') {

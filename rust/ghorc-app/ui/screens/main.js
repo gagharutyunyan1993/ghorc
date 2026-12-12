@@ -8,6 +8,7 @@ import { createProjects } from '../components/projects.js';
 import { COLUMNS, createTable } from '../components/table.js';
 import { createVerdict } from '../components/verdict.js';
 import { menuItems } from '../core/detail.js';
+import { shortcut } from '../core/keys.js';
 import { screen, select } from '../core/screen.js';
 import { createEmpty } from './empty.js';
 import { createSetup } from './setup.js';
@@ -55,7 +56,7 @@ export function createMain(host, { poller, strings, rpc, copy, storage, now = Da
   const setup = createSetup({ strings, done: () => showSetup(false) });
   const work = el('div', { class: 'work' },
     el('div', { class: 'center' }, table.node, truncated, empty.node), task.node);
-  host.replaceChildren(verdict.node, machine.node, filters.node, work, projects.node, footer, setup.node);
+  host.replaceChildren(verdict.node, ...verdict.spoken, machine.node, filters.node, work, projects.node, footer, setup.node);
 
   /** The first run screen covers the rest until it is closed. */
   function showSetup(shown) {
@@ -68,6 +69,23 @@ export function createMain(host, { poller, strings, rpc, copy, storage, now = Da
   function check() {
     poller.check().catch((e) => console.error(e));
   }
+
+  const keys = {
+    check,
+    attention: () => attention(),
+    search: () => filters.search(),
+    filter: (i) => filters.choose(i),
+    // The panel only: the question and the menu close themselves.
+    escape: () => task.close(),
+  };
+  document.addEventListener('keydown', (event) => {
+    const [name, argument] = shortcut(event) ?? [];
+    if (!keys[name]) return;
+    // Escape closes the question itself; F5 must never reload the page, question or not.
+    const covered = task.isAsking() || menu.isOpen() || setup.isShown();
+    if (name !== 'escape' || !covered) event.preventDefault();
+    if (!covered) keys[name](argument);
+  });
 
   function attention() {
     filters.reset();

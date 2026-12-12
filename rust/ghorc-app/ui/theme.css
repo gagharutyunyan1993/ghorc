@@ -193,3 +193,6 @@ dialog .dialog-buttons button { padding: 0 var(--space); }
   .col-duration { width: 160px; }
   .col-silent { width: 80px; }
 }
+
+.spoken { position: absolute; width: 1px; height: 1px; overflow: hidden; white-space: nowrap; clip-path: inset(50%); }
+.verdict { cursor: pointer; }

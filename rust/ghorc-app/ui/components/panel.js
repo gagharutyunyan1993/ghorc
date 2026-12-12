@@ -3,13 +3,13 @@ import { el, keyed } from './dom.js';
 import { icon } from './icon.js';
 import { createJournalView } from './journal.js';
 
-export function createPanel({ strings, close, older, away, follow, copy, cancel }) {
+export function createPanel({ strings, close, older, away, end, follow, copy, cancel }) {
   const head = el('div', { class: 'panel-head' });
   const x = el('button', { type: 'button', class: 'button close' }, strings['panel.close']);
   x.addEventListener('click', close);
   const about = el('div', { class: 'panel-about' });
   const plaque = el('div', { class: 'plaque tone-warn' }, strings['journal.plaque']);
-  const journal = createJournalView({ strings, older, away });
+  const journal = createJournalView({ strings, older, away, end });
   const following = el('button', { type: 'button', class: 'button' }, strings['journal.follow']);
   following.addEventListener('click', follow);
   const copying = el('button', { type: 'button', class: 'button' }, strings['journal.copy']);
@@ -34,17 +34,23 @@ export function createPanel({ strings, close, older, away, follow, copy, cancel 
     model.note ? el('div', { class: 'secondary' }, model.note) : null,
   ]);
 
+  /** New lines, or following switched on or off. */
+  function output(of) {
+    following.setAttribute('aria-pressed', String(of.follow));
+    journal.update(of);
+  }
+
   return {
     node,
     journal,
+    output,
     /** `model` of core/detail.js; `output` the journal of the run or `null`. */
-    update(model, { output, isStale, message }) {
+    update(model, { output: journalOf, isStale, message }) {
       node.hidden = !model;
       if (!model) return;
       drawHead({ chip: model.chip });
       drawAbout({ ...model, chip: null, cancel: null });
-      for (const part of [plaque, journal.node, tools, hint]) part.hidden = !output;
-      if (output) following.setAttribute('aria-pressed', String(output.follow));
+      for (const part of [plaque, journal.node, tools, hint]) part.hidden = !journalOf;
       removing.hidden = !model.cancel;
       if (model.cancel) {
         removing.textContent = model.cancel.label;
