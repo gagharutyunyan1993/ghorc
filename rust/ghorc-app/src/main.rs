@@ -14,9 +14,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tauri::{
-    AppHandle, Manager, RunEvent, State, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent, State, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
-use tauri_plugin_autostart::MacosLauncher;
 
 use watch::{Action, Watch};
 
@@ -69,6 +68,8 @@ fn show(app: &AppHandle) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        // The page asks for the list at once instead of finding the window shown by its polling.
+        let _ = app.emit("shown", ());
     }
 }
 
@@ -131,10 +132,14 @@ fn main() {
         }))
         .plugin(strings::plugin())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_autostart::init(
-            MacosLauncher::LaunchAgent,
-            Some(vec![TRAY]),
-        ))
+        // Its own name: the uninstaller of the template removes the `Run` value of `productName` also
+        // when it runs before a reinstall, and this one must stay then (installer-hooks.nsh).
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .app_name("ghorc-app")
+                .args([TRAY])
+                .build(),
+        )
         .plugin(tauri_plugin_process::init())
         .manage(watch.clone())
         .invoke_handler(tauri::generate_handler![rpc, copy_plain])

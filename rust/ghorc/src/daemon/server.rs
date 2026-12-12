@@ -301,18 +301,20 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         ..CoreOptions::default()
     };
     let alarm_cmd = o.alarm_cmd.clone().unwrap_or_else(default_alarm_cmd);
-    if alarm_cmd.is_empty() {
-        log.line("no alarm command: --home or GHORC_HOME is set and --alarm-cmd is not");
-    }
+    let silent = alarm_cmd.is_empty();
     let mut alarm = Alarm::new(alarm_cmd, o.home.join("alarm"), o.alarm_repeat_s * 1000);
     let mut awake = KeepAwake::new(system_call);
     // The restart pass (plan 1.7) runs inside `Core::new`, before the pipe exists.
     let core = Core::new(store, real, Box::new(host), opts, clock.now())
         .map_err(|e| fail(format!("start: {e}")))?;
+    log.line(&format!("start pid={} {:?}", std::process::id(), core.boot));
+    // After the start line: `ghorc doctor` reads the warnings from the last one on.
+    if silent {
+        log.line("warning: no alarm command: --home or GHORC_HOME is set and --alarm-cmd is not");
+    }
     for w in &core.warnings {
         log.line(&format!("warning: {w}"));
     }
-    log.line(&format!("start pid={} {:?}", std::process::id(), core.boot));
     let listener =
         transport::bind(&o.pipe).map_err(|e| fail(format!("cannot bind the pipe: {e}")))?;
     let core: Shared = Arc::new(Mutex::new(core));

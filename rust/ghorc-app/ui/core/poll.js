@@ -163,9 +163,10 @@ export function createPoller({ rpc, now, isVisible, onChange = () => {}, onEvent
   /** Everything now: F5 and the button of a silent service. */
   const check = () => Promise.all([once(status), once(events), once(list)]);
 
-  /** The page has just shown the window itself. */
+  /** The window has just been shown, by the page or by Rust: fresh data at once, not at the next tick. */
   const shown = () => {
     visible = true;
+    return Promise.all([once(status), once(list)]);
   };
 
   return { state, tick, shown, put, relist, check, isShown: () => visible };

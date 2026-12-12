@@ -53,7 +53,11 @@ pub fn main(args: &[String]) -> i32 {
         return 2;
     };
     let result = match verb.as_str() {
-        "install" => install(&prefix, &passed),
+        "install" => install(&prefix, &passed).inspect(|()| {
+            if let Some(warning) = no_alarm_warning(&o) {
+                eprintln!("ghorc install: {warning}");
+            }
+        }),
         "uninstall" => uninstall(&o, &prefix, force),
         "doctor" if alarm => check_alarm(&o, &prefix),
         "doctor" => doctor(&o, &prefix),
@@ -66,6 +70,12 @@ pub fn main(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// What `install` says when the service it registers has no way to tell of a stall.
+pub fn no_alarm_warning(o: &ServerOptions) -> Option<&'static str> {
+    let none = o.alarm_cmd.as_ref().is_some_and(Vec::is_empty);
+    none.then_some("WARNING: NO ALARM COMMAND: a stall will be told to nobody; pass --alarm-cmd")
 }
 
 fn tasks(prefix: &str) -> [String; 2] {
@@ -249,15 +259,30 @@ fn probe(pipe: &str) -> Result<(u64, u64), String> {
     ))
 }
 
+/// The lines of the log of the service (it holds no secrets), the cut-off part (`service.log.1`)
+/// first, so that a start line survives one cut.
+fn log_lines(home: &Path) -> Vec<String> {
+    ["service.log.1", "service.log"]
+        .iter()
+        .flat_map(|f| {
+            std::fs::read_to_string(home.join(f))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Where the last start of the service begins in `lines`.
+fn last_start(lines: &[String]) -> Option<usize> {
+    lines.iter().rposition(|l| l.contains(" start pid="))
+}
+
 /// The warnings the service wrote at its last start.
 fn warnings(home: &Path) -> Vec<String> {
-    let log = std::fs::read_to_string(home.join("service.log")).unwrap_or_default();
-    let lines: Vec<&str> = log.lines().collect();
-    let last = lines
-        .iter()
-        .rposition(|l| l.contains(" start pid="))
-        .unwrap_or(0);
-    lines[last..]
+    let lines = log_lines(home);
+    lines[last_start(&lines).unwrap_or(0)..]
         .iter()
         .filter_map(|l| l.split_once(" warning: "))
         .map(|(_, w)| w.to_string())
@@ -329,25 +354,21 @@ fn call_alarm(o: &ServerOptions, kind: &str, why: &str) -> Result<(), String> {
     }
 }
 
-/// The last line of the log of the service (it holds no secrets), or an empty one.
-fn last_line(home: &Path) -> String {
-    let log = std::fs::read_to_string(home.join("service.log")).unwrap_or_default();
-    log.lines().last().unwrap_or("").to_string()
-}
-
 /// From the task of the check: nothing while the service is alive and calm; else the alarm
 /// command, once an hour at most (a crash loop: once per growth of the number of starts). Silent
-/// too: a service that is starting (its start line is younger than a minute) and one that ended
+/// too: a service that is starting (its last start line is younger than a minute, whatever it wrote
+/// after it) and one that ended
 /// by a `drain`, which is a decision. The scheduler restarts a task only when it cannot start it,
 /// not when it ends with a failure (checked on this machine), so another dead service is started
 /// again from here by running its task.
 fn check_alarm(o: &ServerOptions, prefix: &str) -> Result<(), String> {
     let now = now_ms();
-    let last = last_line(&o.home);
+    let lines = log_lines(&o.home);
+    let last = lines.last().cloned().unwrap_or_default();
     let (kind, why, starts) = match probe(&o.pipe) {
         Err(e) => {
-            let young = (last.split_once(' '))
-                .filter(|(_, rest)| rest.starts_with("start pid="))
+            let young = last_start(&lines)
+                .and_then(|i| lines[i].split_once(' '))
                 .and_then(|(t, _)| parse_rfc3339(t));
             if last.ends_with(" stop Drained")
                 || young.is_some_and(|t| now.saturating_sub(t) < STARTING_MS)

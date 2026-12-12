@@ -5,6 +5,7 @@ import { alarmLine } from './level.js';
 
 export const TOOLTIP_MAX = 127;
 const NAME_MAX = 40;
+const NAME_MIN = 12;
 const ITEMS_MAX = 3;
 export const TRAY_ID = 'ghorc';
 const PLURAL = new Intl.PluralRules('ru');
@@ -112,12 +113,14 @@ export function view({ level, dots, age, okAt, seen }, strings) {
     tooltip = dots ? fill(strings['tip.startingS'], { seconds }) : strings['tip.starting'];
     now = strings['word.starting'];
   } else {
-    // A phrase too long for Windows loses letters of the names, never of its own words.
-    for (let max = NAME_MAX; ; max--) {
+    // A phrase too long for Windows loses letters of the names, never of its own words. Before a name
+    // gets shorter than NAME_MIN the note of staleness goes: the icon has its dots.
+    for (let max = NAME_MAX, note = dots; ; max--) {
       let [head, rest] = sentences(seen, strings, max);
-      if (dots) head += ` ${fill(strings['tip.stale'], { seconds })}`;
+      if (note) head += ` ${fill(strings['tip.stale'], { seconds })}`;
       tooltip = `${head}. ${rest}`.trim();
       if (tooltip.length <= TOOLTIP_MAX || max === 1) break;
+      if (note && max <= NAME_MIN) [note, max] = [false, NAME_MAX + 1];
     }
     now = strings[`word.${level}`];
   }
