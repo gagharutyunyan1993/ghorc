@@ -3,22 +3,26 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { level } from './level.js';
 import { actionTypes, createToaster, deliver, GROUP_MS } from './toast.js';
+import { clock, fill } from './tray.js';
 
 const t = JSON.parse(readFileSync(new URL('../strings.json', import.meta.url)));
 const NOW = Date.parse('2026-01-10T12:00:00Z');
 const ago = (s) => new Date(NOW - s * 1000).toISOString();
 
-const snapshot = ({ alerts = [], sessions = [], state = 'running', restarts = 1 } = {}) => ({
+const snapshot = ({ alerts = [], sessions = [], state = 'running', restarts = 1, engines = [] } = {}) => ({
   daemon: { state, restarts_24h: restarts },
   runs: { queued: 0, starting: 0, running: 0 },
-  engines: [],
+  engines,
   sessions,
   alerts,
 });
-const idle = (project, count = 1) => ({
+const idle = (project, count = 1, code) => ({
   kind: 'engine_idle', project, since: ago(600),
-  notified: count ? { count, last_at: ago(0) } : undefined,
+  notified: count ? { count, last_at: ago(0), last_exit_code: code } : undefined,
 });
+const missed = (project) => ({ kind: 'engine_heartbeat_missed', project, since: ago(0) });
+const engine = (project, state = 'alive') => ({ project, state, interval_s: 30, last_heartbeat_at: ago(0) });
+const sentAt = (key, code) => fill(t[key], { time: clock(NOW), code });
 
 /** `step(seconds, parts)` looks at a fresh snapshot; `gone(seconds)` at one `seconds` old. */
 function setup() {
@@ -45,33 +49,119 @@ test('a new stall makes one toast with sound and two buttons, once, by the secon
   const [toast] = step(3, { alerts: [idle('vids')] });
   assert.equal(toast.title, t['toast.stall.title']);
   assert.ok(toast.body.startsWith('vids: '), toast.body);
-  assert.ok(toast.body.includes(t['toast.stall.sent'].split(' {')[0]), toast.body);
+  assert.ok(toast.body.endsWith(sentAt('alarm.started')), toast.body);
   assert.equal(toast.actionTypeId, 'stall');
   assert.equal(toast.sound, 'Default');
   assert.deepEqual(step(5, { alerts: [idle('vids')] }), []);
 });
 
-test('the same snapshot looked at again tells nothing yet', () => {
+test('a new stall is told by time too: the service may be gone after one answer', () => {
   const { step, gone } = setup();
   step(1, { alerts: [idle('vids')] });
   assert.deepEqual(gone(3), []);
+  const [toast] = gone(4);
+  assert.equal(toast.title, t['toast.stall.title']);
+  assert.deepEqual(gone(6), []);
 });
 
-test('without an alarm command the toast says so', () => {
+test('a stall gone before it was told is not told later', () => {
+  const { step, gone } = setup();
+  step(1, { alerts: [idle('vids')] });
+  step(2, { state: 'draining' });
+  assert.deepEqual(gone(4), []);
+});
+
+test('the toast says of the alarm command what notified says, and nothing without it', () => {
+  for (const [code, key] of [[undefined, 'alarm.started'], [0, 'alarm.sent'], [3, 'alarm.failed'], [-1, 'alarm.failed']]) {
+    const { step } = setup();
+    const [toast] = stall(step, 1, { alerts: [idle('vids', 1, code)] });
+    assert.equal(toast.body.split('\n')[1], sentAt(key, code), `${code}`);
+  }
   const { step } = setup();
   const [toast] = stall(step, 1, { alerts: [idle('vids', 0)] });
-  assert.ok(toast.body.endsWith(t['toast.stall.noCommand']), toast.body);
+  assert.equal(toast.body, fill(t['toast.stall.engine_idle'], { project: 'vids', minutes: 10 }));
+});
+
+test('a repeat does not count a command that failed as an alarm sent', () => {
+  const { step } = setup();
+  stall(step, 1, { alerts: [idle('vids', 1, 3)] });
+  const [again] = step(3600, { alerts: [idle('vids', 2, 3)] });
+  assert.equal(again.body.split('\n')[1], sentAt('alarm.failed', 3));
+});
+
+test('a stall of restarts burning at the start has its own words and no time', () => {
+  const { step } = setup();
+  const toaster = createToaster(t);
+  const state = {
+    snapshot: snapshot({ restarts: 3 }),
+    okAt: NOW, startedAt: NOW, mismatchAt: null, drainingSince: null, tasks: new Map(),
+  };
+  const [toast] = toaster.tick(state, level(state, NOW), NOW);
+  assert.equal(toast.title, t['toast.startup.title']);
+  assert.equal(toast.body, fill(t['problem.restartsRed.few'], { count: 3 }));
+});
+
+test('no "work goes on" while the project is missed or not alive', () => {
+  for (const [parts, told] of [
+    [{ engines: [engine('vids')] }, 1],
+    [{ alerts: [missed('vids')], engines: [engine('vids', 'missed')] }, 0],
+    [{ engines: [engine('vids', 'stopping')] }, 0],
+    [{ engines: [engine('docs')] }, 0],
+  ]) {
+    const { step } = setup();
+    stall(step, 1, { alerts: [idle('vids')], engines: [engine('vids')] });
+    const titles = step(20, parts).map((x) => x.title);
+    assert.equal(titles.filter((x) => x === t['toast.cleared.title']).length, told, JSON.stringify(parts));
+  }
+});
+
+test('a summary with a stall names its project and what became of the alarm', () => {
+  const { step } = setup();
+  const session = { session_id: 's', project: 'notes', status: 'waiting_permission', updated_at: ago(0) };
+  const alerts = [idle('vids', 1, 3)];
+  assert.deepEqual(step(1, { alerts }), []);
+  const [sum] = step(3, { alerts, sessions: [session] });
+  assert.equal(sum.title, fill(t['toast.sum.stallTitle'], { count: 2 }));
+  assert.deepEqual(sum.body.split('\n'), [
+    fill(t['toast.stall.engine_idle'], { project: 'vids', minutes: 10 }),
+    sentAt('alarm.failed', 3),
+    fill(t['toast.sum.waiting.one'], { count: 1 }),
+  ]);
+});
+
+test('the summary counts in words of the design', () => {
+  const { step, state } = setup();
+  const alerts = ['a', 'b'].map((run_id) => ({ kind: 'run_silent', project: 'vids', run_id, since: ago(0) }));
+  for (const a of alerts) state.tasks.set(`vids\n${a.run_id}`, { silent_since: ago(600) });
+  const sessions = [{ session_id: 's', project: 'notes', status: 'waiting_permission', updated_at: ago(0) }];
+  const [sum] = step(1, { alerts, sessions });
+  const two = fill(t['toast.sum.silent.few'], { count: 2 });
+  assert.equal(sum.body, `${two} ${fill(t['toast.sum.waiting.one'], { count: 1 })}`);
+});
+
+test('the window has only the notification rights its calls need', () => {
+  const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
+  const calls = [...read('../app.js').matchAll(/notification\.(\w+)\(/g)].map((m) => m[1]);
+  assert.deepEqual(calls.sort(), ['onAction', 'registerActionTypes', 'sendNotification']);
+  const { permissions } = JSON.parse(read('../../capabilities/main.json'));
+  assert.deepEqual(permissions.filter((p) => p.startsWith('notification:')).sort(), [
+    'notification:allow-notify',
+    'notification:allow-register-action-types',
+    'notification:allow-register-listener',
+  ]);
 });
 
 test('a grown notified.count repeats silently, a cleared alert says work goes on', () => {
   const { step } = setup();
-  stall(step, 1, { alerts: [idle('vids')] });
-  const [again] = step(3600, { alerts: [idle('vids', 2)] });
+  const engines = [engine('vids')];
+  stall(step, 1, { alerts: [idle('vids', 1, 0)], engines });
+  const [again] = step(3600, { alerts: [idle('vids', 2, 0)], engines });
   assert.equal(again.title, t['toast.again.title']);
   assert.equal(again.sound, undefined);
   assert.ok(again.body.endsWith(t['toast.again.sent.few'].replace('{count}', '2')), again.body);
-  const [cleared] = step(3700);
+  const [cleared] = step(3700, { engines });
   assert.equal(cleared.title, t['toast.cleared.title']);
+  assert.equal(cleared.body, fill(t['toast.cleared.body'], { time: clock(NOW + 3_700_000) }));
 });
 
 test('a dead service is one toast after 5 min, none before', () => {

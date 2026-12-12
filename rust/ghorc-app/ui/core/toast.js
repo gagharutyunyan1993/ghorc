@@ -1,6 +1,6 @@
 // Which transitions become toasts (window-plan.md W4, merged.md 5 and decision 13). No DOM and no
 // plugin: `event` takes the events of the service, `tick` returns what to show now.
-import { STALE_MS } from './level.js';
+import { alarmLine, STALE_MS } from './level.js';
 import { clock, fill, middle } from './tray.js';
 import { plural, span } from './screen.js';
 
@@ -11,6 +11,8 @@ export const GROUP_MS = 10_000;
  * and the alarm command of a fresh alert, noted a moment after the alert, is known.
  */
 export const SETTLE_MS = 1_500;
+/** Without that answer (the service is gone) it is told this long after the first: two poll periods. */
+const ALONE_MS = 4_000;
 const SILENT_MINUTES = 10;
 const NAME_MAX = 40;
 
@@ -36,7 +38,7 @@ export async function deliver(toasts, window, send) {
 }
 
 export function createToaster(t) {
-  const stalls = new Map(); // key -> {at, count, told, project}
+  const stalls = new Map(); // key -> {at, count, told, project, last: {problem, at} of the last answer}
   const silent = new Set();
   const waiting = new Set();
   let pending = [];
@@ -68,61 +70,67 @@ export function createToaster(t) {
     return fill(t[key] ?? t['problem.other'], values);
   }
 
-  function sentLine(p) {
-    if (p.kind === 'restarts') return null;
-    return p.at ? fill(t['toast.stall.sent'], { time: clock(Date.parse(p.at)) }) : t['toast.stall.noCommand'];
-  }
-
   function startup(red) {
     const [first] = red;
     const since = clock(first.raised ?? first.from);
     const key = first.project ? 'toast.startup.body' : 'toast.startup.noProject';
-    const lines = [fill(t[key], { project: name(first.project), time: since })];
+    // A service that keeps falling has no moment its alarm was raised at.
+    const own = first.kind === 'restarts';
+    const lines = [own ? stallLine(first) : fill(t[key], { project: name(first.project), time: since })];
     if (red.length > 1) lines.push(fill(t['tip.more'], { count: red.length - 1 }));
     add('stall', t['toast.startup.title'], lines, 'stall', { sound: 'Default' });
   }
 
   function tellNew(p) {
-    add('stall', t['toast.stall.title'], [stallLine(p), sentLine(p)], 'stall', { sound: 'Default' });
+    add('stall', t['toast.stall.title'], [stallLine(p), alarmLine(p.notified, t)], 'stall', { sound: 'Default' });
   }
 
+  /** The project answers: its heartbeat is neither missed nor stopped. A stall of no project always may go. */
+  const goesOn = (project, seen, engines) =>
+    !project ||
+    (engines.some((e) => e.project === project && e.state === 'alive') &&
+      !seen.problems.some((p) => p.kind === 'engine_heartbeat_missed' && p.project === project));
+
   /** Stalls of a fresh snapshot (`at`: when it was taken): new, repeated by the service, gone. */
-  function watchStalls(seen, at, now) {
+  function watchStalls(seen, engines, at, now) {
     const red = seen.problems.filter((p) => p.red);
     const live = new Set();
-    const untold = [];
+    for (const known of stalls.values()) known.last = null;
     for (const p of red) {
       const key = keyOf(p);
       live.add(key);
       let known = stalls.get(key);
       if (!known) stalls.set(key, (known = { at, told: false, count: 0, project: p.project }));
       const count = p.sent ?? 0;
-      if (!known.told) untold.push([p, known]);
-      else if (count > known.count && count > 1) {
+      known.last = { problem: p, at };
+      if (known.told && count > known.count && count > 1) {
         const values = { project: name(p.project), time: span(now - p.from, t) };
         const lines = [
           fill(t[p.project ? 'toast.again.body' : 'toast.again.noProject'], values),
-          plural(t, 'toast.again.sent', count),
+          alarmLine(p.notified, t, true),
         ];
         add('stall', t['toast.again.title'], lines, 'open');
       }
       known.count = count;
     }
-    // One ripe stall takes every other new one with it.
-    if (untold.some(([, known]) => at - known.at >= SETTLE_MS)) {
-      for (const [p, known] of untold) {
-        known.told = true;
-        tellNew(p);
-      }
-    }
     for (const [key, known] of stalls) {
       if (live.has(key) || seen.closing) continue;
       stalls.delete(key);
-      if (!known.told || key.startsWith('restarts ')) continue;
-      const project = name(known.project);
-      const lines = [fill(t['toast.cleared.body'], { time: clock(now) })];
-      if (project) lines.unshift(fill(t['toast.project'], { project }));
-      add('cleared', t['toast.cleared.title'], lines, 'open');
+      if (!known.told || key.startsWith('restarts ') || !goesOn(known.project, seen, engines)) continue;
+      add('cleared', t['toast.cleared.title'], [fill(t['toast.cleared.body'], { time: clock(now) })], 'open');
+    }
+  }
+
+  /**
+   * A new stall ripens by the next answer or by time, whichever is first: the service may be gone after one.
+   * One ripe stall takes every other new one with it.
+   */
+  function tellRipe(now) {
+    const untold = [...stalls.values()].filter((k) => !k.told && k.last);
+    if (!untold.some((k) => k.last.at - k.at >= SETTLE_MS || now - k.at >= ALONE_MS)) return;
+    for (const known of untold) {
+      known.told = true;
+      tellNew(known.last.problem);
     }
   }
 
@@ -156,16 +164,17 @@ export function createToaster(t) {
 
   function summary(toasts) {
     const count = (kind) => toasts.filter((x) => x.kind === kind).length;
-    const stalled = count('stall');
-    const lines = [
-      ['toast.sum.silent', count('silent')],
-      ['toast.sum.waiting', count('waiting')],
-      ['toast.sum.run', count('run')],
-      ['toast.sum.cleared', count('cleared')],
-    ].filter(([, n]) => n).map(([key, n]) => fill(t[key], { count: n }));
-    if (stalled) lines.unshift(fill(t['toast.sum.stall'], { count: stalled }));
-    const title = fill(t[stalled ? 'toast.sum.stallTitle' : 'toast.sum.title'], { count: toasts.length });
-    const out = { title, body: lines.join(' '), actionTypeId: stalled ? 'stall' : 'open' };
+    const [first, ...more] = toasts.filter((x) => x.kind === 'stall');
+    const rest = [
+      count('silent') && plural(t, 'toast.sum.silent', count('silent')),
+      count('waiting') && plural(t, 'toast.sum.waiting', count('waiting')),
+      count('run') && fill(t['toast.sum.run'], { count: count('run') }),
+      count('cleared') && fill(t['toast.sum.cleared'], { count: count('cleared') }),
+    ].filter(Boolean).join(' ');
+    // A stall is told in full, with its project and its alarm command; the others are counted.
+    const lines = [first?.body, more.length && fill(t['toast.sum.stall'], { count: more.length }), rest];
+    const title = fill(t[first ? 'toast.sum.stallTitle' : 'toast.sum.title'], { count: toasts.length });
+    const out = { title, body: lines.filter(Boolean).join('\n'), actionTypeId: first ? 'stall' : 'open' };
     if (toasts.some((x) => x.sound)) out.sound = 'Default';
     return out;
   }
@@ -188,10 +197,11 @@ export function createToaster(t) {
         for (const p of red) stalls.set(keyOf(p), { at: state.okAt, told: true, count: p.sent ?? 0, project: p.project });
         if (red.length) startup(red);
         started = true;
-      } else watchStalls(seen, state.okAt, now);
+      } else watchStalls(seen, state.snapshot.engines ?? [], state.okAt, now);
       watchRuns(seen, quiet);
       watchSessions(state.snapshot.sessions ?? [], quiet, now);
     }
+    tellRipe(now);
     if (!pending.length) return [];
     if (now - sentAt < GROUP_MS && !pending.some((x) => x.kind === 'stall')) return [];
     const { kind, ...one } = pending[0];
