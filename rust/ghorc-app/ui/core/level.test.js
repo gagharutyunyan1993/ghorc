@@ -35,7 +35,7 @@ function at(snap, age = 0, extra = {}) {
 }
 
 const waiting = { session_id: 'a', cwd: 'D:/work/notes', status: 'waiting_permission' };
-const idle = { id: 'a-1', kind: 'engine_idle', project: 'vids', since: ago(0), notified: { count: 1, last_at: ago(0) } };
+const idle = { id: 'a-1', kind: 'engine_idle', project: 'vids', since: ago(10), notified: { count: 1, last_at: ago(0) } };
 const silent = { id: 'a-2', kind: 'run_silent', project: 'vids', run_id: 'r1', since: ago(2) };
 const tasks = new Map([[runKey('vids', 'r1'), { task: 'links', silent_since: ago(12) }]]);
 const sessions = [{ session_id: 'b', cwd: 'D:/x', status: 'idle' }, { session_id: 'c', cwd: 'D:/x', status: 'ended' }];
@@ -55,7 +55,7 @@ test('attention: a silent run', () => {
   const { v } = at(snapshot({ alerts: [silent], sessions: [waiting], running: 1 }), 0, { tasks });
   assert.equal(v.icon, 'attention');
   const text = t('problem.run_silent', { project: 'vids', task: 'links', minutes: 12 });
-  assert.equal(v.tooltip, `${s['head.attention']}. ${text} ${t('tip.waitingCount', { count: 1 })}`);
+  assert.equal(v.tooltip, `${s['head.attention']}. ${text} ${t('tip.waitingCount.one', { count: 1 })}`);
   assert.equal(v.now, t('menu.now', { word: s['word.attention'] }));
   assert.equal(at(snapshot({ restarts: 2 })).v.icon, 'attention');
 });
@@ -66,12 +66,25 @@ test('stall: idle engine with the alarm sent, stuck queue, lost engine, restarts
   const sent = t('tip.sent', { time: clock(NOW) });
   const first = t('problem.engine_idle', { project: 'vids', minutes: 10 });
   assert.equal(v.tooltip, `${s['head.stall']}. ${first} ${t('tip.more', { count: 1 })} ${sent}`);
-  assert.equal(at(snapshot({ alerts: [{ kind: 'queue_stuck', since: ago(0) }] })).v.icon, 'stall');
+  const stuck = at(snapshot({ alerts: [{ kind: 'queue_stuck', since: ago(1) }] })).v;
+  assert.equal(stuck.icon, 'stall');
+  assert.ok(stuck.tooltip.endsWith(t('problem.queue_stuck', { minutes: 1 })), stuck.tooltip);
   const missed = { kind: 'engine_heartbeat_missed', project: 'docs', since: ago(1) };
   const engine = (min) => [{ project: 'docs', last_heartbeat_at: ago(min) }];
   assert.equal(at(snapshot({ alerts: [missed], engines: engine(3) })).v.icon, 'attention');
   assert.equal(at(snapshot({ alerts: [missed], engines: engine(4) })).v.icon, 'stall');
   assert.equal(at(snapshot({ restarts: 3 })).v.icon, 'stall');
+});
+
+test('attention keeps "waits for you" when the alarm was sent; the count is declined', () => {
+  const sent = { ...silent, notified: { count: 1, last_at: ago(0) } };
+  const text = t('problem.run_silent', { project: 'vids', task: 'links', minutes: 12 });
+  for (const [count, form] of [[1, 'one'], [2, 'few'], [5, 'many'], [11, 'many'], [21, 'one']]) {
+    const sessions = Array.from({ length: count }, () => waiting);
+    const { v } = at(snapshot({ alerts: [sent], sessions }), 0, { tasks });
+    const own = t(`tip.waitingCount.${form}`, { count });
+    assert.equal(v.tooltip, `${s['head.attention']}. ${text} ${own}`);
+  }
 });
 
 test('closing: since when, how many still run, how long at most', () => {
@@ -111,6 +124,22 @@ test('a planned close with nothing left is not a stall; a service never seen is'
   assert.equal(at(null, 7_000).v.tooltip, t('tip.startingS', { seconds: 7 }));
   assert.equal(at(null, 30_000).v.icon, 'unreachable');
   assert.equal(at(null, 300_000).v.icon, 'stall');
+});
+
+test('a service that was closing and went away with a run left is not a stall', () => {
+  const { v } = at(snapshot({ state: 'draining', running: 1 }), 420_000);
+  assert.equal(v.icon, 'unreachable');
+  assert.ok(v.tooltip.startsWith(t('tip.unreachableM', { minutes: 7 })), v.tooltip);
+});
+
+test('a long label is cut to what is left, the words of the phrase stay whole', () => {
+  const project = 'abcdefghij'.repeat(4);
+  const { v } = at(snapshot({ alerts: [{ ...idle, project }, silent] }));
+  const [before, after] = t('problem.engine_idle', { project: '|', minutes: 10 }).split('|');
+  const end = `${after} ${t('tip.more', { count: 1 })} ${t('tip.sent', { time: clock(NOW) })}`;
+  assert.ok(v.tooltip.startsWith(`${s['head.stall']}. ${before}abc`), v.tooltip);
+  assert.ok(v.tooltip.endsWith(`hij${end}`), v.tooltip);
+  assert.equal(v.tooltip.length, TOOLTIP_MAX);
 });
 
 test('another protocol version: updating, also after 5 min without an answer', () => {

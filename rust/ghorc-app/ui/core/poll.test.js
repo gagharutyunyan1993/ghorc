@@ -142,3 +142,38 @@ test('a call in flight is not repeated, and a sleeping machine is not a silent s
   poller.tick();
   assert.ok(world.t - poller.state.okAt < 5_000, `${world.t - poller.state.okAt}`);
 });
+
+test('finished runs do not count: the list asks for the active states only', async () => {
+  const { world, run, poller } = setup();
+  const at = (min) => new Date(min * 60_000).toISOString();
+  const runs = [
+    { project: 'p', run_id: 'a', state: 'running', deadline_at: at(5) },
+    { project: 'p', run_id: 'b', state: 'finished', deadline_at: at(240) },
+  ];
+  const draining = { state: 'draining', restarts_24h: 1 };
+  world.answers.status = () => ({ ok: true, result: status({ daemon: draining }) });
+  world.answers.list = ({ states }) => ({
+    ok: true,
+    result: { runs: runs.filter((r) => !states || states.includes(r.state)) },
+  });
+  world.visible = true;
+  poller.shown();
+  await run(3);
+  assert.equal(level(poller.state, world.t).seen.closing.left, 5);
+});
+
+test('cursor_expired forgets the tasks: their end may be in the gap', async () => {
+  const { world, run, poller } = setup();
+  world.answers.events = () => ({
+    ok: true,
+    result: { epoch: 'e1', events: [{ seq: 11, kind: 'run_queued', project: 'p', run_id: 'r', task: 'x' }] },
+  });
+  await run(3);
+  assert.equal(poller.state.tasks.size, 1);
+  world.answers.events = () => ({
+    ok: false,
+    error: { code: 'cursor_expired', details: { latest_seq: 40, epoch: 'e1' } },
+  });
+  await run(2);
+  assert.equal(poller.state.tasks.size, 0);
+});

@@ -196,8 +196,14 @@ const CYRILLIC_ALLOWED = [
   /^agents\/(red-team-critic|evidence-scout)\.md:\d+:description: /,
   /^(docs\/v2|xp)\//, // v2 working docs, translated or removed before the merge into main
   /^rust\/ghorc-app\/ui\/strings\.json:/, // the string table of the window, permanent
-  /\.ico:\d+:/, // binary icons: their bytes can read as Cyrillic
+  /^[^:]+\.ico:\d+:/, // binary icons: their bytes can read as Cyrillic
 ];
+
+test('the icon exception is for the file name, not for a line that mentions one', () => {
+  const allowed = (line) => CYRILLIC_ALLOWED.some((re) => re.test(line));
+  assert.ok(allowed('rust/ghorc-app/icons/ok.ico:1:x'));
+  assert.ok(!allowed('README.md:3: see ok.ico:1: here'));
+});
 
 test('no Cyrillic anywhere in the repository files, except the allowlist', () => {
   const root = path.join(__dirname, '..');

@@ -89,7 +89,8 @@ fn recreate(app: &AppHandle) -> tauri::Result<()> {
         std::thread::sleep(Duration::from_millis(100));
     }
     let window = build_window(app, visible, visible && focused && !minimized)?;
-    if minimized {
+    // Minimising a hidden window would put it on the taskbar.
+    if minimized && visible {
         window.minimize()?;
     }
     Ok(())

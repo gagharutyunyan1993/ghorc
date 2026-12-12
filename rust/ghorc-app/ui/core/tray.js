@@ -6,6 +6,7 @@ export const TOOLTIP_MAX = 127;
 const NAME_MAX = 40;
 const ITEMS_MAX = 3;
 export const TRAY_ID = 'ghorc';
+const PLURAL = new Intl.PluralRules('ru');
 
 export function fill(template, values = {}) {
   return template.replace(/\{(\w+)\}/g, (_, key) => values[key]);
@@ -37,27 +38,31 @@ export function clock(ms) {
   return [d.getHours(), d.getMinutes()].map((n) => String(n).padStart(2, '0')).join(':');
 }
 
-function problemText(p, strings) {
-  const names = { project: middle(p.project ?? '', NAME_MAX), task: middle(p.task ?? '', NAME_MAX) };
+function problemText(p, strings, max = NAME_MAX) {
+  const names = { project: middle(p.project ?? '', max), task: middle(p.task ?? '', max) };
   return fill(strings[`problem.${p.kind}`] ?? strings['problem.other'], { ...p, ...names });
 }
 
 /** `[head, rest]` of the tooltip from the last snapshot; "updating…" goes after the head. */
-function sentences(seen, strings) {
+function sentences(seen, strings, max) {
   const head = strings[`head.${seen.level}`];
   const rest = [];
   const { counts, waiting, closing, problems } = seen;
   const [first, ...more] = problems;
   if (seen.level === 'stall' || seen.level === 'attention') {
-    rest.push(problemText(first, strings));
+    rest.push(problemText(first, strings, max));
     if (more.length) rest.push(fill(strings['tip.more'], { count: more.length }));
-    if (first.at) rest.push(fill(strings['tip.sent'], { time: clock(Date.parse(first.at)) }));
-    else if (waiting.length) rest.push(fill(strings['tip.waitingCount'], { count: waiting.length }));
+    if (first.at && seen.level === 'stall') {
+      rest.push(fill(strings['tip.sent'], { time: clock(Date.parse(first.at)) }));
+    } else if (waiting.length) {
+      const form = PLURAL.select(waiting.length);
+      rest.push(fill(strings[`tip.waitingCount.${form}`], { count: waiting.length }));
+    }
   } else if (seen.level === 'draining') {
     if (closing.left === null) rest.push(fill(strings['tip.runningOnly'], counts));
     else rest.push(fill(strings['tip.running'], counts), fill(strings['tip.left'], closing));
   } else if (waiting.length) {
-    rest.push(fill(strings['tip.waiting'], { name: middle(waiting[0], NAME_MAX) }));
+    rest.push(fill(strings['tip.waiting'], { name: middle(waiting[0], max) }));
   } else if (counts.running || counts.queued) {
     rest.push(fill(strings['tip.counts'], counts));
   } else {
@@ -93,9 +98,13 @@ export function view({ level, dots, age, okAt, seen }, strings) {
     tooltip = dots ? fill(strings['tip.startingS'], { seconds }) : strings['tip.starting'];
     now = strings['word.starting'];
   } else {
-    let [head, rest] = sentences(seen, strings);
-    if (dots) head += ` ${fill(strings['tip.stale'], { seconds })}`;
-    tooltip = `${head}. ${rest}`.trim();
+    // A phrase too long for Windows loses letters of the names, never of its own words.
+    for (let max = NAME_MAX; ; max--) {
+      let [head, rest] = sentences(seen, strings, max);
+      if (dots) head += ` ${fill(strings['tip.stale'], { seconds })}`;
+      tooltip = `${head}. ${rest}`.trim();
+      if (tooltip.length <= TOOLTIP_MAX || max === 1) break;
+    }
     now = strings[`word.${level}`];
   }
   const items = (seen?.problems ?? []).slice(0, ITEMS_MAX).map((p) => problemText(p, strings));
@@ -127,6 +136,8 @@ export function createTray({ api, autostart, strings, open, quit, look, failed =
   let running = null;
   // The mark of the autostart item, asked only when the menu is built: not on every update.
   let checked = false;
+  // How many times a rebuild was asked for past the view; `shown.asked` is the last one done.
+  let asks = 0;
 
   async function image(icon, dots) {
     const { dark, scale } = look();
@@ -167,7 +178,23 @@ export function createTray({ api, autostart, strings, open, quit, look, failed =
     const picture = await image(v.icon, v.dots);
     const menuKey = JSON.stringify([v.now, v.was, v.items]);
     let next = null;
-    if (menuKey !== shown.menu) next = await buildMenu(v);
+    const asked = asks;
+    if (menuKey !== shown.menu || asked !== shown.asked) next = await buildMenu(v);
+    try {
+      await put(v, picture, next);
+    } catch (e) {
+      // The next update builds another one: this one would only pile up.
+      await next?.close().catch(() => {});
+      throw e;
+    }
+    if (next) {
+      await menu?.close();
+      menu = next;
+    }
+    shown = { icon: picture.key, tooltip: v.tooltip, menu: menuKey, asked };
+  }
+
+  async function put(v, picture, next) {
     if (!tray) {
       // The tray lives in Rust: a reload of the page must remove the old icon first.
       await api.TrayIcon.removeById(TRAY_ID).catch(() => {});
@@ -186,11 +213,6 @@ export function createTray({ api, autostart, strings, open, quit, look, failed =
       if (v.tooltip !== shown.tooltip) await tray.setTooltip(v.tooltip);
       if (next) await tray.setMenu(next);
     }
-    if (next) {
-      await menu?.close();
-      menu = next;
-    }
-    shown = { icon: picture.key, tooltip: v.tooltip, menu: menuKey };
   }
 
   // One update at a time; while it runs only the newest view waits.
@@ -198,7 +220,7 @@ export function createTray({ api, autostart, strings, open, quit, look, failed =
     latest = v;
     running ??= (async () => {
       let done = null;
-      while (done !== latest || shown.menu === null) {
+      while (done !== latest || shown.asked !== asks) {
         done = latest;
         await apply(done);
       }
@@ -212,7 +234,7 @@ export function createTray({ api, autostart, strings, open, quit, look, failed =
 
   /** The entry was changed past the menu: build it again. */
   function refreshMenu() {
-    shown.menu = null;
+    asks++;
     return latest ? update(latest) : Promise.resolve();
   }
 

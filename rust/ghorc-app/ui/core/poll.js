@@ -5,6 +5,8 @@ import { runKey } from './level.js';
 export const TICK_MS = 1_000;
 /** A longer gap between two ticks is the machine asleep, not the service silent. */
 const ASLEEP_MS = 10_000;
+/** Finished runs keep their deadlines: they must not count as work still going. */
+const ACTIVE = ['queued', 'starting', 'running'];
 
 export function createPoller({ rpc, now, isVisible, onChange = () => {} }) {
   const state = {
@@ -75,7 +77,11 @@ export function createPoller({ rpc, now, isVisible, onChange = () => {} }) {
   async function events() {
     if (!cursor) return;
     const { result, code, details } = await call('events', { after: cursor.after, epoch: cursor.epoch });
-    if (code === 'cursor_expired') cursor = { after: details.latest_seq, epoch: details.epoch };
+    if (code === 'cursor_expired') {
+      // The events in the gap are lost, a `run_finished` among them: start the tasks over.
+      cursor = { after: details.latest_seq, epoch: details.epoch };
+      state.tasks.clear();
+    }
     if (!result) return;
     result.events.forEach(apply);
     cursor = { after: result.events.at(-1)?.seq ?? cursor.after, epoch: result.epoch };
@@ -87,7 +93,7 @@ export function createPoller({ rpc, now, isVisible, onChange = () => {} }) {
   async function list() {
     if (visible || (count - 1) % 10 === 0) visible = await isVisible();
     if (!visible) return;
-    const { result } = await call('list', {});
+    const { result } = await call('list', { states: ACTIVE });
     if (!result) return;
     state.list = result;
     for (const run of result.runs) {
