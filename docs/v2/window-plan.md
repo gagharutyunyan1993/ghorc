@@ -61,11 +61,11 @@ ghorcd.exe (служба, без изменений) ──канал, прот�
   `core:event:default` (JS слушает `tick`); `notification:default`; `autostart:allow-enable|disable|is-enabled`;
   `process:allow-exit`; `core:window:allow-set-overlay-icon` — только если метка ставится из JS. W1 проверяет список.
 - **Фронт** (`rust/ghorc-app/ui/`): ванильный HTML/CSS/JS без сборщика, ES-модули. `theme.css` — единственный файл
-  цветов, шрифтов, отступов (светлая и тёмная по `prefers-color-scheme`); `strings.json` — **все** строки окна,
+  цветов, шрифтов, отступов (светлая и тёмная по `prefers-color-scheme`); `strings.ru.json` и `strings.en.json` — **все** строки окна (одни ключи; язык Windows или выбор на экране настройки),
   трея, тостов и Rust одной таблицей (P1-1); `core/` — опрос, уровень, тосты, трей (без DOM, тестируются
   `node --test`); `components/*.js`, `screens/*.js` — экраны. Данные службы в DOM — только `textContent` (A16).
-- **Строки Rust.** Rust берёт `ui/strings.json` через `include_str!` и `serde_json` (нужны 2–4 строки: подсказка
-  значка до загрузки JS, текст отказа моста, запись журнала падения). Кириллица в репозитории — только в этом файле
+- **Строки Rust.** Rust берёт `ui/strings.en.json` через `include_str!` и `serde_json` (нужны 2–4 строки: подсказка
+  значка до загрузки JS, текст отказа моста, запись журнала падения). Кириллица в репозитории — только в `strings.ru.json`
   из `rust/` (исключение в `.github/workflows/test.yml` и тест, раздел 3 W1).
 
 **Опрос (JS, `core/poll.js`).** `status` раз в 1 с, у скрытого окна раз в 2 с (решение лида W3); `events` с курсором и `epoch` раз в 2 с (`run_finished`,

@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { ico, pixels, SIZES, STATES } from './draw.js';
 import { createTray, view, firstRun, iconSize } from './tray.js';
 
-const strings = JSON.parse(readFileSync(new URL('../strings.json', import.meta.url)));
+const strings = JSON.parse(readFileSync(new URL('../strings.ru.json', import.meta.url)));
 
 function fakes() {
   const log = [];

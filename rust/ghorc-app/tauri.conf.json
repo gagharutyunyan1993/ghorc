@@ -28,7 +28,11 @@
     "icon": ["icons/icon.ico"],
     "windows": {
       "webviewInstallMode": { "type": "skip" },
-      "nsis": { "installMode": "currentUser", "installerHooks": "installer-hooks.nsh" }
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "installer-hooks.nsh",
+        "languages": ["English", "Russian"]
+      }
     }
   }
 }

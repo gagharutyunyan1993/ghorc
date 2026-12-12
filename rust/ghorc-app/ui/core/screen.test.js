@@ -6,7 +6,7 @@ import { level } from './level.js';
 import { plural, screen, select, span } from './screen.js';
 import { clock, fill, view } from './tray.js';
 
-const t = JSON.parse(readFileSync(new URL('../strings.json', import.meta.url), 'utf8'));
+const t = JSON.parse(readFileSync(new URL('../strings.ru.json', import.meta.url), 'utf8'));
 const NOW = Date.parse('2026-12-11T14:32:00.000Z');
 const ago = (s) => new Date(NOW - s * 1000).toISOString();
 

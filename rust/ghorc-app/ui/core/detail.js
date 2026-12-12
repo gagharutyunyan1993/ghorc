@@ -4,9 +4,9 @@ import { fill, clock } from './tray.js';
 import { chipOf, sessionProject, span, waitReason } from './screen.js';
 
 const time = (iso) => (iso ? Date.parse(iso) : NaN);
-const num = (value) => String(Math.round(value * 10) / 10).replace('.', ',');
-const gb = (mib) => num(mib / 1024);
-const mb = (bytes) => num(bytes / (1024 * 1024));
+const num = (value, t) => String(Math.round(value * 10) / 10).replace('.', t['format.decimal']);
+const gb = (mib, t) => num(mib / 1024, t);
+const mb = (bytes, t) => num(bytes / (1024 * 1024), t);
 /** From this exit code on Windows means a fault, read in hex. */
 const NTSTATUS = 0x80000000;
 
@@ -69,9 +69,9 @@ function facts(run, now, t) {
   const limit = run.limits?.memory_mib;
   if (limit) {
     const parts = [];
-    if (!done && run.memory_mib !== undefined) parts.push(fill(t['panel.gb'], { value: gb(run.memory_mib) }));
-    if (run.peak_memory_mib !== undefined) parts.push(fill(t['panel.peak'], { value: gb(run.peak_memory_mib) }));
-    if (parts.length) add('memory', [...parts, fill(t['panel.limit'], { value: gb(limit) })].join(' · '));
+    if (!done && run.memory_mib !== undefined) parts.push(fill(t['panel.gb'], { value: gb(run.memory_mib, t) }));
+    if (run.peak_memory_mib !== undefined) parts.push(fill(t['panel.peak'], { value: gb(run.peak_memory_mib, t) }));
+    if (parts.length) add('memory', [...parts, fill(t['panel.limit'], { value: gb(limit, t) })].join(' · '));
   }
   const processes = done ? run.peak_processes : run.processes;
   if (processes !== undefined) {
@@ -80,8 +80,8 @@ function facts(run, now, t) {
   const log = run.log;
   if (log && run.limits?.log_max_bytes) {
     // The limit is of one stream; the larger one is what meets it.
-    const used = mb(Math.max(log.stdout_bytes ?? 0, log.stderr_bytes ?? 0));
-    const value = fill(t['panel.mbOf'], { value: used, total: mb(run.limits.log_max_bytes) });
+    const used = mb(Math.max(log.stdout_bytes ?? 0, log.stderr_bytes ?? 0), t);
+    const value = fill(t['panel.mbOf'], { value: used, total: mb(run.limits.log_max_bytes, t) });
     add('log', log.truncated ? `${value} · ${t['panel.logFull']}` : value);
   }
   return list;
