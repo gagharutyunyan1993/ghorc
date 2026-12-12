@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["ghorc"]
+members = ["ghorc", "ghorc-app"]
 
 [workspace.package]
 edition = "2024"

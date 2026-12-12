@@ -21,9 +21,36 @@ jobs:
         with:
           workspaces: rust
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo build
-      - run: cargo test
+      - run: cargo clippy --workspace --exclude ghorc-app --all-targets -- -D warnings
+      - run: cargo build --workspace --exclude ghorc-app
+      - run: cargo test --workspace --exclude ghorc-app
+
+  app:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rust
+    env:
+      TAURI_CLI_VERSION: 2.13.0 # the same as in rust/ghorc-app/README.md
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@v2 # also caches the installed cargo-tauri
+        with:
+          workspaces: rust
+      - run: cargo install tauri-cli --version ${{ env.TAURI_CLI_VERSION }} --locked
+      - run: cargo clippy -p ghorc-app --all-targets -- -D warnings
+      - run: cargo clippy -p ghorc-app --all-targets --features measure -- -D warnings
+      - run: cargo test -p ghorc-app
+      - run: cargo tauri build --no-bundle
+        working-directory: rust/ghorc-app
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: rust/Cargo.toml
+          command: check licenses
 
   test:
     runs-on: ${{ matrix.os }}
@@ -68,8 +95,9 @@ jobs:
           # git grep exits 0 on a match, 1 on none and above 1 when it failed (a locale without UTF-8, a bad pattern): that
           # must fail the step, so its own status is read, not the status of the pipeline
           # docs/v2 and xp: v2 working docs, translated or removed before the merge into main
+          # rust/ghorc-app/ui/strings.json: the string table of the window, a permanent exception (not translated away)
           set +e
-          hits=$(git grep -nP '[\x{0400}-\x{04FF}]' -- . ':!.github' ':(exclude,glob)evals/**/prompt.md' ':(exclude)docs/v2/' ':(exclude)xp/')
+          hits=$(git grep -nP '[\x{0400}-\x{04FF}]' -- . ':!.github' ':(exclude,glob)evals/**/prompt.md' ':(exclude)docs/v2/' ':(exclude)xp/' ':(exclude)rust/ghorc-app/ui/strings.json')
           status=$?
           set -e
           if [ "$status" -gt 1 ]; then

@@ -1,0 +1,29 @@
+[package]
+name = "ghorc-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# `test = false`: a unit test exe of a Tauri binary has no manifest and may not start; the tests are in tests/.
+[[bin]]
+name = "ghorc-app"
+path = "src/main.rs"
+test = false
+
+[features]
+# The temporary probe of the W1 measurement (xp/app-measure.ps1); off in every shipped build.
+measure = []
+
+[build-dependencies]
+tauri-build = { version = "2.8", features = [] }
+
+[dependencies]
+# `custom-protocol`: the page is embedded in the exe also for a plain `cargo build` (no dev server is used).
+tauri = { version = "2.13", features = ["custom-protocol", "tray-icon", "image-ico"] }
+tauri-plugin-single-instance = "2.5"
+tauri-plugin-notification = "2.8"
+tauri-plugin-autostart = "2.7"
+tauri-plugin-process = "2.4"
+
+[dev-dependencies]
+serde_json.workspace = true
