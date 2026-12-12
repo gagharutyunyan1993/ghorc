@@ -4,6 +4,7 @@
 //! (`mock`), the ownership of one run's process tree (`run`; see `docs/v2/protocol.md`)
 //! and `hook`: `ghorc hook <Event>` (`docs/v2/hooks-plan.md`).
 
+pub mod autostart;
 pub mod cli;
 pub mod daemon;
 pub mod hook;

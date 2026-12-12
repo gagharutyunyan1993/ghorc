@@ -40,21 +40,6 @@ impl Drop for Svc {
     }
 }
 
-fn call(pipe: &str, cmd: &str, args: Value) -> Result<Value, CallError> {
-    let req = json!({"proto": 1, "id": "t", "cmd": cmd, "args": args});
-    let wait = (Duration::from_secs(5), Duration::from_secs(20));
-    let out = transport::call_with(pipe, &serde_json::to_vec(&req).unwrap(), wait.0, wait.1)?;
-    Ok(serde_json::from_slice(&out).unwrap())
-}
-
-fn rpc(pipe: &str, cmd: &str, args: Value) -> Value {
-    call(pipe, cmd, args).unwrap_or_else(|e| panic!("{cmd}: {e}"))
-}
-
-fn pipe_of(name: &str) -> String {
-    format!(r"\\.\pipe\ghorc-test-{name}-{}", std::process::id())
-}
-
 /// Starts `ghorcd.exe` on `home` and waits until it answers.
 fn start_at(home: &Path, pipe: &str, extra: &[&str], env: &[(&str, String)]) -> Svc {
     let mut cmd = Command::new(GHORCD);

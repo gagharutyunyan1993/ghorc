@@ -3,11 +3,16 @@
 
 #![allow(dead_code)]
 
-use std::path::PathBuf;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use ghorc::proto::EffectiveLimits;
 use ghorc::run::{self, Spec};
+use ghorc::transport::{self, CallError};
+use serde_json::{Value, json};
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 pub const STUB: &str = env!("CARGO_BIN_EXE_ghorc-stub");
 
@@ -250,4 +255,38 @@ pub fn all_text(root: &std::path::Path) -> String {
         }
     }
     out
+}
+
+/// One request to the service on `pipe`: its answer, or why there is none.
+pub fn call(pipe: &str, cmd: &str, args: Value) -> Result<Value, CallError> {
+    let req = json!({"proto": 1, "id": "t", "cmd": cmd, "args": args});
+    let wait = (Duration::from_secs(5), Duration::from_secs(20));
+    let out = transport::call_with(pipe, &serde_json::to_vec(&req).unwrap(), wait.0, wait.1)?;
+    Ok(serde_json::from_slice(&out).unwrap())
+}
+
+pub fn rpc(pipe: &str, cmd: &str, args: Value) -> Value {
+    call(pipe, cmd, args).unwrap_or_else(|e| panic!("{cmd}: {e}"))
+}
+
+pub fn pipe_of(name: &str) -> String {
+    format!(r"\\.\pipe\ghorc-test-{name}-{}", std::process::id())
+}
+
+/// A program run without a window, with `env` set on top of this one's.
+pub fn tool(exe: &str, args: &[&str], env: &[(&str, &Path)]) -> Output {
+    let mut c = Command::new(exe);
+    c.args(args)
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    c.envs(env.iter().map(|(k, v)| (k, v)));
+    c.output().expect("run")
+}
+
+pub fn schtasks(args: &[&str]) -> Output {
+    tool("schtasks", args, &[])
+}
+
+pub fn task_exists(name: &str) -> bool {
+    schtasks(&["/query", "/tn", name]).status.success()
 }

@@ -8,9 +8,9 @@
 //! the moment of the last call of each `id` is kept here, and a new burn waits for `repeat_ms` too.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::check::rfc3339;
 use super::core::{Core, Executor};
@@ -57,6 +57,45 @@ fn stem(id: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// Writes `body` to `<dir>/<stem>.in` and starts `cmd` on it as an alarm command: logs in `.out`
+/// and `.err`, no window, its own Job, `timeout_s` to live (`COMMAND_S`; a test shortens it).
+/// The input is taken away again when the command does not start.
+pub fn start_command(
+    cmd: &[String],
+    dir: &Path,
+    stem: &str,
+    body: &Value,
+    env: &EnvVars,
+    timeout_s: u64,
+) -> std::result::Result<(Run, [PathBuf; 3]), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("alarm directory: {e}"))?;
+    let files = ["in", "out", "err"].map(|e| dir.join(format!("{stem}.{e}")));
+    std::fs::write(&files[0], body.to_string()).map_err(|e| format!("alarm input: {e}"))?;
+    let spec = Spec {
+        cmd: cmd.to_vec(),
+        cwd: dir.to_path_buf(),
+        stdin: Some(files[0].clone()),
+        env: env.clone(),
+        limits: EffectiveLimits {
+            memory_mib: 256,
+            cpu_max_percent: 20,
+            processes_warn: 16,
+            processes_max: 32,
+            log_max_bytes: 16 * 1024,
+        },
+        timeout_s,
+        stdout_log: files[1].clone(),
+        stderr_log: files[2].clone(),
+    };
+    match run::start(&spec, Hooks::default()) {
+        Ok(run) => Ok((run, files)),
+        Err(e) => {
+            let _ = std::fs::remove_file(&files[0]);
+            Err(e.message)
+        }
+    }
+}
+
 impl Alarm {
     /// `dir` holds the files of the commands in flight; `cmd` is the program and its arguments.
     pub fn new(cmd: Vec<String>, dir: PathBuf, repeat_ms: u64) -> Alarm {
@@ -77,32 +116,17 @@ impl Alarm {
     }
 
     fn launch(&self, a: &Alert, count: u32) -> std::result::Result<Flight, String> {
-        std::fs::create_dir_all(&self.dir).map_err(|e| format!("alarm directory: {e}"))?;
-        let stem = stem(&a.id);
-        let files = ["in", "out", "err"].map(|e| self.dir.join(format!("{stem}.{e}")));
         let body = json!({"kind": kind_name(a.kind), "project": a.project, "message": a.message,
                           "since": a.since, "count": count});
-        std::fs::write(&files[0], body.to_string()).map_err(|e| format!("alarm input: {e}"))?;
-        let spec = Spec {
-            cmd: self.cmd.clone(),
-            cwd: self.dir.clone(),
-            stdin: Some(files[0].clone()),
-            env: self.env.clone(),
-            limits: EffectiveLimits {
-                memory_mib: 256,
-                cpu_max_percent: 20,
-                processes_warn: 16,
-                processes_max: 32,
-                log_max_bytes: 16 * 1024,
-            },
-            timeout_s: self.timeout_s,
-            stdout_log: files[1].clone(),
-            stderr_log: files[2].clone(),
-        };
-        match run::start(&spec, Hooks::default()) {
-            Ok(run) => Ok(Flight { run, files }),
-            Err(e) => Err(e.message),
-        }
+        let (run, files) = start_command(
+            &self.cmd,
+            &self.dir,
+            &stem(&a.id),
+            &body,
+            &self.env,
+            self.timeout_s,
+        )?;
+        Ok(Flight { run, files })
     }
 
     /// Writes down how a finished command ended (`last_exit_code`; -1: killed, no code).
