@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   append, backRequest, BACK_BYTES, clean, createJournal, createStream, LINE_MAX, MAX_ERR_LINES, MAX_LINES, prepend, shown, tail,
+  sized,
 } from './journal.js';
 
 /** A service holding `text` per stream; answers `logs` like the daemon. */
@@ -112,3 +113,11 @@ test('a progress bar that never ends a line stays small', () => {
   assert.equal(shown(stream).length, 1);
   assert.ok(shown(stream)[0].text.endsWith(' 99'));
 });
+
+test('a running task takes the sizes of its log from the reads', () => {
+  const run = { run_id: 'a', log: { stdout_bytes: 0, stderr_bytes: 9, truncated: false } };
+  const journal = { streams: { stdout: { size: 4_000 }, stderr: { size: 0 } } };
+  assert.equal(sized(run, null), run);
+  assert.deepEqual(sized(run, journal).log, { stdout_bytes: 4_000, stderr_bytes: 9, truncated: false });
+});
+

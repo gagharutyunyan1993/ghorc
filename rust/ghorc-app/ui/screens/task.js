@@ -2,7 +2,7 @@
 import { createCancelDialog } from '../components/cancel.js';
 import { createPanel } from '../components/panel.js';
 import { cancellable, changed, question, runDetail, sessionDetail } from '../core/detail.js';
-import { createJournal } from '../core/journal.js';
+import { createJournal, sized } from '../core/journal.js';
 import { sessionChip } from '../core/screen.js';
 import { fill } from '../core/tray.js';
 
@@ -42,7 +42,7 @@ export function createTask({ poller, strings, rpc, copy, now, render, closed }) 
     const value = found.value;
     const lost = model.lost;
     const detail = found.type === 'run'
-      ? runDetail(value, { runs: model.runs, snapshot: poll.snapshot, lost }, now(), strings)
+      ? runDetail(sized(value, journal), { runs: model.runs, snapshot: poll.snapshot, lost }, now(), strings)
       : sessionDetail(value, sessionChip(value, strings), now(), strings);
     if (detail.journal && !journal) {
       const mine = createJournal({ rpc, project: value.project, run_id: value.run_id, onChange: () => mine === journal && output() });

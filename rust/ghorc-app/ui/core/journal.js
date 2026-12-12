@@ -148,6 +148,13 @@ export function prepend(stream, reply, limit = MAX_LINES) {
   return older.length;
 }
 
+/** The service writes the log sizes of a run at its end only: while it runs, the reads know them. */
+export function sized(run, journal) {
+  if (!journal) return run;
+  const size = (name) => Math.max(run.log?.[`${name}_bytes`] ?? 0, journal.streams[name].size);
+  return { ...run, log: { ...run.log, stdout_bytes: size('stdout'), stderr_bytes: size('stderr') } };
+}
+
 /** The lines to show, the unfinished one last; its `id` is `'rest'`. */
 export function shown(stream) {
   const text = stream.rest ? clean(stream.rest) : '';
