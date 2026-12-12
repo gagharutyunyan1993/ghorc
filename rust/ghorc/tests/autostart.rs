@@ -39,7 +39,8 @@ struct Svc(Child, String);
 impl Drop for Svc {
     fn drop(&mut self) {
         let _ = call(&self.1, "drain", json!({}));
-        let end = Instant::now() + Duration::from_secs(5);
+        // A drained service stays 5 s at least.
+        let end = Instant::now() + Duration::from_secs(15);
         while self.0.try_wait().ok().flatten().is_none() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(50));
         }

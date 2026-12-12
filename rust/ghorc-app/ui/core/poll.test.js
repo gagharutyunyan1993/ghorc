@@ -63,13 +63,16 @@ test('a hidden window is asked about rarely; the page showing it starts the list
   assert.equal(methods.filter((m) => m === 'list').length, 1);
 });
 
-test('a window just shown gets status and the list at once, without waiting for a tick', async () => {
+test('a window just shown gets status and both lists at once, without waiting for a tick', async () => {
   const { world, run, poller, made } = setup();
   await run(31);
-  const before = [made('status').length, made('list').length];
+  const finished = () => world.calls.filter(([m, p]) => m === 'list' && p.states.includes('finished')).length;
+  // Hidden: no `list` of either kind.
+  assert.deepEqual([made('list').length, finished()], [0, 0]);
+  const before = made('status').length;
   world.visible = true;
   await poller.shown();
-  assert.deepEqual([made('status').length, made('list').length], [before[0] + 1, before[1] + 1]);
+  assert.deepEqual([made('status').length, made('list').length, finished()], [before + 1, 1, 1]);
 });
 
 test('the status interval is 2 s while hidden and 1 s while visible', async () => {
@@ -200,3 +203,21 @@ test('finished runs are asked for apart, after the active ones', async () => {
   await run(1);
   assert.deepEqual([poller.state.list.runs[0].run_id, poller.state.finished?.runs[0].run_id], ['live', 'done']);
 });
+
+test('after cursor_expired a hidden window asks for the active runs once, for their names', async () => {
+  const { world, run, made, poller } = setup();
+  await run(10);
+  assert.equal(made('list').length, 0);
+  let expired = true;
+  world.answers.events = () => {
+    if (!expired) return undefined;
+    expired = false;
+    return { ok: false, error: { code: 'cursor_expired', details: { latest_seq: 90, epoch: 'e1' } } };
+  };
+  world.answers.list = () => ({ ok: true, result: { runs: [{ project: 'p', run_id: 'r', task: 'x' }] } });
+  await run(20);
+  assert.equal(made('list').length, 1);
+  assert.equal(world.calls.filter(([m]) => m === 'list').length, 1);
+  assert.equal(poller.state.tasks.get(runKey('p', 'r')).task, 'x');
+});
+

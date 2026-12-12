@@ -22,6 +22,8 @@ export function createPoller({ rpc, now, isVisible, onChange = () => {}, onEvent
   let cursor = null;
   let ticked = null;
   let count = 0;
+  // Set when the names of the tasks were thrown away: a hidden window asks for them once.
+  let unnamed = false;
   const busy = new Set();
 
   async function call(method, params) {
@@ -70,6 +72,7 @@ export function createPoller({ rpc, now, isVisible, onChange = () => {}, onEvent
     else state.drainingSince ??= now();
     if (cursor?.epoch !== result.epoch) {
       // Another database: the numbers of the old one mean nothing.
+      unnamed = cursor !== null;
       cursor = { after: result.latest_seq, epoch: result.epoch };
       state.tasks.clear();
     }
@@ -82,6 +85,7 @@ export function createPoller({ rpc, now, isVisible, onChange = () => {}, onEvent
       // The events in the gap are lost, a `run_finished` among them: start the tasks over.
       cursor = { after: details.latest_seq, epoch: details.epoch };
       state.tasks.clear();
+      unnamed = true;
     }
     if (!result) return;
     for (const event of result.events) {
@@ -96,9 +100,10 @@ export function createPoller({ rpc, now, isVisible, onChange = () => {}, onEvent
 
   async function list() {
     if (visible || (count - 1) % 10 === 0) visible = await isVisible();
-    if (!visible) return;
+    if (!visible && !unnamed) return;
     const { result } = await call('list', { states: ACTIVE });
     if (!result) return;
+    unnamed = false;
     state.list = result;
     for (const run of result.runs) {
       note(run.project, run.run_id, {
@@ -107,6 +112,7 @@ export function createPoller({ rpc, now, isVisible, onChange = () => {}, onEvent
         silent_since: run.silent_since,
       });
     }
+    if (!visible) return;
     // Asked apart, so old finished runs never push an unfinished one out of the answer.
     const done = await call('list', { states: ['finished'] });
     if (done.result) state.finished = done.result;
@@ -138,11 +144,30 @@ export function createPoller({ rpc, now, isVisible, onChange = () => {}, onEvent
     return Promise.all(jobs);
   }
 
+  /** A run as the service has just answered it (`cancel`): the next `list` may be seconds away. */
+  function put(run) {
+    const same = (r) => r.project === run.project && r.run_id === run.run_id;
+    const finished = run.state === 'finished';
+    if (state.list) {
+      state.list.runs = finished
+        ? state.list.runs.filter((r) => !same(r))
+        : state.list.runs.map((r) => (same(r) ? run : r));
+    }
+    if (finished && state.finished) state.finished.runs = [run, ...state.finished.runs.filter((r) => !same(r))];
+    onChange(state);
+  }
+
+  /** `list` now, between its turns. */
+  const relist = () => once(list);
+
+  /** Everything now: F5 and the button of a silent service. */
+  const check = () => Promise.all([once(status), once(events), once(list)]);
+
   /** The window has just been shown, by the page or by Rust: fresh data at once, not at the next tick. */
   const shown = () => {
     visible = true;
     return Promise.all([once(status), once(list)]);
   };
 
-  return { state, tick, shown };
+  return { state, tick, shown, put, relist, check, isShown: () => visible };
 }

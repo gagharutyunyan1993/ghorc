@@ -1,7 +1,8 @@
 // What the main screen shows, built from what the poller holds (merged.md 3, decisions 3-5). No DOM: the
 // components only put these values into elements.
-import { alarmLine, level } from './level.js';
-import { clock, fill, problemKey } from './tray.js';
+import { alarmLine, DEAD_MS, level } from './level.js';
+import { runKey, stale } from './detail.js';
+import { clock, clockSeconds, fill, problemKey } from './tray.js';
 
 export const FILTERS = ['all', 'attention', 'running', 'sessions', 'queued', 'finished'];
 const FINISHED_MS = 24 * 3_600_000;
@@ -31,7 +32,7 @@ export function plural(t, name, count, values = {}) {
   return fill(t[`${name}.${form}`], { count, ...values });
 }
 
-const sessionProject = (s) => s.project || String(s.cwd).split(/[\\/]/).filter(Boolean).pop() || '';
+export const sessionProject = (s) => s.project || String(s.cwd).split(/[\\/]/).filter(Boolean).pop() || '';
 const gb = (mib) => String(Math.round((mib / 1024) * 10) / 10).replace('.', ',');
 
 const state = (tone, icon, label) => ({ tone, icon, label });
@@ -47,6 +48,28 @@ const OUTCOMES = {
   expired: ['gray', 'ban'],
 };
 
+/** The state of a run: sign, colour, word. */
+export function chipOf(run, now, t) {
+  if (run.state === 'queued') return state('gray', 'clock', t['state.queued']);
+  if (run.state === 'finished') {
+    const kind = run.outcome?.kind ?? 'failed';
+    const [tone, icon] = OUTCOMES[kind] ?? OUTCOMES.failed;
+    return state(tone, icon, t[`outcome.${kind}`] ?? t['outcome.failed']);
+  }
+  if (run.cancel_requested_at) return state('gray', 'ban', t['cancel.pending']);
+  if (run.silent) return state('warn', 'warn', fill(t['state.silent'], { time: span(now - time(run.silent_since), t) }));
+  return run.state === 'starting'
+    ? state('blue', 'pie', t['state.starting'])
+    : state('blue', 'play', t['state.running']);
+}
+
+export function sessionChip(s, t) {
+  if (s.status === 'waiting_permission') return state('warn', 'question', t['state.waiting']);
+  if (s.status === 'error') return state('bad', 'cross', t['state.sessionError']);
+  if (s.status === 'lost') return state('gray', 'ring', t['state.lost']);
+  return state('blue', 'dot', t['state.session']);
+}
+
 /** The memory of the tree now; of a finished run, its peak. */
 function memory(run, t) {
   const limit = run.limits?.memory_mib;
@@ -56,7 +79,7 @@ function memory(run, t) {
 }
 
 /** Why a queued run waits, with the numbers the snapshot has. */
-function waitReason(run, runs, snapshot, t) {
+export function waitReason(run, runs, snapshot, t) {
   const { slots } = snapshot;
   const holder = slots.heavy.holders[0];
   const values = {
@@ -74,7 +97,7 @@ function waitReason(run, runs, snapshot, t) {
 
 function runRow(run, now, t, why) {
   const row = {
-    key: `run ${run.project} ${run.run_id}`,
+    key: runKey(run),
     project: run.project,
     task: run.task || run.run_id,
     number: run.run_id,
@@ -82,17 +105,16 @@ function runRow(run, now, t, why) {
     memory: memory(run, t),
     silent: t['cell.none'],
     note: null,
+    chip: chipOf(run, now, t),
   };
   if (run.state === 'queued') {
-    row.chip = state('gray', 'clock', t['state.queued']);
-    row.duration = fill(t['time.waits'], { time: span(now - time(run.submitted_at), t) });
+    row.waits = span(now - time(run.submitted_at), t);
+    row.duration = fill(t['time.waits'], { time: row.waits });
     row.note = why;
+    row.why = why?.replace(t['wait.prefix'], '');
     return row;
   }
   if (run.state === 'finished') {
-    const kind = run.outcome?.kind ?? 'failed';
-    const [tone, icon] = OUTCOMES[kind] ?? OUTCOMES.failed;
-    row.chip = state(tone, icon, t[`outcome.${kind}`] ?? t['outcome.failed']);
     const end = time(run.finished_at);
     const start = time(run.started_at);
     row.duration = fill(t['time.finishedAt'], { time: clock(end) });
@@ -103,15 +125,7 @@ function runRow(run, now, t, why) {
   const left = time(run.deadline_at) - now;
   row.duration = started ? span(now - started, t) : span(now - time(run.submitted_at), t);
   if (started && left > 0) row.duration = fill(t['time.left'], { run: row.duration, left: span(left, t) });
-  if (run.silent) {
-    const silent = span(now - time(run.silent_since), t);
-    row.chip = state('warn', 'warn', fill(t['state.silent'], { time: silent }));
-    row.silent = silent;
-  } else {
-    row.chip = run.state === 'starting'
-      ? state('blue', 'pie', t['state.starting'])
-      : state('blue', 'play', t['state.running']);
-  }
+  if (run.silent) row.silent = span(now - time(run.silent_since), t);
   return row;
 }
 
@@ -129,10 +143,7 @@ function sessionRow(s, now, t) {
     silent: fill(t['time.ago'], { time: span(now - time(s.last_seen), t) }),
     note: null,
   };
-  if (waiting) row.chip = state('warn', 'question', t['state.waiting']);
-  else if (s.status === 'error') row.chip = state('bad', 'cross', t['state.sessionError']);
-  else if (s.status === 'lost') row.chip = state('gray', 'ring', t['state.lost']);
-  else row.chip = state('blue', 'dot', t['state.session']);
+  row.chip = sessionChip(s, t);
   return row;
 }
 
@@ -165,6 +176,7 @@ function groups(snapshot, runs, seen, now, t) {
     } else if (run.silent) attention.push(runRow(run, now, t));
     else running.push(runRow(run, now, t));
   }
+  const closing = snapshot.daemon.state === 'draining';
   const quiet = [];
   for (const s of sessions) {
     (s.status === 'waiting_permission' ? attention : quiet).push(sessionRow(s, now, t));
@@ -177,6 +189,7 @@ function groups(snapshot, runs, seen, now, t) {
     // `list` gives the newest first; the queue reads from the one that waits longest.
     {
       id: 'queued',
+      key: closing ? 'queuedDraining' : 'queued',
       rows: queued
         .sort((a, b) => time(a.submitted_at) - time(b.submitted_at))
         .map((run) => runRow(run, now, t, waitReason(run, runs, snapshot, t))),
@@ -185,27 +198,68 @@ function groups(snapshot, runs, seen, now, t) {
   ];
 }
 
+/**
+ * The service does not answer: what was going is kept in one group of the last known data, each row
+ * with what it was (artboard Unavailable). Sessions are not known any more.
+ */
+function lostGroups(all, answer, t) {
+  const [attention, running, , queued, finished] = all;
+  const was = (kind) => (row) => ({
+    ...row,
+    was: kind,
+    chip: { ...row.chip, label: fill(t['state.was'], { state: row.chip.label }) },
+    cpu: t['cell.none'],
+    memory: t['cell.none'],
+    silent: t['cell.none'],
+  });
+  const last = [
+    ...attention.rows.filter((r) => r.key.startsWith('run\n')).map(was('running')),
+    ...running.rows.map(was('running')),
+    ...queued.rows.map(was('queued')),
+  ];
+  const service = answer.level === 'dead'
+    ? [stallRow({ kind: 'service_silent', project: '', from: answer.okAt }, answer.okAt + answer.age, t)]
+    : [];
+  const closing = answer.seen.closing ? t['group.lastClosing'] : '';
+  return [
+    { id: 'attention', rows: service },
+    { id: 'last', rows: last, values: { time: clock(answer.okAt), closing } },
+    { id: 'sessions', rows: [] },
+    finished,
+  ];
+}
+
+/** The number each filter shows; a row of the last known data counts as what it was. */
+function countsOf(all) {
+  const counts = { all: all.reduce((sum, g) => sum + g.rows.length, 0) };
+  for (const id of FILTERS.slice(1)) {
+    counts[id] = all.reduce((sum, g) => sum + (g.id === id ? g.rows.length : g.rows.filter((r) => r.was === id).length), 0);
+  }
+  return counts;
+}
+
 /** Rows of `groups` that pass the filter and the search; the titles carry the number shown. */
 export function select(all, filter, search, t) {
   const needle = search.trim().toLowerCase();
   const matches = (row) =>
     !needle || [row.project, row.task, row.number].some((v) => v.toLowerCase().includes(needle));
+  const split = filter === 'running' || filter === 'queued';
   return all
-    .filter((g) => filter === 'all' || g.id === filter)
+    .filter((g) => filter === 'all' || g.id === filter || (g.id === 'last' && split))
     .map((g) => {
-      const rows = g.rows.filter(matches);
-      const title = fill(t[`group.${g.id}`], { count: rows.length });
+      const rows = g.rows.filter((r) => matches(r) && (g.id !== 'last' || filter === 'all' || r.was === filter));
+      const title = fill(t[`group.${g.key ?? g.id}`], { count: rows.length, ...g.values });
       const more = g.more && !needle ? fill(t['group.more'], { count: g.more }) : null;
       return { id: g.id, title, rows, more };
     })
     .filter((g) => filter !== 'all' || !needle || g.rows.length);
 }
 
-function machine(snapshot, t) {
+function machine(snapshot, since, t) {
   const { slots, daemon, machine: m } = snapshot;
   const heavy = slots.heavy.holders.map((h) => (h.run_id ? `${h.project} · ${h.run_id}` : h.label));
   const items = [
-    { id: 'slots', label: t['machine.slots'], value: fill(t['machine.of'], { used: slots.used, total: slots.total }) },
+    { id: 'slots', label: t['machine.slots'], short: t['machine.slotsShort'], value: fill(t['machine.of'], { used: slots.used, total: slots.total }) },
     { id: 'heavy', label: t['machine.heavy'], value: heavy.join(', ') || t['machine.noHeavy'] },
   ];
   if (m) {
@@ -214,6 +268,7 @@ function machine(snapshot, t) {
       {
         id: 'memory',
         label: t['machine.memory'],
+        short: t['machine.memoryShort'],
         value: fill(t['machine.free'], {
           free: Math.round((m.memory_total_mib - m.memory_used_mib) / 1024),
           total: Math.round(m.memory_total_mib / 1024),
@@ -221,13 +276,27 @@ function machine(snapshot, t) {
       },
     );
   }
+  const started = { time: clock(time(daemon.started_at)), count: daemon.restarts_24h };
+  const closing = daemon.state === 'draining';
   items.push({
     id: 'service',
     label: t['machine.service'],
-    value: fill(t['machine.serviceValue'], { time: clock(time(daemon.started_at)), count: daemon.restarts_24h }),
-    warn: daemon.restarts_24h > 1,
+    value: closing
+      ? fill(t['machine.closing'], { time: clock(since ?? started) })
+      : fill(t['machine.serviceValue'], started),
+    shortValue: closing ? null : fill(t['machine.serviceShort'], started),
+    warn: closing || daemon.restarts_24h > 1,
   });
   return items;
+}
+
+/** Nothing of the machine is known while the service is silent. */
+function lostMachine(answer, t) {
+  const gone = (id) => ({ id, label: t[`machine.${id}`], short: t[`machine.${id}Short`], value: t['cell.none'] });
+  return [
+    ...['slots', 'heavy', 'cpu', 'memory'].map(gone),
+    { id: 'service', label: t['machine.service'], value: fill(t['machine.silent'], { time: clock(answer.okAt) }), warn: true },
+  ];
 }
 
 function projects(snapshot, runs, seen, now, t) {
@@ -292,23 +361,38 @@ const VERDICTS = {
   starting: ['gray', 'diamond'],
 };
 
+/** What the service was doing when it was last heard. */
+function wasGoing(seen, t) {
+  const { running } = seen.counts;
+  if (seen.closing) return plural(t, 'verdict.wasClosing', running);
+  return running ? plural(t, 'verdict.wasRunning', running) : t['verdict.wasIdle'];
+}
+
 function verdict(answer, stopped, attention, now, t) {
   const { level: name, seen, age } = answer;
   const [tone, icon] = VERDICTS[name];
   const word = t[`verdict.word.${name}`];
   const card = { tone, icon, word, text: '', lines: [], right: clock(now), button: null, help: null, level: name };
   if (answer.dots) card.text = fill(t['tip.stale'], { seconds: Math.floor(age / 1000) });
-  if (name === 'unreachable') card.text = fill(t['verdict.unreachable'], { seconds: Math.floor(age / 1000) });
-  else if (name === 'dead') {
+  if (name === 'unreachable') {
+    // A service that was closing has left as planned: no red will follow.
+    const key = seen?.closing ? 'verdict.unreachableClosed' : 'verdict.unreachable';
+    card.text = fill(t[key], { seconds: Math.floor(age / 1000) });
+    card.button = { action: 'check', label: t['verdict.check'] };
+  } else if (name === 'dead') {
     const key = answer.okAt === null ? 'verdict.deadNever' : 'verdict.dead';
-    card.text = fill(t[key], { minutes: mins(age), time: clock(answer.okAt) });
-    card.right = '';
+    card.text = [fill(t[key], { minutes: mins(age), time: clock(answer.okAt) }), seen ? wasGoing(seen, t) : ''].join(' ').trim();
+    card.right = answer.okAt === null ? '' : fill(t['time.since'], { time: clock(answer.okAt + DEAD_MS) });
     card.lines = [t['verdict.deadNote'], t['verdict.deadHelp']];
+    card.button = { action: 'check', label: t['verdict.check'] };
   } else if (name === 'updating') card.text = t['verdict.updating'];
   else if (name === 'draining') {
-    const { since, left } = seen.closing;
+    const { since, left, late } = seen.closing;
     const values = { time: since === null ? clock(now) : clock(since), running: seen.counts.running, left };
     card.text = fill(t[left === null ? 'verdict.draining' : 'verdict.drainingLeft'], values);
+    // Nothing left to wait for: no "up to", the service is about to go.
+    if (!values.running) card.text = fill(t['verdict.drainingEmpty'], values);
+    else if (late && since !== null) card.text = fill(t['verdict.drainingLate'], { time: span(now - since, t) });
   } else if (name === 'stall') {
     const [first] = seen.problems;
     card.lines.push(
@@ -338,18 +422,41 @@ function listed(poll) {
   return [...new Map(all.map((r) => [`${r.project}\n${r.run_id}`, r])).values()];
 }
 
+/** The projects in one line, for the narrow window. */
+function projectsShort(snapshot, t) {
+  const engines = snapshot.engines ?? [];
+  if (!engines.length) return '';
+  const names = (list) => list.map((e) => e.project).join(', ');
+  const away = engines.filter((e) => e.state !== 'alive');
+  return away.length
+    ? fill(t['projects.away'], { names: names(away) })
+    : fill(t['projects.alive'], { names: names(engines) });
+}
+
+/** What a row stands for, by its key: the panel and the menu read it. */
+function records(snapshot, runs) {
+  const map = new Map(runs.map((r) => [runKey(r), { type: 'run', value: r }]));
+  for (const s of snapshot?.sessions ?? []) map.set(`session ${s.session_id}`, { type: 'session', value: s });
+  return map;
+}
+
 /** The whole model of the screen; `null` fields mean "not known yet". */
 export function screen(poll, now, t) {
   const answer = level(poll, now);
   const { snapshot } = poll;
+  const lost = (answer.level === 'unreachable' || answer.level === 'dead') && Boolean(snapshot);
+  // The last known data is shown as it was at the last answer, not as if it went on.
+  const at = lost ? answer.okAt : now;
   const runs = listed(poll);
   const stopped = (snapshot?.engines ?? [])
     .filter((e) => e.state === 'stopping')
     .map((e) => ({ project: e.project, time: clock(time(e.last_heartbeat_at)) }));
   const seen = answer.seen;
-  const all = snapshot ? groups(snapshot, runs ?? [], seen, now, t) : null;
+  const all = snapshot ? groups(snapshot, runs ?? [], seen, at, t) : null;
   const model = {
     verdict: verdict(answer, stopped, all?.[0].rows.length ?? 0, now, t),
+    lost,
+    projectsShort: snapshot && !lost ? projectsShort(snapshot, t) : '',
     machine: null,
     groups: null,
     counts: null,
@@ -357,13 +464,24 @@ export function screen(poll, now, t) {
     empty: null,
     truncated: poll.list?.truncated ? t['table.truncated'] : null,
     updated: poll.okAt === null ? null : fill(t['footer.updated'], { time: span(now - poll.okAt, t) }),
+    stale: stale(answer),
+    records: records(snapshot, runs ?? []),
+    runs: runs ?? [],
+    /** The time the data is shown at: the last answer while the service is silent. */
+    at,
   };
   if (!snapshot) return model;
-  model.machine = machine(snapshot, t);
-  model.projects = projects(snapshot, runs, seen, now, t);
-  model.groups = all;
-  model.counts = Object.fromEntries(model.groups.map((g) => [g.id, g.rows.length]));
-  model.counts.all = model.groups.reduce((sum, g) => sum + g.rows.length, 0);
+  model.machine = lost ? lostMachine(answer, t) : machine(snapshot, poll.drainingSince, t);
+  model.projects = projects(snapshot, runs, seen, at, t);
+  if (lost) {
+    model.projects = (snapshot.engines ?? []).map((e) => ({
+      project: e.project, text: fill(t['project.wasSeen'], { time: clock(time(e.last_heartbeat_at)) }), chip: null, note: null,
+    }));
+    model.updated = fill(t['footer.lost'], { time: clockSeconds(answer.okAt) });
+    model.truncated = null;
+  }
+  model.groups = lost ? lostGroups(all, answer, t) : all;
+  model.counts = countsOf(model.groups);
   const active = model.counts.all - model.counts.finished;
   // "Nothing to do" only under a green verdict, and only when the list holds every active run.
   if (answer.level === 'ok' && runs && !active && !poll.list.truncated) {

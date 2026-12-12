@@ -671,7 +671,7 @@ fn drain_stops_the_queue<S: Store>(make: Make<S>) {
     let mut c = boot(make(), &Machine::default(), opts(1), T0);
     call(&mut c, 0, "submit", run_args("p", "a"));
     call(&mut c, 0, "submit", run_args("p", "b"));
-    assert!(!c.drained().unwrap());
+    assert!(!c.drained(T0).unwrap());
     let d = call(&mut c, 1, "drain", json!({}));
     assert_eq!(
         d["result"],
@@ -695,15 +695,17 @@ fn drain_stops_the_queue<S: Store>(make: Make<S>) {
         Some(WaitReason::Draining)
     );
     // The last attempt ends: the daemon may exit; the queued run did not start and is kept.
-    assert!(!c.drained().unwrap());
+    assert!(!c.drained(T0 + 9000).unwrap());
     c.finish("p", "a", T0 + 4000, Outcome::Succeeded).unwrap();
-    assert!(c.drained().unwrap());
+    // With nothing running it still stays 5 s from the `drain`, so a hidden window sees it.
+    assert!(!c.drained(T0 + 5999).unwrap());
+    assert!(c.drained(T0 + 6000).unwrap());
     assert_eq!(state_of(&c, "p", "b").state, RunState::Queued);
     assert_eq!(c.exec.started, ["a"]);
     // The next daemon on this database starts it.
     let next = boot(c.store, &Machine::default(), opts(1), T0 + 9000);
     assert_eq!(next.exec.started, ["b"]);
-    assert!(!next.drained().unwrap());
+    assert!(!next.drained(T0 + 20_000).unwrap());
 }
 
 // ---------------------------------------------------------------- limits of time

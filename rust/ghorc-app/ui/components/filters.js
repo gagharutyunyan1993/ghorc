@@ -36,6 +36,16 @@ export function createFilters({ strings, changed }) {
   return {
     node,
     value,
+    /** Ctrl+F. */
+    search() {
+      field.focus();
+      field.select();
+    },
+    /** Ctrl+1…6. */
+    choose(i) {
+      press(FILTERS[i]);
+      changed();
+    },
     /** Every row again: no filter, no search. */
     reset() {
       press('all');

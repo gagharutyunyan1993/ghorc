@@ -1,4 +1,5 @@
 // The page: it lives as long as the tray icon. The main screen is screens/main.js.
+import { shortcut } from './core/keys.js';
 import { level } from './core/level.js';
 import { createPoller, TICK_MS } from './core/poll.js';
 import { actionTypes, createToaster, deliver } from './core/toast.js';
@@ -38,16 +39,27 @@ async function quit() {
   if (!question.open) question.showModal();
 }
 
+async function setup() {
+  await open();
+  main.showSetup(true);
+}
+
 const tray = createTray({
   api: { TrayIcon, Menu, Image },
   autostart,
   strings,
   open,
   quit,
+  setup,
   look: () => ({ dark: darkTheme.matches, scale: window.devicePixelRatio }),
   failed: (e) => console.error(e),
 });
 
+const rpc = (method, params) => invoke('rpc', { method, params });
+// Past the clipboard history and the cloud clipboard (A21): the output may hold paths and keys.
+const copy = (text) => {
+  if (text) invoke('copy_plain', { text }).catch((e) => console.error(e));
+};
 const toaster = createToaster(strings);
 // Buttons are shown and clicks reported only while a listener exists.
 const listening = Promise.all([
@@ -58,15 +70,15 @@ const listening = Promise.all([
 ]).catch((e) => console.error(e));
 
 const poller = createPoller({
-  rpc: (method, params) => invoke('rpc', { method, params }),
+  rpc,
   now: Date.now,
   isVisible: () => appWindow.isVisible(),
   onChange: () => main.render(),
   onEvent: (event) => toaster.event(event),
 });
+const main = createMain(document.getElementById('screen'), { poller, strings, rpc, copy, storage: localStorage });
 // Rust shows the window itself on a second start of the app (main.rs, `show`).
 window.__TAURI__.event.listen('shown', () => poller.shown().catch((e) => console.error(e)));
-const main = createMain(document.getElementById('screen'), { poll: poller.state, strings });
 
 function refresh() {
   const now = Date.now();
@@ -79,8 +91,14 @@ function refresh() {
   main.render();
 }
 
+// Every copy of the page, also from the menu of the browser, goes the same way.
+document.addEventListener('copy', (event) => {
+  event.preventDefault();
+  copy(window.getSelection().toString());
+});
+
 window.addEventListener('keydown', (event) => {
-  if (event.ctrlKey && event.code === 'KeyW') {
+  if (shortcut(event)?.[0] === 'hide') {
     event.preventDefault();
     appWindow.hide();
   }

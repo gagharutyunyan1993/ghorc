@@ -40,6 +40,8 @@ export function clock(ms) {
   return [d.getHours(), d.getMinutes()].map((n) => String(n).padStart(2, '0')).join(':');
 }
 
+export const clockSeconds = (ms) => `${clock(ms)}:${String(new Date(ms).getSeconds()).padStart(2, '0')}`;
+
 /** The key of a problem's phrase: a service that keeps falling (red) has its own words. */
 export function problemKey(p) {
   return p.kind === 'restarts' && p.red ? `problem.restartsRed.${PLURAL.select(p.count)}` : `problem.${p.kind}`;
@@ -142,7 +144,7 @@ export const iconSize = (scale) => SIZES.find((s) => s >= Math.round(16 * scale)
  * `api` has `TrayIcon`, `Menu`, `Image` of Tauri; `autostart` has `enable`, `disable`, `isEnabled`;
  * `look()` returns `{dark, scale}`. `update` may be called at any rate: only changes reach the plugins.
  */
-export function createTray({ api, autostart, strings, open, quit, look, failed = () => {} }) {
+export function createTray({ api, autostart, strings, open, quit, setup = () => {}, look, failed = () => {} }) {
   const images = new Map();
   let tray = null;
   let menu = null;
@@ -183,6 +185,7 @@ export function createTray({ api, autostart, strings, open, quit, look, failed =
         ...(v.was ? [info('was', v.was)] : []),
         ...v.items.map((text, i) => ({ id: own(`item${i}`), text, action: open })),
         separator,
+        { id: own('setup'), text: strings['tray.setup'], action: setup },
         { id: own('autostart'), text: strings['tray.autostart'], checked, action: () => toggle().catch(failed) },
         { id: own('quit'), text: strings['tray.quit'], action: quit },
       ],

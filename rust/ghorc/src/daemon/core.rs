@@ -31,6 +31,8 @@ pub const PROJECT_LIMIT: u32 = 3;
 pub const MIN_FREE_MEMORY_MIB: u64 = 24 * 1024;
 /// `timeout_s` and `start_within_s` above this are `invalid_request` (plan, section 6.1).
 pub const TIME_CAP_S: u64 = START_WITHIN_CAP_S;
+/// A service told to drain stays at least this long: a hidden window asks every 2 s.
+const DRAIN_MIN_MS: u64 = 5_000;
 
 #[derive(Debug, Clone)]
 pub struct CoreOptions {
@@ -169,6 +171,8 @@ pub struct Core<S: Store, E: Executor> {
     /// daemon prints them, `doctor` (D6) can show them.
     pub warnings: Vec<String>,
     pub(super) draining: bool,
+    /// Not drained before this: `drain` plus `DRAIN_MIN_MS`.
+    drain_until: u64,
     /// The free-memory threshold in force: `opts.min_free_memory_mib`, at most half of all memory.
     pub(super) min_free_mib: u64,
     /// When this core started each attempt in `starting` or `running`: a start is not seen in
@@ -211,6 +215,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             boot,
             warnings,
             draining: false,
+            drain_until: 0,
             min_free_mib,
             started: BTreeMap::new(),
             watch: WatchState::default(),
@@ -338,6 +343,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             Command::Drain(_) => {
                 if !self.draining {
                     self.draining = true;
+                    self.drain_until = now + DRAIN_MIN_MS;
                     let body = EventBody::DaemonState {
                         state: DaemonState::Draining,
                     };
@@ -373,10 +379,10 @@ impl<S: Store, E: Executor> Core<S, E> {
         }
     }
 
-    /// `drain` was asked and no attempt is `starting` or `running` any more: the daemon may
-    /// exit with code 0 (plan, section 1.6). Queued work stays in the database.
-    pub fn drained(&self) -> Result<bool> {
-        if !self.draining {
+    /// `drain` was asked `DRAIN_MIN_MS` ago or more and no attempt is `starting` or `running`:
+    /// the daemon may exit with code 0 (plan, section 1.6). Queued work stays in the database.
+    pub fn drained(&self, now_ms: u64) -> Result<bool> {
+        if !self.draining || now_ms < self.drain_until {
             return Ok(false);
         }
         let started = self.store.count_runs(RunState::Starting)?;
