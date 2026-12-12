@@ -141,6 +141,11 @@ dialog button { padding: 6px var(--space); border-radius: var(--radius); font: i
 .button.danger { border-color: currentColor; background: var(--bad-back); color: var(--bad-text); }
 .small { font-size: var(--size-small); }
 
+.narrow-only { display: none; }
+.setup { position: fixed; inset: 0; overflow: auto; padding: var(--space) 32px; background: var(--page); }
+.setup h2 { margin: 0; font-size: 22px; }
+.setup h3 { margin: 0; font-size: var(--size-large); }
+.setup section { max-width: 720px; margin-bottom: var(--space); padding: var(--space); border: 1px solid var(--line); border-radius: var(--gap); background: var(--surface); }
 .work { display: flex; flex: 1; position: relative; min-height: 0; }
 .center { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
 .grid tr.selected td { background: var(--selected); }
@@ -177,6 +182,10 @@ dialog h2 { margin: 0 0 var(--gap); font-size: var(--size-large); }
 dialog .dialog-buttons button { padding: 0 var(--space); }
 
 @media (max-width: 999px) {
+  .wide-only, .projects { display: none !important; }
+  .narrow-only { display: inline; }
+  footer > div { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .machine > div { padding: 0 var(--gap); line-height: 28px; }
   .panel { position: absolute; top: 0; right: 0; bottom: 0; max-width: 100%; }
   .search { width: 140px; }
   .filters { gap: 4px; padding: 0 var(--gap); }

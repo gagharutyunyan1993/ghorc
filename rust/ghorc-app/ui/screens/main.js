@@ -10,9 +10,10 @@ import { createVerdict } from '../components/verdict.js';
 import { menuItems } from '../core/detail.js';
 import { screen, select } from '../core/screen.js';
 import { createEmpty } from './empty.js';
+import { createSetup } from './setup.js';
 import { createTask } from './task.js';
 
-export function createMain(host, { poller, strings, rpc, copy, now = Date.now }) {
+export function createMain(host, { poller, strings, rpc, copy, storage, now = Date.now }) {
   const poll = poller.state;
   const menu = createMenu();
   const task = createTask({ poller, strings, rpc, copy, now, render: () => render(), closed: (key) => {
@@ -41,16 +42,32 @@ export function createMain(host, { poller, strings, rpc, copy, now = Date.now })
   const filters = createFilters({ strings, changed: () => render() });
   const verdict = createVerdict({
     open: () => attention(),
+    check: () => check(),
   });
   const machine = createMachine();
   const empty = createEmpty();
   const truncated = el('div', { class: 'truncated secondary' });
   const projects = createProjects({ strings });
   const updated = el('span');
-  const footer = el('footer', {}, updated, el('span', {}, strings['footer.close']));
+  const short = el('span', { class: 'narrow-only' });
+  const footer = el('footer', {}, el('div', {}, updated, short),
+    el('span', { class: 'wide-only' }, strings['footer.close']), el('span', { class: 'narrow-only' }, strings['footer.closeShort']));
+  const setup = createSetup({ strings, done: () => showSetup(false) });
   const work = el('div', { class: 'work' },
     el('div', { class: 'center' }, table.node, truncated, empty.node), task.node);
-  host.replaceChildren(verdict.node, machine.node, filters.node, work, projects.node, footer);
+  host.replaceChildren(verdict.node, machine.node, filters.node, work, projects.node, footer, setup.node);
+
+  /** The first run screen covers the rest until it is closed. */
+  function showSetup(shown) {
+    setup.show(shown);
+    for (const node of host.children) if (node !== setup.node) node.inert = shown;
+    if (!shown) storage.setItem('setup.done', 'done');
+  }
+  if (storage.getItem('setup.done') === null) showSetup(true);
+
+  function check() {
+    poller.check().catch((e) => console.error(e));
+  }
 
   function attention() {
     filters.reset();
@@ -86,7 +103,9 @@ export function createMain(host, { poller, strings, rpc, copy, now = Date.now })
     if (truncated.textContent !== (model.truncated ?? '')) truncated.textContent = model.truncated ?? '';
     const text = model.updated ?? '';
     if (updated.textContent !== text) updated.textContent = text;
+    const summary = model.projectsShort ? ` · ${model.projectsShort}` : '';
+    if (short.textContent !== summary) short.textContent = summary;
   }
 
-  return { render, task, menu, filters, table, attention };
+  return { render, task, menu, filters, table, attention, showSetup, setup, check };
 }

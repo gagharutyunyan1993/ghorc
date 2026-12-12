@@ -37,12 +37,18 @@ async function quit() {
   if (!question.open) question.showModal();
 }
 
+async function setup() {
+  await open();
+  main.showSetup(true);
+}
+
 const tray = createTray({
   api: { TrayIcon, Menu, Image },
   autostart,
   strings,
   open,
   quit,
+  setup,
   look: () => ({ dark: darkTheme.matches, scale: window.devicePixelRatio }),
   failed: (e) => console.error(e),
 });
@@ -58,7 +64,7 @@ const poller = createPoller({
   isVisible: () => appWindow.isVisible(),
   onChange: () => main.render(),
 });
-const main = createMain(document.getElementById('screen'), { poller, strings, rpc, copy });
+const main = createMain(document.getElementById('screen'), { poller, strings, rpc, copy, storage: localStorage });
 
 function refresh() {
   tray.update(view(level(poller.state, Date.now()), strings));

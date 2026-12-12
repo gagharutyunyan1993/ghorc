@@ -114,7 +114,8 @@ test('the stall counts from the start of the condition; the alarm from when it w
 test('a dead service: the headline once, with the time of the last answer', () => {
   const state = { ...poll(), okAt: NOW - 420_000 };
   const card = screen(state, NOW, t).verdict;
-  assert.equal(card.text, fill(t['verdict.dead'], { minutes: 7, time: clock(NOW - 420_000) }));
+  const said = fill(t['verdict.dead'], { minutes: 7, time: clock(NOW - 420_000) });
+  assert.equal(card.text, `${said} ${t['verdict.wasRunning.one'].replace('{count}', 1)}`);
   assert.ok(!card.text.includes(card.word), card.text);
 });
 
@@ -181,4 +182,37 @@ test('a lost project: the row and the strip count from its last heartbeat', () =
   const from = fill(t['time.since'], { time: clock(NOW - 300_000) });
   assert.equal(model.groups[0].rows[0].duration, `${from} · ${span(300_000, t)}`);
   assert.equal(model.projects[0].chip.label, fill(t['project.missed'], { minutes: 5 }));
+});
+
+test('a silent service: one group of the last known data, nothing of the machine, no cancel', () => {
+  const runs = [
+    run('a-1', 'running', { started_at: ago(900), deadline_at: ago(-900), cpu_percent: 18 }),
+    run('a-2', 'queued', { wait_reason: 'machine_slots' }),
+    done,
+  ];
+  const state = { ...poll({ runs, sessions: [{ session_id: 's-1', project: 'vids', status: 'working', updated_at: ago(60), last_seen: ago(60) }] }), okAt: NOW - 420_000 };
+  const model = screen(state, NOW, t);
+  assert.ok(model.lost && model.stale);
+  assert.deepEqual(model.groups.map((g) => g.id), ['attention', 'last', 'sessions', 'finished']);
+  assert.equal(model.groups[0].rows[0].task, t['row.service_silent']);
+  assert.deepEqual([model.counts.all, model.counts.running, model.counts.queued, model.counts.sessions], [4, 1, 1, 0]);
+  const last = model.groups[1].rows[0];
+  assert.equal(last.chip.label, fill(t['state.was'], { state: t['state.running'] }));
+  // Frozen at the last answer: it had run for 8 minutes then.
+  assert.ok(last.duration.startsWith(span(480_000, t)), last.duration);
+  assert.equal(last.cpu, t['cell.none']);
+  assert.ok(model.machine.slice(0, 4).every((m) => m.value === t['cell.none']));
+  assert.deepEqual(select(model.groups, 'queued', '', t).map((g) => [g.id, g.rows.length]), [['last', 1]]);
+  assert.equal(model.verdict.button.action, 'check');
+});
+
+test('a closing service: the queue says it will not start, the machine strip since when', () => {
+  const state = poll({ runs: [run('a-2', 'queued', { wait_reason: 'draining' })] });
+  state.snapshot.daemon.state = 'draining';
+  state.snapshot.runs = { running: 0, starting: 0, queued: 1, silent: 0 };
+  state.drainingSince = NOW - 900_000;
+  const model = screen(state, NOW, t);
+  assert.equal(select(model.groups, 'all', '', t)[3].title, fill(t['group.queuedDraining'], { count: 1 }));
+  assert.equal(model.machine.at(-1).value, fill(t['machine.closing'], { time: clock(NOW - 900_000) }));
+  assert.equal(model.groups[3].rows[0].why, t['wait.draining'].replace(t['wait.prefix'], ''));
 });

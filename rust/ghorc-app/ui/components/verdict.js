@@ -2,7 +2,7 @@
 import { el, keyed } from './dom.js';
 import { icon } from './icon.js';
 
-export function createVerdict({ open }) {
+export function createVerdict({ open, check }) {
   const host = el('div', { class: 'verdict', role: 'status' });
   let helpShown = false;
   let last = null;
@@ -16,6 +16,7 @@ export function createVerdict({ open }) {
       button = el('button', { type: 'button', class: 'button outline' }, card.button.label);
       button.addEventListener('click', () => {
         if (card.button.action === 'open') open();
+        else if (card.button.action === 'check') check();
         else {
           helpShown = !helpShown;
           update([last, helpShown]);
