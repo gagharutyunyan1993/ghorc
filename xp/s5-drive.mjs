@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } 
 import { homedir } from 'node:os';
 import { dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { HOME, PIPE, runGhorc, s5Env, startGhorc } from './s5-ghorc.mjs';
+import { EXE, HOME, PIPE, runGhorc, s5Env, startGhorc } from './s5-ghorc.mjs';
 
 const XP = dirname(fileURLToPath(import.meta.url)).replace(/\\/g, '/');
 export const ROOT = 'D:/ghorc-s5';
@@ -86,7 +86,7 @@ export function stopReasons(f) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function ghorc(cmd, args) {
+export function ghorc(cmd, args) {
   const file = `${OUT}/args-${cmd}.json`;
   writeFileSync(file, JSON.stringify(args));
   const r = runGhorc([cmd, '--args', file, '--json'], { stdio: 'pipe', encoding: 'utf8', windowsHide: true });
@@ -94,13 +94,13 @@ function ghorc(cmd, args) {
   if (r.error) throw r.error;
   return JSON.parse(r.stdout);
 }
-function ok(cmd, args) {
+export function ok(cmd, args) {
   const r = ghorc(cmd, args);
   if (!r.ok) throw new Error(`${cmd}: ${JSON.stringify(r.error)}`);
   return r.result;
 }
 
-function readLog(runId, stream) {
+export function readLog(runId, stream) {
   let offset = 0;
   let text = '';
   for (;;) {
@@ -111,7 +111,7 @@ function readLog(runId, stream) {
   }
 }
 
-async function until(what, ms, probe) {
+export async function until(what, ms, probe) {
   const end = Date.now() + ms;
   for (;;) {
     const v = probe();
@@ -121,7 +121,7 @@ async function until(what, ms, probe) {
   }
 }
 
-function startDaemon() {
+export function startDaemon(exe = EXE) {
   const env = s5Env();
   // The lead's own ghorc 1.1.x variables are no business of the debug daemon.
   for (const k of Object.keys(env)) if (/^GHORC_(?!PIPE$|HOME$)/i.test(k)) delete env[k];
@@ -129,9 +129,10 @@ function startDaemon() {
   env.ANTHROPIC_BASE_URL = 'http://127.0.0.1:9';
   const fd = openSync(`${OUT}/daemon.out`, 'a');
   const r = startGhorc(['daemon', '--home', HOME, '--pipe', PIPE, '--slots', '2',
-    '--alarm-cmd', JSON.stringify([NODE, `${XP}/s5-alarm.cjs`])], { env, stdio: ['ignore', fd, fd] });
+    '--alarm-cmd', JSON.stringify([NODE, `${XP}/s5-alarm.cjs`])], { env, exe, stdio: ['ignore', fd, fd] });
   if (r.refused) throw new Error(`refused: ${r.refused}`);
   console.log(`daemon pid ${r.child.pid}`);
+  return r.child.pid;
 }
 
 async function envStub() {
