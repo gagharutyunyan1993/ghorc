@@ -1,6 +1,7 @@
 //! Text to the clipboard past the clipboard history and the cloud clipboard (A21): logs may hold paths
 //! and keys, so the three formats Windows looks for are set before the text.
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{GlobalFree, HWND};
@@ -30,6 +31,9 @@ pub fn copy_plain(owner: HWND, text: &str) -> Result<(), &'static str> {
     if text.len() > TEXT_MAX_BYTES {
         return Err("too_large");
     }
+    // Two calls would both "open" it for the one owner window and empty each other's text.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let mut tries = 0;
     while unsafe { OpenClipboard(owner) } == 0 {
         tries += 1;

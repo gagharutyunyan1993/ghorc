@@ -30,7 +30,7 @@ async fn rpc(watch: State<'_, Arc<Watch>>, method: String, params: Value) -> Res
     if watch.seen(Instant::now()) {
         log::write("page polls");
     }
-    let name = method.clone();
+    let name = bridge::clip_name(&method).to_string();
     let answer = bridge::send(ghorc::transport::pipe_name(), method, params).await;
     let outcome = match &answer {
         Ok(_) => "ok",
@@ -41,9 +41,8 @@ async fn rpc(watch: State<'_, Arc<Watch>>, method: String, params: Value) -> Res
     }
     static LAST: Mutex<String> = Mutex::new(String::new());
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if *last != outcome {
-        *last = outcome.to_string();
-        log::write(&format!("service: {outcome}"));
+    if let Some(line) = bridge::journal(outcome, &mut last) {
+        log::write(&line);
     }
     answer
 }
@@ -58,8 +57,11 @@ async fn copy_plain(window: WebviewWindow, text: String) -> Result<(), String> {
 }
 
 /// The one window, as tauri.conf.json describes it; at start and when the watchdog replaces it.
-fn build_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
-    WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?.build()
+fn build_window(app: &AppHandle, visible: bool, focused: bool) -> tauri::Result<WebviewWindow> {
+    WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+        .visible(visible)
+        .focused(focused)
+        .build()
 }
 
 fn show(app: &AppHandle) {
@@ -71,9 +73,12 @@ fn show(app: &AppHandle) {
 }
 
 fn recreate(app: &AppHandle) -> tauri::Result<()> {
-    let mut visible = false;
+    // The new window keeps the state of the old one: hidden stays hidden, focus is not taken.
+    let (mut visible, mut minimized, mut focused) = (false, false, false);
     if let Some(old) = app.get_webview_window("main") {
         visible = old.is_visible()?;
+        minimized = old.is_minimized()?;
+        focused = old.is_focused()?;
         old.destroy()?;
     }
     // The label is free only after the event loop has dropped the old window.
@@ -83,9 +88,10 @@ fn recreate(app: &AppHandle) -> tauri::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    build_window(app)?;
-    if visible {
-        show(app);
+    let window = build_window(app, visible, visible && focused && !minimized)?;
+    // Minimising a hidden window would put it on the taskbar.
+    if minimized && visible {
+        window.minimize()?;
     }
     Ok(())
 }
@@ -140,7 +146,7 @@ fn main() {
         })
         .setup(move |app| {
             log::write("start");
-            build_window(app.handle())?;
+            build_window(app.handle(), false, false)?;
             if !std::env::args_os().any(|a| a == TRAY) {
                 show(app.handle());
             }
