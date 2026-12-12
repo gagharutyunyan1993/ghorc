@@ -78,7 +78,7 @@ const update = () => git(bare, 'fetch', '-q', work, `+${BRANCH}:${BRANCH}`);
 const url = `${pathToFileURL(bare).href}#${BRANCH}`;
 let added = plugin('file-ref', ['marketplace', 'add', url]).status === 0;
 const byClone = added;
-say('file-ref', byClone ? 'file://...git#branch is accepted: the steps below use a git clone' : 'file://...git#branch is refused: the steps below use a directory source');
+say('file-ref', byClone ? 'a local git URL with a branch is accepted: the steps below use a git clone' : 'a local git URL with a branch is refused: the steps below use a directory source');
 if (!added) added = plugin('file-ref', ['marketplace', 'add', work]).status === 0;
 const known = at('config', 'plugins', 'known_marketplaces.json');
 if (fs.existsSync(known)) say('file-ref', { source: short(JSON.stringify(JSON.parse(fs.readFileSync(known, 'utf8'))['ghorc-v2']?.source)) });
