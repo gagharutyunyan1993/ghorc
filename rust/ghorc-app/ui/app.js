@@ -1,7 +1,8 @@
-// The page: it lives as long as the tray icon. The screens come in W5 and W6.
+// The page: it lives as long as the tray icon. The main screen is screens/main.js.
 import { level } from './core/level.js';
 import { createPoller, TICK_MS } from './core/poll.js';
 import { createTray, firstRun, view } from './core/tray.js';
+import { createMain } from './screens/main.js';
 
 // Set by Rust (strings.rs) from strings.json before this module runs.
 const strings = window.GHORC_STRINGS;
@@ -50,9 +51,14 @@ const poller = createPoller({
   rpc: (method, params) => invoke('rpc', { method, params }),
   now: Date.now,
   isVisible: () => appWindow.isVisible(),
+  onChange: () => main.render(),
 });
+const main = createMain(document.getElementById('screen'), { poll: poller.state, strings });
 
-const refresh = () => tray.update(view(level(poller.state, Date.now()), strings));
+function refresh() {
+  tray.update(view(level(poller.state, Date.now()), strings));
+  main.render();
+}
 
 window.addEventListener('keydown', (event) => {
   if (event.ctrlKey && event.code === 'KeyW') {
@@ -62,7 +68,6 @@ window.addEventListener('keydown', (event) => {
 });
 
 document.title = strings['app.title'];
-document.getElementById('screen').textContent = strings['screen.empty'];
 
 // The watchdog in Rust takes the `status` calls as the sign that the page is alive.
 function tick() {
