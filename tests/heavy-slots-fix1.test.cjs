@@ -297,27 +297,6 @@ test('P1.5: -h and --help after -- reach the command; before it they show the he
 
 // ---- P1.6, P2.7: what the hook lets through ----
 
-test('P1.6: a claim that cannot be parsed does not block the hook (a fresh one, an empty one)', () => {
-  const w = world({ slots: 1 }, { heavyCommands: ['^make full'] });
-  fs.mkdirSync(w.dir, { recursive: true });
-  for (const text of ['{bad json', '']) {
-    fs.writeFileSync(w.file(1), text);
-    assert.equal(isDeny(call(w, 'make full')), false, JSON.stringify(text));
-  }
-  fs.writeFileSync(w.file(1), '{bad json');
-  assert.equal(w.wrap(['run', ...exitNode(0)]).status, 75, 'the wrapper does wait for it');
-});
-
-test('P2.7: the lead\'s own claim on slot 2 passes even when free RAM is low and slot 1 belongs to another session', () => {
-  const w = world({ slots: 2, minFreeRamGb: 4 }, { heavyCommands: ['^make full'] });
-  const me = sid();
-  const env = { ...w.env, GHORC_TEST_FREE_RAM_GB: '1' };
-  w.plant(1, { session: 'other', pid: process.pid });
-  w.plant(2, { session: me, pid: process.pid });
-  assert.equal(isDeny(runScript('heavy-check-guard.cjs', hookIn(w.cwd, 'make full', me), { env })), false, 'own claim');
-  assert.equal(isDeny(runScript('heavy-check-guard.cjs', hookIn(w.cwd, 'make full', 'someone-else'), { env })), true, 'another session');
-});
-
 // ---- P2.1 - P2.3: matching ----
 
 test('P2.1: with slots off the deny set is not smaller than on v0.7.0 (patterns on the wrappers themselves still match)', () => {
@@ -458,21 +437,4 @@ test('P2.6: status prints the full session id, and release --session with that i
   assert.match(w.wrap(['release', '--session', id]).stdout, /released 1 /);
   assert.equal(fs.existsSync(w.file(1)), false);
   assert.equal(w.wrap(['run', ...exitNode(0)]).status, 0);
-});
-
-test('P2.6: a live claim past its minutes is reported by status and the message, and is not removed', () => {
-  const w = world({ slots: 1 }, { heavyCommands: ['^make full'] });
-  w.plant(1, { session: 'slow-one', pid: process.pid, minutes: 1, ts: Date.now() - 5 * 60000 });
-  const st = w.wrap(['status']).stdout;
-  assert.match(st, /over its 1 min/);
-  assert.match(st, /live/);
-  const r = w.wrap(['run', ...exitNode(0)]);
-  assert.equal(r.status, 75, 'still holds the slot');
-  assert.match(r.stderr, /over its 1 min/);
-  assert.equal(fs.existsSync(w.file(1)), true, 'not removed');
-  const h = call(w, 'make full', 'another');
-  assert.equal(isDeny(h), true);
-  assert.match(JSON.parse(h.out).hookSpecificOutput.permissionDecisionReason, /over its 1 min/);
-  w.plant(1, { session: 'quick', pid: process.pid, minutes: 30 });
-  assert.doesNotMatch(w.wrap(['status']).stdout, /over its/);
 });

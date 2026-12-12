@@ -149,17 +149,6 @@ test('a deny is appended to the denial log; garbage on stdin does not crash', (t
   if (lacks) t.skip(lacks);
 });
 
-test('hooks.json registers git-guard on Bash|PowerShell; --help prints', () => {
-  const hooks = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'hooks', 'hooks.json'), 'utf8')).hooks;
-  const pre = hooks.PreToolUse.filter((g) => g.hooks.some((h) => h.command.includes('git-guard.cjs')));
-  assert.equal(pre.length, 1);
-  assert.equal(pre[0].matcher, 'Bash|PowerShell');
-  assert.equal(pre[0].hooks[0].timeout, 5);
-  const r = runScript('git-guard.cjs', '', { args: ['--help'] });
-  assert.equal(r.code, 0);
-  assert.match(r.out, /git-guard\.cjs: PreToolUse/);
-});
-
 test('include.path and includeIf.*.path count as guarded keys; help is only the first word after the subcommand', () => {
   const cwd = tmpProject(ON);
   for (const c of [

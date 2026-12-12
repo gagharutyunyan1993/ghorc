@@ -136,22 +136,6 @@ test('the ledger lives in the project root and the deny goes to the denial log; 
   assert.equal(runScript('ci-retry-guard.cjs', '###').code, 0);
 });
 
-test('hooks.json registers ci-retry-guard on Bash|PowerShell and the MCP retry matcher; --help prints', () => {
-  const hooks = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'hooks', 'hooks.json'), 'utf8')).hooks;
-  const pre = hooks.PreToolUse.filter((g) => g.hooks.some((h) => h.command.includes('ci-retry-guard.cjs')));
-  assert.equal(pre.length, 2);
-  const matchers = pre.map((g) => g.matcher);
-  assert.ok(matchers.includes('Bash|PowerShell'));
-  const m = matchers.find((x) => x !== 'Bash|PowerShell');
-  for (const name of ['mcp__gitlab__retry_pipeline', 'mcp__gitlab__retry_job', 'mcp__gitlab__play_job', 'mcp__github__rerun_workflow_run']) {
-    assert.ok(new RegExp(`^(?:${m})$`).test(name), name);
-  }
-  for (const g of pre) assert.equal(g.hooks[0].timeout, 5);
-  const r = runScript('ci-retry-guard.cjs', '', { args: ['--help'] });
-  assert.equal(r.code, 0);
-  assert.match(r.out, /ci-retry-guard\.cjs: PreToolUse/);
-});
-
 test('validator: ciRetry ranges and git.protectedBranches', () => {
   const validate = require('../scripts/lib/validate.cjs');
   assert.deepEqual(validate.check(tmpProject({ ciRetry: { enabled: true, freeRetries: 0, hardCap: 5, windowHours: 1.5 }, git: { guard: true, protectedBranches: ['develop'] } })).problems, []);

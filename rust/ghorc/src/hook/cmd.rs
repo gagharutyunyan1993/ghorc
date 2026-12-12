@@ -27,7 +27,7 @@ use std::sync::LazyLock;
 
 use regex::Captures;
 
-use super::config::js_classes;
+use super::config::{Gate, js_classes};
 
 /// A fixed pattern of this module: a JS regular expression compiled with its JS meaning.
 pub(crate) struct Re {
@@ -1769,24 +1769,37 @@ fn prog(name: &str) -> String {
     format!(r"^\s*(?:\S*[\\/])?{name}(?:\.exe)?(?:\s+-[\w-]+(?:=\S+)?)*\s+")
 }
 
+/// A built-in pattern compiled on first use, and only for a text its `gate` lets through (Q-H2-1).
+pub(crate) struct Gated {
+    gate: Gate,
+    src: String,
+    re: std::sync::OnceLock<Re>,
+}
+
+impl Gated {
+    pub(crate) fn at_start(&self, v: &str) -> bool {
+        self.gate.open(v) && self.re.get_or_init(|| Re::new(&self.src, true)).at_start(v)
+    }
+}
+
 /// P3: what a subagent or a daemon attempt may not run (`cmd.cjs:47-63` without the worker
 /// lines, O13), plus `hc send` (O5) and the daemon verbs of `ghorc` (O14).
-pub(crate) static AGENT_START: LazyLock<Vec<Re>> = LazyLock::new(|| {
+pub(crate) static AGENT_START: LazyLock<Vec<Gated>> = LazyLock::new(|| {
     let (herdr, hc, tmux) = (prog("herdr"), prog("hc"), prog("tmux"));
     let (wezterm, wtcli, wt, ghorc) = (prog("wezterm"), prog("wtcli"), prog("wt"), prog("ghorc"));
     [
-        r"^\s*claude\b.*\s(?:-p|--print)\b".to_string(),
-        format!(r"{herdr}(?:agent\s+(?:start|prompt|send-keys)|pane\s+(?:run|send-keys|send-text)|tab\s+create)\b"),
-        format!(r"{hc}(?:run|exec|keys|interrupt|send)\b"),
-        format!(r"{tmux}(?:send-keys|send|paste-buffer|pasteb|new-window|neww|split-window|splitw|new-session|new|kill-pane|killp)\b"),
-        format!(r"{wezterm}cli\s+(?:send-text|spawn|split-pane|kill-pane)\b"),
-        format!(r"{wtcli}(?:new-tab|send-keys|kill-pane)\b"),
-        format!(r"{wt}(?:new-tab|nt|split-pane|sp)\b"),
-        r"^.*\bwarp(?:preview)?:\/\/".to_string(),
-        format!(r"{ghorc}(?:submit|cancel|drain|daemon)\b"),
+        ("claude", r"^\s*claude\b.*\s(?:-p|--print)\b".to_string()),
+        ("herdr", format!(r"{herdr}(?:agent\s+(?:start|prompt|send-keys)|pane\s+(?:run|send-keys|send-text)|tab\s+create)\b")),
+        ("hc", format!(r"{hc}(?:run|exec|keys|interrupt|send)\b")),
+        ("tmux", format!(r"{tmux}(?:send-keys|send|paste-buffer|pasteb|new-window|neww|split-window|splitw|new-session|new|kill-pane|killp)\b")),
+        ("wezterm", format!(r"{wezterm}cli\s+(?:send-text|spawn|split-pane|kill-pane)\b")),
+        ("wtcli", format!(r"{wtcli}(?:new-tab|send-keys|kill-pane)\b")),
+        ("wt", format!(r"{wt}(?:new-tab|nt|split-pane|sp)\b")),
+        ("warp", r"^.*\bwarp(?:preview)?:\/\/".to_string()),
+        ("ghorc", format!(r"{ghorc}(?:submit|cancel|drain|daemon)\b")),
     ]
-    .iter()
-    .map(|p| Re::new(p, true))
+    .into_iter()
+    .map(|(word, src)| Gated { gate: Gate::word(word), src, re: Default::default() })
     .collect()
 });
 

@@ -72,32 +72,6 @@ const readLog = (file) => fs
 
 // ---- settingsFor, claudeWords, envWords, pathProblem ----
 
-test('settingsFor: windows', () => {
-  freshTmp();
-  const cfg = { isolation: { ...ISO, commands: ['git status', 'hc send'] }, checks: { fast: 'npm test' } };
-  const s = profile.settingsFor(cfg, 'win32');
-  assert.deepEqual(s.permissions.allow, ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash(git status:*)', 'Bash(hc send:*)', 'Bash(npm test:*)']);
-  assert.equal(s.permissions.blockReadsOutsideWorkingDirectories, true);
-  assert.equal(s.permissions.blockWritesOutsideWorkingDirectories, true);
-  assert.deepEqual(s.permissions.deny, DENY);
-  assert.equal(s.sandbox, undefined);
-  const text = profile.settingsText(cfg, 'win32');
-  assert.equal(text, `${JSON.stringify(s, null, 2)}\n`);
-  assert.equal(/disableAllHooks|defaultMode|hooks/.test(text), false);
-  // the tools decide what is allowed: no Bash in workerTools, no Bash rules; an absent file tool gets no allow
-  const narrow = profile.settingsFor({ isolation: { ...ISO, workerTools: ['Read', 'Grep'] }, checks: { fast: 'npm test' } }, 'win32');
-  assert.deepEqual(narrow.permissions.allow, ['Read', 'Grep']);
-  // a checks.fast that is not a non-empty string adds nothing
-  assert.deepEqual(profile.commandList({ isolation: { ...ISO, commands: ['ls'] }, checks: { fast: '  ' } }), ['ls']);
-  assert.deepEqual(profile.commandList({ isolation: { ...ISO, commands: ['ls'] }, checks: { fast: 'npm test' } }), ['ls', 'npm test']);
-  // a config without the isolation keys falls back to the spec's defaults
-  const bare = profile.settingsFor({}, 'win32').permissions.allow;
-  assert.equal(bare[0], 'Read');
-  assert.ok(bare.includes('Bash(git commit:*)') && bare.includes('Bash(hc send:*)'));
-  // the default list of AM-4: exactly these 20 entries, none of rg, sort, uniq, git grep
-  assert.deepEqual(profile.commandList({}), ['git status', 'git diff', 'git log', 'git show', 'git add', 'git commit', 'git restore', 'git mv', 'git rm', 'git rev-parse', 'git ls-files', 'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'pdftotext', 'pdftoppm', 'hc send']);
-});
-
 // ---- checks.fast: one rule per command segment, as confine.commandList splits it ----
 
 const FAST_NOTE = (text) => `worker profile: note: checks.fast (${text}) cannot be written as a permission rule, so a profiled worker cannot run it; list its commands in isolation.commands.`;

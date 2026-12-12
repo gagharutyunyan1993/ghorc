@@ -27,6 +27,17 @@ pub(super) fn safe(s: &str, max: usize) -> String {
         .collect()
 }
 
+/// `<tmp>/<session>`: the session id as a directory name. A name of dots only (or none) must never
+/// reach the parent, so it is `_`.
+pub(super) fn session_dir(tmp: &Path, sid: &str) -> PathBuf {
+    let name = safe(sid, 80);
+    tmp.join(if name.trim_matches('.').is_empty() {
+        "_"
+    } else {
+        &name
+    })
+}
+
 /// `mcp__…(screenshot|snapshot|read_page)`, any case, a heap snapshot not counted.
 pub fn mcp_capture(tool: &str) -> bool {
     let t = tool.to_lowercase();
@@ -78,8 +89,7 @@ fn num(cfg: &Value, k: &str, def: f64) -> f64 {
 }
 
 fn state_file(tmp: &Path, sid: &str, agent: &str) -> PathBuf {
-    tmp.join(safe(sid, 80))
-        .join(format!("read-{}.json", safe(agent, usize::MAX)))
+    session_dir(tmp, sid).join(format!("read-{}.json", safe(agent, usize::MAX)))
 }
 
 fn read_state(file: &Path) -> Map<String, Value> {

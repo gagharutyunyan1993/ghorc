@@ -606,7 +606,7 @@ fn read_key(cfg: &Config) -> (bool, Option<String>) {
 }
 
 fn record_file(tmp: &Path, sid: &str) -> std::path::PathBuf {
-    tmp.join(super::read_guard::safe(sid, 80)).join(RECORD)
+    super::read_guard::session_dir(tmp, sid).join(RECORD)
 }
 
 /// The sticky record of a session (F3): read back only when it is an object with an isolation object.

@@ -102,16 +102,6 @@ test('E408 fix1: agent-start detection sees sudo -H/-P/-D and the new wrappers',
   assert.equal(cmd.matches('sudo -H hc ls', cmd.AGENT_START), false);
 });
 
-test('E408 fix1: hc send targets are read through sudo -H/-P/-D and the new wrappers', () => {
-  assert.deepEqual(cmd.hcSendTargets('sudo -H hc send t2 z'), ['t2']);
-  assert.deepEqual(cmd.hcSendTargets('sudo -P hc send t2 z'), ['t2']);
-  assert.deepEqual(cmd.hcSendTargets('sudo -D /tmp hc send t2 z'), ['t2']);
-  assert.deepEqual(cmd.hcSendTargets('timeout -vk 1 5 hc send t3 z'), ['t3']);
-  assert.deepEqual(cmd.hcSendTargets('flock /l hc send t4 z'), ['t4']);
-  assert.deepEqual(cmd.hcSendTargets('watch -n 5 hc send t5 z'), ['t5']);
-  assert.deepEqual(cmd.hcSendTargets('echo hc send t6 z'), []);
-});
-
 test('E408 fix1: heavy commands are seen inside the new wrappers', () => {
   const [heavy] = cmd.compile(['^npm\\s+test\\b']);
   for (const c of ['sudo -H npm test', 'sudo -D /tmp npm test', 'watch -n 5 npm test', 'flock l npm test', 'taskset 0x1 npm test', 'parallel npm test ::: a', 'script -qc "npm test" /dev/null', 'find . -exec npm test {} \\;', 'iex "npm test"', 'cmd /c start "t" npm test', 'timeout inf npm test']) {

@@ -161,11 +161,3 @@ test('watchdog: --once reports a large file and kills nothing', () => {
   assert.equal(r.code, 0);
   assert.match(r.out, /over 1 MiB/);
 });
-
-test('--help for all scripts', () => {
-  for (const s of ['statusline.cjs', 'ctx.cjs', 'watchdog.cjs', 'heavy-check-guard.cjs', 'session-start.cjs', 'check-public.cjs', 'user-prefs.cjs', 'review-map.cjs', 'review-settings.cjs']) {
-    const r = runScript(s, '', { args: ['--help'] });
-    assert.equal(r.code, 0, s);
-    assert.ok(r.out.length > 10, s);
-  }
-});

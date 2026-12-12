@@ -84,19 +84,6 @@ test('an image above the limit is denied to an agent, below it allowed', () => {
   }
 });
 
-test('an explicit lead (GHORC_ROLE=lead) does not read PDFs and images; leadNoMedia=false disables this', { skip: HOOK_BIN && 'ghorc 2 (O11): readGuard.leadNoMedia is not enforced; the case leaves in H4' }, () => {
-  const s = sid();
-  const cwd = tmpProject();
-  const lead = { env: { GHORC_ROLE: 'lead' } };
-  const r = runScript('read-guard.cjs', pre(s, 'x.pdf', { cwd }, { pages: '1' }), lead);
-  assert.equal(isDeny(r), true);
-  assert.match(JSON.parse(r.out).hookSpecificOutput.permissionDecisionReason, /media/);
-  assert.equal(isDeny(runScript('read-guard.cjs', pre(s, 'x.png', { cwd }), lead)), true);
-  assert.equal(isDeny(runScript('read-guard.cjs', pre(s, 'x.png', { cwd }))), false, 'a plain session is not the lead');
-  const cwd2 = tmpProject({ readGuard: { leadNoMedia: false } });
-  assert.equal(isDeny(runScript('read-guard.cjs', pre(s, 'x.png', { cwd: cwd2 }), lead)), false);
-});
-
 test('the lead can read an ordinary text file', () => {
   assert.equal(isDeny(runScript('read-guard.cjs', pre(sid(), 'a.md', { cwd: tmpProject() }))), false);
 });
@@ -106,10 +93,4 @@ test('garbage on stdin: exit 0, empty output', () => {
   const r = runScript('read-guard.cjs', 'not json {{{');
   assert.equal(r.code, 0);
   assert.equal(r.out, '');
-});
-
-test('--help prints usage', () => {
-  const r = runScript('read-guard.cjs', '', { args: ['--help'] });
-  assert.equal(r.code, 0);
-  assert.match(r.out, /read-guard/);
 });

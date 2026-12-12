@@ -3,14 +3,14 @@
 // p95 of `ghorc hook PreToolUse` (docs/v2/hooks-plan.md, section 7). No dependencies: spawnSync of the binary without a
 // shell (the exec form of Claude Code), time from the start to the exit by process.hrtime.bigint(), one run after another.
 //   node tests/v2/bench-hook.cjs --bin <ghorc.exe> --config <ghorc.json> [--n 500] [--warm 20] [--cold 0] [--out <file>]
-//     [--argv 'hook PreToolUse'] [--inputs a,b] [--chain <scripts dir> --scripts x.cjs,y.cjs]
+//     [--argv 'hook PreToolUse'] [--inputs a,b] [--mockd <ghorc-mockd.exe>] [--chain <scripts dir> --scripts x.cjs,y.cjs]
 // --argv: the arguments of every run (--argv --version for the bare start). --chain: instead of --bin, the 1.1.x hooks of one
 // call, `node <dir>/<script>` one after another with the same stdin; the time is the sum per call. --baseline <exe>: before
 // every timed run the baseline exe runs on the same input, so both see the same load; `margin` = p95(bin) - p95(baseline).
 // Inputs: Bash `npm test` and Read of a project file in a project with the given config, Bash `ls` in a project without
 // one. --cold N: N copies of the binary under new names, one run each (replay 2). On Windows the machine load (CPU %, the
 // count of claude/node/cargo processes) is sampled before and after the runs, outside the timed part.
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -65,21 +65,36 @@ function main() {
   fs.copyFileSync(o.config, path.join(proj, '.claude', 'ghorc.json'));
   fs.writeFileSync(path.join(proj, 'README.md'), '# bench\n');
   const env = { ...process.env, CLAUDE_PROJECT_DIR: '', GHORC_TMP: path.join(base, 'tmp'), GHORC_HOOK_RULE_TAG: '' };
-  const call = (cwd, tool_name, tool_input) =>
-    JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'bench-session', transcript_path: path.join(base, 't.jsonl'), cwd, permission_mode: 'default', tool_name, tool_input });
+  const call = (cwd, tool_name, tool_input, extra = {}) =>
+    JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'bench-session', transcript_path: path.join(base, 't.jsonl'), cwd, permission_mode: 'default', tool_name, tool_input, ...extra });
   const inputs = {
     'bash-npm-test': { cwd: proj, stdin: call(proj, 'Bash', { command: 'npm test', description: 'Run the tests' }) },
     'read-file': { cwd: proj, stdin: call(proj, 'Read', { file_path: path.join(proj, 'README.md') }) },
     'bash-ls-no-config': { cwd: bare, stdin: call(bare, 'Bash', { command: 'ls' }) },
+    // Q-H2-1: the inputs whose p95 was 47-79 ms in H2
+    'nested-agent-ls': { cwd: proj, stdin: call(proj, 'Bash', { command: 'ls' }, { agent_id: 'bench-agent' }) },
+    'main-git-status': { cwd: proj, stdin: call(proj, 'Bash', { command: 'git status' }) },
+    'build-and-git-status': { cwd: proj, stdin: call(proj, 'Bash', { command: 'npm run build && git status' }) },
+    'cargo-check': { cwd: proj, stdin: call(proj, 'Bash', { command: 'cargo check' }) },
   };
+  // section 7 of the plan: PermissionRequest with a daemon (--mockd <ghorc-mockd.exe>) and without one
+  const status = (pipe) => ({ cwd: proj, argv: ['hook', 'PermissionRequest'], env: { GHORC_PIPE: pipe }, stdin: JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: 'bench-session', cwd: proj, tool_name: 'Bash', tool_input: { command: 'npm test' } }) });
+  inputs['permission-request-no-daemon'] = status(`\\\\.\\pipe\\ghorc-bench-none-${process.pid}`);
+  let mockd = null;
+  if (o.mockd) {
+    const pipe = `\\\\.\\pipe\\ghorc-bench-${process.pid}`;
+    mockd = spawn(o.mockd, ['--pipe', pipe, '--lifetime-s', '3600'], { stdio: 'ignore', windowsHide: true });
+    spawnSync(process.execPath, ['-e', 'setTimeout(()=>{},500)']);
+    inputs['permission-request-daemon'] = status(pipe);
+  }
   const argv = String(o.argv).split(' ').filter(Boolean);
-  const runs = (bin) => (o.chain ? String(o.scripts).split(',').map((f) => [process.execPath, [path.join(o.chain, f)]]) : [[bin, argv]]);
+  const runs = (bin, x) => (o.chain ? String(o.scripts).split(',').map((f) => [process.execPath, [path.join(o.chain, f)]]) : [[bin, x.argv || argv]]);
   const once = (bin, x) => {
     let ms = 0;
     let out = '';
-    for (const [cmd, a] of runs(bin)) {
+    for (const [cmd, a] of runs(bin, x)) {
       const t0 = process.hrtime.bigint();
-      const r = spawnSync(cmd, a, { input: x.stdin, cwd: x.cwd, env, encoding: 'utf8', shell: false, windowsHide: true });
+      const r = spawnSync(cmd, a, { input: x.stdin, cwd: x.cwd, env: { ...env, ...(x.env || {}) }, encoding: 'utf8', shell: false, windowsHide: true });
       ms += Number(process.hrtime.bigint() - t0) / 1e6;
       if (r.status !== 0 || r.error) throw new Error(`run failed: status ${r.status} ${r.error || ''} ${r.stderr}`);
       out += r.stdout;
@@ -124,6 +139,7 @@ function main() {
     }
     result.cold = stats(ms);
   }
+  if (mockd) mockd.kill();
   result.loadAfter = load();
   try {
     fs.rmSync(base, { recursive: true, force: true });

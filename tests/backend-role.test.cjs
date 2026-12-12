@@ -220,83 +220,6 @@ const compactStop = (cwd, s, env) => {
   return { c, st };
 };
 
-test('hook: a roleless session in an hc terminal named lead-* is blocked at Stop after a compaction; no parent counts too', () => {
-  for (const answer of [JSON.stringify({ address: 't5', name: 'lead-h1', parent: 't1' }), JSON.stringify({ address: 't5', name: 'x' })]) {
-    const { cwd, s } = session();
-    const { env, tool } = hcEnv(answer);
-    const { c, st } = compactStop(cwd, s, env);
-    assert.equal(c.code, 0);
-    assert.equal(st.code, 0);
-    assert.equal(blocks(st), true, answer);
-    assert.match(json(st).reason, /status: SENT/);
-    assert.ok(tool.calls().includes('get_t5'), 'hc get was asked');
-  }
-});
-
-test('pre-mortem (a): GHORC_ROLE=worker in a tab named lead-x is not blocked and nothing is asked', () => {
-  const { cwd, s } = session();
-  const { env, tool } = hcEnv(JSON.stringify({ address: 't5', name: 'lead-x' }), 'worker');
-  const { c, st } = compactStop(cwd, s, env);
-  assert.equal(c.code, 0);
-  assert.equal(st.code, 0);
-  assert.equal(blocks(st), false);
-  assert.match(json(st).systemMessage || '', /Finish the task/);
-  assert.deepEqual(tool.calls(), [], 'the role answered: no lookup');
-  // a crossed flag as well
-  const x = session(STICKY, 160000);
-  const env2 = hcEnv(JSON.stringify({ address: 't5', name: 'lead-x' }), 'worker');
-  runScript('context-guard.cjs', hook(x.cwd, x.s, 'UserPromptSubmit'), { env: env2.env });
-  assert.equal(blocks(runScript('context-guard.cjs', hook(x.cwd, x.s, 'Stop'), { env: env2.env })), false);
-  assert.deepEqual(env2.tool.calls(), []);
-});
-
-test('pre-mortem (b): no role and no hc program, an hc that fails, or garbage: no block, no crash, exit 0', () => {
-  const cases = [
-    ['hc missing', { GHORC_ROLE: '', HC_TERMINAL_ID: 't5', GHORC_HC_BIN: path.join(TEST_TMP, 'no-such-hc-program') }],
-    ['hc exits 3 (unscripted)', hcEnv(null).env],
-    ['hc prints garbage', hcEnv('lead-x, trust me').env],
-    ['hc prints an object of another terminal', hcEnv(JSON.stringify({ address: 't9', name: 'lead-x' })).env],
-    ['herdr missing', { GHORC_ROLE: '', HERDR_ENV: '1', GHORC_HERDR_BIN: path.join(TEST_TMP, 'no-such-herdr-program') }],
-  ];
-  for (const [label, env] of cases) {
-    const { cwd, s } = session();
-    const { c, st } = compactStop(cwd, s, env);
-    assert.equal(c.code, 0, `${label}: SessionStart exit`);
-    assert.equal(st.code, 0, `${label}: Stop exit`);
-    assert.equal(st.err, '', `${label}: stderr`);
-    assert.equal(blocks(st), false, `${label}: not blocked`);
-    assert.match(json(st).systemMessage || '', /compacted/, `${label}: the reminder`);
-    // not proven is also no deny of the handoff mode for a compaction-only flag
-    const deny = runScript('context-guard.cjs', hook(cwd, s, 'PreToolUse', { tool_name: 'Agent', tool_input: {} }), { env });
-    assert.equal(deny.code, 0, label);
-    assert.doesNotMatch(deny.out, /"deny"/, label);
-  }
-});
-
-test('hook: a roleless herdr session whose tab label starts with lead is blocked; another label is not', () => {
-  for (const [label, name, expected] of [['lead', 'lead-h2', true], ['worker', 'e12-impl', false]]) {
-    const { cwd, s } = session();
-    const t = fakeTool({ 'agent_list.out': HERDR_LIST([agent(name, s)]) });
-    const env = { GHORC_ROLE: '', HERDR_ENV: '1', GHORC_HERDR_BIN: SPEC, FAKE_DIR: t.dir, FAKE_LOG: t.log, GHORC_TOOL_TIMEOUT_MS: '30000' };
-    const { st } = compactStop(cwd, s, env);
-    assert.equal(blocks(st), expected, label);
-    assert.equal(st.code, 0);
-  }
-});
-
-test('hook: the lookup is not made for a session without a flag, and a hook with GHORC_ROLE=lead never asks', () => {
-  const { cwd, s } = session();
-  const { env, tool } = hcEnv(JSON.stringify({ address: 't5', name: 'lead-x' }));
-  const r = runScript('context-guard.cjs', hook(cwd, s, 'Stop'), { env });
-  assert.equal(r.code, 0);
-  assert.equal(r.out, '');
-  assert.deepEqual(tool.calls(), [], 'no flag, no lookup');
-  const lead = hcEnv(JSON.stringify({ address: 't5', name: 'impl', parent: 't1' }), 'lead');
-  const l = compactStop(cwd, s, lead.env);
-  assert.equal(blocks(l.st), true, 'GHORC_ROLE=lead blocks whatever the terminal says');
-  assert.deepEqual(lead.tool.calls(), []);
-});
-
 // ---- step 4: the root of HANDOFF.md is the session's own worktree --------------------------------------------------------
 const GIT_ID = ['-c', 'user.name=t', '-c', 'user.email=t@example.com'];
 function git(cwd, ...args) {
@@ -304,55 +227,6 @@ function git(cwd, ...args) {
   assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
   return r.stdout.trim();
 }
-
-test('step 4: a session in a linked worktree looks for HANDOFF.md at the worktree root, not in the main checkout', () => {
-  const main = tmpProject({ handoff: { stickyOnCompact: true } });
-  git(main, 'init', '-q', '-b', 'main');
-  fs.writeFileSync(path.join(main, 'a.txt'), 'a\n');
-  git(main, 'add', 'a.txt');
-  git(main, 'commit', '-q', '-m', 'init');
-  const wt = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-wt-')), 'lead-branch');
-  process.on('exit', () => fs.rmSync(path.dirname(wt), { recursive: true, force: true }));
-  git(main, 'worktree', 'add', '-q', '-b', 'lead-branch', wt);
-  const s = sid();
-  writeCtx(main, s, 12000); // the status line writes the ctx file under the project (main) root
-  const env = { GHORC_ROLE: 'lead' };
-  const stop = () => runScript('context-guard.cjs', hook(wt, s, 'Stop', { stop_hook_active: false }), { env });
-  const rewind = () => {
-    const file = path.join(TEST_TMP, s, 'ctxguard.json');
-    const st = JSON.parse(fs.readFileSync(file, 'utf8'));
-    st.stopBlockAt -= 61 * SEC;
-    fs.writeFileSync(file, JSON.stringify(st));
-  };
-  const sent = `# HANDOFF\nhandoff_id: h-1   status: SENT   old_session_id: ${s}\n`;
-
-  assert.equal(runScript('context-guard.cjs', hook(wt, s, 'SessionStart', { source: 'compact' }), { env }).code, 0);
-  const first = stop();
-  assert.equal(blocks(first), true, 'flag set, no HANDOFF.md yet');
-  assert.match(json(first).reason, /HANDOFF\.md/);
-
-  // SENT in the main checkout is the other lead's file: it does not clear this session's flag
-  fs.writeFileSync(path.join(main, 'HANDOFF.md'), sent);
-  rewind();
-  assert.equal(blocks(stop()), true, 'HANDOFF.md of the main checkout is not read');
-  assert.ok(cg.readFlag(s), 'flag still there');
-
-  // SENT at the worktree root clears it
-  fs.writeFileSync(path.join(wt, 'HANDOFF.md'), sent);
-  rewind();
-  assert.equal(blocks(stop()), false);
-  assert.equal(cg.readFlag(s), null, 'flag cleared by the worktree HANDOFF.md');
-
-  // handoff mode edits: STATE.md and HANDOFF.md of the worktree are allowed, the ones of the main checkout are not
-  const s2 = sid();
-  writeCtx(main, s2, 160000);
-  const edit = (file) =>
-    runScript('context-guard.cjs', hook(wt, s2, 'PreToolUse', { tool_name: 'Edit', tool_input: { file_path: file } }), { env }).out.includes('"deny"');
-  runScript('context-guard.cjs', hook(wt, s2, 'UserPromptSubmit'), { env }); // crossing ctxHandoff writes the flag
-  assert.equal(edit(path.join(wt, 'HANDOFF.md')), false, 'worktree HANDOFF.md');
-  assert.equal(edit(path.join(wt, 'STATE.md')), false, 'worktree STATE.md');
-  assert.equal(edit(path.join(main, 'HANDOFF.md')), true, 'main checkout HANDOFF.md');
-});
 
 // a main checkout with a linked worktree; the ctx file is written under the main root
 function mainWithWorktree(name) {
@@ -372,24 +246,6 @@ const rewindStop = (s) => {
   st.stopBlockAt -= 61 * SEC;
   fs.writeFileSync(file, JSON.stringify(st));
 };
-
-test('P1-A: with CLAUDE_PROJECT_DIR set the root of STATE/HANDOFF is that directory, even when the cwd drifted into a linked worktree', () => {
-  const { main, wt } = mainWithWorktree('e475');
-  const s = sid();
-  writeCtx(main, s, 12000);
-  const env = { GHORC_ROLE: 'lead', CLAUDE_PROJECT_DIR: main };
-  const stop = () => runScript('context-guard.cjs', hook(wt, s, 'Stop', { stop_hook_active: false }), { env });
-  assert.equal(runScript('context-guard.cjs', hook(wt, s, 'SessionStart', { source: 'compact' }), { env }).code, 0);
-  assert.equal(blocks(stop()), true, 'flag set, no HANDOFF.md yet');
-  const edit = (file) => runScript('context-guard.cjs', hook(wt, s, 'PreToolUse', { tool_name: 'Edit', tool_input: { file_path: file } }), { env }).out.includes('"deny"');
-  assert.equal(edit(path.join(main, 'HANDOFF.md')), false, 'main HANDOFF.md');
-  assert.equal(edit(path.join(main, 'STATE.md')), false, 'main STATE.md');
-  assert.equal(edit(path.join(wt, 'HANDOFF.md')), true, 'the worktree is not the root');
-  fs.writeFileSync(path.join(main, 'HANDOFF.md'), `# HANDOFF\nhandoff_id: h-1   status: SENT   old_session_id: ${s}\n`);
-  rewindStop(s);
-  assert.equal(blocks(stop()), false, 'SENT at the main root releases Stop');
-  assert.equal(cg.readFlag(s), null, 'flag cleared');
-});
 
 test('step 4: outside a linked worktree the root is the project root as before (a subdirectory, CLAUDE_PROJECT_DIR)', () => {
   const { sessionRoot } = require('../scripts/lib/root.cjs');

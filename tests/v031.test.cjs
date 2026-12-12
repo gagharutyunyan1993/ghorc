@@ -93,14 +93,6 @@ const pre = (file, extra = {}) => ({
   ...extra,
 });
 
-test('read-guard: GHORC_ROLE=worker without agent_id is not the lead for media; GHORC_ROLE=lead is', { skip: HOOK_BIN && 'ghorc 2 (O11): no lead role; the case leaves in H4' }, () => {
-  const proj = tmpProject();
-  const f = path.join(proj, 'a.png');
-  fs.writeFileSync(f, 'x');
-  assert.equal(isDeny(runScript('read-guard.cjs', pre(f, { cwd: proj }), { cwd: proj, env: { GHORC_ROLE: 'lead' } })), true, 'explicit lead denied');
-  assert.equal(isDeny(runScript('read-guard.cjs', pre(f, { cwd: proj }), { cwd: proj, env: { GHORC_ROLE: 'worker' } })), false);
-});
-
 test('read-guard: extension checks are case-insensitive (.PDF, .PNG)', () => {
   const proj = tmpProject();
   const png = path.join(proj, 'BIG.PNG');

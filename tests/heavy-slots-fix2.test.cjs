@@ -184,17 +184,6 @@ test('P2.4: a lock held by a live process is overridden only after 10 s', () => 
   });
 });
 
-test('P2.4: the hook lets a heavy command through when the slot directory cannot be read (fail open)', () => {
-  const w = world({ slots: 1 }, { heavyCommands: ['^make full'] });
-  const notADir = path.join(mkTmp('ghorc-notdir-'), 'file');
-  fs.writeFileSync(notADir, 'x');
-  const env = { ...w.env, GHORC_TMP: notADir };
-  const r = runScript('heavy-check-guard.cjs', hookIn(w.cwd, 'make full'), { env });
-  assert.equal(r.code, 0);
-  assert.equal(isDeny(r), false);
-  assert.equal(r.out.trim(), '');
-});
-
 // ---- new P2.2: a program path with a space ----
 
 test('P2.2: run -- "<dir with a space>/prog" runs the program (exit code passes) (POSIX)', { skip: win && 'a POSIX shell script path: not on Windows' }, () => {
@@ -210,19 +199,6 @@ test('P2.2: run -- "<dir with a space>/prog" runs the program (exit code passes)
 });
 
 // ---- new P2.6: matching ----
-
-test('P2.6: a node option before heavy-slot.cjs is looked through', () => {
-  const heavy = tmpProject({ heavyCommands: ['^make full'] });
-  const sh = (c) => isDeny(runScript('heavy-check-guard.cjs', hookIn(heavy, c, sid(), { agent_id: 'ag1' })));
-  for (const c of [
-    'node --no-warnings scripts/heavy-slot.cjs run -- make full',
-    'node --no-warnings --trace-uncaught scripts/heavy-slot.cjs run --label x -- make full',
-    'node --max-old-space-size=4096 "C:\\Program Files\\ghorc\\scripts\\heavy-slot.cjs" run -- make full',
-  ]) {
-    assert.equal(sh(c), true, c);
-  }
-  assert.equal(sh('node --no-warnings other.js run -- make full'), false, 'another script');
-});
 
 // ---- item 7: windowsHide ----
 

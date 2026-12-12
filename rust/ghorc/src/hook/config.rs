@@ -18,7 +18,8 @@ pub const BACKTRACK_LIMIT: usize = 100_000;
 /// literal; `--` in a class is a range end, not a set difference (as `&&` and `~~`); `\s` is
 /// the Unicode class plus U+FEFF minus U+0085, as in JS. Refused (config error, O19): an escaped
 /// letter that JS reads as itself but Rust as something else (`\a \e \z \A \p{..} \c..`), `\0`
-/// before a digit, a short `\x`/`\u`, and `{,n}` (JS: literal text; Rust: a quantifier).
+/// before a digit, a short `\x`/`\u`, `{,n}` (JS: literal text; Rust: a quantifier), and a
+/// backreference (`\1`, `\k<n>`; Q-H2-3).
 /// `ascii_b`: `\b \B` as `(?-u:\b)` (the `regex` crate); else, for `fancy-regex`, which refuses
 /// that, as the same test written with lookaround. `\d \w \D \W` outside a class are wrapped in
 /// `(?-i:..)`, so the `i` flag does not fold the Kelvin sign or the long s into them (JS without
@@ -84,9 +85,9 @@ pub fn js_classes(src: &str, ascii_b: bool) -> Result<String, String> {
                         out.push(e);
                     }
                     '0' if !chars.peek().is_some_and(char::is_ascii_digit) => out.push_str("\\x00"),
+                    // JS reads a group that did not take part as an empty match, `fancy-regex` fails it
                     '1'..='9' | 'k' if !in_class => {
-                        out.push('\\');
-                        out.push(e);
+                        return Err(format!("\\{e}: a backreference; write the text again"));
                     }
                     'x' | 'u' => {
                         let n = if e == 'x' { 2 } else { 4 };
@@ -601,6 +602,55 @@ enum Lazy {
 pub struct HeavySet {
     src: Vec<String>,
     lazy: Vec<std::cell::OnceCell<Option<Lazy>>>,
+    gate: Vec<std::cell::OnceCell<Option<Gate>>>,
+}
+
+/// Q-H2-1: a text that no match of a pattern can come from is not worth compiling the pattern
+/// for: the literals every match starts with (taken from the `regex-syntax` HIR, with its case
+/// folding), or a word the text must hold.
+pub(crate) struct Gate {
+    lits: Vec<Vec<u8>>,
+    at_start: bool,
+}
+
+impl Gate {
+    /// `None` for a pattern `regex` does not parse (lookaround) or whose matches have no common start.
+    fn prefix(src: &str) -> Option<Gate> {
+        use regex_syntax::hir::literal::{ExtractKind, Extractor};
+        let hir = regex_syntax::ParserBuilder::new()
+            .case_insensitive(true)
+            .build()
+            .parse(&js_classes(src, true).ok()?)
+            .ok()?;
+        let seq = Extractor::new().kind(ExtractKind::Prefix).extract(&hir);
+        let lits = seq.literals()?;
+        (!lits.is_empty() && lits.iter().all(|l| !l.as_bytes().is_empty())).then(|| Gate {
+            lits: lits.iter().map(|l| l.as_bytes().to_vec()).collect(),
+            at_start: true,
+        })
+    }
+
+    /// A lower-case ASCII word (no `k` or `s`: their Unicode folds are not ASCII) that every
+    /// match holds, in a text of ASCII.
+    pub(crate) fn word(word: &str) -> Gate {
+        Gate {
+            lits: vec![word.as_bytes().to_vec()],
+            at_start: false,
+        }
+    }
+
+    pub(crate) fn open(&self, text: &str) -> bool {
+        if self.at_start {
+            return self.lits.iter().any(|l| text.as_bytes().starts_with(l));
+        }
+        if !text.is_ascii() {
+            return true;
+        }
+        let low = text.to_ascii_lowercase();
+        self.lits
+            .iter()
+            .any(|l| low.as_bytes().windows(l.len()).any(|w| w == l))
+    }
 }
 
 fn plain(src: &str) -> Option<regex::Regex> {
@@ -622,7 +672,8 @@ impl HeavySet {
             .map(String::from)
             .collect();
         let lazy = src.iter().map(|_| std::cell::OnceCell::new()).collect();
-        HeavySet { src, lazy }
+        let gate = src.iter().map(|_| std::cell::OnceCell::new()).collect();
+        HeavySet { src, lazy, gate }
     }
 
     pub fn len(&self) -> usize {
@@ -644,6 +695,14 @@ impl HeavySet {
     }
 
     fn check(&self, i: usize, text: &str, anchored: bool) -> Result<bool, String> {
+        if anchored
+            && self.gate[i]
+                .get_or_init(|| Gate::prefix(&self.src[i]))
+                .as_ref()
+                .is_some_and(|g| !g.open(text))
+        {
+            return Ok(false);
+        }
         let lazy = self.lazy[i].get_or_init(|| {
             let src = &self.src[i];
             Some(match plain(src) {
@@ -1182,13 +1241,110 @@ mod tests {
         }
         // a letter that JS reads as itself and Rust as something else, and `{,n}`: config errors
         for src in [
-            "\\a", "a\\e", "foo\\z", "\\Anpm", "\\p{L}", "\\cJ", "a{,3}", "\\x4", "\\u41", "\\q",
-            "[\\1]", "\\01", "x\\", "[a-c--x]",
+            "\\a",
+            "a\\e",
+            "foo\\z",
+            "\\Anpm",
+            "\\p{L}",
+            "\\cJ",
+            "a{,3}",
+            "\\x4",
+            "\\u41",
+            "\\q",
+            "[\\1]",
+            "\\01",
+            "x\\",
+            "[a-c--x]",
+            // Q-H2-3: a backreference is a config error (JS and Rust read a group that did not take part differently)
+            "(a)\\1",
+            "(a|b)\\1",
+            "(a)|(b)\\2",
+            "(?:(a)|b)(c)\\2",
+            "(?<n>a)\\k<n>",
+            "(a)+\\1",
+            "(a){1,2}\\1",
+            "(a)|\\1b",
+            "(a)?\\1",
+            "(a)*\\1",
+            "(a){0,2}\\1",
+            "\\1(a)",
+            "(a\\1)",
+            "(?:(a)|b)\\1",
+            "(?!(a))\\1",
+            "(?<n>a)?\\k<n>",
+            "(?:(a)?)\\1",
+            "\\k<n>(?<n>a)",
         ] {
             assert!(
                 Pattern::compile(src, true).is_err(),
                 "{src} must be refused"
             );
+        }
+    }
+
+    /// Q-H2-1: the prefilter changes no answer: `HeavySet` says what the pattern says, for the
+    /// patterns whose `|`, `(`, `)`, `[` and `]` once hid a top-level alternative.
+    #[test]
+    fn prefilter_keeps_the_answers() {
+        let srcs = [
+            "npm[(]x|yarn test",
+            "npm[)]|yarn",
+            "npm]|pnpm",
+            "ab[[]|make",
+            "^npm[(]x|^yarn",
+            "^npm[)]|^yarn",
+            "^ab[[]|^make",
+            "npm[\\]]x|yarn",
+            "a\\(b|yarn",
+            "(?:npm|yarn) test",
+            "^cargo\\s+test\\b",
+            "^abc?d",
+            "^kubectl x|^helm",
+            "live-probes\\.mjs\\b(?!.*--plan\\b)",
+            "^n",
+        ];
+        let texts = [
+            "yarn test",
+            "yarn",
+            "YARN x",
+            "npm(x",
+            "npm)",
+            "npm]",
+            "pnpm i",
+            "ab[",
+            "make all",
+            "NPM(X",
+            "npm]x",
+            "a(b",
+            "cargo test",
+            "CARGO  Test x",
+            "cargo build",
+            "ad",
+            "abd",
+            "abcd",
+            "ls",
+            "kubectl x",
+            "KUBECTL x",
+            "\u{212a}ubectl x",
+            "helm x",
+            "live-probes.mjs",
+            "live-probes.mjs --plan",
+            "npm test",
+            "n",
+            "",
+        ];
+        for src in srcs {
+            let set = HeavySet::new(&json!({ "heavyCommands": [src] }));
+            let Ok(want) = Pattern::compile(src, true) else {
+                continue;
+            };
+            for t in texts {
+                assert_eq!(
+                    set.at_start(0, t).unwrap(),
+                    want.at_start(t).unwrap(),
+                    "/{src}/ at the start of {t:?}"
+                );
+            }
         }
     }
 
