@@ -82,8 +82,8 @@ pub mod defaults {
     /// A `lost` session is removed after this long in `lost` (`session_ttl` + this without a
     /// report).
     pub const SESSION_LOST_KEEP_S: u64 = 24 * 3600;
-    /// A heartbeat record in `stopping` is removed this long after its last heartbeat.
-    pub const ENGINE_STOPPING_KEEP_S: u64 = 24 * 3600;
+    /// A heartbeat record, in any state, is removed this long after its last heartbeat.
+    pub const ENGINE_FORGET_S: u64 = 24 * 3600;
     /// Range of `heartbeat.interval_s`, both ends included.
     pub const HEARTBEAT_INTERVAL_MIN_S: u64 = 1;
     pub const HEARTBEAT_INTERVAL_MAX_S: u64 = 3600;

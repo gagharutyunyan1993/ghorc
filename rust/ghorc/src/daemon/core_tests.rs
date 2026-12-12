@@ -938,6 +938,26 @@ fn missed_heartbeat_burns_and_goes<S: Store>(make: Make<S>) {
     assert!(alert_ids(&c).is_empty(), "a stopping engine is not watched");
 }
 
+fn a_vanished_engine_is_forgotten_after_a_day<S: Store>(make: Make<S>) {
+    const DAY_S: u64 = 24 * 3600;
+    let mut c = boot(make(), &Machine::default(), opts(4), T0);
+    beat(&mut c, 0, 0, 0);
+    c.tick(T0 + (DAY_S - 1) * 1000).unwrap();
+    assert!(c.store.engine("p").unwrap().is_some());
+    assert_eq!(alert_ids(&c), ["engine_heartbeat_missed:p"]);
+    assert_eq!(c.awake_inputs().unwrap(), (0, true));
+    c.tick(T0 + (DAY_S + 1) * 1000).unwrap();
+    let status = call(&mut c, DAY_S + 1, "status", json!({}));
+    assert_eq!(status["result"]["engines"], json!([]));
+    assert!(alert_ids(&c).is_empty());
+    assert_eq!(count_kind(&c, "alert_cleared"), 1);
+    assert_eq!(c.awake_inputs().unwrap(), (0, false));
+    beat(&mut c, DAY_S + 2, 0, 0);
+    c.tick(T0 + (DAY_S + 2) * 1000).unwrap();
+    assert!(c.store.engine("p").unwrap().is_some());
+    assert!(alert_ids(&c).is_empty());
+}
+
 fn a_restart_counts_a_heartbeat_from_the_saved_one<S: Store>(make: Make<S>) {
     let mut c = boot(make(), &Machine::default(), opts(4), T0);
     beat(&mut c, 0, 0, 0);
@@ -1192,8 +1212,8 @@ fn a_failing_command_is_written_down<S: Store>(make: Make<S>) {
     settle_alarm(&mut c, &mut alarm, T0 + 31_000);
     let n = c.store.alerts().unwrap()[0].notified.clone().unwrap();
     assert_eq!((n.count, n.last_exit_code), (1, Some(7)));
-    // `repeat_min` 0: once.
-    settle_alarm(&mut c, &mut alarm, T0 + 31_000 + 86_400_000);
+    // `repeat_min` 0: once. Within the day that the record is kept.
+    settle_alarm(&mut c, &mut alarm, T0 + 31_000 + 82_800_000);
     assert_eq!(
         c.store.alerts().unwrap()[0]
             .notified
@@ -1268,6 +1288,7 @@ both!(
     deadlines_have_a_ceiling,
     writes_need_atomic,
     missed_heartbeat_burns_and_goes,
+    a_vanished_engine_is_forgotten_after_a_day,
     a_restart_counts_a_heartbeat_from_the_saved_one,
     a_stuck_queue_burns_after_its_time,
     a_drain_is_not_a_stall,
