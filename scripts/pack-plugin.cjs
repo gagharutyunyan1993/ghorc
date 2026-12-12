@@ -160,17 +160,18 @@ function zip(entries) {
   return Buffer.concat([...locals, directory, end]);
 }
 
-const readme = (version) => `# ghorc ${version}
+const README = path.join(REPO, 'docs', 'release-2.0', 'README.md');
 
-ghorc 2.0 is for Windows 11 only. First run the installer of the same release (the service and the window), then add the
-plugin: the marketplace \`${MARKETPLACE}\` from the branch \`${BRANCH}\`, the plugin \`ghorc@${MARKETPLACE}\`.
-
-Later releases: update the plugin, then press "update" in the window or run its \`ghorc update\`; the installer it
-runs is \`bin/ghorc-setup.exe\` of the plugin.
-
-Only one of \`ghorc@ghorc\` (1.1.x) and \`ghorc@${MARKETPLACE}\` may be enabled. To go back:
-\`claude plugin disable ghorc@${MARKETPLACE} --scope user\`, then \`claude plugin enable ghorc@ghorc --scope user\`.
-`;
+/** The README of the release: the file of the repository with its {{names}} filled in. */
+function readme(version, file = README) {
+  if (!fs.existsSync(file)) throw new Error(`no README of the release: ${file}`);
+  const values = { version, marketplace: MARKETPLACE, branch: BRANCH };
+  const text = fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n') // the same bytes from a CRLF checkout
+    .replace(/\{\{(\w+)\}\}/g, (all, name) => (Object.hasOwn(values, name) ? values[name] : all));
+  const left = /\{\{.*?\}\}/.exec(text);
+  if (left) throw new Error(`${file} has a placeholder nothing fills: ${left[0]}`);
+  return text;
+}
 
 async function release({ version, out, bin = BIN, setup, url, reported = binaryVersion } = {}) {
   if (!/^\d+\.\d+\.\d+(-rc\.\d+)?$/.test(version || '')) throw new Error(`not a release version (X.Y.Z or X.Y.Z-rc.N): ${version}`);
@@ -189,12 +190,14 @@ async function release({ version, out, bin = BIN, setup, url, reported = binaryV
   if (!url.startsWith('https://')) throw new Error(`the archive URL must be https: ${url}`);
   const { owner } = readJson(path.join(REPO, '.claude-plugin', 'marketplace.json'));
 
+  const notes = readme(version); // before --out is touched
+
   const files = new Map();
   for (const f of git.stdout.split('\0').filter((f) => f && !RELEASE_SKIP.has(f))) files.set(f, fs.readFileSync(path.join(REPO, f)));
   files.set(PARTS[0], Buffer.from(json(manifest)));
   files.set('bin/ghorc.exe', fs.readFileSync(bin));
   files.set('bin/ghorc-setup.exe', fs.readFileSync(setup));
-  files.set('README.md', Buffer.from(readme(version)));
+  files.set('README.md', Buffer.from(notes));
   const sorted = [...files].sort(([a], [b]) => (a < b ? -1 : 1));
 
   if (fs.existsSync(out) && fs.readdirSync(out).length) {
@@ -222,11 +225,11 @@ async function release({ version, out, bin = BIN, setup, url, reported = binaryV
   });
   write(path.join(out, 'tree-a', '.claude-plugin', 'marketplace.json'), marketplace('./'));
   write(path.join(out, 'tree-g', '.claude-plugin', 'marketplace.json'), marketplace({ source: 'archive', url, sha256: digest }));
-  write(path.join(out, 'tree-g', 'README.md'), readme(version));
+  write(path.join(out, 'tree-g', 'README.md'), notes);
   return { out, plugin, zip: path.join(out, zipName), sha256: digest, url, files: sorted.length };
 }
 
-module.exports = { pack, release, missingCommands, VERSION };
+module.exports = { pack, release, readme, missingCommands, VERSION };
 
 if (require.main === module) {
   const args = process.argv.slice(2);

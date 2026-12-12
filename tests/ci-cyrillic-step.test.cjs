@@ -49,6 +49,7 @@ test('F07: no Cyrillic passes; the named exceptions pass; any other Cyrillic fai
     'docs/v2/a.md': `${RU}\n`,
     'xp/a.md': `${RU}\n`,
     'rust/ghorc-app/ui/strings.ru.json': `${RU}\n`,
+    'docs/release-2.0/README.md': `${RU}\n`,
   });
   const docs = repo({ 'docs/a.md': `${RU}\n` });
   const body2 = repo({ 'skills/methodology-driven-thinking/SKILL.md': `---\nwhen_to_use: x\n---\n${RU}\n` });

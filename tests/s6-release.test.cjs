@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const zlib = require('node:zlib');
-const { release, missingCommands } = require('../scripts/pack-plugin.cjs');
+const { release, readme, missingCommands } = require('../scripts/pack-plugin.cjs');
 
 const VERSION = '2.0.0-rc.1';
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-s6-test-'));
@@ -106,4 +106,23 @@ test('release: another binary version, a bad version, a plain http URL and a for
   fs.writeFileSync(path.join(foreign, 'keep.txt'), 'x');
   await assert.rejects(release({ version: VERSION, out: foreign, bin, setup: fakeSetup(), reported }), /not removed/);
   assert.ok(fs.existsSync(path.join(foreign, 'keep.txt')));
+});
+
+test('release: the README is the file of the repository, filled in, in both languages, in the plugin and tree-g', async () => {
+  const out = path.join(tmp(), 'r');
+  const { plugin } = await release({ version: VERSION, out, bin: fakeBin(), setup: fakeSetup(), reported });
+  const source = fs.readFileSync(path.join(__dirname, '..', 'docs', 'release-2.0', 'README.md'), 'utf8');
+  const expected = source.replace(/\r\n/g, '\n').replaceAll('{{version}}', VERSION)
+    .replaceAll('{{marketplace}}', 'ghorc-v2').replaceAll('{{branch}}', 'release/2.0');
+  const text = fs.readFileSync(path.join(plugin, 'README.md'), 'utf8');
+  assert.equal(text, expected);
+  assert.equal(fs.readFileSync(path.join(out, 'tree-g', 'README.md'), 'utf8'), text);
+  assert.ok(!text.includes('{{'));
+  assert.match(text, /^## \u0420\u0443\u0441\u0441\u043a\u0438\u0439$/m);
+  assert.match(text, /^## English$/m);
+
+  assert.throws(() => readme(VERSION, path.join(tmp(), 'none.md')), /no README of the release/);
+  const bad = path.join(tmp(), 'README.md');
+  fs.writeFileSync(bad, '{{version}} {{other}}\n');
+  assert.throws(() => readme(VERSION, bad), /nothing fills: \{\{other\}\}/);
 });

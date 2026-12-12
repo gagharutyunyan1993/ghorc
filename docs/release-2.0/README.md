@@ -1,0 +1,96 @@
+# ghorc {{version}}
+
+[Русский](#русский) · [English](#english)
+
+## Русский
+
+ghorc 2.0 — только для Windows 11. Фоновая служба ставит задачи проектов в очередь, запускает их и следит за ними.
+Окно `ghorc` (значок в трее, уведомления) показывает, что происходит. Плагин Claude Code связывает с этим сессии.
+
+### Установка
+
+1. Запустите установщик этого же выпуска, `ghorc_{{version}}_x64-setup.exe`. Он не подписан: если SmartScreen
+   предупреждает, нажмите «Подробнее → Выполнить в любом случае».
+2. Из каталога `%LOCALAPPDATA%\Programs\ghorc-app` выполните `.\ghorc.exe install`, затем
+   `schtasks /run /tn ghorc-daemon` и проверьте `.\ghorc.exe hello`: `daemon_version` должна быть {{version}}.
+3. Добавьте маркетплейс `{{marketplace}}`: `claude plugin marketplace add gagharutyunyan1993/ghorc#{{branch}}`,
+   затем `claude plugin install ghorc@{{marketplace}}`.
+
+Включайте только одну из записей: `ghorc@ghorc` (1.1.x) или `ghorc@{{marketplace}}`. Если `ghorc@ghorc` включён
+настройками проекта, отключите его там: они сильнее пользовательских.
+
+Откат: `claude plugin disable ghorc@{{marketplace}} --scope user`, затем
+`claude plugin enable ghorc@ghorc --scope user`.
+
+### Откуда берутся задачи
+
+Движок проекта (ваша программа, которая решает, что делать) вызывает `ghorc submit`. Служба держит очередь и слоты:
+порядок и число задач решает проект. Авторам движка: `docs/v2/engine-guide.md` в репозитории ghorc.
+
+### Как читать окно
+
+| Значок и окно показывают | Что делать |
+|---|---|
+| «Всё в порядке» | Ничего. Окно можно закрыть: работа продолжится. |
+| «Нужно внимание» | Откройте окно. Ждущей сессии ответьте в её терминале; молчащая задача не остановлена. |
+| «РАБОТА СТОИТ» (проект) | Перезапустите программу проекта: задачи запускает она. |
+| «РАБОТА СТОИТ» (служба не отвечает) | Перезагрузите компьютер: служба запускается вместе с Windows. |
+| «Служба не отвечает» | Подождите: окно подключится само, через 5 минут поднимет красную тревогу. |
+| «Служба закрывается» | Новых задач не берёт, идущие дорабатывают. |
+| «Служба обновляется», «Подключаюсь» | Подождите: это не сбой. |
+
+### Обновление
+
+Сначала обновите плагин: новая версия несёт свой установщик. Затем нажмите «Обновить» на полосе «Доступна версия X»
+в окне или выполните `<каталог плагина>\bin\ghorc.exe update`.
+
+Идущие задачи не убиваются: служба перестаёт брать новые и ждёт, пока они закончатся. Если установщик не удался,
+`update` поднимает старую службу. Если она не поднялась, запустите установщик снова; причину покажет `ghorc update`.
+После обновления командой откройте окно из меню «Пуск».
+
+## English
+
+ghorc 2.0 is for Windows 11 only. A background service queues, starts and watches the tasks of your projects. The
+`ghorc` window (tray icon, notifications) shows what is going on. A Claude Code plugin connects your sessions to it.
+
+### Install
+
+1. Run the installer of this same release, `ghorc_{{version}}_x64-setup.exe`. It is not signed: if SmartScreen warns
+   you, choose "More info → Run anyway".
+2. In `%LOCALAPPDATA%\Programs\ghorc-app` run `.\ghorc.exe install`, then `schtasks /run /tn ghorc-daemon`, and check
+   with `.\ghorc.exe hello` that `daemon_version` is {{version}}.
+3. Add the marketplace `{{marketplace}}`: `claude plugin marketplace add gagharutyunyan1993/ghorc#{{branch}}`,
+   then `claude plugin install ghorc@{{marketplace}}`.
+
+Keep only one of `ghorc@ghorc` (1.1.x) and `ghorc@{{marketplace}}` enabled. If a project's settings enable
+`ghorc@ghorc`, turn it off there, as they override your user settings.
+
+To go back: `claude plugin disable ghorc@{{marketplace}} --scope user`, then
+`claude plugin enable ghorc@ghorc --scope user`.
+
+### Where tasks come from
+
+The engine of a project (your program that decides what to do) calls `ghorc submit`. The service holds the queue and
+the slots; the project decides the order and number of tasks. Engine authors: see `docs/v2/engine-guide.md` in the
+ghorc repository (in Russian).
+
+### Reading the window
+
+| Tray icon and window show | What to do |
+|---|---|
+| "All good" | Nothing. You can close the window: work continues. |
+| "Needs attention" | Open it. Answer a waiting session in its terminal; a silent task has not been stopped. |
+| "WORK STALLED" (a project) | Restart the project's program: it is what starts the tasks. |
+| "WORK STALLED" (service not responding) | Restart the computer: the service starts with Windows. |
+| "Service not responding" | Wait: the window reconnects by itself, and raises a red alarm after 5 minutes. |
+| "Service is shutting down" | It takes no new tasks; running ones finish. |
+| "Service is updating", "Connecting" | Wait: this is not a failure. |
+
+### Updating
+
+Update the plugin first: the new version brings its own installer. Then press "Update" on the "Version X is available"
+banner in the window, or run `<plugin directory>\bin\ghorc.exe update`.
+
+Running tasks are never killed: the service stops taking new ones and waits for the rest to finish. If the installer
+fails, `update` brings the old service back. If it does not come back, run the installer again; `ghorc update` in a
+terminal shows the reason. After updating from a terminal, open the window from the Start menu.
