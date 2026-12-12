@@ -327,10 +327,12 @@ async function review() {
   console.log(`review: done, verdict ${reports.verdict}`);
 }
 
-async function p1() {
-  const g = ghorc('get', { project: PROJECT, run_id: 'p1' });
-  if (g.ok) throw new Error('p1 exists already: one real session only');
-  const facts = await attempt('p1', { prompt: P1_PROMPT, cmd: claudeCmd({ debug: true }) });
+async function p1(id = 'p1') {
+  // A repeat of the smoke attempt (S5-6, on the B1 service) takes its own id, e.g. `p1-v1`.
+  if (!/^p1(-[a-z0-9]+)?$/.test(id)) throw new Error(`bad p1 id: ${id}`);
+  const g = ghorc('get', { project: PROJECT, run_id: id });
+  if (g.ok) throw new Error(`${id} exists already: one real session per id`);
+  const facts = await attempt(id, { prompt: P1_PROMPT, cmd: claudeCmd({ debug: true }) });
   console.log(`init stop reasons: ${facts.why.join('; ') || 'none'}`);
   if (facts.why.length) process.exitCode = 1;
 }
@@ -343,12 +345,12 @@ async function main(verb, arg) {
     if (!existsSync(DAEMON_EXE)) throw new Error(`no daemon with B1: ${DAEMON_EXE}`);
     startDaemon(DAEMON_EXE);
   } else if (verb === 'env-stub') await envStub();
-  else if (verb === 'p1') await p1();
+  else if (verb === 'p1') await p1(arg);
   else if (verb === 'ticket') await ticket(arg);
   else if (verb === 'review') await review();
   else if (verb === 'check-reports') process.exitCode = verifyReports().why.length ? 1 : 0;
   else if (verb === 'stop') console.log(JSON.stringify(ghorc('drain', {})));
-  else throw new Error('usage: node xp/s5-drive.mjs daemon | env-stub | p1 | ticket [t1|t2|t3] | review | check-reports | stop');
+  else throw new Error('usage: node xp/s5-drive.mjs daemon | env-stub | p1 [p1-<tag>] | ticket [t1|t2|t3] | review | check-reports | stop');
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main(process.argv[2], process.argv[3]);
