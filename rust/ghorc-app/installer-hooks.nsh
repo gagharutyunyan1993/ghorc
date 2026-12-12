@@ -74,14 +74,24 @@ FunctionEnd
 ; files in this very directory and files of such a window still running (its entry then stays too).
 Var GhorcOld
 !macro NSIS_HOOK_POSTINSTALL
-  ReadRegStr $GhorcOld HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ghorc-app" "InstallLocation"
+  ; An autostart entry follows the window: after an update into another directory it names the old exe, and
+  ; the application does not write it again. Without an entry none is made; StartupApproved stays as it is.
+  ReadRegStr $GhorcOld HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ghorc-app"
   ${If} $GhorcOld != ""
-    ; Written in quotes.
-    StrCpy $GhorcOld $GhorcOld -1 1
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ghorc-app" '"$INSTDIR\ghorc-app.exe" --tray'
+  ${EndIf}
+
+  ReadRegStr $GhorcOld HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ghorc-app" "InstallLocation"
+  ; Written in quotes. Empty, with or without them: nothing to remove (the paths would name the root).
+  StrCpy $GhorcOld $GhorcOld -1 1
+  ${If} $GhorcOld != ""
     ${If} $GhorcOld != $INSTDIR
       Delete "$GhorcOld\ghorc-app.exe"
-      Delete "$GhorcOld\uninstall.exe"
-      RMDir "$GhorcOld"
+      ; A running window keeps its exe: its uninstaller stays with it.
+      ${IfNot} ${FileExists} "$GhorcOld\ghorc-app.exe"
+        Delete "$GhorcOld\uninstall.exe"
+        RMDir "$GhorcOld"
+      ${EndIf}
     ${EndIf}
     ${If} $GhorcOld == $INSTDIR
     ${OrIfNot} ${FileExists} "$GhorcOld\ghorc-app.exe"
