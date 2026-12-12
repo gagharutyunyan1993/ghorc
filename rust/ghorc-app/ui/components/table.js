@@ -115,7 +115,8 @@ export function createTable({ strings }) {
     focusAttention() {
       open.set('attention', true);
       draw();
-      focus(body.querySelector('[data-group="attention"] ~ tr[aria-level="2"]'));
+      const next = body.querySelector('[data-group="attention"]')?.nextElementSibling;
+      if (next?.getAttribute('aria-level') === '2') focus(next);
     },
   };
 }

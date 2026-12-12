@@ -5,6 +5,8 @@ export const STALE_MS = 5_000;
 export const UNREACHABLE_MS = 30_000;
 export const DEAD_MS = 300_000;
 const HEARTBEAT_RED_MS = 240_000;
+// The service raises these only after they held this long (core_watch.rs, `timed`; its defaults).
+const RAISED_AFTER_MS = { engine_idle: 600_000, queue_stuck: 60_000 };
 
 const time = (iso) => (iso ? Date.parse(iso) : NaN);
 const minutes = (ms) => Math.max(0, Math.floor(ms / 60_000));
@@ -16,16 +18,21 @@ const sessionName = (s) => s.project || String(s.cwd).split(/[\\/]/).filter(Bool
 
 function problem(alert, snapshot, tasks, now) {
   const since = time(alert.since);
-  const base = { kind: alert.kind, project: alert.project ?? '', at: alert.notified?.last_at ?? null };
+  const base = {
+    kind: alert.kind,
+    project: alert.project ?? '',
+    at: alert.notified?.last_at ?? null,
+    raised: since + (RAISED_AFTER_MS[alert.kind] ?? 0),
+  };
   switch (alert.kind) {
     // `since` of the service is when the condition began, not when the alert was raised.
     case 'engine_idle':
     case 'queue_stuck':
-      return { ...base, red: true, minutes: minutes(now - since) };
+      return { ...base, red: true, from: since, minutes: minutes(now - since) };
     case 'engine_heartbeat_missed': {
       const engine = snapshot.engines?.find((e) => e.project === alert.project);
-      const silent = now - (time(engine?.last_heartbeat_at) || since - HEARTBEAT_RED_MS);
-      return { ...base, red: silent >= HEARTBEAT_RED_MS, minutes: minutes(silent) };
+      const from = time(engine?.last_heartbeat_at) || since - HEARTBEAT_RED_MS;
+      return { ...base, red: now - from >= HEARTBEAT_RED_MS, from, minutes: minutes(now - from) };
     }
     default: {
       const task = tasks.get(runKey(alert.project, alert.run_id)) ?? {};

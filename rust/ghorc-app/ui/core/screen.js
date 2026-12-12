@@ -1,14 +1,13 @@
 // What the main screen shows, built from what the poller holds (merged.md 3, decisions 3-5). No DOM: the
 // components only put these values into elements.
 import { level } from './level.js';
-import { clock, fill } from './tray.js';
+import { clock, fill, problemKey } from './tray.js';
 
 export const FILTERS = ['all', 'attention', 'running', 'sessions', 'queued', 'finished'];
 const FINISHED_MS = 24 * 3_600_000;
 const FINISHED_MAX = 50;
 const MISSED_AMBER = 3;
 const MISSED_RED = 4;
-const IDLE_MIN = 10;
 
 const time = (iso) => (iso ? Date.parse(iso) : NaN);
 const mins = (ms) => Math.max(0, Math.floor(ms / 60_000));
@@ -68,6 +67,7 @@ function waitReason(run, runs, snapshot, t) {
     holder: holder?.run_id ? `${holder.project} · ${holder.run_id}` : holder?.label,
   };
   if (run.wait_reason === 'heavy_slot' && !holder) return t['wait.heavy_free'];
+  if (run.wait_reason === 'machine_slots') return plural(t, 'wait.machine_slots', slots.used, values);
   const template = t[`wait.${run.wait_reason}`];
   return template ? fill(template, values) : null;
 }
@@ -137,15 +137,14 @@ function sessionRow(s, now, t) {
 }
 
 /** A red row of the attention group that is not a run: a project or the service stands still. */
-function stallRow(p, alert, now, t) {
-  const since = stallSince(p, alert);
+function stallRow(p, now, t) {
   return {
-    key: `alert ${p.kind} ${p.project}`,
+    key: `alert ${p.kind} ${p.project ?? ''}`,
     chip: state('stop', 'stop', t['state.stall']),
     project: p.project || t['cell.none'],
     task: t[`row.${p.kind}`] ?? t['row.other'],
     number: t['cell.none'],
-    duration: since ? `${fill(t['time.since'], { time: clock(since) })} · ${span(now - since, t)}` : t['cell.none'],
+    duration: p.from ? `${fill(t['time.since'], { time: clock(p.from) })} · ${span(now - p.from, t)}` : t['cell.none'],
     cpu: t['cell.none'],
     memory: t['cell.none'],
     silent: t['cell.none'],
@@ -153,24 +152,14 @@ function stallRow(p, alert, now, t) {
   };
 }
 
-// `engine_idle` is raised after ten minutes of standing still.
-const stallSince = (p, alert) => {
-  const since = time(alert?.since);
-  return p.kind === 'engine_idle' ? since - IDLE_MIN * 60_000 : since;
-};
-
-const alertOf = (snapshot, p) => snapshot.alerts?.find((a) => a.kind === p.kind && (a.project ?? '') === p.project);
-
 function groups(snapshot, runs, seen, now, t) {
   const sessions = (snapshot.sessions ?? []).filter((s) => s.status !== 'ended');
-  const attention = seen.problems
-    .filter((p) => p.red && p.kind !== 'restarts')
-    .map((p) => stallRow(p, alertOf(snapshot, p), now, t));
+  const attention = seen.problems.filter((p) => p.red).map((p) => stallRow(p, now, t));
   const running = [];
   const queued = [];
   const finished = [];
   for (const run of runs) {
-    if (run.state === 'queued') queued.push(runRow(run, now, t, waitReason(run, runs, snapshot, t)));
+    if (run.state === 'queued') queued.push(run);
     else if (run.state === 'finished') {
       if (now - time(run.finished_at) <= FINISHED_MS) finished.push(runRow(run, now, t));
     } else if (run.silent) attention.push(runRow(run, now, t));
@@ -185,7 +174,13 @@ function groups(snapshot, runs, seen, now, t) {
     { id: 'attention', rows: attention },
     { id: 'running', rows: running },
     { id: 'sessions', rows: quiet },
-    { id: 'queued', rows: queued },
+    // `list` gives the newest first; the queue reads from the one that waits longest.
+    {
+      id: 'queued',
+      rows: queued
+        .sort((a, b) => time(a.submitted_at) - time(b.submitted_at))
+        .map((run) => runRow(run, now, t, waitReason(run, runs, snapshot, t))),
+    },
     { id: 'finished', rows: finished.slice(0, FINISHED_MAX), more },
   ];
 }
@@ -297,7 +292,7 @@ const VERDICTS = {
   starting: ['gray', 'diamond'],
 };
 
-function verdict(answer, snapshot, stopped, now, t) {
+function verdict(answer, stopped, attention, now, t) {
   const { level: name, seen, age } = answer;
   const [tone, icon] = VERDICTS[name];
   const word = t[`verdict.word.${name}`];
@@ -305,7 +300,8 @@ function verdict(answer, snapshot, stopped, now, t) {
   if (answer.dots) card.text = fill(t['tip.stale'], { seconds: Math.floor(age / 1000) });
   if (name === 'unreachable') card.text = fill(t['verdict.unreachable'], { seconds: Math.floor(age / 1000) });
   else if (name === 'dead') {
-    card.text = fill(t['now.dead'], { minutes: mins(age) });
+    const key = answer.okAt === null ? 'verdict.deadNever' : 'verdict.dead';
+    card.text = fill(t[key], { minutes: mins(age), time: clock(answer.okAt) });
     card.right = '';
     card.lines = [t['verdict.deadNote'], t['verdict.deadHelp']];
   } else if (name === 'updating') card.text = t['verdict.updating'];
@@ -315,51 +311,61 @@ function verdict(answer, snapshot, stopped, now, t) {
     card.text = fill(t[left === null ? 'verdict.draining' : 'verdict.drainingLeft'], values);
   } else if (name === 'stall') {
     const [first] = seen.problems;
-    const alert = alertOf(snapshot, first);
-    const since = stallSince(first, alert);
-    const at = alert?.notified?.last_at;
     card.lines.push(
       first.kind === 'engine_idle'
-        ? fill(t['verdict.stallIdle'], { ...first, time: clock(since) })
-        : fill(t[`problem.${first.kind}`] ?? t['problem.other'], first),
+        ? fill(t['verdict.stallIdle'], { ...first, time: clock(first.from) })
+        : fill(t[problemKey(first)] ?? t['problem.other'], first),
     );
-    if (at) card.lines.push(fill(t['verdict.sent'], { time: clock(time(at)) }));
-    if (alert) card.right = fill(t['verdict.alarmSince'], { time: clock(time(alert.since)) });
-    card.button = { action: 'help', label: t['verdict.help'] };
-    card.help = fill(t[first.project ? 'verdict.helpProject' : 'verdict.helpService'], first);
+    if (first.at) card.lines.push(fill(t['verdict.sent'], { time: clock(time(first.at)) }));
+    if (first.raised) card.right = fill(t['verdict.alarmSince'], { time: clock(first.raised) });
+    // The design has no advice for a service that keeps falling.
+    if (first.kind !== 'restarts') {
+      card.button = { action: 'help', label: t['verdict.help'] };
+      card.help = fill(t[first.project ? 'verdict.helpProject' : 'verdict.helpService'], first);
+    }
   } else if (seen) {
     card.text = [sentence(seen, { stopped }, t), card.text].filter(Boolean).join(' ');
-    if (name === 'attention') card.button = { action: 'open', label: t['verdict.open'] };
+    if (name === 'attention' && attention) card.button = { action: 'open', label: t['verdict.open'] };
   }
   return card;
+}
+
+/** The active runs and the finished ones are asked for apart; a run that ended in between is in both. */
+function listed(poll) {
+  if (!poll.list) return null;
+  const all = [...poll.list.runs, ...(poll.finished?.runs ?? [])];
+  return [...new Map(all.map((r) => [`${r.project}\n${r.run_id}`, r])).values()];
 }
 
 /** The whole model of the screen; `null` fields mean "not known yet". */
 export function screen(poll, now, t) {
   const answer = level(poll, now);
   const { snapshot } = poll;
-  const runs = poll.list?.runs ?? null;
+  const runs = listed(poll);
   const stopped = (snapshot?.engines ?? [])
     .filter((e) => e.state === 'stopping')
     .map((e) => ({ project: e.project, time: clock(time(e.last_heartbeat_at)) }));
+  const seen = answer.seen;
+  const all = snapshot ? groups(snapshot, runs ?? [], seen, now, t) : null;
   const model = {
-    verdict: verdict(answer, snapshot, stopped, now, t),
+    verdict: verdict(answer, stopped, all?.[0].rows.length ?? 0, now, t),
     machine: null,
     groups: null,
     counts: null,
     projects: [],
     empty: null,
+    truncated: poll.list?.truncated ? t['table.truncated'] : null,
     updated: poll.okAt === null ? null : fill(t['footer.updated'], { time: span(now - poll.okAt, t) }),
   };
   if (!snapshot) return model;
-  const seen = answer.seen;
   model.machine = machine(snapshot, t);
   model.projects = projects(snapshot, runs, seen, now, t);
-  model.groups = groups(snapshot, runs ?? [], seen, now, t);
+  model.groups = all;
   model.counts = Object.fromEntries(model.groups.map((g) => [g.id, g.rows.length]));
   model.counts.all = model.groups.reduce((sum, g) => sum + g.rows.length, 0);
   const active = model.counts.all - model.counts.finished;
-  if (runs && !active) {
+  // "Nothing to do" only under a green verdict, and only when the list holds every active run.
+  if (answer.level === 'ok' && runs && !active && !poll.list.truncated) {
     const last = runs
       .filter((r) => r.state === 'finished')
       .sort((a, b) => time(b.finished_at) - time(a.finished_at))[0];

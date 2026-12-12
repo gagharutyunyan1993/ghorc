@@ -38,9 +38,14 @@ export function clock(ms) {
   return [d.getHours(), d.getMinutes()].map((n) => String(n).padStart(2, '0')).join(':');
 }
 
+/** The key of a problem's phrase: a service that keeps falling (red) has its own words. */
+export function problemKey(p) {
+  return p.kind === 'restarts' && p.red ? `problem.restartsRed.${PLURAL.select(p.count)}` : `problem.${p.kind}`;
+}
+
 function problemText(p, strings, max = NAME_MAX) {
   const names = { project: middle(p.project ?? '', max), task: middle(p.task ?? '', max) };
-  return fill(strings[`problem.${p.kind}`] ?? strings['problem.other'], { ...p, ...names });
+  return fill(strings[problemKey(p)] ?? strings['problem.other'], { ...p, ...names });
 }
 
 /** `[head, rest]` of the tooltip from the last snapshot; "updating…" goes after the head. */

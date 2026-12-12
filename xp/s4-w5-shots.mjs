@@ -47,7 +47,7 @@ function mock(scenario, strings) {
         done('a-1040', at(13, 27), 'killed'), done('a-1041', at(13, 52), 'failed'), done('a-1043', at(14, 1)),
       ],
       sessions: [session('s-07', 'notes', 'waiting_permission', 240, 240), session('s-08', 'vids', 'working', 7500, 60)],
-      alerts: [{ kind: 'run_silent', project: 'vids', run_id: 'a-1045', since: ago(120) }],
+      alerts: [{ kind: 'run_silent', project: 'vids', run_id: 'a-1045', since: ago(720) }],
       engines: [engine('vids', 60, 2, 2), engine('docs', 20, 1, 1), engine('notes', 40, 1, 1)],
       slots: { total: 4, used: 4, heavy: { total: 1, holders: [{ project: 'vids', run_id: 'a-1042' }] } },
       machine: { cpu_percent: 52, memory_used_mib: 11264, memory_total_mib: 32768 }, started: at(8, 2), restarts: 0,
@@ -59,7 +59,7 @@ function mock(scenario, strings) {
         ...Array.from({ length: 8 }, (_, i) => done(`a-10${30 + i}`, at(14, i))),
       ],
       sessions: [session('s-08', 'vids', 'idle', 10380, 360), session('s-07', 'notes', 'idle', 5340, 720)],
-      alerts: [{ kind: 'engine_idle', project: 'vids', since: at(15, 20), notified: { count: 1, last_at: at(15, 20) } }],
+      alerts: [{ kind: 'engine_idle', project: 'vids', since: at(15, 10), notified: { count: 1, last_at: at(15, 20) } }],
       engines: [engine('vids', 20, 2, 0), engine('docs', 30, 0, 1), engine('notes', 10, 1, 1)],
       slots: { total: 4, used: 2, heavy: { total: 1, holders: [] } },
       machine: { cpu_percent: 21, memory_used_mib: 6144, memory_total_mib: 32768 }, started: at(8, 2), restarts: 0,
@@ -80,12 +80,13 @@ function mock(scenario, strings) {
     runs: { running: count('running'), starting: count('starting'), queued: count('queued'), silent: 0 },
     latest_seq: 1, epoch: 'shot',
   };
-  const answers = { status, events: { events: [], epoch: 'shot' }, list: { runs: data.runs } };
+  const answers = { status, events: { events: [], epoch: 'shot' } };
+  const list = (states) => ({ runs: data.runs.filter((r) => !states || states.includes(r.state)) });
   window.GHORC_STRINGS = strings;
   const nothing = async () => {};
   const made = { setIcon: nothing, setTooltip: nothing, setMenu: nothing, close: nothing };
   window.__TAURI__ = {
-    core: { invoke: async (_, { method }) => ({ ok: true, result: answers[method] }) },
+    core: { invoke: async (_, { method, params }) => ({ ok: true, result: method === 'list' ? list(params.states) : answers[method] }) },
     tray: { TrayIcon: { removeById: nothing, new: async () => made } },
     menu: { Menu: { new: async () => made } },
     image: { Image: { new: async () => ({}) } },
@@ -193,6 +194,9 @@ console.log('search', await probe(`const f = q('.search input'); f.value = 'd-03
 console.log('keys', await probe(`q('.verdict button').click(); const a = document.activeElement.dataset.key; key('ArrowDown'); const b = document.activeElement.dataset.key;
   key('Home'); key('ArrowLeft'); const folded = rows(); key('ArrowRight'); return [a, b, folded, rows()].join(' | ');`));
 await pause(2500);
+console.log('open under another filter', await probe(`all('.filter')[4].click(); q('.verdict button').click();
+  return [all('.filter')[0].getAttribute('aria-pressed'), document.activeElement.dataset.key].join(' | ');`));
+await pause(100);
 console.log('focus kept over ticks', await probe(`return document.activeElement.dataset.key;`));
 await page('Page.navigate', { url: `http://127.0.0.1:${port}/?s=stall` });
 await pause(1600);

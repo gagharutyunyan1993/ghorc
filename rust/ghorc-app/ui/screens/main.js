@@ -12,13 +12,19 @@ import { createEmpty } from './empty.js';
 export function createMain(host, { poll, strings, now = Date.now }) {
   const table = createTable({ strings });
   const filters = createFilters({ strings, changed: () => render() });
-  const verdict = createVerdict({ open: () => table.focusAttention() });
+  const verdict = createVerdict({
+    open: () => {
+      filters.reset();
+      table.focusAttention();
+    },
+  });
   const machine = createMachine();
   const empty = createEmpty();
+  const truncated = el('div', { class: 'truncated secondary' });
   const projects = createProjects({ strings });
   const updated = el('span');
   const footer = el('footer', {}, updated, el('span', {}, strings['footer.close']));
-  host.replaceChildren(verdict.node, machine.node, filters.node, table.node, empty.node, projects.node, footer);
+  host.replaceChildren(verdict.node, machine.node, filters.node, table.node, truncated, empty.node, projects.node, footer);
 
   function render() {
     const model = screen(poll, now(), strings);
@@ -33,6 +39,8 @@ export function createMain(host, { poll, strings, now = Date.now }) {
     machine.node.hidden = model.machine === null;
     filters.node.hidden = model.groups === null;
     projects.update(model.projects);
+    truncated.hidden = !model.truncated;
+    if (truncated.textContent !== (model.truncated ?? '')) truncated.textContent = model.truncated ?? '';
     const text = model.updated ?? '';
     if (updated.textContent !== text) updated.textContent = text;
   }

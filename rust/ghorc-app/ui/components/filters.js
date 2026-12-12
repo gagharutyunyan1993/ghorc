@@ -4,11 +4,14 @@ import { el } from './dom.js';
 
 export function createFilters({ strings, changed }) {
   const value = { filter: 'all', search: '' };
+  const press = (id) => {
+    value.filter = id;
+    buttons.forEach((b, i) => b.setAttribute('aria-pressed', String(FILTERS[i] === id)));
+  };
   const buttons = FILTERS.map((id) => {
     const button = el('button', { type: 'button', class: 'button filter', 'aria-pressed': String(id === 'all') });
     button.addEventListener('click', () => {
-      value.filter = id;
-      buttons.forEach((b, i) => b.setAttribute('aria-pressed', String(FILTERS[i] === id)));
+      press(id);
       changed();
     });
     return button;
@@ -33,6 +36,12 @@ export function createFilters({ strings, changed }) {
   return {
     node,
     value,
+    /** Every row again: no filter, no search. */
+    reset() {
+      press('all');
+      field.value = '';
+      search();
+    },
     update(counts) {
       FILTERS.forEach((id, i) => {
         const text = counts ? `${strings[`filter.${id}`]} ${counts[id]}` : strings[`filter.${id}`];

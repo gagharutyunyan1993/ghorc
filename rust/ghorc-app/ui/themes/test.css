@@ -64,6 +64,7 @@
 body { margin: 0; background: var(--page); color: var(--text); font: var(--size) var(--font); }
 #screen { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
 .secondary { color: var(--secondary); }
+.truncated { flex: none; padding: var(--gap) var(--space); font-size: var(--size-small); }
 
 .tone-ok { color: var(--ok-text); background: var(--ok-back); }
 .tone-warn { color: var(--warn-text); background: var(--warn-back); }

@@ -18,7 +18,9 @@ function setup() {
       world.t += 1000;
     }
   };
-  const made = (method) => world.calls.filter(([m]) => m === method).map(([, p]) => p);
+  // `list` is counted by its question for the active runs.
+  const made = (method) =>
+    world.calls.filter(([m, p]) => m === method && !p.states?.includes('finished')).map(([, p]) => p);
   return { world, poller, run, made };
 }
 
@@ -46,8 +48,8 @@ test('a hidden window is asked about rarely; the page showing it starts the list
   let asked = 0;
   let t = 0;
   const methods = [];
-  const rpc = async (method) => {
-    methods.push(method);
+  const rpc = async (method, params) => {
+    if (!params.states?.includes('finished')) methods.push(method);
     return { ok: true, result: defaults(method) };
   };
   const poller = createPoller({ rpc, now: () => t, isVisible: async () => (asked++, methods.includes('shown')) });
@@ -176,4 +178,16 @@ test('cursor_expired forgets the tasks: their end may be in the gap', async () =
   });
   await run(2);
   assert.equal(poller.state.tasks.size, 0);
+});
+
+test('finished runs are asked for apart, after the active ones', async () => {
+  const { world, run, poller } = setup();
+  world.answers.list = ({ states }) => ({
+    ok: true,
+    result: { runs: [{ project: 'p', run_id: states?.[0] === 'finished' ? 'done' : 'live' }] },
+  });
+  world.visible = true;
+  poller.shown();
+  await run(1);
+  assert.deepEqual([poller.state.list.runs[0].run_id, poller.state.finished?.runs[0].run_id], ['live', 'done']);
 });
