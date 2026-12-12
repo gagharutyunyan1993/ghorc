@@ -27,6 +27,11 @@ remembers them.
 
 </div>
 
+> **ghorc 2.0 for Windows 11** (a native service, a desktop window and a thin plugin) is out:
+> [release 2.0.0](https://github.com/gagharutyunyan1993/ghorc/releases/tag/v2.0.0), branch
+> [`v2-rust`](https://github.com/gagharutyunyan1993/ghorc/tree/v2-rust). This page describes the 1.1.x plugin, which
+> does not change.
+
 [ci]: https://github.com/gagharutyunyan1993/ghorc/actions/workflows/test.yml
 [ci-badge]: https://github.com/gagharutyunyan1993/ghorc/actions/workflows/test.yml/badge.svg
 [version-badge]: https://img.shields.io/github/package-json/v/gagharutyunyan1993/ghorc?label=version&color=orange
