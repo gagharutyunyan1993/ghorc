@@ -15,6 +15,8 @@
 //!   eat --mb N [--hold-ms M]            commit and touch N MiB in 16 MiB chunks, hold M ms
 //!   procs --n N [--linger-ms M]         spawn N sleeping copies, linger M ms
 //!   spin --ms N [--threads T]           busy-loop T threads (default 1) for N ms
+//!   client <pipe> <requests> <answers>  send each line of <requests> to the service on <pipe>, on
+//!                                       a connection of its own; write the answers to <answers>
 //!   stdin                               print the length of stdin
 //!   env                                 print the environment, one NAME=value per line
 //!   exit --code N                       exit with code N
@@ -114,6 +116,24 @@ fn main() -> ExitCode {
     let me = std::env::current_exe().expect("current_exe");
 
     match mode.as_str() {
+        "client" => {
+            let [_, pipe, requests, answers] = &args[..] else {
+                return ExitCode::from(2);
+            };
+            let mut out = String::new();
+            for line in std::fs::read_to_string(requests)
+                .unwrap_or_default()
+                .lines()
+            {
+                match ghorc::transport::call(pipe, line.as_bytes()) {
+                    Ok(a) => out.push_str(&format!("{}\n", String::from_utf8_lossy(&a))),
+                    Err(e) => out.push_str(&format!("client: {e}\n")),
+                }
+            }
+            if std::fs::write(answers, out).is_err() {
+                return ExitCode::from(1);
+            }
+        }
         "sleep" => sleep(ms(opt("ms", 60_000))),
         "tree" => {
             let (linger, gc) = (
