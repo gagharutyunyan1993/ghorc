@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { ico, pixels, SIZES, STATES } from './draw.js';
+import { readdirSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { inflateSync } from 'node:zlib';
+import { pixels, SIZES, STATES } from './draw.js';
 import { createTray, view, firstRun, iconSize } from './tray.js';
 
+const generator = createRequire(import.meta.url)('../../../../scripts/make-app-icons.cjs');
 const strings = JSON.parse(readFileSync(new URL('../strings.json', import.meta.url)));
 
 function fakes() {
@@ -109,17 +112,56 @@ test('autostart is set at the first start only', async () => {
   assert.deepEqual(log, ['enable', 'disable']);
 });
 
-test('icons: every state at every size, distinct, and the ICO files are what draw.js makes', () => {
-  const all = new Set(STATES.map((state) => Buffer.from(pixels(state, 16)).toString('base64')));
-  assert.equal(all.size, STATES.length);
-  assert.notDeepEqual(pixels('ok', 16, { dots: true }), pixels('ok', 16));
-  assert.notDeepEqual(pixels('ok', 16, { dark: false }), pixels('ok', 16));
+test('icons: every state at every size, distinct, also in high contrast', () => {
   assert.deepEqual(SIZES, [16, 20, 24, 32]);
   assert.deepEqual([1, 1.25, 1.5, 2, 3].map(iconSize), [16, 20, 24, 32, 32]);
+  for (const contrast of [false, true]) {
+    for (const size of SIZES) {
+      const states = STATES.filter((s) => s !== 'app');
+      const all = new Set(states.map((s) => Buffer.from(pixels(s, size, { contrast })).toString('base64')));
+      assert.equal(all.size, states.length);
+      assert.notDeepEqual(pixels('ok', size, { contrast, dots: true }), pixels('ok', size, { contrast }));
+    }
+  }
+  // High contrast is black and white only, and the light theme is the negative of the dark one.
   for (const state of STATES) {
-    const name = state === 'app' ? 'icon' : state;
-    const file = readFileSync(new URL(`../../icons/${name}.ico`, import.meta.url));
-    assert.ok(file.equals(Buffer.from(ico(state))), `${name}.ico is stale: run scripts/make-app-icons.cjs`);
+    const dark = pixels(state, 16, { contrast: true, dots: true });
+    const light = pixels(state, 16, { contrast: true, dots: true, dark: false });
+    for (let i = 0; i < dark.length; i += 4) {
+      if (dark[i + 3] !== 255) continue;
+      assert.equal(dark[i], dark[i + 1]);
+      assert.equal(dark[i + 1], dark[i + 2]);
+      assert.equal(light[i + 3], 255);
+    }
+  }
+});
+
+test('icons: the generated files are what the masters make', async () => {
+  const at = (name) => new URL(`../../../../${name}`, import.meta.url);
+  const shapes = readFileSync(at(generator.SHAPES_FILE), 'utf8');
+  assert.equal(shapes, generator.shapesModule(), 'shapes.js is stale: run npm run icons');
+  // zlib may pack the PNG differently from one Node to another: its pixels are compared.
+  const unpacked = (png) => inflateSync(png.subarray(41, 41 + png.readUInt32BE(33)));
+  for (const [name, bytes] of await generator.files()) {
+    const file = readFileSync(at(name));
+    const same = name.endsWith('.png') ? unpacked(file).equals(unpacked(bytes)) : file.equals(bytes);
+    assert.ok(same, `${name} is stale: run npm run icons`);
+  }
+});
+
+test('icons: the masters are plain flat shapes with few colours', () => {
+  const src = new URL('../../icons/src/', import.meta.url);
+  const names = readdirSync(src, { recursive: true }).map(String).filter((n) => n.endsWith('.svg'));
+  assert.equal(names.length, 16);
+  for (const name of names) {
+    const text = readFileSync(new URL(name.replaceAll('\\', '/'), src), 'utf8').replace(/<!--[\s\S]*?-->/g, '');
+    const tags = new Set([...text.matchAll(/<([A-Za-z]+)/g)].map((m) => m[1]));
+    for (const tag of tags) assert.ok(['svg', 'rect', 'circle', 'polygon'].includes(tag), `${name}: <${tag}>`);
+    assert.doesNotMatch(text, /href|url\(|filter|mask|style|font|data:/, name);
+    const colours = new Set(text.match(/#[0-9A-Fa-f]{6}/g));
+    // Four colours and the colour of the state.
+    assert.ok(colours.size <= 5, `${name}: ${[...colours]}`);
+    if (name.startsWith('contrast')) for (const c of colours) assert.ok(['#000000', '#FFFFFF'].includes(c), name);
   }
 });
 
