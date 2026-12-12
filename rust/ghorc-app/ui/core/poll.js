@@ -22,6 +22,8 @@ export function createPoller({ rpc, now, isVisible, onChange = () => {} }) {
   let cursor = null;
   let ticked = null;
   let count = 0;
+  // Set when the names of the tasks were thrown away: a hidden window asks for them once.
+  let unnamed = false;
   const busy = new Set();
 
   async function call(method, params) {
@@ -70,6 +72,7 @@ export function createPoller({ rpc, now, isVisible, onChange = () => {} }) {
     else state.drainingSince ??= now();
     if (cursor?.epoch !== result.epoch) {
       // Another database: the numbers of the old one mean nothing.
+      unnamed = cursor !== null;
       cursor = { after: result.latest_seq, epoch: result.epoch };
       state.tasks.clear();
     }
@@ -82,6 +85,7 @@ export function createPoller({ rpc, now, isVisible, onChange = () => {} }) {
       // The events in the gap are lost, a `run_finished` among them: start the tasks over.
       cursor = { after: details.latest_seq, epoch: details.epoch };
       state.tasks.clear();
+      unnamed = true;
     }
     if (!result) return;
     result.events.forEach(apply);
@@ -93,9 +97,10 @@ export function createPoller({ rpc, now, isVisible, onChange = () => {} }) {
 
   async function list() {
     if (visible || (count - 1) % 10 === 0) visible = await isVisible();
-    if (!visible) return;
+    if (!visible && !unnamed) return;
     const { result } = await call('list', { states: ACTIVE });
     if (!result) return;
+    unnamed = false;
     state.list = result;
     for (const run of result.runs) {
       note(run.project, run.run_id, {
@@ -104,6 +109,7 @@ export function createPoller({ rpc, now, isVisible, onChange = () => {} }) {
         silent_since: run.silent_since,
       });
     }
+    if (!visible) return;
     // Asked apart, so old finished runs never push an unfinished one out of the answer.
     const done = await call('list', { states: ['finished'] });
     if (done.result) state.finished = done.result;

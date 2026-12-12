@@ -288,5 +288,6 @@
   "projects.alive": "Проекты: {names} — на связи",
   "projects.away": "Проекты не на связи: {names}",
   "footer.lost": "Последний ответ {time} · отмена выключена",
-  "footer.closeShort": "Окно можно закрыть."
+  "footer.closeShort": "Окно можно закрыть.",
+  "verdict.drainingLate": "Закрытие затянулось: идёт уже {time} — дольше самого долгого срока."
 }

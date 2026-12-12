@@ -5,6 +5,8 @@ export const STALE_MS = 5_000;
 export const UNREACHABLE_MS = 30_000;
 export const DEAD_MS = 300_000;
 const HEARTBEAT_RED_MS = 240_000;
+/** The service stops a task at its deadline: one still going this long after is not leaving. */
+const OVERDUE_MS = 10_000;
 // The service raises these only after they held this long (core_watch.rs, `timed`; its defaults).
 const RAISED_AFTER_MS = { engine_idle: 600_000, queue_stuck: 60_000 };
 
@@ -57,9 +59,14 @@ function read(state, now) {
   const runs = snapshot.runs;
   const draining = snapshot.daemon.state === 'draining';
   let left = null;
+  let late = false;
   if (draining) {
-    const deadlines = [...tasks.values()].map((t) => time(t.deadline_at)).filter((t) => t > now);
-    if (deadlines.length) left = Math.ceil((Math.max(...deadlines) - now) / 60_000);
+    const known = [...tasks.values()].map((t) => time(t.deadline_at)).filter((t) => !Number.isNaN(t));
+    const ahead = known.filter((t) => t > now);
+    if (ahead.length) left = Math.ceil((Math.max(...ahead) - now) / 60_000);
+    // Only when the deadline of every task still going is known, and all of them have passed.
+    const going = runs.running + runs.starting;
+    late = going > 0 && known.length >= going && Math.max(...known) < now - OVERDUE_MS;
   }
   let level = draining ? 'draining' : 'ok';
   if (problems.length) level = 'attention';
@@ -69,7 +76,7 @@ function read(state, now) {
     problems,
     waiting: sessions.filter((s) => s.status === 'waiting_permission').map(sessionName),
     counts: { running: runs.running + runs.starting, queued: runs.queued, sessions: sessions.length },
-    closing: draining ? { since: drainingSince, left } : null,
+    closing: draining ? { since: drainingSince, left, late } : null,
   };
 }
 

@@ -216,3 +216,17 @@ test('a closing service: the queue says it will not start, the machine strip sin
   assert.equal(model.machine.at(-1).value, fill(t['machine.closing'], { time: clock(NOW - 900_000) }));
   assert.equal(model.groups[3].rows[0].why, t['wait.draining'].replace(t['wait.prefix'], ''));
 });
+
+test('a closing that outlives every deadline says so', () => {
+  const state = poll({ runs: [] });
+  state.snapshot.daemon.state = 'draining';
+  state.drainingSince = NOW - 62 * 60_000;
+  const text = () => screen(state, NOW, t).verdict.text;
+  const late = fill(t['verdict.drainingLate'], { time: span(62 * 60_000, t) });
+  // The deadline of the task still going is not known: nothing is claimed.
+  assert.notEqual(text(), late);
+  state.tasks.set('vids\na-1', { deadline_at: ago(-60) });
+  assert.notEqual(text(), late);
+  state.tasks.set('vids\na-1', { deadline_at: ago(60) });
+  assert.equal(text(), late);
+});

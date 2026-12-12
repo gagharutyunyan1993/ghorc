@@ -387,9 +387,10 @@ function verdict(answer, stopped, attention, now, t) {
     card.button = { action: 'check', label: t['verdict.check'] };
   } else if (name === 'updating') card.text = t['verdict.updating'];
   else if (name === 'draining') {
-    const { since, left } = seen.closing;
+    const { since, left, late } = seen.closing;
     const values = { time: since === null ? clock(now) : clock(since), running: seen.counts.running, left };
     card.text = fill(t[left === null ? 'verdict.draining' : 'verdict.drainingLeft'], values);
+    if (late && since !== null) card.text = fill(t['verdict.drainingLate'], { time: span(now - since, t) });
   } else if (name === 'stall') {
     const [first] = seen.problems;
     card.lines.push(

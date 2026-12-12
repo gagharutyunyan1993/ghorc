@@ -191,3 +191,21 @@ test('finished runs are asked for apart, after the active ones', async () => {
   await run(1);
   assert.deepEqual([poller.state.list.runs[0].run_id, poller.state.finished?.runs[0].run_id], ['live', 'done']);
 });
+
+test('after cursor_expired a hidden window asks for the active runs once, for their names', async () => {
+  const { world, run, made, poller } = setup();
+  await run(10);
+  assert.equal(made('list').length, 0);
+  let expired = true;
+  world.answers.events = () => {
+    if (!expired) return undefined;
+    expired = false;
+    return { ok: false, error: { code: 'cursor_expired', details: { latest_seq: 90, epoch: 'e1' } } };
+  };
+  world.answers.list = () => ({ ok: true, result: { runs: [{ project: 'p', run_id: 'r', task: 'x' }] } });
+  await run(20);
+  assert.equal(made('list').length, 1);
+  assert.equal(world.calls.filter(([m]) => m === 'list').length, 1);
+  assert.equal(poller.state.tasks.get(runKey('p', 'r')).task, 'x');
+});
+
