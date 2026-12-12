@@ -4,7 +4,7 @@ import { shown } from '../core/journal.js';
 import { fill } from '../core/tray.js';
 import { el } from './dom.js';
 
-const line = (l) => el('div', { class: 'line', 'data-id': String(l.id) }, l.text);
+const line = (l) => el('div', { class: l.notice ? 'line secondary' : 'line', 'data-id': String(l.id) }, l.text);
 
 function sync(box, lines) {
   const whole = lines.at(-1)?.id === 'rest' ? lines.slice(0, -1) : lines;
@@ -19,6 +19,8 @@ function sync(box, lines) {
   }
   while (id(box.firstElementChild) < first) box.firstElementChild.remove();
   while (id(box.lastElementChild) > last) box.lastElementChild.remove();
+  // The top line is cut where the window now begins: the same line, less of it.
+  if (id(box.firstElementChild) === first && box.firstElementChild.textContent !== whole[0].text) box.firstElementChild.textContent = whole[0].text;
   const top = id(box.firstElementChild);
   const bottom = id(box.lastElementChild);
   box.prepend(...whole.filter((l) => l.id < top).map(line));
@@ -56,7 +58,7 @@ export function createJournalView({ strings, older, away, end }) {
       // the scroll that makes would stop following.
       const places = parts.map(({ name, node: stream, box, more }) => {
         const data = journal.streams[name];
-        const list = shown(data);
+        const list = shown(data, fill(strings['journal.skipped'], { path: data.path }));
         lines += list.length;
         // The line that was on top stays where it was when older ones appear above it.
         const anchor = journal.follow ? null : box.firstElementChild;

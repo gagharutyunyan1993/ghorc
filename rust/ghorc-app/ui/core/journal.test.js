@@ -57,7 +57,7 @@ test('the window holds the last lines only, and older ones come back from the ri
   const first = Number(stream.lines[0].text.slice(5));
   assert.equal(stream.start, file.indexOf(`line ${first}\n`));
   assert.equal(Number(stream.lines.at(-1).text.slice(5)), first + 149);
-  assert.equal(stream.end, file.indexOf(`line ${first + 150}\n`));
+  assert.equal(stream.next, file.indexOf(`line ${first + 150}\n`));
   // The ids stay in the order of the lines, so the page can sync by them.
   assert.ok(stream.lines.every((l, i) => i === 0 || l.id > stream.lines[i - 1].id));
 });
@@ -122,78 +122,202 @@ test('a running task takes the sizes of its log from the reads', () => {
 });
 
 
-/** A service over raw bytes, as daemon/logs.rs: lossy UTF-8, never ends inside a sequence. */
-function rawService(file, max = 64 * 1024) {
-  const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
-  const wholeChars = (b) => {
-    for (let back = 1; back <= Math.min(3, b.length); back++) {
-      const lead = b[b.length - back];
-      if ((lead & 0xc0) === 0x80) continue;
-      const need = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
-      return need > back && b.length > back ? b.length - back : b.length;
-    }
-    return b.length;
-  };
-  return async (_, a) => {
+// A service over raw bytes, as daemon/logs.rs `read`: lossy UTF-8; while more may come an answer never
+// ends inside a sequence; a tail start inside one moves on; `short` cuts answers as the frame budget does.
+const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+function wholeChars(b) {
+  for (let back = 1; back <= Math.min(3, b.length); back++) {
+    const lead = b[b.length - back];
+    if ((lead & 0xc0) === 0x80) continue;
+    const need = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+    return need > back && b.length > back ? b.length - back : b.length;
+  }
+  return b.length;
+}
+function rawService(state, { short = null } = {}) {
+  const calls = [];
+  const rpc = async (_, a) => {
+    calls.push(a);
     if (a.stream === 'stderr') return { ok: true, result: { offset: 0, next_offset: 0, size: 0, data: '', truncated: false, complete: true } };
+    const file = state.file.subarray(0, state.size ?? state.file.length);
     let offset = a.tail_bytes !== undefined ? Math.max(0, file.length - a.tail_bytes) : Math.min(a.offset, file.length);
-    let b = file.subarray(offset, offset + (a.tail_bytes ?? Math.min(a.max_bytes, max)));
+    let b = file.subarray(offset, offset + Math.min(a.tail_bytes ?? a.max_bytes, 512 * 1024));
     if (a.tail_bytes !== undefined && offset > 0) {
       let skip = 0;
-      while (skip < 3 && (b[skip] & 0xc0) === 0x80) skip++;
+      while (skip < 3 && skip < b.length && (b[skip] & 0xc0) === 0x80) skip++;
       b = b.subarray(skip);
       offset += skip;
     }
-    b = b.subarray(0, offset + b.length < file.length ? wholeChars(b) : b.length);
-    const result = { offset, next_offset: offset + b.length, size: file.length, data: decoder.decode(b), truncated: false, complete: false };
+    if (short && b.length > 1) b = b.subarray(0, Math.max(1, short(b.length)));
+    const finished = state.done !== false;
+    const more = !finished || offset + b.length < file.length;
+    b = b.subarray(0, more ? wholeChars(b) : b.length);
+    const next = offset + b.length;
+    const result = { path: 'C:\\logs\\stdout.log', offset, next_offset: next, size: file.length, data: decoder.decode(b), truncated: false, complete: finished && next === file.length };
     return { ok: true, result };
   };
+  return { rpc, calls };
 }
 
-/** `count` lines `NNNNN <body>` of raw bytes, and where each begins. */
-function rawLines(count, body) {
+let seed = 1;
+const random = (n) => (seed = (seed * 48271) % 2147483647) % n;
+// Russian words, escaped (no Cyrillic in the repository): zadacha, pora, karta, sborka, oshibka, fajl, gotovo,
+// test, proshyol, zhdyot, Itog, ok, run, ra, ta, 'ta ', SBOJ, quotes, a dash. 'ra' and 'ta ' are E0 A0 and E2 A0 20
+// in cp866: one U+FFFD for two and three bytes.
+const WORDS = ['\u0437\u0430\u0434\u0430\u0447\u0430', '\u043f\u043e\u0440\u0430', '\u043a\u0430\u0440\u0442\u0430', '\u0441\u0431\u043e\u0440\u043a\u0430', '\u043e\u0448\u0438\u0431\u043a\u0430', '\u0444\u0430\u0439\u043b', '\u0433\u043e\u0442\u043e\u0432\u043e', '\u0442\u0435\u0441\u0442', '\u043f\u0440\u043e\u0448\u0451\u043b', '\u0436\u0434\u0451\u0442', '\u0418\u0442\u043e\u0433', 'ok', 'run', '\u0440\u0430', '\u0442\u0430', '\u0442\u0430 ', '\u0421\u0411\u041e\u0419', '«\u0414\u0430»', '—'];
+const words = (min, max) => Array.from({ length: min + random(max - min + 1) }, () => WORDS[random(WORDS.length)]).join(' ');
+/** Russian text in a code page of Windows; a character it does not have becomes '?'. */
+const encode = (text, page) => Buffer.from([...text].map((c) => {
+  const u = c.codePointAt(0);
+  if (u < 128) return u;
+  if (page === 866 && u >= 0x410 && u <= 0x43f) return u - 0x410 + 0x80;
+  if (page === 866 && u >= 0x440 && u <= 0x44f) return u - 0x440 + 0xe0;
+  if (page === 1251 && u >= 0x410 && u <= 0x44f) return u - 0x410 + 0xc0;
+  return { '\u0451': page === 866 ? 0xf1 : 0xb8, '«': 0xab, '»': 0xbb, '—': 0x97 }[c] ?? 63;
+}));
+const file = (count, row) => Buffer.concat(Array.from({ length: count }, (_, i) => Buffer.concat([row(i), Buffer.from('\n')])));
+
+/**
+ * Whether the texts of `pieces` (an ellipsis in front of a piece that begins inside a line is dropped) are
+ * the bytes `row` cut in as many parts, each decoded alone: a line shown as its head and the rest, from a
+ * read that began between them. With `head`, they may be a beginning of `row` only.
+ */
+function pieces(texts, row, head) {
+  const go = (i, from) => {
+    if (i === texts.length) return head || from === row.length;
+    const ends = i === texts.length - 1 && !head ? [row.length] : Array.from({ length: row.length - from + 1 }, (_, n) => from + n);
+    return ends.some((end) => clean(decoder.decode(row.subarray(from, end))) === texts[i] && go(i + 1, end));
+  };
+  return go(0, 0);
+}
+
+/**
+ * The window against the file: from byte `start` the lines are the file's, one after another, each shown
+ * whole or as pieces where reads began; lines are left out only below a notice, if `gap` says so.
+ */
+function check(stream, bytes, { gap = false } = {}) {
+  assert.ok(stream.start >= 0 && stream.start <= bytes.length);
   const rows = [];
-  const at = [];
-  let n = 0;
-  for (let i = 0; i < count; i++) {
-    const row = Buffer.concat([Buffer.from(`${String(i).padStart(5, '0')} `), body, Buffer.from('\n')]);
-    at.push(n);
-    n += row.length;
-    rows.push(row);
+  for (let at = stream.start; at < bytes.length; ) {
+    const end = bytes.indexOf(0x0a, at);
+    const stop = end < 0 ? bytes.length : end;
+    rows.push(bytes.subarray(at, stop));
+    at = stop + 1;
   }
-  return { file: Buffer.concat(rows), at };
+  const lines = shown(stream, 'NOTICE').filter((l) => l.id !== 'rest');
+  const text = (l) => (l.cont ? l.text.slice(1) : l.text);
+  let k = 0;
+  for (let i = 0; i < lines.length; k++) {
+    assert.ok(k < rows.length, `line ${i} of ${lines.length} is past the end of the file`);
+    if (lines[i].notice) {
+      assert.ok(gap, `a notice where nothing may be left out, line ${i}`);
+      while (k < rows.length && !pieces([text(lines[i + 1])], rows[k], false)) k++;
+      i++;
+      k--;
+      continue;
+    }
+    let m = 1;
+    for (; i + m <= lines.length && m <= 4; m++) {
+      if (m > 1 && !lines[i + m - 1].cont) m = 5;
+      else if (pieces(lines.slice(i, i + m).map(text), rows[k], i + m === lines.length)) break;
+    }
+    assert.ok(m <= 4 && i + m <= lines.length,
+      `line ${i} of ${lines.length}: ${JSON.stringify(lines.slice(i, i + 3))} is not ${JSON.stringify(decoder.decode(rows[k]))} (start ${stream.start})`);
+    i += m;
+  }
 }
 
-for (const [name, count, body] of [
-  ['cp866 output', 6000, Buffer.alloc(40, 0xe0)],
-  ['9000 short lines of cp866', 9000, Buffer.alloc(8, 0xe0)],
-  // cp1251 text with the closing quote after a letter: E2 BB is one U+FFFD for two bytes.
-  ['cp1251 output with quotes', 6000, Buffer.from([0xab, 0xef, 0xf0, 0xe8, 0xe2, 0xbb, 0x20, 0xe2, 0xbb, 0x31])],
-]) {
-  test(`positions come from the replies of the service: ${name}`, async () => {
-    const { file, at } = rawLines(count, body);
-    const journal = createJournal({ rpc: rawService(file), project: 'p', run_id: 'r' });
-    await journal.refresh();
-    const stream = journal.streams.stdout;
-    const numbers = () => shown(stream).map((l) => Number(l.text.slice(0, 5)));
-    const check = () => {
-      const n = numbers();
-      assert.ok(n.every((v, i) => i === 0 || v === n[i - 1] + 1), `a hole or a repeat: ${n.slice(0, 3)}`);
-      assert.ok(stream.start <= stream.end && stream.end <= file.length, `${stream.start} ${stream.end}`);
-      assert.equal(stream.start, at[n[0]]);
-    };
-    assert.equal(stream.end, file.length);
-    check();
-    for (let i = 0; i < 20 && backRequest(stream); i++) {
-      const first = numbers()[0];
-      await journal.older('stdout');
-      assert.ok(numbers()[0] < first, `"show more" did nothing at ${stream.start}`);
-      check();
-    }
-    assert.equal(numbers()[0], 0);
-    assert.equal(stream.start, 0);
-  });
+/** Shows more until the start of the file; every click moves the start back. */
+async function backToStart(journal, bytes, options) {
+  const stream = journal.streams.stdout;
+  check(stream, bytes, options);
+  let clicks = 0;
+  while (backRequest(stream)) {
+    const before = stream.start;
+    await journal.older('stdout');
+    assert.ok(stream.start < before, `"show more" did nothing at ${before}`);
+    assert.ok(shown(stream).length <= MAX_LINES);
+    check(stream, bytes, options);
+    clicks++;
+  }
+  assert.equal(stream.start, 0);
+  return clicks;
 }
+
+const cases = [
+  ['cp866 Russian text', () => file(9000, (i) => encode(`${i} ${words(2, 9)}`, 866))],
+  ['cp1251 Russian text', () => file(9000, (i) => encode(`${i} ${words(2, 9)}`, 1251))],
+  ['cp866 long lines', () => file(3000, (i) => encode(`${i} ${words(10, 40)}`, 866))],
+  ['9000 short lines of cp866', () => file(9000, (i) => encode(`${i} \u0442\u0430`, 866))],
+  ['UTF-8 and cp866 in one line', () => file(9000, (i) => Buffer.concat([Buffer.from(`${i} ${words(1, 3)} `), encode(words(1, 3), 866), Buffer.from(' ok')]))],
+  ['UTF-8 and cp866 in turn', () => file(9000, (i) => (Math.floor(i / 300) % 2 ? encode(`${i} ${words(2, 9)}`, 866) : Buffer.from(`${i} ${words(2, 9)}`)))],
+  ['broken sequences', () => file(9000, (i) => (random(4) ? Buffer.from(`${i} ${words(2, 9)}`) : Buffer.concat([Buffer.from(`${i} x `), Buffer.from([0xe2, 0xbb, 0x20, 0xf0, 0x9f, 0x98]), Buffer.from(' y')])))],
+];
+for (const [name, make] of cases) {
+  for (const s of [1, 2]) {
+    test(`exact positions back to the start of the file: ${name}, seed ${s}`, async () => {
+      seed = s;
+      const bytes = make();
+      const short = s === 2 ? (n) => (random(3) ? n : 1 + random(n)) : null;
+      const journal = createJournal({ rpc: rawService({ file: bytes }, { short }).rpc, project: 'p', run_id: 'r' });
+      await journal.refresh();
+      if (!short) assert.equal(journal.streams.stdout.next, bytes.length);
+      assert.ok(await backToStart(journal, bytes) > 0);
+    });
+  }
+}
+
+test('exact positions while following a cp866 log that grows', async () => {
+  seed = 3;
+  const bytes = file(6000, (i) => encode(`${i} ${words(2, 9)}`, 866));
+  const state = { file: bytes, size: 1000, done: false };
+  const journal = createJournal({ rpc: rawService(state).rpc, project: 'p', run_id: 'r' });
+  await journal.refresh();
+  while (state.size < bytes.length) {
+    state.size = Math.min(bytes.length, state.size + 500 + random(20_000));
+    await journal.refresh();
+    check(journal.streams.stdout, bytes.subarray(0, journal.streams.stdout.next));
+    assert.ok(shown(journal.streams.stdout).length <= MAX_LINES);
+  }
+  state.done = true;
+  await journal.refresh();
+  assert.ok(journal.streams.stdout.complete);
+  await backToStart(journal, bytes);
+});
+
+test('a chunk of more lines than the window with no exact place: its last lines under a notice', async () => {
+  const bytes = file(3000, (i) => encode(`${i} \u0442\u0430`, 866));
+  const reply = (await rawService({ file: bytes }).rpc('logs', { stream: 'stdout', offset: 0, max_bytes: bytes.length })).result;
+  const stream = createStream();
+  tail(stream, reply, 1000);
+  assert.equal(stream.start, 0);
+  assert.equal(stream.lines.length, 1000);
+  const list = shown(stream, 'NOTICE');
+  assert.equal(list[0].text, 'NOTICE');
+  assert.equal(list[1].text, clean(decoder.decode(encode('2000 \u0442\u0430', 866))));
+  check(stream, bytes, { gap: true });
+  // The same chunk read back: refused without `skip`, then shown the same way.
+  const later = createStream();
+  const after = (await rawService({ file: Buffer.concat([bytes, Buffer.from('end\n')]) }).rpc('logs', { stream: 'stdout', tail_bytes: 4 })).result;
+  tail(later, after, 1000);
+  assert.equal(later.start, bytes.length);
+  assert.equal(prepend(later, reply, 1000, false), -3000);
+  assert.equal(later.start, bytes.length);
+  assert.equal(prepend(later, reply, 1000), 1000);
+  assert.equal(later.start, 0);
+  check(later, Buffer.concat([bytes, Buffer.from('end\n')]), { gap: true });
+});
+
+test('the journal reads a smaller chunk rather than leave lines out', async () => {
+  seed = 5;
+  const bytes = file(9000, (i) => encode(`${i} \u0442\u0430`, 866));
+  const { rpc, calls } = rawService({ file: bytes });
+  const journal = createJournal({ rpc, project: 'p', run_id: 'r' });
+  await journal.refresh();
+  assert.equal(journal.streams.stdout.gap, null);
+  assert.ok(calls.filter((c) => c.tail_bytes !== undefined).length > 1);
+  await backToStart(journal, bytes);
+});
 
 test('a click on "show more" while a read is on its way is not lost', async () => {
   const files = { stdout: lines(0, 20_000) };

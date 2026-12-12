@@ -12,6 +12,8 @@ export function createCancelDialog({ strings }) {
   document.body.append(dialog);
   let done = null;
   let back = null;
+  // A notice that came while a question about another run was open: it is shown when that one closes.
+  let waiting = null;
   dialog.addEventListener('close', () => {
     const then = done;
     done = null;
@@ -20,9 +22,14 @@ export function createCancelDialog({ strings }) {
     if (back && (!active || active === document.body || dialog.contains(active))) back();
     back = null;
     if (dialog.returnValue === 'confirm') then?.();
+    if (waiting && !dialog.open) {
+      const { notice, returned } = waiting;
+      waiting = null;
+      api.tell(notice, returned);
+    }
   });
 
-  return {
+  const api = {
     /** `returned`: puts the focus back where the question came from, if it was lost. */
     ask(question, agreed, returned = null) {
       if (dialog.open) return;
@@ -52,7 +59,10 @@ export function createCancelDialog({ strings }) {
     },
     /** Only the notice, without a question before it: the run changed as it was being cancelled. */
     tell(notice, returned = null) {
-      if (dialog.open) return;
+      if (dialog.open) {
+        waiting = { notice, returned };
+        return;
+      }
       back = returned;
       confirm.hidden = false;
       done = null;
@@ -67,4 +77,5 @@ export function createCancelDialog({ strings }) {
     },
     isOpen: () => dialog.open,
   };
+  return api;
 }
