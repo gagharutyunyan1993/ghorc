@@ -127,6 +127,29 @@ fn quote_arg(s: &str) -> String {
     out + &"\\".repeat(slashes) + "\""
 }
 
+/// The arguments of a command line that `quote_arg` made: backslashes count only before a quote.
+fn split_args(line: &str) -> Vec<String> {
+    let (mut words, mut word, mut slashes, mut quoted) = (Vec::new(), None::<String>, 0, false);
+    // The last space ends the last word.
+    for c in line.chars().chain([' ']) {
+        if c == '\\' {
+            slashes += 1;
+            continue;
+        }
+        let kept = if c == '"' { slashes / 2 } else { slashes };
+        if kept > 0 || c == '"' {
+            *word.get_or_insert_default() += &"\\".repeat(kept);
+        }
+        match c {
+            '"' if slashes % 2 == 0 => quoted = !quoted,
+            ' ' | '\t' if !quoted => words.extend(word.take()),
+            _ => word.get_or_insert_default().push(c),
+        }
+        slashes = 0;
+    }
+    words
+}
+
 fn xml(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -247,17 +270,14 @@ fn task_pipe(task: &str) -> Result<String, String> {
     };
     let args = exec.split_once("<Arguments>").map_or("", |(_, a)| a);
     let args = args.split_once("</Arguments>").map_or("", |(a, _)| a);
-    // Back from `xml` and `quote_arg`: a whole argument is quoted, a quote inside it is `\"`.
-    let line = args.replace("&quot;", "\"").replace("&amp;", "&");
-    let line = line.replace(r"\\", "\u{2}").replace(r#"\""#, "\u{1}");
-    let mut words = line.split('"').enumerate().flat_map(|(i, s)| match i % 2 {
-        0 => s.split_whitespace().collect(),
-        _ => vec![s],
-    });
-    let pipe = match words.any(|w| w == "--pipe") {
-        true => words.next().unwrap_or("").replace('\u{2}', r"\\"),
-        false => transport::pipe_name(),
-    };
+    // Back from `xml`, then from `quote_arg`.
+    let line = args.replace("&quot;", "\"").replace("&lt;", "<");
+    let line = line.replace("&gt;", ">").replace("&amp;", "&");
+    let mut words = split_args(&line).into_iter();
+    if !words.any(|w| w == "--pipe") {
+        return Ok(transport::pipe_name());
+    }
+    let pipe = words.next().unwrap_or_default();
     // The console code page of `schtasks` does not keep every character.
     match pipe.is_ascii() {
         true => Ok(pipe),
@@ -511,6 +531,21 @@ mod tests {
         assert_eq!(quote_arg("a b"), "\"a b\"");
         assert_eq!(quote_arg(r#"["x","y"]"#), r#""[\"x\",\"y\"]""#);
         assert_eq!(quote_arg("C:\\dir with\\"), "\"C:\\dir with\\\\\"");
+    }
+
+    #[test]
+    fn quoted_arguments_are_read_back() {
+        let words = [
+            "--pipe",
+            r"\\.\pipe\a b\",
+            r"\\.\pipe\ab\",
+            r#"a "b" c\\"#,
+            r#"x\"y"#,
+            "",
+            "&<>",
+        ];
+        let line = words.map(quote_arg).join(" ");
+        assert_eq!(split_args(&line), words);
     }
 
     #[test]

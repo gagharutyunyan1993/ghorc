@@ -672,3 +672,55 @@ fn uninstall_without_a_named_pipe_asks_the_service_where_its_task_says() {
     mute(&pipe);
     refused("no answer on");
 }
+
+#[test]
+fn uninstall_takes_a_default_pipe_of_any_user_name() {
+    let prefix = format!("ghorc-test-cyr-{}", std::process::id());
+    let _tasks = Tasks(prefix.clone());
+    // `install` wants `--pipe` for a test prefix, so the task without one is made by hand.
+    let task = format!("{prefix}-daemon");
+    let run = "cmd.exe /c exit 0";
+    let made = schtasks(&[
+        "/create", "/tn", &task, "/tr", run, "/sc", "once", "/st", "00:00", "/f",
+    ]);
+    assert!(made.status.success(), "{made:?}");
+    // A Cyrillic account that is not there: nothing listens on its pipe.
+    let user = format!("ghorc-test-\u{413}\u{430}-{}", std::process::id());
+    let out = Command::new(GHORC)
+        .args(["uninstall", "--prefix", &prefix])
+        .env_remove("GHORC_PIPE")
+        .env("USERNAME", user)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(!task_exists(&task));
+}
+
+#[test]
+fn uninstall_reads_a_pipe_with_a_space_and_a_last_backslash() {
+    let prefix = format!("ghorc-test-odd-{}", std::process::id());
+    let _tasks = Tasks(prefix.clone());
+    let pipe = format!(r"{} b\", pipe_of("odd"));
+    let home = dir("odd-home");
+    let opts = ["--prefix", &prefix, "--home", &home.to_string_lossy()];
+    let alarm = noop();
+    let opts = [&opts[..], &["--alarm-cmd", &alarm, "--pipe", &pipe]].concat();
+    let out = tool(GHORC, &[&["install"], &opts[..]].concat(), &[]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    // Only a name read right finds what listens there: else the tasks would go.
+    mute(&pipe);
+    let out = Command::new(GHORC)
+        .args(["uninstall", "--prefix", &prefix])
+        .env_remove("GHORC_PIPE")
+        .env(
+            "USERNAME",
+            format!("ghorc-test-nobody-{}", std::process::id()),
+        )
+        .stdin(Stdio::null())
+        .output()
+        .expect("run");
+    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(said.contains(&format!("no answer on {pipe} (")), "{said}");
+}
