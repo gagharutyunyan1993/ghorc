@@ -49,10 +49,12 @@ Function GhorcGuiInit
 FunctionEnd
 
 ; "Uninstall" on the maintenance page runs the old uninstaller in place, as a reinstall does: when the
-; installer closes without having put the window back, it was a removal.
+; installer closes without having put the window back, it was a removal. An update into another directory
+; also leaves the old one empty: the window is then in $INSTDIR, and that is no removal.
 Function .onGUIEnd
   ${If} $GhorcInstalled != ""
   ${AndIfNot} ${FileExists} "$GhorcInstalled\ghorc-app.exe"
+  ${AndIfNot} ${FileExists} "$INSTDIR\ghorc-app.exe"
     !insertmacro GHORC_FORGET
   ${EndIf}
 FunctionEnd
@@ -65,6 +67,31 @@ FunctionEnd
     RMDir $INSTDIR
     !insertmacro GHORC_DIR
     SetOutPath $INSTDIR
+  ${EndIf}
+!macroend
+
+; The builds that were named ghorc-app have an entry, files and shortcuts of that name. They go, except
+; files in this very directory and files of such a window still running (its entry then stays too).
+Var GhorcOld
+!macro NSIS_HOOK_POSTINSTALL
+  ReadRegStr $GhorcOld HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ghorc-app" "InstallLocation"
+  ${If} $GhorcOld != ""
+    ; Written in quotes.
+    StrCpy $GhorcOld $GhorcOld -1 1
+    ${If} $GhorcOld != $INSTDIR
+      Delete "$GhorcOld\ghorc-app.exe"
+      Delete "$GhorcOld\uninstall.exe"
+      RMDir "$GhorcOld"
+    ${EndIf}
+    ${If} $GhorcOld == $INSTDIR
+    ${OrIfNot} ${FileExists} "$GhorcOld\ghorc-app.exe"
+      DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ghorc-app"
+      Delete "$SMPROGRAMS\ghorc-app.lnk"
+      Delete "$DESKTOP\ghorc-app.lnk"
+      DeleteRegValue HKCU "Software\ghorc\ghorc-app" ""
+      DeleteRegValue HKCU "Software\ghorc\ghorc-app" "Installer Language"
+      DeleteRegKey /ifempty HKCU "Software\ghorc\ghorc-app"
+    ${EndIf}
   ${EndIf}
 !macroend
 

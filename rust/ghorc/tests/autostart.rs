@@ -225,6 +225,32 @@ fn a_starting_service_and_a_drained_one_are_not_told_dead() {
 }
 
 #[test]
+fn the_start_is_found_after_its_warnings_and_in_the_cut_off_log() {
+    let rig = Rig::new("warned");
+    let log = rig.home.join("service.log");
+    let at = |ago_ms: u64| rfc3339(now_ms() - ago_ms);
+    let start = format!(
+        "{} start pid=1 Boot\n{} warning: low memory\n",
+        at(5_000),
+        at(4_000)
+    );
+    // The warnings come after the start line: the service is still starting.
+    std::fs::write(&log, &start).unwrap();
+    assert_eq!(rig.check().status.code(), Some(0));
+    assert_eq!(rig.api.count(), 0, "told while it starts, after a warning");
+    // The log was cut right after the start: the start and its warning are in `service.log.1`.
+    std::fs::write(rig.home.join("service.log.1"), &start).unwrap();
+    std::fs::write(&log, format!("{} run r1 queued\n", at(3_000))).unwrap();
+    assert_eq!(rig.check().status.code(), Some(0));
+    assert_eq!(rig.api.count(), 0, "told while it starts, after a cut");
+    let home = rig.home.to_string_lossy();
+    let args = ["doctor", "--home", &home, "--pipe", &rig.pipe];
+    let out = tool(GHORC, &args, &[("USERPROFILE", &rig.profile)]);
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(said.contains("FAIL service warning: low memory"), "{said}");
+}
+
+#[test]
 fn a_state_directory_that_cannot_be_made_still_gets_the_alarm_without_a_stamp() {
     let rig = Rig::new("nodir");
     // Its parent is a file.

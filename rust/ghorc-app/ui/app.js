@@ -21,7 +21,7 @@ async function open() {
   await appWindow.show();
   await appWindow.unminimize();
   await appWindow.setFocus();
-  poller.shown();
+  poller.shown().catch((e) => console.error(e));
 }
 
 const question = document.getElementById('quit');
@@ -64,6 +64,8 @@ const poller = createPoller({
   onChange: () => main.render(),
   onEvent: (event) => toaster.event(event),
 });
+// Rust shows the window itself on a second start of the app (main.rs, `show`).
+window.__TAURI__.event.listen('shown', () => poller.shown().catch((e) => console.error(e)));
 const main = createMain(document.getElementById('screen'), { poll: poller.state, strings });
 
 function refresh() {

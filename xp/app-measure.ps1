@@ -3,15 +3,16 @@
 # + its msedgewebview2.exe. CPU: share of one core. Poll: intervals between the `rpc status` lines of the
 # window journal (GHORC_APP_TRACE). The result is printed and kept in <Out>\result.txt.
 # No other ghorc-app may run (a second start hands over to it). The first start of the window sets the
-# autostart entry and makes a WebView2 profile: both are removed at the end unless they were there before.
-# Nothing is killed: the app gets WM_ENDSESSION (app-end.ps1, it exits with 0), the service is drained.
+# autostart entry (Run and StartupApproved\Run) and makes a WebView2 profile: all are removed at the end, also
+# after an error, unless they were there before. Nothing is killed: the app gets WM_ENDSESSION (app-end.ps1,
+# it exits with 0), the service is drained; one that does not leave is named with its PID.
 #   -Visible   the window shown (default: --tray, hidden)
 #   -Load      3 tasks printing 50 lines/s (projects vids-1..3: the service runs one per project) and the
 #              heartbeat of vids-1; at the end a heartbeat of an idle engine raises engine_idle and the toast
 #              Windows took is read next to alert_raised (needs the installed copy, window hidden)
-#   -Opens N   no sampling: N cold starts and N times "show the hidden window" by a second start. The window
-#              learns of that only by its own question, up to 10 s later: the click on the tray icon, which
-#              the page serves itself, is not measured here
+#   -Opens N   no sampling: N cold starts and N times "show the hidden window" by a second start (Rust shows
+#              it and tells the page by the event `shown`). The click on the tray icon, which the page serves
+#              itself, is not measured here. A try not seen in 15 s is a failure, not part of the median
 param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$Bin,
@@ -28,10 +29,13 @@ if (Test-Path $Out) { throw "$Out exists: give a new directory" }
 if (Get-Process ghorc-app -ErrorAction SilentlyContinue) { throw 'a ghorc-app already runs' }
 $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $hadRun = $null -ne (Get-ItemProperty $run).'ghorc-app'
+$approved = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+$hadApproved = $null -ne (Get-ItemProperty $approved -ErrorAction SilentlyContinue).'ghorc-app'
 $profileDir = "$env:LOCALAPPDATA\dev.ghorc.desktop"
 $hadProfile = Test-Path $profileDir
 function Restore-Machine {
     if (-not $hadRun) { Remove-ItemProperty $run 'ghorc-app' -ErrorAction SilentlyContinue }
+    if (-not $hadApproved) { Remove-ItemProperty $approved 'ghorc-app' -ErrorAction SilentlyContinue }
     if (-not $hadProfile) { Start-Sleep 3; Remove-Item -LiteralPath $profileDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 New-Item -ItemType Directory -Force "$Out\home" | Out-Null
@@ -79,10 +83,17 @@ function Wait-Shown([int]$Id, [DateTimeOffset]$From) {
     [pscustomobject]@{ visible = $seen; list = -1 }
 }
 
-function Get-Median($Values) { $s = @($Values | Sort-Object); $s[[int][math]::Floor($s.Count / 2)] }
+# Of the tries that were seen; -1 (not seen in 15 s) is counted apart as a failure.
+function Get-Median($Values) {
+    $s = @($Values | Where-Object { $_ -ge 0 } | Sort-Object)
+    if ($s.Count -eq 0) { return 'none' }
+    $s[[int][math]::Floor($s.Count / 2)]
+}
 
+$app = $null
 $service = Start-Process "$Bin\ghorcd.exe" -ArgumentList '--idle-after-s', '30', '--min-free-memory-mib', '0', '--alarm-cmd', '"[\"cmd.exe\",\"/c\",\"exit\",\"0\"]"' -PassThru -WindowStyle Hidden
 Start-Sleep 2
+try {
 
 if ($Opens -gt 0) {
     $cold = @(foreach ($i in 1..$Opens) {
@@ -109,10 +120,10 @@ if ($Opens -gt 0) {
     foreach ($pair in @(@('cold start', $cold), @('show the hidden window', $warm))) {
         foreach ($what in 'visible', 'list') {
             $v = @($pair[1] | ForEach-Object { $_.$what })
-            Say "$($pair[0]) until $what, ms: median $(Get-Median $v) of $($v -join ' ') (-1: not in 15 s)"
+            $failed = @($v | Where-Object { $_ -lt 0 }).Count
+            Say "$($pair[0]) until $what, ms: median $(Get-Median $v) of $($v -join ' '); failed (not in 15 s): $failed of $($v.Count)"
         }
     }
-    Restore-Machine
     return
 }
 
@@ -202,4 +213,13 @@ $t = @($lines | Where-Object { $_ -match ' rpc status' } |
     ForEach-Object { [DateTimeOffset]::Parse(($_ -split ' ')[0]).ToUnixTimeMilliseconds() })
 $d = @(@(for ($i = 1; $i -lt $t.Count; $i++) { $t[$i] - $t[$i - 1] }) | Sort-Object)
 Say "status intervals: $($d.Count), median $($d[[int][math]::Floor($d.Count / 2)]) ms, max $($d[-1]) ms"
-Restore-Machine
+
+} finally {
+    # After an error too: the window, the service of its own and the autostart entry do not stay.
+    if ($app -and -not $app.HasExited) { & "$PSScriptRoot\app-end.ps1" -Id $app.Id | Out-Null }
+    if (-not $service.HasExited) {
+        & "$Bin\ghorc.exe" drain | Out-Null
+        if (-not $service.WaitForExit(30000)) { Say "the service of this run did not leave: PID $($service.Id)" }
+    }
+    Restore-Machine
+}

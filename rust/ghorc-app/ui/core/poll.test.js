@@ -59,9 +59,17 @@ test('a hidden window is asked about rarely; the page showing it starts the list
   await run(60);
   assert.equal(asked, 6);
   methods.push('shown');
-  poller.shown();
-  await run(2);
+  await poller.shown();
   assert.equal(methods.filter((m) => m === 'list').length, 1);
+});
+
+test('a window just shown gets status and the list at once, without waiting for a tick', async () => {
+  const { world, run, poller, made } = setup();
+  await run(31);
+  const before = [made('status').length, made('list').length];
+  world.visible = true;
+  await poller.shown();
+  assert.deepEqual([made('status').length, made('list').length], [before[0] + 1, before[1] + 1]);
 });
 
 test('the status interval is 2 s while hidden and 1 s while visible', async () => {
@@ -71,8 +79,9 @@ test('the status interval is 2 s while hidden and 1 s while visible', async () =
   const gaps = () => [...new Set(times.splice(0).map((t, i, all) => t - all[i - 1]).slice(1))];
   await run(60);
   assert.deepEqual(gaps(), [2000]);
-  poller.shown();
   world.visible = true;
+  await poller.shown();
+  times.splice(0);
   await run(20);
   assert.deepEqual(gaps(), [1000]);
 });
@@ -159,7 +168,7 @@ test('finished runs do not count: the list asks for the active states only', asy
     result: { runs: runs.filter((r) => !states || states.includes(r.state)) },
   });
   world.visible = true;
-  poller.shown();
+  await poller.shown();
   await run(3);
   assert.equal(level(poller.state, world.t).seen.closing.left, 5);
 });
@@ -187,7 +196,7 @@ test('finished runs are asked for apart, after the active ones', async () => {
     result: { runs: [{ project: 'p', run_id: states?.[0] === 'finished' ? 'done' : 'live' }] },
   });
   world.visible = true;
-  poller.shown();
+  await poller.shown();
   await run(1);
   assert.deepEqual([poller.state.list.runs[0].run_id, poller.state.finished?.runs[0].run_id], ['live', 'done']);
 });
