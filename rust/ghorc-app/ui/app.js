@@ -32,6 +32,8 @@ const { autostart, process, notification } = window.__TAURI__;
 const appWindow = window.__TAURI__.window.getCurrentWindow();
 
 const darkTheme = window.matchMedia('(prefers-color-scheme: dark)');
+// A contrast theme of Windows. Under it the colour scheme above follows the background of that theme.
+const forcedColors = window.matchMedia('(forced-colors: active)');
 
 async function open() {
   await appWindow.show();
@@ -66,7 +68,7 @@ const tray = createTray({
   open,
   quit,
   setup,
-  look: () => ({ dark: darkTheme.matches, scale: window.devicePixelRatio }),
+  look: () => ({ dark: darkTheme.matches, scale: window.devicePixelRatio, contrast: forcedColors.matches }),
   failed: (e) => console.error(e),
 });
 
