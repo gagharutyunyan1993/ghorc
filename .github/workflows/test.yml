@@ -114,10 +114,10 @@ jobs:
           # git grep exits 0 on a match, 1 on none and above 1 when it failed (a locale without UTF-8, a bad pattern): that
           # must fail the step, so its own status is read, not the status of the pipeline
           # docs/v2 and xp: v2 working docs, translated or removed before the merge into main
-          # rust/ghorc-app/ui/strings.json: the string table of the window, a permanent exception (not translated away)
+          # rust/ghorc-app/ui/strings.ru.json: the Russian string table of the window, a permanent exception (not translated away)
           # *.ico and the README picture logo.png: binary, their bytes can read as Cyrillic
           set +e
-          hits=$(git grep -nP '[\x{0400}-\x{04FF}]' -- . ':!.github' ':(exclude,glob)evals/**/prompt.md' ':(exclude)docs/v2/' ':(exclude)xp/' ':(exclude)rust/ghorc-app/ui/strings.json' ':(exclude,glob)**/*.ico' ':(exclude)rust/ghorc-app/icons/logo.png')
+          hits=$(git grep -nP '[\x{0400}-\x{04FF}]' -- . ':!.github' ':(exclude,glob)evals/**/prompt.md' ':(exclude)docs/v2/' ':(exclude)xp/' ':(exclude)rust/ghorc-app/ui/strings.ru.json' ':(exclude,glob)**/*.ico' ':(exclude)rust/ghorc-app/icons/logo.png')
           status=$?
           set -e
           if [ "$status" -gt 1 ]; then

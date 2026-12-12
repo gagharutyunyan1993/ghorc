@@ -195,7 +195,7 @@ const CYRILLIC_ALLOWED = [
   /^skills\/methodology-driven-thinking\/SKILL\.md:\d+:when_to_use: /,
   /^agents\/(red-team-critic|evidence-scout)\.md:\d+:description: /,
   /^(docs\/v2|xp)\//, // v2 working docs, translated or removed before the merge into main
-  /^rust\/ghorc-app\/ui\/strings\.json:/, // the string table of the window, permanent
+  /^rust\/ghorc-app\/ui\/strings\.ru\.json:/, // the string table of the window, permanent
   /^[^:]+\.ico:\d+:/, // binary icons: their bytes can read as Cyrillic
   /^rust\/ghorc-app\/icons\/logo\.png:\d+:/, // the README picture, binary as well
 ];
@@ -244,7 +244,7 @@ test('the Cyrillic allowlist is narrow: it does not excuse other lines of the al
   assert.ok(!ok('docs/v2.md:1:x'));
   assert.ok(!ok('docs/a.md:1:x'));
   assert.ok(!ok('tests/xp/a.md:1:x'));
-  assert.ok(ok('rust/ghorc-app/ui/strings.json:3:x'));
+  assert.ok(ok('rust/ghorc-app/ui/strings.ru.json:3:x'));
   assert.ok(!ok('rust/ghorc-app/ui/app.js:3:x'));
   assert.ok(!CYRILLIC_ALLOWED[0].test('docs/prompt.md'));
   assert.ok(CYRILLIC_ALLOWED[0].test('evals/methodology/08-x/prompt.md'));

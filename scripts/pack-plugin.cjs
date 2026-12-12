@@ -92,7 +92,7 @@ const RELEASE_PARTS = [...PARTS, 'templates'];
 const RELEASE_SKIP = new Set([
   'agent-guard', 'capacity-guard', 'ci-retry-guard', 'comment-guard', 'context-guard', 'git-guard', 'heavy-check-guard',
   'read-guard', 'report-check', 'session-start', 'tabs-guard',
-  'check-skills', 'count-rust', 'make-app-icons', 'pack-plugin',
+  'build-release', 'check-binary-paths', 'check-skills', 'count-rust', 'make-app-icons', 'pack-plugin',
 ].map((name) => `scripts/${name}.cjs`));
 const MARKETPLACE = 'ghorc-v2';
 const BRANCH = 'release/2.0';

@@ -2,7 +2,7 @@
 // components only put these values into elements.
 import { alarmLine, DEAD_MS, level } from './level.js';
 import { runKey, stale } from './detail.js';
-import { clock, clockSeconds, fill, problemKey } from './tray.js';
+import { clock, clockSeconds, fill, form, problemKey } from './tray.js';
 
 export const FILTERS = ['all', 'attention', 'running', 'sessions', 'queued', 'finished'];
 const FINISHED_MS = 24 * 3_600_000;
@@ -22,18 +22,13 @@ export function span(ms, t) {
   return fill(t['time.hm'], { h: Math.floor(m / 60), m: String(m % 60).padStart(2, '0') });
 }
 
-/** The Russian plural: the key `name.one`, `name.few` or `name.many`. */
+/** The plural of the table's language: the key `name.one`, `name.few` or `name.many`. */
 export function plural(t, name, count, values = {}) {
-  const tens = count % 100;
-  const ones = count % 10;
-  let form = 'many';
-  if (ones === 1 && tens !== 11) form = 'one';
-  else if (ones >= 2 && ones <= 4 && (tens < 12 || tens > 14)) form = 'few';
-  return fill(t[`${name}.${form}`], { count, ...values });
+  return fill(t[`${name}.${form(t, count)}`], { count, ...values });
 }
 
 export const sessionProject = (s) => s.project || String(s.cwd).split(/[\\/]/).filter(Boolean).pop() || '';
-const gb = (mib) => String(Math.round((mib / 1024) * 10) / 10).replace('.', ',');
+const gb = (mib, t) => String(Math.round((mib / 1024) * 10) / 10).replace('.', t['format.decimal']);
 
 const state = (tone, icon, label) => ({ tone, icon, label });
 
@@ -75,7 +70,7 @@ function memory(run, t) {
   const limit = run.limits?.memory_mib;
   const used = run.state === 'finished' ? run.peak_memory_mib : run.memory_mib;
   if (used === undefined || !limit) return t['cell.none'];
-  return fill(t['cell.memory'], { used: gb(used), limit: gb(limit) });
+  return fill(t['cell.memory'], { used: gb(used, t), limit: gb(limit, t) });
 }
 
 /** Why a queued run waits, with the numbers the snapshot has. */
@@ -398,7 +393,7 @@ function verdict(answer, stopped, attention, now, t) {
     card.lines.push(
       first.kind === 'engine_idle'
         ? fill(t['verdict.stallIdle'], { ...first, time: clock(first.from) })
-        : fill(t[problemKey(first)] ?? t['problem.other'], first),
+        : fill(t[problemKey(first, t)] ?? t['problem.other'], first),
     );
     const alarm = alarmLine(first.notified, t);
     if (alarm) card.lines.push(alarm);

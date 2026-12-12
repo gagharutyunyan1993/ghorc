@@ -5,6 +5,8 @@
 ; Kept apart from installer-hooks.nsh: a test builds an installer of its own around this macro, with
 ; its own task names (rust/ghorc/tests/installer.rs).
 !include LogicLib.nsh
+; The messages in both languages, written from the string tables by nsis-strings.mjs.
+!include "${__FILEDIR__}\installer-strings.nsh"
 !ifndef GHORC_SERVICE_PREFIX
   !define GHORC_SERVICE_PREFIX "ghorc"
 !endif
@@ -22,6 +24,14 @@
   Abort
 !macroend
 
+; The text in the language of the installer: 1049 is Russian, anything else reads English.
+!macro GHORC_TEXT var name
+  StrCpy ${var} "${GHORC_EN_${name}}"
+  ${If} $LANGUAGE == 1049
+    StrCpy ${var} "${GHORC_RU_${name}}"
+  ${EndIf}
+!macroend
+
 !macro GHORC_STOP_SERVICE
   ${If} ${FileExists} "$INSTDIR\ghorc.exe"
     ; Without a service it says so and does nothing.
@@ -29,7 +39,9 @@
     Pop $R8
     Pop $R7
     ${If} $R8 != 0
-      !insertmacro GHORC_REFUSE 3 "The ghorc service was not stopped, no file was changed:$\r$\n$R7$\r$\nRun this again when its attempts have ended."
+      !insertmacro GHORC_TEXT $R6 NOT_STOPPED
+      !insertmacro GHORC_TEXT $R5 RUN_AGAIN
+      !insertmacro GHORC_REFUSE 3 "$R6$\r$\n$R7$\r$\n$R5"
     ${EndIf}
   ${EndIf}
   ; The process leaves a moment after its task: wait up to 20 s for the file to be writable.
@@ -44,7 +56,8 @@
       Sleep 500
     ${Next}
     ${If} $R9 > 40
-      !insertmacro GHORC_REFUSE 4 "ghorcd.exe is still running: run `ghorc drain`, wait until it ends, run this again. The service tasks are already removed: after the update run `ghorc install`."
+      !insertmacro GHORC_TEXT $R6 STILL_RUNNING
+      !insertmacro GHORC_REFUSE 4 "$R6"
     ${EndIf}
   ${EndIf}
 !macroend
