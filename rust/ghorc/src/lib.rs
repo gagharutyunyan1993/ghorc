@@ -14,6 +14,7 @@ pub mod pipe;
 pub mod proto;
 pub mod run;
 pub mod transport;
+pub mod update;
 
 /// Version of this binary.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

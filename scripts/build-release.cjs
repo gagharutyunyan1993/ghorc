@@ -49,7 +49,7 @@ async function build({ version, out }) {
   const ghorc = path.join(out, 'ghorc.exe');
   fs.copyFileSync(path.join(TARGET, 'ghorc.exe'), ghorc);
   fs.copyFileSync(setup, path.join(out, setupName));
-  const packed = await release({ version, out: path.join(out, 'pack'), bin: ghorc });
+  const packed = await release({ version, out: path.join(out, 'pack'), bin: ghorc, setup: path.join(out, setupName) });
 
   const unpacked = fs.mkdtempSync(path.join(os.tmpdir(), 'ghorc-build-'));
   try {

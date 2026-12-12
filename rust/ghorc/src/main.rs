@@ -14,6 +14,9 @@ fn main() {
     ) {
         std::process::exit(ghorc::autostart::main(&argv));
     }
+    if argv.first().map(String::as_str) == Some("update") {
+        std::process::exit(ghorc::update::main(&argv[1..]));
+    }
     if argv.first().map(String::as_str) == Some("daemon") {
         std::process::exit(ghorc::daemon::server::main(&argv[1..]));
     }

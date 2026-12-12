@@ -6,6 +6,8 @@ import { createPoller, TICK_MS } from './core/poll.js';
 import { actionTypes, createToaster, deliver } from './core/toast.js';
 import { createTray, firstRun, view } from './core/tray.js';
 import { createMain } from './screens/main.js';
+import { createBanner } from './components/update.js';
+import { createUpdater } from './core/update.js';
 
 // Both tables and the display language of Windows are set by Rust (strings.rs) before this module runs.
 const tables = window.GHORC_STRINGS;
@@ -98,13 +100,26 @@ if (sessionStorage.getItem(REOPEN_KEY)) {
   sessionStorage.removeItem(REOPEN_KEY);
   main.showSetup(true);
 }
+const updater = createUpdater({
+  invoke,
+  strings,
+  now: Date.now,
+  changed: () => banner.update(updater.model()),
+  failed: (e) => console.error(e),
+});
+const banner = createBanner({ start: () => updater.start() });
+document.getElementById('screen').prepend(banner.node);
+// The lines of `ghorc update`, and its end when it did not come to the installer (update.rs).
+window.__TAURI__.event.listen('update', (event) => updater.heard(event.payload));
+window.__TAURI__.event.listen('update-end', (event) => updater.ended(event.payload));
 // Rust shows the window itself on a second start of the app (main.rs, `show`).
 window.__TAURI__.event.listen('shown', () => poller.shown().catch((e) => console.error(e)));
 
 function refresh() {
   const now = Date.now();
   const answer = level(poller.state, now);
-  tray.update(view(answer, strings));
+  tray.update(view(updater.isRunning() ? { ...answer, level: 'updating' } : answer, strings));
+  updater.check(poller.state.snapshot?.daemon.version);
   const toasts = toaster.tick(poller.state, answer, now);
   listening
     .then(() => deliver(toasts, appWindow, (toast) => notification.sendNotification(toast)))

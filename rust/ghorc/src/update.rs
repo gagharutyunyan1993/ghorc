@@ -1,0 +1,419 @@
+//! `ghorc update` (docs/v2/update.md): the installer that lies beside this program replaces the
+//! installed service and window. The service is drained first; its attempts are waited for, never
+//! ended. Everything outside the pipe goes through `Step`, so that tests run no installer and no task.
+
+use std::io::Write;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CreateMutexW};
+
+use crate::VERSION;
+use crate::autostart::{ask, in_plugin_cache, quote_arg, task_exec};
+use crate::proto::{ENV_PIPE, exit};
+use crate::transport;
+
+/// How the lines begin that the window reads (`ghorc-app/ui/core/update.js`).
+pub const WAITING: &str = "waiting for the attempts: ";
+pub const INSTALLING: &str = "installing ghorc ";
+pub const BUSY: &str = "another ghorc update is running";
+pub const SETUP: &str = "ghorc-setup.exe";
+const TASK: &str = "ghorc-daemon";
+
+/// What the update does outside the pipe.
+#[derive(Debug)]
+pub enum Step<'a> {
+    /// `true`: there is an installed program, its shortcuts stay as they are.
+    Installer(bool),
+    /// The tasks of the installed program with these options of `ghorc install`, then its start.
+    Start(&'a [String]),
+    /// The window again.
+    Window,
+}
+
+/// The exit code of a step, or why it could not be started.
+pub type Exec<'a> = dyn FnMut(Step) -> Result<i32, String> + 'a;
+type Say<'a> = dyn FnMut(String) + 'a;
+
+pub struct Plan {
+    /// The name of the mutex that one update at a time holds.
+    pub lock: String,
+    pub pipe: String,
+    pub setup: PathBuf,
+    /// The install directory.
+    pub dir: PathBuf,
+    /// The options of `ghorc install`, or why those of the present service cannot be read.
+    pub options: Result<Vec<String>, String>,
+    pub force: bool,
+    pub relaunch: bool,
+    /// Between two looks at the attempts.
+    pub every: Duration,
+    /// For a drained service to leave and a started one to answer.
+    pub wait: Duration,
+}
+
+/// `X.Y.Z` or `X.Y.Z-rc.N` as a key to compare; anything else is not a version.
+fn key(v: &str) -> Option<[u32; 4]> {
+    let (core, rc) = match v.split_once("-rc.") {
+        Some((core, n)) => (core, n.parse().ok()?),
+        None => (v, u32::MAX),
+    };
+    let mut it = core.split('.').map(|n| n.parse::<u32>().ok());
+    let key = [it.next()??, it.next()??, it.next()??, rc];
+    it.next().is_none().then_some(key)
+}
+
+pub fn newer(a: &str, b: &str) -> bool {
+    matches!((key(a), key(b)), (Some(a), Some(b)) if a > b)
+}
+
+/// Where Claude Code keeps its plugins.
+pub fn config_dir() -> PathBuf {
+    let home = || Path::new(&std::env::var_os("USERPROFILE").unwrap_or_default()).join(".claude");
+    std::env::var_os("CLAUDE_CONFIG_DIR").map_or_else(home, PathBuf::from)
+}
+
+/// The newest ghorc plugin of the cache under `config` that carries the installer: its version and
+/// its `bin` directory.
+pub fn newest(config: &Path) -> Option<(String, PathBuf)> {
+    let dirs = |p: PathBuf| std::fs::read_dir(p).into_iter().flatten().flatten();
+    dirs(config.join("plugins").join("cache"))
+        .flat_map(|market| dirs(market.path().join("ghorc")))
+        .filter_map(|found| {
+            let name = found.file_name().into_string().ok()?;
+            let bin = found.path().join("bin");
+            let whole = bin.join(SETUP).is_file() && bin.join("ghorc.exe").is_file();
+            whole.then_some((key(&name)?, name, bin))
+        })
+        .max_by_key(|f| f.0)
+        .map(|(_, version, bin)| (version, bin))
+}
+
+/// What Ctrl+C says: empty until there is something that cannot be undone.
+static NOTE: Mutex<String> = Mutex::new(String::new());
+/// Above zero from the start of the installer to the start of the service: Ctrl+C is ignored.
+static DEAF: AtomicUsize = AtomicUsize::new(0);
+
+/// The mutex of the name, unless somebody has it; it lives as long as its handle.
+fn only_one(name: &str) -> Option<OwnedHandle> {
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated name, no security attributes; the handle made is owned here.
+    unsafe {
+        let made = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        let new = !made.is_null() && GetLastError() != ERROR_ALREADY_EXISTS;
+        let held = (!made.is_null()).then(|| OwnedHandle::from_raw_handle(made));
+        held.filter(|_| new)
+    }
+}
+
+fn note(text: &str) {
+    *NOTE.lock().unwrap_or_else(|e| e.into_inner()) = text.to_string();
+}
+
+fn hello(pipe: &str) -> Result<Option<Value>, String> {
+    ask(pipe, "hello", json!({}))
+}
+
+/// Until no attempt is starting or running. There is no time limit: they are never ended.
+fn wait_attempts(p: &Plan, say: &mut Say) {
+    let states = json!({"states": ["starting", "running"]});
+    let exe = std::env::current_exe().unwrap_or_default();
+    let again = format!("to continue: \"{}\" update", exe.display());
+    // Said before the first `list`, so that Ctrl+C has something to say from the `drain` on.
+    let mut line = "waiting for the attempts of the drained service".to_string();
+    let mut pause = Duration::ZERO;
+    loop {
+        note(&format!("the service is drained for good; {line}\n{again}"));
+        say(line);
+        sleep(pause);
+        pause = p.every;
+        line = match ask(&p.pipe, "list", states.clone()) {
+            // The drained service has left: nothing of it runs.
+            Ok(None) => return,
+            Ok(Some(list)) => {
+                let name = |r: &Value| format!("{}/{}", text(&r["project"]), text(&r["task"]));
+                let names = list["runs"].as_array().into_iter().flatten();
+                let names = names.map(name).collect::<Vec<_>>().join(", ");
+                if names.is_empty() {
+                    return;
+                }
+                format!("{WAITING}{names}")
+            }
+            Err(e) => format!("waiting: the service does not answer: {e}"),
+        };
+    }
+}
+
+fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or("?")
+}
+
+/// The `hello` of the service once it is what `wanted` says, or the last one when `wait` is over.
+fn hello_until(p: &Plan, wanted: impl Fn(Option<&Value>) -> bool) -> Option<Value> {
+    let end = Instant::now() + p.wait;
+    loop {
+        let found = hello(&p.pipe).ok().flatten();
+        if wanted(found.as_ref()) || Instant::now() >= end {
+            return found;
+        }
+        sleep(p.every.min(Duration::from_millis(500)));
+    }
+}
+
+fn running(h: Option<&Value>) -> bool {
+    h.is_some_and(|h| h["state"] == "running")
+}
+
+/// Registers the service of the installed program, starts it and waits for its `hello`.
+fn start(p: &Plan, options: &[String], exec: &mut Exec, say: &mut Say) -> Option<Value> {
+    match exec(Step::Start(options)) {
+        Ok(0) => {}
+        Ok(code) => say(format!("the start of the service ended with code {code}")),
+        Err(e) => say(e),
+    }
+    hello_until(p, running).filter(|h| running(Some(h)))
+}
+
+/// After a failed installer: the service that is there, started again if it does not serve.
+fn restore(p: &Plan, code: i32, options: &[String], exec: &mut Exec, say: &mut Say) {
+    // A drained service leaves by itself; its task cannot be started before that.
+    let found = hello_until(p, |h| h.is_none_or(|h| h["state"] != "draining"));
+    let back = found.filter(|h| running(Some(h)));
+    let back = back.or_else(|| start(p, options, exec, say));
+    let setup = p.setup.display();
+    say(match back {
+        Some(h) => format!("the service {} answers", text(&h["daemon_version"])),
+        None if code == 3 => format!("after its attempts: schtasks /run /tn {TASK}"),
+        None => format!("no service: run {setup} again, see docs/v2/update.md"),
+    });
+}
+
+fn refused(say: &mut Say, code: i32, why: String) -> i32 {
+    say(format!("not updated: {why}"));
+    code
+}
+
+/// The commands that finish an update whose installer has removed the tasks.
+fn by_hand(p: &Plan, options: &[String]) -> String {
+    let exe = p.dir.join("ghorc.exe");
+    let args: Vec<_> = options.iter().map(|o| quote_arg(o)).collect();
+    let (exe, args) = (exe.display(), args.join(" "));
+    format!("\"{exe}\" install {args}\nschtasks /run /tn {TASK}")
+}
+
+/// The whole update; returns the exit code.
+pub fn run(p: &Plan, exec: &mut Exec, say: &mut Say) -> i32 {
+    let Some(_one) = only_one(&p.lock) else {
+        say(BUSY.into());
+        return exit::LATER;
+    };
+    let service = match hello(&p.pipe) {
+        Ok(service) => service,
+        Err(e) => return refused(say, exit::LATER, format!("no answer: {e}")),
+    };
+    let old = service.as_ref().map(|h| text(&h["daemon_version"]));
+    let old = old.unwrap_or("none");
+    if old == VERSION {
+        let leaves = service.as_ref().is_some_and(|h| h["state"] == "draining");
+        say(if leaves {
+            format!(
+                "the service {VERSION} is drained and leaves after its attempts; then run `schtasks /run /tn {TASK}`"
+            )
+        } else {
+            format!("the service is already {VERSION}")
+        });
+        return exit::OK;
+    }
+    if newer(old, VERSION) && !p.force {
+        let why = format!("{old} is newer than {VERSION}; --force goes back");
+        return refused(say, exit::FAILED, why);
+    }
+    if !p.setup.is_file() {
+        let why = format!("no {}: run the plugin's bin\\ghorc.exe", p.setup.display());
+        return refused(say, exit::FAILED, why);
+    }
+    let options = match &p.options {
+        Ok(options) => options,
+        Err(e) => return refused(say, exit::FAILED, e.clone()),
+    };
+    if service.is_some() {
+        // A lost answer of `drain` does not say that it was not applied.
+        if let Err(e) = ask(&p.pipe, "drain", json!({}))
+            && hello(&p.pipe).map_or(true, |h| running(h.as_ref()))
+        {
+            return refused(say, exit::LATER, e);
+        }
+        wait_attempts(p, say);
+    }
+    note(&format!(
+        "the installer goes on by itself; once it has ended run:\n{}",
+        by_hand(p, options)
+    ));
+    DEAF.fetch_add(1, SeqCst);
+    say(format!("{INSTALLING}{VERSION}"));
+    let installed = p.dir.join("ghorc.exe").is_file();
+    let code = exec(Step::Installer(installed)).unwrap_or_else(|e| {
+        say(e);
+        -1
+    });
+    let done = if code == 0 {
+        let now = start(p, options, exec, say);
+        let now = now
+            .as_ref()
+            .map_or("nothing", |h| text(&h["daemon_version"]));
+        say(if now == VERSION {
+            format!("updated: {old} -> {VERSION}, the service answers")
+        } else {
+            format!("installed {VERSION}, but the service answers {now}: see `ghorc doctor`")
+        });
+        now == VERSION
+    } else {
+        say(match code {
+            3 => "code 3: the service was not stopped (attempts, or it cannot be read)".into(),
+            4 => "code 4: ghorcd.exe stayed busy for 20 s; the service tasks were removed".into(),
+            n => format!("the installer failed with code {n}"),
+        });
+        restore(p, code, options, exec, say);
+        false
+    };
+    DEAF.fetch_sub(1, SeqCst);
+    if p.relaunch
+        && let Err(e) = exec(Step::Window)
+    {
+        say(e);
+    }
+    if done { exit::OK } else { exit::FAILED }
+}
+
+/// `update --check`: the version this program would install against the one that serves.
+pub fn check(p: &Plan, say: &mut Say) -> i32 {
+    let found = hello(&p.pipe).ok().flatten();
+    let service = found.as_ref().map(|h| text(&h["daemon_version"]));
+    let installer = p.setup.is_file();
+    let update = installer && service != Some(VERSION) && !newer(service.unwrap_or(""), VERSION);
+    say(
+        json!({"available": VERSION, "service": service, "installer": installer, "update": update})
+            .to_string(),
+    );
+    exit::OK
+}
+
+/// Runs a program and passes its output on through ours: a closed window must not make it fail.
+fn command(exe: &Path, args: &[&str]) -> Result<i32, String> {
+    // A console of its own: Ctrl+C in ours does not reach it.
+    let mut child = Command::new(exe);
+    child.args(args).creation_flags(CREATE_NO_WINDOW);
+    let out = child.stdin(Stdio::null()).output();
+    let out = out.map_err(|e| format!("{} cannot be started: {e}", exe.display()))?;
+    let _ = std::io::stdout().write_all(&[out.stdout, out.stderr].concat());
+    Ok(out.status.code().unwrap_or(-1))
+}
+
+/// The real steps: the installer, the installed program, the scheduler.
+fn step(p: &Plan, step: Step) -> Result<i32, String> {
+    match step {
+        Step::Installer(update) => {
+            // The window closes itself on the line before this; the installer would end it anyway.
+            if p.relaunch {
+                sleep(Duration::from_secs(2));
+            }
+            let args: &[&str] = if update { &["/S", "/UPDATE"] } else { &["/S"] };
+            command(&p.setup, args)
+        }
+        Step::Start(options) => {
+            let mut args = vec!["install"];
+            args.extend(options.iter().map(String::as_str));
+            let registered = command(&p.dir.join("ghorc.exe"), &args);
+            // A task that could not be written anew may still be there: started all the same.
+            let started = command(Path::new("schtasks"), &["/run", "/tn", TASK]);
+            registered.and_then(|code| if code == 0 { started } else { Ok(code) })
+        }
+        Step::Window => {
+            let mut window = Command::new(p.dir.join("ghorc-app.exe"));
+            window
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            window.spawn().map_err(|e| format!("the window: {e}"))?;
+            Ok(0)
+        }
+    }
+}
+
+pub extern "system" fn interrupted(event: u32) -> i32 {
+    // 0 and 1 are Ctrl+C and Ctrl+Break; a closed console ends the process whatever is answered.
+    if event <= 1 && DEAF.load(SeqCst) > 0 {
+        return 1;
+    }
+    let note = NOTE.lock().unwrap_or_else(|e| e.into_inner());
+    if !note.is_empty() {
+        let _ = writeln!(std::io::stdout(), "\ninterrupted: {note}");
+    }
+    0 // the default handler ends the process
+}
+
+pub fn main(args: &[String]) -> i32 {
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let known = ["--yes", "--force", "--relaunch-window", "--check", "--json"];
+    if args.iter().any(|a| !known.contains(&a.as_str())) {
+        eprintln!(
+            "usage: ghorc update [--yes] [--force] [--relaunch-window] | update --check [--json]"
+        );
+        return exit::USAGE;
+    }
+    let task = task_exec(TASK);
+    // The console code page of `schtasks` does not keep every character.
+    let options = match &task {
+        Ok((_, args)) if args.iter().all(|a| a.is_ascii()) => Ok(args.clone()),
+        Ok(_) => Err(format!("{TASK} has unreadable options: update by hand")),
+        Err(_) => Ok(Vec::new()),
+    };
+    let missing = task.is_err();
+    let named = options
+        .iter()
+        .flat_map(|o| o.windows(2))
+        .find(|w| w[0] == "--pipe");
+    let pipe = match named {
+        Some(w) if std::env::var_os(ENV_PIPE).is_none_or(|v| v.is_empty()) => w[1].clone(),
+        _ => transport::pipe_name(),
+    };
+    // Where the service of the task lives, unless that is a plugin cache or cannot be read.
+    let dir = task
+        .ok()
+        .and_then(|(exe, _)| Some(Path::new(&exe).parent()?.to_path_buf()));
+    let dir = dir.filter(|d| d.join("ghorc.exe").is_file() && !in_plugin_cache(d));
+    let local = std::env::var_os("LOCALAPPDATA").unwrap_or_default();
+    let p = Plan {
+        lock: r"Local\ghorc-update".into(),
+        pipe,
+        setup: std::env::current_exe()
+            .unwrap_or_default()
+            .with_file_name(SETUP),
+        dir: dir.unwrap_or_else(|| Path::new(&local).join("Programs").join("ghorc-app")),
+        options,
+        force: has("--force"),
+        relaunch: has("--relaunch-window"),
+        every: Duration::from_secs(10),
+        wait: Duration::from_secs(30),
+    };
+    // Lines of a closed window are lost, not a panic.
+    let mut say = |line: String| drop(writeln!(std::io::stdout(), "{line}"));
+    if has("--check") {
+        return check(&p, &mut say);
+    }
+    if missing {
+        say("warning: task not found: installing with default options".into());
+    }
+    // SAFETY: a handler with the signature the console expects, for the life of the process.
+    unsafe { SetConsoleCtrlHandler(Some(interrupted), 1) };
+    run(&p, &mut |s| step(&p, s), &mut say)
+}

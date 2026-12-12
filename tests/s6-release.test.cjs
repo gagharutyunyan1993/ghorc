@@ -25,6 +25,11 @@ function fakeBin() {
   return bin;
 }
 const reported = async () => VERSION;
+function fakeSetup(name = `ghorc_${VERSION}_x64-setup.exe`) {
+  const setup = path.join(tmp(), name);
+  fs.writeFileSync(setup, 'not a real installer\n');
+  return setup;
+}
 const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 
 /** The entries of a zip, read through its central directory. */
@@ -48,10 +53,10 @@ function unzip(buffer) {
 test('release: two runs with one binary give the same bytes; zip, digest and both trees agree', async () => {
   const bin = fakeBin();
   const [a, b] = [path.join(tmp(), 'r'), path.join(tmp(), 'r')];
-  const first = await release({ version: VERSION, out: a, bin, reported });
-  await release({ version: VERSION, out: b, bin, reported });
+  const first = await release({ version: VERSION, out: a, bin, setup: fakeSetup(), reported });
+  await release({ version: VERSION, out: b, bin, setup: fakeSetup(), reported });
   assert.deepEqual(tree(a), tree(b));
-  await release({ version: VERSION, out: a, bin, reported }); // over its own output
+  await release({ version: VERSION, out: a, bin, setup: fakeSetup(), reported }); // over its own output
   assert.deepEqual(tree(a), tree(b));
 
   const plugin = tree(first.plugin);
@@ -72,10 +77,10 @@ test('release: two runs with one binary give the same bytes; zip, digest and bot
 });
 
 test('release: every hook command is a file of the directory; only what 2.0 needs; every require resolves', async () => {
-  const { plugin } = await release({ version: VERSION, out: path.join(tmp(), 'r'), bin: fakeBin(), reported });
+  const { plugin } = await release({ version: VERSION, out: path.join(tmp(), 'r'), bin: fakeBin(), setup: fakeSetup(), reported });
   assert.deepEqual(missingCommands(plugin), []);
   const names = Object.keys(tree(plugin));
-  for (const f of ['bin/ghorc.exe', 'hooks/hooks.json', 'skills/ticket/SKILL.md', 'agents/reviewer.md', 'templates/ghorc.json', 'scripts/setup.cjs']) {
+  for (const f of ['bin/ghorc.exe', 'bin/ghorc-setup.exe', 'hooks/hooks.json', 'skills/ticket/SKILL.md', 'agents/reviewer.md', 'templates/ghorc.json', 'scripts/setup.cjs']) {
     assert.ok(names.includes(f), f);
   }
   assert.ok(!names.some((f) => /^(tests|rust|xp|docs|clients)\//.test(f)));
@@ -90,12 +95,15 @@ test('release: every hook command is a file of the directory; only what 2.0 need
 test('release: another binary version, a bad version, a plain http URL and a foreign directory are refused', async () => {
   const bin = fakeBin();
   const out = path.join(tmp(), 'r');
-  await assert.rejects(release({ version: '2.0.0-rc.2', out, bin, reported }), /is version 2\.0\.0-rc\.1, not 2\.0\.0-rc\.2/);
+  await assert.rejects(release({ version: '2.0.0-rc.2', out, bin, setup: fakeSetup(), reported }), /is version 2\.0\.0-rc\.1, not 2\.0\.0-rc\.2/);
   assert.ok(!fs.existsSync(out));
-  await assert.rejects(release({ version: '2.0', out, bin, reported }), /not a release version/);
-  await assert.rejects(release({ version: VERSION, out, bin, url: 'http://example.invalid/a.zip', reported }), /must be https/);
+  await assert.rejects(release({ version: '2.0', out, bin, setup: fakeSetup(), reported }), /not a release version/);
+  // The installer of another build, or none, is not packed: `ghorc update` would run it.
+  await assert.rejects(release({ version: VERSION, out, bin, setup: fakeSetup('ghorc_2.0.0_x64-setup.exe'), reported }), /the installer of 2\.0\.0-rc\.1 is/);
+  await assert.rejects(release({ version: VERSION, out, bin, setup: path.join(tmp(), `ghorc_${VERSION}_x64-setup.exe`), reported }), /no installer/);
+  await assert.rejects(release({ version: VERSION, out, bin, url: 'http://example.invalid/a.zip', setup: fakeSetup(), reported }), /must be https/);
   const foreign = tmp();
   fs.writeFileSync(path.join(foreign, 'keep.txt'), 'x');
-  await assert.rejects(release({ version: VERSION, out: foreign, bin, reported }), /not removed/);
+  await assert.rejects(release({ version: VERSION, out: foreign, bin, setup: fakeSetup(), reported }), /not removed/);
   assert.ok(fs.existsSync(path.join(foreign, 'keep.txt')));
 });

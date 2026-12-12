@@ -1,4 +1,4 @@
-//! The desktop window of ghorc (docs/v2/window-plan.md). Rust starts it, carries the two commands of the
+//! The desktop window of ghorc (docs/v2/window-plan.md). Rust starts it, carries the three commands of the
 //! page and watches that the page is alive; the tray, the toasts and the polling are JS in `ui/`.
 //! Closing the window hides it, so the page lives as long as the tray icon.
 #![windows_subsystem = "windows"]
@@ -7,6 +7,7 @@ mod bridge;
 mod clip;
 mod log;
 mod strings;
+mod update;
 mod watch;
 
 use std::sync::{Arc, Mutex};
@@ -142,7 +143,7 @@ fn main() {
         )
         .plugin(tauri_plugin_process::init())
         .manage(watch.clone())
-        .invoke_handler(tauri::generate_handler![rpc, copy_plain])
+        .invoke_handler(tauri::generate_handler![rpc, copy_plain, update::update])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
