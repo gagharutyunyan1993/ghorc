@@ -1,6 +1,7 @@
 // What the main screen shows, built from what the poller holds (merged.md 3, decisions 3-5). No DOM: the
 // components only put these values into elements.
 import { level } from './level.js';
+import { stale } from './detail.js';
 import { clock, fill, problemKey } from './tray.js';
 
 export const FILTERS = ['all', 'attention', 'running', 'sessions', 'queued', 'finished'];
@@ -31,7 +32,7 @@ export function plural(t, name, count, values = {}) {
   return fill(t[`${name}.${form}`], { count, ...values });
 }
 
-const sessionProject = (s) => s.project || String(s.cwd).split(/[\\/]/).filter(Boolean).pop() || '';
+export const sessionProject = (s) => s.project || String(s.cwd).split(/[\\/]/).filter(Boolean).pop() || '';
 const gb = (mib) => String(Math.round((mib / 1024) * 10) / 10).replace('.', ',');
 
 const state = (tone, icon, label) => ({ tone, icon, label });
@@ -47,6 +48,28 @@ const OUTCOMES = {
   expired: ['gray', 'ban'],
 };
 
+/** The state of a run: sign, colour, word. */
+export function chipOf(run, now, t) {
+  if (run.state === 'queued') return state('gray', 'clock', t['state.queued']);
+  if (run.state === 'finished') {
+    const kind = run.outcome?.kind ?? 'failed';
+    const [tone, icon] = OUTCOMES[kind] ?? OUTCOMES.failed;
+    return state(tone, icon, t[`outcome.${kind}`] ?? t['outcome.failed']);
+  }
+  if (run.cancel_requested_at) return state('gray', 'ban', t['cancel.pending']);
+  if (run.silent) return state('warn', 'warn', fill(t['state.silent'], { time: span(now - time(run.silent_since), t) }));
+  return run.state === 'starting'
+    ? state('blue', 'pie', t['state.starting'])
+    : state('blue', 'play', t['state.running']);
+}
+
+export function sessionChip(s, t) {
+  if (s.status === 'waiting_permission') return state('warn', 'question', t['state.waiting']);
+  if (s.status === 'error') return state('bad', 'cross', t['state.sessionError']);
+  if (s.status === 'lost') return state('gray', 'ring', t['state.lost']);
+  return state('blue', 'dot', t['state.session']);
+}
+
 /** The memory of the tree now; of a finished run, its peak. */
 function memory(run, t) {
   const limit = run.limits?.memory_mib;
@@ -56,7 +79,7 @@ function memory(run, t) {
 }
 
 /** Why a queued run waits, with the numbers the snapshot has. */
-function waitReason(run, runs, snapshot, t) {
+export function waitReason(run, runs, snapshot, t) {
   const { slots } = snapshot;
   const holder = slots.heavy.holders[0];
   const values = {
@@ -82,17 +105,16 @@ function runRow(run, now, t, why) {
     memory: memory(run, t),
     silent: t['cell.none'],
     note: null,
+    chip: chipOf(run, now, t),
   };
   if (run.state === 'queued') {
-    row.chip = state('gray', 'clock', t['state.queued']);
-    row.duration = fill(t['time.waits'], { time: span(now - time(run.submitted_at), t) });
+    row.waits = span(now - time(run.submitted_at), t);
+    row.duration = fill(t['time.waits'], { time: row.waits });
     row.note = why;
+    row.why = why?.replace(t['wait.prefix'], '');
     return row;
   }
   if (run.state === 'finished') {
-    const kind = run.outcome?.kind ?? 'failed';
-    const [tone, icon] = OUTCOMES[kind] ?? OUTCOMES.failed;
-    row.chip = state(tone, icon, t[`outcome.${kind}`] ?? t['outcome.failed']);
     const end = time(run.finished_at);
     const start = time(run.started_at);
     row.duration = fill(t['time.finishedAt'], { time: clock(end) });
@@ -103,15 +125,7 @@ function runRow(run, now, t, why) {
   const left = time(run.deadline_at) - now;
   row.duration = started ? span(now - started, t) : span(now - time(run.submitted_at), t);
   if (started && left > 0) row.duration = fill(t['time.left'], { run: row.duration, left: span(left, t) });
-  if (run.silent) {
-    const silent = span(now - time(run.silent_since), t);
-    row.chip = state('warn', 'warn', fill(t['state.silent'], { time: silent }));
-    row.silent = silent;
-  } else {
-    row.chip = run.state === 'starting'
-      ? state('blue', 'pie', t['state.starting'])
-      : state('blue', 'play', t['state.running']);
-  }
+  if (run.silent) row.silent = span(now - time(run.silent_since), t);
   return row;
 }
 
@@ -129,10 +143,7 @@ function sessionRow(s, now, t) {
     silent: fill(t['time.ago'], { time: span(now - time(s.last_seen), t) }),
     note: null,
   };
-  if (waiting) row.chip = state('warn', 'question', t['state.waiting']);
-  else if (s.status === 'error') row.chip = state('bad', 'cross', t['state.sessionError']);
-  else if (s.status === 'lost') row.chip = state('gray', 'ring', t['state.lost']);
-  else row.chip = state('blue', 'dot', t['state.session']);
+  row.chip = sessionChip(s, t);
   return row;
 }
 
@@ -337,6 +348,13 @@ function listed(poll) {
   return [...new Map(all.map((r) => [`${r.project}\n${r.run_id}`, r])).values()];
 }
 
+/** What a row stands for, by its key: the panel and the menu read it. */
+function records(snapshot, runs) {
+  const map = new Map(runs.map((r) => [`run ${r.project} ${r.run_id}`, { type: 'run', value: r }]));
+  for (const s of snapshot?.sessions ?? []) map.set(`session ${s.session_id}`, { type: 'session', value: s });
+  return map;
+}
+
 /** The whole model of the screen; `null` fields mean "not known yet". */
 export function screen(poll, now, t) {
   const answer = level(poll, now);
@@ -356,6 +374,9 @@ export function screen(poll, now, t) {
     empty: null,
     truncated: poll.list?.truncated ? t['table.truncated'] : null,
     updated: poll.okAt === null ? null : fill(t['footer.updated'], { time: span(now - poll.okAt, t) }),
+    stale: stale(answer),
+    records: records(snapshot, runs ?? []),
+    runs: runs ?? [],
   };
   if (!snapshot) return model;
   model.machine = machine(snapshot, t);

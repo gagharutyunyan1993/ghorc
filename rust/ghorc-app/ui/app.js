@@ -47,18 +47,29 @@ const tray = createTray({
   failed: (e) => console.error(e),
 });
 
+const rpc = (method, params) => invoke('rpc', { method, params });
+// Past the clipboard history and the cloud clipboard (A21): the output may hold paths and keys.
+const copy = (text) => {
+  if (text) invoke('copy_plain', { text }).catch((e) => console.error(e));
+};
 const poller = createPoller({
-  rpc: (method, params) => invoke('rpc', { method, params }),
+  rpc,
   now: Date.now,
   isVisible: () => appWindow.isVisible(),
   onChange: () => main.render(),
 });
-const main = createMain(document.getElementById('screen'), { poll: poller.state, strings });
+const main = createMain(document.getElementById('screen'), { poller, strings, rpc, copy });
 
 function refresh() {
   tray.update(view(level(poller.state, Date.now()), strings));
   main.render();
 }
+
+// Every copy of the page, also from the menu of the browser, goes the same way.
+document.addEventListener('copy', (event) => {
+  event.preventDefault();
+  copy(window.getSelection().toString());
+});
 
 window.addEventListener('keydown', (event) => {
   if (event.ctrlKey && event.code === 'KeyW') {

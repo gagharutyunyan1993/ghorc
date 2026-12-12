@@ -135,10 +135,29 @@ export function createPoller({ rpc, now, isVisible, onChange = () => {} }) {
     return Promise.all(jobs);
   }
 
+  /** A run as the service has just answered it (`cancel`): the next `list` may be seconds away. */
+  function put(run) {
+    const same = (r) => r.project === run.project && r.run_id === run.run_id;
+    const finished = run.state === 'finished';
+    if (state.list) {
+      state.list.runs = finished
+        ? state.list.runs.filter((r) => !same(r))
+        : state.list.runs.map((r) => (same(r) ? run : r));
+    }
+    if (finished && state.finished) state.finished.runs = [run, ...state.finished.runs.filter((r) => !same(r))];
+    onChange(state);
+  }
+
+  /** `list` now, between its turns. */
+  const relist = () => once(list);
+
+  /** Everything now: F5 and the button of a silent service. */
+  const check = () => Promise.all([once(status), once(events), once(list)]);
+
   /** The page has just shown the window itself. */
   const shown = () => {
     visible = true;
   };
 
-  return { state, tick, shown };
+  return { state, tick, shown, put, relist, check, isShown: () => visible };
 }
