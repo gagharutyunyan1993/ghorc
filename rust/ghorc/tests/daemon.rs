@@ -835,3 +835,39 @@ fn a_client_inside_an_attempt_may_only_read() {
         assert_eq!(answer["ok"], true, "outside {cmd}: {answer}");
     }
 }
+
+/// The record of `id`, read with no pause the moment its end shows, by state or by event.
+fn record_at_its_end(pipe: &str, id: &str) -> Value {
+    let end = Instant::now() + LONG;
+    loop {
+        let events = rpc(pipe, "events", json!({"after": 0}))["result"]["events"].clone();
+        let run = get(pipe, id);
+        let told = events.as_array().unwrap().iter();
+        let mut told = told.filter(|e| e["kind"] == "run_finished" && e["run_id"] == id);
+        if finished(&run) || told.next().is_some() {
+            assert!(finished(&run), "{run}");
+            assert!(run["peak_memory_mib"].is_u64(), "{run}");
+            assert!(run["peak_processes"].is_u64(), "{run}");
+            return run;
+        }
+        assert!(Instant::now() < end, "{id}: never finished: {run}");
+    }
+}
+
+#[test]
+fn a_record_seen_as_finished_has_its_log_and_peaks() {
+    let home = dir("svc-whole");
+    let pipe = pipe_of("whole");
+    let _svc = start_at(&home, &pipe, &[], &[]);
+    let work = dir("svc-whole-work");
+    let print = ["print", "--every-ms", "5", "--count", "4"];
+    submit(&pipe, "a", &work, &print, None);
+    let run = record_at_its_end(&pipe, "a");
+    assert!(run["log"]["stdout_bytes"].as_u64() > Some(0), "{run}");
+
+    submit(&pipe, "c", &work, &["sleep", "--ms", "60000"], None);
+    wait_run(&pipe, "c", "running", |r| r["state"] == "running");
+    rpc(&pipe, "cancel", json!({"project": "p", "run_id": "c"}));
+    let run = record_at_its_end(&pipe, "c");
+    assert_eq!(run["outcome"]["kind"], "cancelled", "{run}");
+}

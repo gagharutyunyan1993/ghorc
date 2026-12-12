@@ -186,13 +186,12 @@ impl<S: Store, E: Executor> Core<S, E> {
             }
         };
         match row.rec.state {
-            RunState::Finished => {}
             RunState::Queued => {
                 let outcome = Outcome::Cancelled { reason: a.reason };
                 self.store.finish_run(&a.project, &a.run_id, now, outcome)?;
                 self.schedule(now)?;
             }
-            RunState::Starting | RunState::Running => {
+            RunState::Starting | RunState::Running if !self.exec.decided(&a.project, &a.run_id) => {
                 // The request is written first, so it wins the race against any outcome.
                 if self
                     .store
@@ -202,6 +201,8 @@ impl<S: Store, E: Executor> Core<S, E> {
                 }
                 self.tick(now)?;
             }
+            // Finished, or decided already: nothing changes.
+            _ => {}
         }
         let run = self.find(&a.project, &a.run_id)?.rec;
         to_value(&RunResult { run })

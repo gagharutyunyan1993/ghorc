@@ -3,12 +3,12 @@
 //! its own threads, inside `launch` among them).
 //!
 //! The sink never touches the core: it only queues what it is told (`Shared`). The core takes
-//! the queue back where it already looks for ends: `peek_due` hands over the decided
-//! outcomes (so a `launch` under the core's lock cannot deadlock with `before_resume`, nor a
-//! `cancel` with `on_outcome`), and the clock of the daemon applies the rest (`settle`: the
-//! tree is gone, a silence flag changed). A slot stays taken until `finished`.
+//! the queue back under its own lock (so a `launch` under it cannot deadlock with
+//! `before_resume`, nor a `cancel` with `on_outcome`): the clock of the daemon applies it
+//! (`settle`: the tree is gone, a silence flag changed). A run is written `finished` only
+//! then, with its log figures and peaks; until then it is `running` and keeps its slot.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 #[cfg(debug_assertions)]
@@ -16,7 +16,7 @@ use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::check::{Reply, rfc3339};
-use super::core::{Core, Due, Executor, Launched, StartError};
+use super::core::{Core, Executor, Launched, StartError};
 use super::exec::{self, Key, Launch, Sink, Watch};
 use super::logs::LogState;
 use super::store::*;
@@ -28,22 +28,15 @@ fn unix_ms(t: SystemTime) -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// An attempt from `launch` to `finished`.
-struct Held {
-    launched: Launched,
-    class: SlotClass,
-    order: u64,
-    /// The core recorded its outcome; only the tree is still alive.
-    recorded: bool,
-}
-
 #[derive(Default)]
 struct Pending {
     started: HashMap<Key, (Started, SystemTime)>,
-    outcomes: Vec<(Key, Outcome, u64)>,
+    /// Attempts whose outcome is decided and not written yet.
+    decided: HashSet<Key>,
     finished: Vec<(Key, Snapshot)>,
     watches: Vec<(Key, Watch)>,
-    held: HashMap<Key, Held>,
+    /// From `launch` to `finished`.
+    held: HashMap<Key, Launched>,
 }
 
 /// The sink of the executor, and (debug builds only) the test pause (`GHORC_TEST_PHASE`).
@@ -95,11 +88,9 @@ impl Sink for Shared {
         self.phase("suspended", Some(started.pid));
     }
 
-    fn outcome(&self, key: &Key, outcome: &Outcome) -> std::result::Result<(), String> {
-        let at = unix_ms(SystemTime::now());
-        self.pending()
-            .outcomes
-            .push((key.clone(), outcome.clone(), at));
+    fn outcome(&self, key: &Key, _: &Outcome) -> std::result::Result<(), String> {
+        // Written by `settle`, from the final snapshot, which carries it.
+        self.pending().decided.insert(key.clone());
         Ok(())
     }
 
@@ -147,8 +138,8 @@ impl Executor for RealExec {
             run_id: rec.run_id.clone(),
         };
         // One key, one launch: a key held already answers with its first launch.
-        if let Some(held) = self.shared.pending().held.get(&key) {
-            return Ok(held.launched);
+        if let Some(&launched) = self.shared.pending().held.get(&key) {
+            return Ok(launched);
         }
         self.shared.phase("starting", None);
         let env = run::build_env(
@@ -171,7 +162,7 @@ impl Executor for RealExec {
         let started = st.started.remove(&key);
         if let Err(e) = launched {
             // The executor also queued `start_failed`; the core writes it once, from the error.
-            st.outcomes.retain(|o| o.0 != key);
+            st.decided.remove(&key);
             return Err((e.code, e.message));
         }
         let Some((started, deadline)) = started else {
@@ -183,13 +174,7 @@ impl Executor for RealExec {
             deadline_ms: unix_ms(deadline),
             started_ms: Some(unix_ms(started.at)),
         };
-        let held = Held {
-            launched,
-            class: rec.slot,
-            order: row.order,
-            recorded: false,
-        };
-        st.held.insert(key, held);
+        st.held.insert(key, launched);
         drop(st);
         self.shared.phase("resumed", Some(started.pid));
         Ok(launched)
@@ -204,17 +189,12 @@ impl Executor for RealExec {
         let _ = self.exec.cancel(&key, None);
     }
 
-    fn peek_due(&self, now_ms: u64) -> Option<Due> {
-        let st = self.shared.pending();
-        let (key, outcome, at) = st.outcomes.iter().min_by_key(|o| o.2)?;
-        let order = st.held.get(key).map_or(0, |h| h.order);
-        Some(Due {
-            at_ms: (*at).min(now_ms),
-            order,
-            project: key.project.clone(),
-            run_id: key.run_id.clone(),
-            outcome: outcome.clone(),
-        })
+    fn decided(&self, project: &str, run_id: &str) -> bool {
+        let key = Key {
+            project: project.to_string(),
+            run_id: run_id.to_string(),
+        };
+        self.shared.pending().decided.contains(&key)
     }
 
     fn forget(&mut self, project: &str, run_id: &str) {
@@ -222,20 +202,11 @@ impl Executor for RealExec {
             project: project.to_string(),
             run_id: run_id.to_string(),
         };
-        let mut st = self.shared.pending();
-        st.outcomes.retain(|o| o.0 != key);
-        if let Some(h) = st.held.get_mut(&key) {
-            h.recorded = true;
-        }
+        self.shared.pending().decided.remove(&key);
     }
 
     fn real_time(&self) -> bool {
         true
-    }
-
-    fn lingering(&self) -> Vec<SlotClass> {
-        let st = self.shared.pending();
-        (st.held.values().filter(|h| h.recorded).map(|h| h.class)).collect()
     }
 
     fn read_logs(&self, a: &LogsArgs, db: LogState) -> Option<Reply<LogsResult>> {
@@ -248,21 +219,18 @@ impl Executor for RealExec {
     }
 }
 
-/// What the clock applies after `exec.tick`: attempts whose tree is gone (the outcome the sink
-/// could not write is written from the snapshot, the log figures and peaks are stored, the
-/// slot is free), and the flags of the running ones. Returns whether anything ended. Lines for
+/// What the clock applies after `exec.tick`: attempts whose tree is gone (the log figures,
+/// peaks and outcome are written from the snapshot, the slot is free), and the flags of the
+/// running ones. Returns whether anything ended. Lines for
 /// the service log go to `log`.
 pub fn settle<S: Store>(
     core: &mut Core<S, RealExec>,
     now: u64,
     log: &dyn Fn(&str),
 ) -> Result<bool> {
-    let (finished, watches) = {
+    let (ended, watches) = {
         let mut st = core.exec.shared.pending();
-        (
-            std::mem::take(&mut st.finished),
-            std::mem::take(&mut st.watches),
-        )
+        (!st.finished.is_empty(), std::mem::take(&mut st.watches))
     };
     for (key, change) in watches {
         let at = now;
@@ -300,12 +268,12 @@ pub fn settle<S: Store>(
             Ok(Some(()))
         })?;
     }
-    let ended = !finished.is_empty();
-    for (key, snap) in finished {
+    // An entry leaves the queue once it is written: a failed write is tried again.
+    loop {
+        let next = core.exec.shared.pending().finished.first().cloned();
+        let Some((key, snap)) = next else { break };
         let (project, run_id) = (&key.project, &key.run_id);
-        if let Some(outcome) = snap.outcome.clone() {
-            core.finish(project, run_id, now, outcome)?;
-        }
+        // Before the outcome: no reader of the core sees `finished` without them.
         core.store.edit_run(project, run_id, |_, row| {
             row.rec.log = LogInfo {
                 stdout_bytes: snap.stdout_bytes,
@@ -316,7 +284,13 @@ pub fn settle<S: Store>(
             row.rec.peak_processes = Some(snap.peak_processes);
             Ok(Some(()))
         })?;
-        core.exec.shared.pending().held.remove(&key);
+        if let Some(outcome) = snap.outcome.clone() {
+            core.finish(project, run_id, now, outcome)?;
+        }
+        let mut st = core.exec.shared.pending();
+        st.finished.remove(0);
+        st.held.remove(&key);
+        drop(st);
         for (flag, what) in [
             (snap.reader_detached, "a log reader was let go"),
             (snap.log_failed, "output was lost (log write failed)"),

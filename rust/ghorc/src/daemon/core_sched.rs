@@ -117,10 +117,6 @@ impl<S: Store, E: Executor> Core<S, E> {
                 u.heavy += u32::from(l.lease.class == SlotClass::Heavy);
             }
         }
-        for class in self.exec.lingering() {
-            u.used += 1;
-            u.heavy += u32::from(class == SlotClass::Heavy);
-        }
         if self.min_free_mib > 0 {
             let free = self.host.free_memory_mib();
             u.free_mib = free.map(|free| {
