@@ -1,7 +1,7 @@
 // Which transitions become toasts (window-plan.md W4, merged.md 5 and decision 13). No DOM and no
 // plugin: `event` takes the events of the service, `tick` returns what to show now.
 import { alarmLine, STALE_MS } from './level.js';
-import { clock, fill, middle } from './tray.js';
+import { clock, fill, form, middle } from './tray.js';
 import { plural, span } from './screen.js';
 
 /** Events closer than this to the last toast are told together. A stall never waits. */
@@ -66,7 +66,7 @@ export function createToaster(t) {
 
   function stallLine(p) {
     const values = { ...p, project: name(p.project) };
-    const key = p.kind === 'restarts' ? `problem.restartsRed.${new Intl.PluralRules('ru').select(p.count)}` : `toast.stall.${p.kind}`;
+    const key = p.kind === 'restarts' ? `problem.restartsRed.${form(t, p.count)}` : `toast.stall.${p.kind}`;
     return fill(t[key] ?? t['problem.other'], values);
   }
 

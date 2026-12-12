@@ -14,7 +14,7 @@ import { createEmpty } from './empty.js';
 import { createSetup } from './setup.js';
 import { createTask } from './task.js';
 
-export function createMain(host, { poller, strings, rpc, copy, storage, now = Date.now }) {
+export function createMain(host, { poller, strings, rpc, copy, storage, language, now = Date.now }) {
   const poll = poller.state;
   const menu = createMenu();
   const task = createTask({ poller, strings, rpc, copy, now, render: () => render(), closed: (key) => {
@@ -53,7 +53,7 @@ export function createMain(host, { poller, strings, rpc, copy, storage, now = Da
   const short = el('span', { class: 'narrow-only' });
   const footer = el('footer', {}, el('div', {}, updated, short),
     el('span', { class: 'wide-only' }, strings['footer.close']), el('span', { class: 'narrow-only' }, strings['footer.closeShort']));
-  const setup = createSetup({ strings, done: () => showSetup(false) });
+  const setup = createSetup({ strings, language, done: () => showSetup(false) });
   const work = el('div', { class: 'work' },
     el('div', { class: 'center' }, table.node, truncated, empty.node), task.node);
   host.replaceChildren(verdict.node, ...verdict.spoken, machine.node, filters.node, work, projects.node, footer, setup.node);

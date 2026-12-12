@@ -5,7 +5,7 @@ import { level } from './level.js';
 import { actionTypes, createToaster, deliver, GROUP_MS } from './toast.js';
 import { clock, fill } from './tray.js';
 
-const t = JSON.parse(readFileSync(new URL('../strings.json', import.meta.url)));
+const t = JSON.parse(readFileSync(new URL('../strings.ru.json', import.meta.url)));
 const NOW = Date.parse('2026-01-10T12:00:00Z');
 const ago = (s) => new Date(NOW - s * 1000).toISOString();
 

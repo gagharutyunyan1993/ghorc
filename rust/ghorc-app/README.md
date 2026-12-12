@@ -11,7 +11,8 @@ cargo tauri build --no-bundle               # the same through the Tauri CLI, fr
 npm run installer   # from the repository root: the NSIS installer with the service (rust/target/release/bundle/nsis)
 ```
 
-`ghorc-app --tray` starts with the window hidden. All text of the window is in `ui/strings.json`.
+`ghorc-app --tray` starts with the window hidden. All text of the window is in `ui/strings.ru.json` and `ui/strings.en.json` (same keys); the language is that of
+Windows unless chosen on the setup screen. After a change of an `installer.*` string run `node nsis-strings.mjs`.
 The journal is `ghorc-app.log` in `GHORC_HOME` (default `%LOCALAPPDATA%\ghorc`); with `GHORC_APP_TRACE`
 set it has a line for every `rpc`.
 
