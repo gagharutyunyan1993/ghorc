@@ -3,3 +3,6 @@ run 1 (isVisible every 2 s): memory MB first 164.2, last 178.2, max 178.8, growt
 run 2 (hidden window asked every 10 s): memory MB first 167, last 179.1, max 180.5, growth 7.2 %; cpu mean 0.518 %, worst 10 min 0.573 %
   status intervals: 1866, median 1002 ms, max 1177 ms; rpc status ok=1867, events ok=933
   cpu seconds by process: browser 4.2, app 2.8, renderer 2.75, gpu-process 0.34, others 0.13
+run 3 (hidden window: status every 2 s; samples.csv): memory MB first 165.8, last 178.5, max 178.9, growth 7.7 %; cpu mean 0.393 %, worst 10 min 0.467 %
+  status intervals: 934, median 2000 ms, max 2566 ms; rpc status ok=935, events ok=934
+  cpu seconds by process: browser 4.08, renderer 2.05, app 1.81, utility 0.94, gpu-process 0.52, crashpad 0.08
