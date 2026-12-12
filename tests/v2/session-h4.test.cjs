@@ -217,3 +217,54 @@ test('a session_id of dots never reaches the parent directory', { skip }, () => 
   assert.ok(fs.existsSync(path.join(tmp, 'keep.txt')) && fs.existsSync(inner));
   assert.ok(!fs.existsSync(path.join(tmp, 'status')), 'nothing written beside the temporary directory');
 }));
+
+test('GHORC_PIPE naming a regular file: the file is left as it was', { skip }, () => {
+  const tmp = scratch();
+  const file = path.join(tmp, 'not-a-pipe.txt');
+  const text = 'ORIGINAL CONTENT '.repeat(40);
+  fs.writeFileSync(file, text);
+  const cwd = tmpProject({});
+  for (const event of ['SessionStart', 'Stop', 'PreToolUse']) {
+    hook(event, { session_id: sid(), cwd, tool_name: 'Read', tool_input: { file_path: path.join(cwd, 'a.txt') } }, { pipe: file, tmp });
+  }
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+});
+
+test('SessionStart removes session directories older than 7 days: only those, and not through links (1.3)', { skip }, () => withMock((pipe, tmp) => {
+  const crypto = require('node:crypto');
+  const day = 86400e3;
+  const age = (p, days) => { const t = new Date(Date.now() - days * day); fs.utimesSync(p, t, t); };
+  const dir = (name, days, files = { status: 'idle' }) => {
+    const d = path.join(tmp, name);
+    fs.mkdirSync(d);
+    for (const [f, c] of Object.entries(files)) { fs.writeFileSync(path.join(d, f), c); age(path.join(d, f), days); }
+    age(d, days);
+    return d;
+  };
+  const stale = dir(crypto.randomUUID(), 10);
+  const fresh = dir(crypto.randomUUID(), 1);
+  const active = dir(crypto.randomUUID(), 10, { status: 'idle', 'read-a.json': '{}' });
+  fs.writeFileSync(path.join(active, 'read-a.json'), '{"n":2}'); // a record written today
+  fs.utimesSync(active, new Date(Date.now() - 10 * day), new Date(Date.now() - 10 * day));
+  const other = dir('ctx', 30);
+  const aFile = path.join(tmp, crypto.randomUUID());
+  fs.writeFileSync(aFile, 'x');
+  age(aFile, 30);
+  const outside = dir('outside', 30, { 'keep.txt': 'x' });
+  const link = path.join(tmp, crypto.randomUUID());
+  fs.symlinkSync(outside, link, 'junction');
+  const cwd = tmpProject({});
+  hook('SessionStart', { session_id: sid(), cwd }, { pipe, tmp });
+  assert.ok(!fs.existsSync(stale), 'an old session directory goes');
+  assert.ok(fs.existsSync(fresh), 'a young one stays');
+  assert.ok(fs.existsSync(active), 'one with a file written today stays');
+  assert.ok(fs.existsSync(other), 'a directory that is no session id stays');
+  assert.ok(fs.existsSync(aFile), 'a file stays');
+  assert.ok(fs.existsSync(path.join(outside, 'keep.txt')), 'a link is not followed');
+  const many = Array.from({ length: 205 }, () => dir(crypto.randomUUID(), 9));
+  const left = () => many.filter((d) => fs.existsSync(d)).length;
+  hook('SessionStart', { session_id: sid(), cwd }, { pipe, tmp });
+  assert.equal(left(), 5, 'at most 200 removals in one run');
+  hook('SessionStart', { session_id: sid(), cwd }, { pipe, tmp });
+  assert.equal(left(), 0);
+}));

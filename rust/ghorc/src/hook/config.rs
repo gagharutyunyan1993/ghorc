@@ -11,142 +11,6 @@ const MAX_UP: usize = 64;
 /// Backtracking limit of the `fancy-regex` fallback; past it a match is "cannot decide".
 pub const BACKTRACK_LIMIT: usize = 100_000;
 
-/// One piece of a pattern that matters to backreferences.
-enum Ev {
-    Open { capturing: bool, neg: bool },
-    Close { optional: bool },
-    Alt,
-    Back(usize),
-}
-
-/// Q-H2-3: JS reads a backreference to a group that did not take part as an empty match, and
-/// `fancy-regex` fails it. Refused with a reason: a forward reference, the group's own text, a
-/// group in another alternative or in one already left, under `?`, `*` or `{0,`, or in a
-/// negative look. A reference to a number above the group count is not a reference.
-fn check_backrefs(src: &str) -> Result<(), String> {
-    let c: Vec<char> = src.chars().collect();
-    let (mut ev, mut i, mut in_class) = (Vec::new(), 0, false);
-    let mut names: Vec<(String, usize)> = Vec::new();
-    let mut count = 0;
-    while i < c.len() {
-        match c[i] {
-            '\\' if !in_class && c.get(i + 1).is_some_and(|d| ('1'..='9').contains(d)) => {
-                let j = (i + 1..c.len())
-                    .find(|&j| !c[j].is_ascii_digit())
-                    .unwrap_or(c.len());
-                ev.push(Ev::Back(
-                    c[i + 1..j]
-                        .iter()
-                        .collect::<String>()
-                        .parse()
-                        .unwrap_or(usize::MAX),
-                ));
-                i = j;
-                continue;
-            }
-            '\\' if !in_class && c.get(i + 1) == Some(&'k') && c.get(i + 2) == Some(&'<') => {
-                let end = (i + 3..c.len()).find(|&j| c[j] == '>').unwrap_or(c.len());
-                let name: String = c[(i + 3).min(end)..end].iter().collect();
-                ev.push(Ev::Back(
-                    names
-                        .iter()
-                        .find(|n| n.0 == name)
-                        .map_or(usize::MAX, |n| n.1),
-                ));
-            }
-            '\\' => i += 1,
-            '[' => in_class = true,
-            ']' => in_class = false,
-            '(' if !in_class => {
-                let look = |k: usize| c.get(i + k).copied();
-                let (capturing, neg) = match (look(1), look(2), look(3)) {
-                    (Some('?'), Some('!'), _) | (Some('?'), Some('<'), Some('!')) => (false, true),
-                    (Some('?'), Some(':' | '='), _) | (Some('?'), Some('<'), Some('=')) => {
-                        (false, false)
-                    }
-                    _ => (true, false),
-                };
-                if capturing {
-                    count += 1;
-                    if look(1) == Some('?') {
-                        let end = (i + 3..c.len()).find(|&j| c[j] == '>').unwrap_or(c.len());
-                        names.push((c[(i + 3).min(end)..end].iter().collect(), count));
-                    }
-                }
-                ev.push(Ev::Open { capturing, neg });
-            }
-            ')' if !in_class => {
-                let optional = matches!(c.get(i + 1), Some('?' | '*'))
-                    || (c.get(i + 1) == Some(&'{') && c.get(i + 2) == Some(&'0'));
-                ev.push(Ev::Close { optional });
-            }
-            '|' if !in_class => ev.push(Ev::Alt),
-            _ => {}
-        }
-        i += 1;
-    }
-    // a group: open, the (level, branch) pairs around it, under an optional or negative part
-    type Ctx = Vec<(usize, usize)>;
-    let mut groups: Vec<(bool, Ctx, bool)> = Vec::new();
-    // an open level: id, branch, first group inside, capturing, negative
-    let mut stack = vec![(0, 0, 0, false, false)];
-    let mut alts = vec![false];
-    for e in ev {
-        match e {
-            Ev::Open { capturing, neg } => {
-                let ctx = stack.iter().map(|f| (f.0, f.1)).collect();
-                stack.push((alts.len(), 0, groups.len(), capturing, neg));
-                alts.push(false);
-                if capturing {
-                    groups.push((true, ctx, false));
-                }
-            }
-            Ev::Alt => {
-                if let Some(f) = stack.last_mut() {
-                    f.1 += 1;
-                    alts[f.0] = true;
-                }
-            }
-            Ev::Close { optional } if stack.len() > 1 => {
-                let f = stack.pop().unwrap_or_default();
-                if optional || f.4 {
-                    groups[f.2..].iter_mut().for_each(|g| g.2 = true);
-                }
-                if f.3 {
-                    groups[f.2].0 = false;
-                }
-            }
-            Ev::Close { .. } => {}
-            Ev::Back(n) if n <= count => {
-                let why = match groups.get(n - 1) {
-                    None => Some("a forward reference"),
-                    Some(g) if g.0 => Some("inside its own group"),
-                    Some(g) if g.2 => {
-                        Some("the group is under `?`, `*`, `{0,` or in a negative look")
-                    }
-                    Some(g) => {
-                        g.1.iter()
-                            .find_map(|&(lvl, br)| match stack.iter().find(|f| f.0 == lvl) {
-                                Some(f) if f.1 != br => Some("the group is in another alternative"),
-                                None if alts[lvl] => {
-                                    Some("the group is in an alternative that was left")
-                                }
-                                _ => None,
-                            })
-                    }
-                };
-                if let Some(why) = why {
-                    return Err(format!(
-                        "backreference \\{n}: {why}; JS reads it as an empty match, Rust cannot"
-                    ));
-                }
-            }
-            Ev::Back(_) => {}
-        }
-    }
-    Ok(())
-}
-
 /// Rewrites a JS pattern (no `u` flag) to the syntax of the Rust crates with its JS meaning
 /// (plan, section 3), or names what has no single meaning. `\d \w \b` are ASCII in JS; `\b` in a
 /// class is a backspace; `.` stops at `\n \r U+2028 U+2029`; an escaped punctuation or non-ASCII
@@ -154,14 +18,14 @@ fn check_backrefs(src: &str) -> Result<(), String> {
 /// literal; `--` in a class is a range end, not a set difference (as `&&` and `~~`); `\s` is
 /// the Unicode class plus U+FEFF minus U+0085, as in JS. Refused (config error, O19): an escaped
 /// letter that JS reads as itself but Rust as something else (`\a \e \z \A \p{..} \c..`), `\0`
-/// before a digit, a short `\x`/`\u`, and `{,n}` (JS: literal text; Rust: a quantifier).
+/// before a digit, a short `\x`/`\u`, `{,n}` (JS: literal text; Rust: a quantifier), and a
+/// backreference (`\1`, `\k<n>`; Q-H2-3).
 /// `ascii_b`: `\b \B` as `(?-u:\b)` (the `regex` crate); else, for `fancy-regex`, which refuses
 /// that, as the same test written with lookaround. `\d \w \D \W` outside a class are wrapped in
 /// `(?-i:..)`, so the `i` flag does not fold the Kelvin sign or the long s into them (JS without
 /// `u` does not). A class escape that ends a range (`[+-\d]`) is refused: JS reads it as three
 /// literals, Rust as a range. The rewrite is linear in the pattern length.
 pub fn js_classes(src: &str, ascii_b: bool) -> Result<String, String> {
-    check_backrefs(src)?;
     let mut out = String::with_capacity(src.len() + 16);
     let mut chars = src.chars().peekable();
     let mut in_class = false;
@@ -221,9 +85,9 @@ pub fn js_classes(src: &str, ascii_b: bool) -> Result<String, String> {
                         out.push(e);
                     }
                     '0' if !chars.peek().is_some_and(char::is_ascii_digit) => out.push_str("\\x00"),
+                    // JS reads a group that did not take part as an empty match, `fancy-regex` fails it
                     '1'..='9' | 'k' if !in_class => {
-                        out.push('\\');
-                        out.push(e);
+                        return Err(format!("\\{e}: a backreference; write the text again"));
                     }
                     'x' | 'u' => {
                         let n = if e == 'x' { 2 } else { 4 };
@@ -738,39 +602,55 @@ enum Lazy {
 pub struct HeavySet {
     src: Vec<String>,
     lazy: Vec<std::cell::OnceCell<Option<Lazy>>>,
-    /// Q-H2-1: the literal every match at the start of a text begins with (ASCII, no `k`/`s`: the
-    /// Unicode folding of those two letters needs a non-ASCII text, which skips the filter).
-    prefix: Vec<Option<String>>,
+    gate: Vec<std::cell::OnceCell<Option<Gate>>>,
 }
 
-/// The leading literal of a pattern: after an optional `^`, letters and digits up to a character
-/// that is not literal; none when the pattern has `|` outside a group, or when a quantifier
-/// follows the run (the last character is optional then).
-fn leading_literal(src: &str) -> Option<String> {
-    let body = src.strip_prefix('^').unwrap_or(src);
-    let mut depth = 0;
-    let mut esc = false;
-    for c in body.chars() {
-        match c {
-            _ if esc => esc = false,
-            '\\' => esc = true,
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth -= 1,
-            '|' if depth == 0 => return None,
-            _ => {}
+/// Q-H2-1: a text that no match of a pattern can come from is not worth compiling the pattern
+/// for: the literals every match starts with (taken from the `regex-syntax` HIR, with its case
+/// folding), or a word the text must hold.
+pub(crate) struct Gate {
+    lits: Vec<Vec<u8>>,
+    at_start: bool,
+}
+
+impl Gate {
+    /// `None` for a pattern `regex` does not parse (lookaround) or whose matches have no common start.
+    fn prefix(src: &str) -> Option<Gate> {
+        use regex_syntax::hir::literal::{ExtractKind, Extractor};
+        let hir = regex_syntax::ParserBuilder::new()
+            .case_insensitive(true)
+            .build()
+            .parse(&js_classes(src, true).ok()?)
+            .ok()?;
+        let seq = Extractor::new().kind(ExtractKind::Prefix).extract(&hir);
+        let lits = seq.literals()?;
+        (!lits.is_empty() && lits.iter().all(|l| !l.as_bytes().is_empty())).then(|| Gate {
+            lits: lits.iter().map(|l| l.as_bytes().to_vec()).collect(),
+            at_start: true,
+        })
+    }
+
+    /// A lower-case ASCII word (no `k` or `s`: their Unicode folds are not ASCII) that every
+    /// match holds, in a text of ASCII.
+    pub(crate) fn word(word: &str) -> Gate {
+        Gate {
+            lits: vec![word.as_bytes().to_vec()],
+            at_start: false,
         }
     }
-    let run: String = body
-        .chars()
-        .take_while(char::is_ascii_alphanumeric)
-        .collect();
-    let next = body[run.len()..].chars().next();
-    let lit = if matches!(next, Some('?' | '*' | '{')) {
-        &run[..run.len().saturating_sub(1)]
-    } else {
-        &run
-    };
-    (lit.len() >= 2 && !lit.contains(['k', 'K', 's', 'S'])).then(|| lit.to_ascii_lowercase())
+
+    pub(crate) fn open(&self, text: &str) -> bool {
+        if self.at_start {
+            return self.lits.iter().any(|l| text.as_bytes().starts_with(l));
+        }
+        if !text.is_ascii() {
+            return true;
+        }
+        let low = text.to_ascii_lowercase();
+        self.lits
+            .iter()
+            .any(|l| low.as_bytes().windows(l.len()).any(|w| w == l))
+    }
 }
 
 fn plain(src: &str) -> Option<regex::Regex> {
@@ -792,8 +672,8 @@ impl HeavySet {
             .map(String::from)
             .collect();
         let lazy = src.iter().map(|_| std::cell::OnceCell::new()).collect();
-        let prefix = src.iter().map(|s| leading_literal(s)).collect();
-        HeavySet { src, lazy, prefix }
+        let gate = src.iter().map(|_| std::cell::OnceCell::new()).collect();
+        HeavySet { src, lazy, gate }
     }
 
     pub fn len(&self) -> usize {
@@ -816,11 +696,10 @@ impl HeavySet {
 
     fn check(&self, i: usize, text: &str, anchored: bool) -> Result<bool, String> {
         if anchored
-            && text.is_ascii()
-            && let Some(pre) = &self.prefix[i]
-            && !text
-                .get(..pre.len())
-                .is_some_and(|t| t.eq_ignore_ascii_case(pre))
+            && self.gate[i]
+                .get_or_init(|| Gate::prefix(&self.src[i]))
+                .as_ref()
+                .is_some_and(|g| !g.open(text))
         {
             return Ok(false);
         }
@@ -1354,17 +1233,6 @@ mod tests {
                 &[("npm\u{feff}", true), ("npm\u{85}", false)],
             ),
         ];
-        for ok in [
-            "(a)\\1",
-            "(a|b)\\1",
-            "(a)|(b)\\2",
-            "(?:(a)|b)(c)\\2",
-            "(?<n>a)\\k<n>",
-            "(a)+\\1",
-            "(a){1,2}\\1",
-        ] {
-            assert!(Pattern::compile(ok, true).is_ok(), "{ok} stays valid");
-        }
         for (src, texts) in cases {
             let p = Pattern::compile(src, true).unwrap_or_else(|e| panic!("{src}: {e}"));
             for (t, want) in *texts {
@@ -1387,7 +1255,14 @@ mod tests {
             "\\01",
             "x\\",
             "[a-c--x]",
-            // Q-H2-3: a backreference to a group that cannot have taken part
+            // Q-H2-3: a backreference is a config error (JS and Rust read a group that did not take part differently)
+            "(a)\\1",
+            "(a|b)\\1",
+            "(a)|(b)\\2",
+            "(?:(a)|b)(c)\\2",
+            "(?<n>a)\\k<n>",
+            "(a)+\\1",
+            "(a){1,2}\\1",
             "(a)|\\1b",
             "(a)?\\1",
             "(a)*\\1",
@@ -1407,37 +1282,68 @@ mod tests {
         }
     }
 
-    /// Q-H2-1: the literal prefilter changes no answer.
+    /// Q-H2-1: the prefilter changes no answer: `HeavySet` says what the pattern says, for the
+    /// patterns whose `|`, `(`, `)`, `[` and `]` once hid a top-level alternative.
     #[test]
-    fn leading_literal_prefilter_keeps_the_answers() {
-        for (src, lit) in [
-            ("^cargo\\s+test\\b", Some("cargo")),
-            ("npm run", Some("npm")),
-            ("live-probes\\.mjs\\b(?!.*--plan\\b)", Some("live")),
-            ("^abc?d", Some("ab")),
-            ("^make full", None),
-            ("^(?:npm|yarn) test", None),
-            ("^npm|^yarn", None),
-            ("\\bnpm test", None),
-            ("^n", None),
-        ] {
-            assert_eq!(leading_literal(src).as_deref(), lit, "{src}");
-        }
-        let set =
-            HeavySet::new(&json!({"heavyCommands": ["^cargo\\s+test\\b", "^npm|^yarn", "^abc?d"]}));
-        for (text, hits) in [
-            ("cargo test", [true, false, false]),
-            ("CARGO  Test x", [true, false, false]),
-            ("cargo build", [false, false, false]),
-            ("npm x", [false, true, false]),
-            ("yarn x", [false, true, false]),
-            ("ad", [false, false, false]),
-            ("abcd", [false, false, true]),
-            ("abd", [false, false, true]),
-            ("ls", [false, false, false]),
-        ] {
-            for (i, want) in hits.iter().enumerate() {
-                assert_eq!(set.at_start(i, text).unwrap(), *want, "{i} {text}");
+    fn prefilter_keeps_the_answers() {
+        let srcs = [
+            "npm[(]x|yarn test",
+            "npm[)]|yarn",
+            "npm]|pnpm",
+            "ab[[]|make",
+            "^npm[(]x|^yarn",
+            "^npm[)]|^yarn",
+            "^ab[[]|^make",
+            "npm[\\]]x|yarn",
+            "a\\(b|yarn",
+            "(?:npm|yarn) test",
+            "^cargo\\s+test\\b",
+            "^abc?d",
+            "^kubectl x|^helm",
+            "live-probes\\.mjs\\b(?!.*--plan\\b)",
+            "^n",
+        ];
+        let texts = [
+            "yarn test",
+            "yarn",
+            "YARN x",
+            "npm(x",
+            "npm)",
+            "npm]",
+            "pnpm i",
+            "ab[",
+            "make all",
+            "NPM(X",
+            "npm]x",
+            "a(b",
+            "cargo test",
+            "CARGO  Test x",
+            "cargo build",
+            "ad",
+            "abd",
+            "abcd",
+            "ls",
+            "kubectl x",
+            "KUBECTL x",
+            "\u{212a}ubectl x",
+            "helm x",
+            "live-probes.mjs",
+            "live-probes.mjs --plan",
+            "npm test",
+            "n",
+            "",
+        ];
+        for src in srcs {
+            let set = HeavySet::new(&json!({ "heavyCommands": [src] }));
+            let Ok(want) = Pattern::compile(src, true) else {
+                continue;
+            };
+            for t in texts {
+                assert_eq!(
+                    set.at_start(0, t).unwrap(),
+                    want.at_start(t).unwrap(),
+                    "/{src}/ at the start of {t:?}"
+                );
             }
         }
     }

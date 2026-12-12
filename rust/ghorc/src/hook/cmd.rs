@@ -27,7 +27,7 @@ use std::sync::LazyLock;
 
 use regex::Captures;
 
-use super::config::js_classes;
+use super::config::{Gate, js_classes};
 
 /// A fixed pattern of this module: a JS regular expression compiled with its JS meaning.
 pub(crate) struct Re {
@@ -1769,20 +1769,16 @@ fn prog(name: &str) -> String {
     format!(r"^\s*(?:\S*[\\/])?{name}(?:\.exe)?(?:\s+-[\w-]+(?:=\S+)?)*\s+")
 }
 
-/// A built-in pattern compiled on first use and only for a text that holds its `needle` (Q-H2-1:
-/// no needle has `k` or `s`, so for an ASCII text the case-insensitive match needs the needle).
+/// A built-in pattern compiled on first use, and only for a text its `gate` lets through (Q-H2-1).
 pub(crate) struct Gated {
-    needle: &'static str,
+    gate: Gate,
     src: String,
     re: std::sync::OnceLock<Re>,
 }
 
 impl Gated {
     pub(crate) fn at_start(&self, v: &str) -> bool {
-        if v.is_ascii() && !v.to_ascii_lowercase().contains(self.needle) {
-            return false;
-        }
-        self.re.get_or_init(|| Re::new(&self.src, true)).at_start(v)
+        self.gate.open(v) && self.re.get_or_init(|| Re::new(&self.src, true)).at_start(v)
     }
 }
 
@@ -1803,7 +1799,7 @@ pub(crate) static AGENT_START: LazyLock<Vec<Gated>> = LazyLock::new(|| {
         ("ghorc", format!(r"{ghorc}(?:submit|cancel|drain|daemon)\b")),
     ]
     .into_iter()
-    .map(|(needle, src)| Gated { needle, src, re: Default::default() })
+    .map(|(word, src)| Gated { gate: Gate::word(word), src, re: Default::default() })
     .collect()
 });
 

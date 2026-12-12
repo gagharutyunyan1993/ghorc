@@ -7,10 +7,9 @@ const cp = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { runScript, isDeny, tmpProject, TEST_TMP } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, TEST_TMP, HOOK_BIN } = require('./helpers.cjs');
 const cmd = require('../scripts/lib/cmd.cjs');
 const root = require('../scripts/lib/root.cjs');
-const config = require('../scripts/lib/config.cjs');
 
 const ROOT = path.join(__dirname, '..');
 const hit = (command, patterns, opts) => cmd.matches(command, cmd.compile(patterns), opts);
@@ -114,23 +113,28 @@ test('R13: setup --project works with a broken global settings.json (warning onl
   }
 });
 
-test('R14: the config validity cache key includes the template, so a template change drops a stale verdict', () => {
+// ghorc 2: the verdict cache is <tmp>/config-valid-2.json; its key is the file, mtime, size, a hash of the bytes, the version and the
+// build (rust/ghorc/src/hook/config.rs cache_key): a change of any part drops the verdict.
+test('R14: a change of any part of the config validity cache key drops a stale verdict', { skip: HOOK_BIN ? false : 'needs GHORC_HOOK_BIN' }, () => {
   const proj = tmpProject({ heavyCommands: ['^make full'] });
   const file = path.join(proj, '.claude', 'ghorc.json');
-  const st = fs.statSync(file);
-  const cacheFile = path.join(TEST_TMP, 'config-valid.json');
-  const seed = (tpl) =>
-    fs.writeFileSync(cacheFile, JSON.stringify({ [file]: { mtimeMs: st.mtimeMs, size: st.size, tpl, reason: 'stale verdict' } }));
+  const cacheFile = path.join(TEST_TMP, 'config-valid-2.json');
   const reason = () => {
     const r = guard(proj, 'make full');
     return r.out.trim() ? JSON.parse(r.out).hookSpecificOutput.permissionDecisionReason : '';
   };
-  seed(config.templateKey());
-  assert.match(reason(), /config invalid: stale verdict/, 'same template: the cached verdict is used');
-  seed('0:0');
-  assert.doesNotMatch(reason(), /stale verdict/, 'another template: the verdict is recomputed');
+  fs.rmSync(cacheFile, { force: true });
   assert.match(reason(), /only the lead runs heavy checks/);
-  assert.notEqual(config.templateKey(), '');
+  const key = JSON.parse(fs.readFileSync(cacheFile, 'utf8'))[file].key;
+  assert.deepEqual(Object.keys(key).sort(), ['b', 'h', 'm', 's', 'v']);
+  const seed = (k) => fs.writeFileSync(cacheFile, JSON.stringify({ [file]: { key: k, reason: 'stale verdict' } }));
+  seed(key);
+  assert.match(reason(), /config invalid: stale verdict/, 'same key: the cached verdict is used');
+  for (const part of Object.keys(key)) {
+    seed({ ...key, [part]: typeof key[part] === 'number' ? key[part] + 1 : `${key[part]}x` });
+    assert.doesNotMatch(reason(), /stale verdict/, `another ${part}: the verdict is recomputed`);
+  }
+  assert.match(reason(), /only the lead runs heavy checks/);
 });
 
 test('#17: applying statusLine saves the previous one; --restore puts it back; check shows the state', () => {

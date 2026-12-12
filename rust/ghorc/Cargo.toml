@@ -29,6 +29,7 @@ path = "src/bin/ghorc-stub.rs"
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
+regex-syntax.workspace = true
 fancy-regex.workspace = true
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

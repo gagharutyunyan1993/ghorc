@@ -3,12 +3,12 @@
 //! flushed, with the attempt marked in `<tmp>/<session>/status` before the send (F7). No pipe means
 //! an immediate return; every error is silent.
 
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
-use super::read_guard::safe;
+use super::read_guard::session_dir;
 use crate::proto::{PROTO, SessionArgs, SessionStatus};
 use crate::transport;
 
@@ -95,19 +95,50 @@ fn status_name(s: SessionStatus) -> String {
     json!(s).as_str().unwrap_or_default().to_string()
 }
 
-/// `<tmp>/<session>`; `None` for a name made of dots only (`..` must never reach the parent).
-fn session_dir(tmp: &Path, session_id: &str) -> Option<PathBuf> {
-    let name = safe(session_id, 80);
-    (!name.trim_matches('.').is_empty()).then(|| tmp.join(name))
+/// A session id as Claude Code makes it: a UUID.
+fn is_session_id(name: &str) -> bool {
+    name.len() == 36
+        && name.char_indices().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+/// 1.3, at `SessionStart`: the session directories (`<tmp>/<uuid>`) in which nothing has been
+/// touched for 7 days go, at most 200 per start. Links are not followed, every error is silent.
+fn sweep(tmp: &Path) {
+    let Some(old) = SystemTime::now().checked_sub(Duration::from_secs(7 * 86_400)) else {
+        return;
+    };
+    let untouched = |dir: &Path| {
+        let inside = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        inside
+            .map(|e| e.path())
+            .chain([dir.to_path_buf()])
+            .all(|p| {
+                std::fs::symlink_metadata(p)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t < old)
+            })
+    };
+    let mut removed = 0;
+    for e in std::fs::read_dir(tmp).into_iter().flatten().flatten() {
+        let named = e.file_name().to_str().is_some_and(is_session_id);
+        if removed < 200
+            && named
+            && e.file_type().is_ok_and(|t| t.is_dir())
+            && untouched(&e.path())
+            && std::fs::remove_dir_all(e.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
 }
 
 /// Marks the attempt, then sends. `PreToolUse` sends only when the file holds another status and
 /// the mark could be written, so the hot path makes at most one attempt per transition.
 pub fn send(r: &Report, tmp: &Path) {
-    let Some(dir) = session_dir(tmp, &r.session_id) else {
-        return;
-    };
-    let file = dir.join("status");
+    let file = session_dir(tmp, &r.session_id).join("status");
     let name = status_name(r.args.status);
     let hot = r.event == "PreToolUse";
     if hot && super::read_private(&file).is_ok_and(|b| b == name.as_bytes()) {
@@ -121,6 +152,8 @@ pub fn send(r: &Report, tmp: &Path) {
     // keep working if the session is resumed
     if r.event == "SessionEnd" {
         let _ = std::fs::remove_file(&file);
+    } else if r.event == "SessionStart" {
+        sweep(tmp);
     }
 }
 
@@ -206,8 +239,24 @@ mod tests {
     #[test]
     fn dots_never_name_a_directory() {
         let tmp = Path::new("C:/t");
-        assert!(session_dir(tmp, "..").is_none());
-        assert!(session_dir(tmp, ".").is_none());
-        assert!(session_dir(tmp, "a..").is_some());
+        for id in ["..", ".", "", "..."] {
+            assert_eq!(session_dir(tmp, id), tmp.join("_"), "{id:?}");
+        }
+        assert_eq!(session_dir(tmp, "a.."), tmp.join("a.."));
+    }
+
+    #[test]
+    fn only_a_uuid_is_a_session_directory() {
+        assert!(is_session_id("0f8fad5b-d9cb-469f-a165-70867728950e"));
+        assert!(is_session_id("0F8FAD5B-D9CB-469F-A165-70867728950E"));
+        for n in [
+            "ctx",
+            "",
+            "0f8fad5b-d9cb-469f-a165-70867728950",
+            "0f8fad5bd9cb-469f-a165-708677289500e",
+            "zf8fad5b-d9cb-469f-a165-70867728950e",
+        ] {
+            assert!(!is_session_id(n), "{n}");
+        }
     }
 }

@@ -24,8 +24,8 @@ use windows_sys::Win32::Security::{
     SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, ReadFile,
-    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_TYPE_PIPE, GetFileType,
+    OPEN_EXISTING, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
@@ -244,7 +244,7 @@ impl Drop for Pipe {
 }
 
 /// Opens the client end. A busy pipe is waited for until `wait` has passed.
-/// `NotFound` means there is no daemon on this name; `PermissionDenied` means the pipe is not
+/// `NotFound` means there is no daemon on this name (also a name that is no pipe); `PermissionDenied` means the pipe is not
 /// owned by the current account (somebody else took the name) and was closed unused.
 pub fn connect(name: &str, wait: Duration) -> io::Result<Pipe> {
     let name = wide(name);
@@ -263,6 +263,11 @@ pub fn connect(name: &str, wait: Duration) -> io::Result<Pipe> {
             )
         };
         if handle != INVALID_HANDLE_VALUE {
+            // a name that is a file or a device (`GHORC_PIPE`) is no daemon: closed unused, nothing written
+            if unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
+                unsafe { CloseHandle(handle) };
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
             let pipe = Pipe::from_handle(handle)?;
             check_server_owner(&pipe)?;
             return Ok(pipe);
@@ -497,5 +502,20 @@ impl Drop for PipeListener {
         if !self.descriptor.is_null() {
             unsafe { LocalFree(self.descriptor) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `GHORC_PIPE` naming a file is no pipe: nothing is opened for writing.
+    #[test]
+    fn a_regular_file_is_no_pipe() {
+        let file = std::env::temp_dir().join(format!("ghorc-pipe-file-{}", std::process::id()));
+        std::fs::write(&file, "ORIGINAL").unwrap();
+        let r = connect(&file.to_string_lossy(), Duration::from_millis(10));
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(r.err().map(|e| e.kind()), Some(io::ErrorKind::NotFound));
     }
 }

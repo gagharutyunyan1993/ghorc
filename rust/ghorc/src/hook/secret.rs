@@ -126,6 +126,12 @@ fn read_words(text: &str, ps: bool, quoted_bs: bool) -> Vec<Word> {
     out
 }
 
+/// The short switches of the search tools that take no value.
+const SWITCHES: &str = "ivwxEFGPrRnlLcoqshHIazUSuN";
+
+const PS_SWITCHES: &str = "-casesensitive -simplematch -list -quiet -notmatch -allmatches";
+const LONG_SWITCHES: &str = "--ignore-case --invert-match --word-regexp --line-regexp --recursive --line-number --count --quiet --no-filename --files-with-matches --only-matching --fixed-strings --extended-regexp --smart-case --hidden --no-ignore";
+
 /// Q-H3-9: the words of `rg`, `grep`, `egrep`, `fgrep`, `sed` and `Select-String` that are a
 /// pattern or a script, not a path: the value of `-e` / `--regexp` / `-Pattern`, else the first
 /// positional word. Only when every option of the command is a known switch, so that `-f .env`
@@ -170,46 +176,16 @@ fn pattern_words(ws: &[Word], ps: bool) -> Vec<usize> {
                 break;
             } else if t.starts_with('-') && t.len() > 1 {
                 let switch = if ps {
-                    matches!(
-                        low.as_str(),
-                        "-casesensitive"
-                            | "-simplematch"
-                            | "-list"
-                            | "-quiet"
-                            | "-notmatch"
-                            | "-allmatches"
-                    )
+                    PS_SWITCHES.split(' ').any(|k| k == low)
                 } else if t.starts_with("--") {
-                    matches!(
-                        t.as_str(),
-                        "--ignore-case"
-                            | "--invert-match"
-                            | "--word-regexp"
-                            | "--line-regexp"
-                            | "--recursive"
-                            | "--line-number"
-                            | "--count"
-                            | "--quiet"
-                            | "--no-filename"
-                            | "--files-with-matches"
-                            | "--only-matching"
-                            | "--fixed-strings"
-                            | "--extended-regexp"
-                            | "--smart-case"
-                            | "--hidden"
-                            | "--no-ignore"
-                    )
+                    LONG_SWITCHES.split(' ').any(|k| k == t)
                 } else {
-                    t[1..]
-                        .chars()
-                        .all(|c| "ivwxEFGPrRnlLcoqshHIazUSuN".contains(c))
+                    t[1..].chars().all(|c| SWITCHES.contains(c))
                 };
                 let e_last = !ps
                     && !t.starts_with("--")
                     && t.ends_with('e')
-                    && t[1..t.len() - 1]
-                        .chars()
-                        .all(|c| "ivwxEFGPrRnlLcoqshHIazUSuN".contains(c));
+                    && t[1..t.len() - 1].chars().all(|c| SWITCHES.contains(c));
                 if e_last {
                     explicit.extend((j + 1 < end).then_some(j + 1));
                     j += 1;
@@ -221,13 +197,14 @@ fn pattern_words(ws: &[Word], ps: bool) -> Vec<usize> {
             }
             j += 1;
         }
-        // never a redirect target, and never a word that names a secret (`sed 'r .env'`, `grep -e < .env`)
+        // never a redirect target, and never a word that names a secret (`sed 'r .env'`, `grep -e < .env`);
+        // a `sed` script holds paths (`1r ./.env`), so there a part with a directory names one too
         let free = |k: &usize| {
             !ws[*k].redir
                 && !ws[*k]
                     .text()
                     .split(|c: char| c.is_whitespace() || ";{}".contains(c))
-                    .any(|t| secret_name(t) && !t.contains(['/', '\\']))
+                    .any(|t| secret_name(t) && (prog == "sed" || !t.contains(['/', '\\'])))
         };
         if !explicit.is_empty() {
             out.extend(explicit.into_iter().filter(free));
@@ -604,6 +581,8 @@ mod tests {
             "grep -rn 'process\\.env' src; sed -n 's/\\.env/x/p' a.txt",
             "sed 's/\\.env/ENV/' a.txt | egrep -e 'x\\.env' -e y b.txt",
             "grep -ie '\\.env' a.txt",
+            "sed -n 's/\\.env//p' x",
+            "grep ./.env x",
             "rg --regexp 'a\\.env' src",
             "rg --regexp='a\\.env' src",
         ] {
@@ -628,6 +607,10 @@ mod tests {
             "grep .env -e x a.txt",
             "rg --file .env x",
             "sed -f .env a.txt",
+            // a script word with a blank holds a path (`r`, `w`, `e` commands): a part that names a secret stays a path
+            "sed '1r ./.env' a.txt",
+            "sed -e '1r ./.env' a.txt",
+            "sed '1e cat ./.env' a.txt",
             "grep x a.txt; cat .env",
             "grep .env a.txt; cat .env",
             "cat .env | grep x",
