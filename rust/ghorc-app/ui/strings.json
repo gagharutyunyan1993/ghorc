@@ -3,5 +3,7 @@
   "screen.empty": "Пока нечего показать",
   "tray.tooltip": "ghorc",
   "tray.open": "Открыть",
-  "tray.quit": "Выйти"
+  "tray.quit": "Выйти",
+  "bridge.refused": "Окно не передаёт такой запрос службе",
+  "log.panic": "Сбой окна"
 }

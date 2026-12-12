@@ -43,7 +43,6 @@ jobs:
           workspaces: rust
       - run: cargo install tauri-cli --version ${{ env.TAURI_CLI_VERSION }} --locked
       - run: cargo clippy -p ghorc-app --all-targets -- -D warnings
-      - run: cargo clippy -p ghorc-app --all-targets --features measure -- -D warnings
       - run: cargo test -p ghorc-app
       - run: cargo tauri build --no-bundle
         working-directory: rust/ghorc-app

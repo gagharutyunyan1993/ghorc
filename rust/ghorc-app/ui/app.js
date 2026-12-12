@@ -1,4 +1,4 @@
-// W1 skeleton: the empty screen, the trial tray icon and the dummy poll of the measurement.
+// W2: the empty screen, the trial tray icon and the least poll.
 // Set by Rust (strings.rs) from strings.json before this module runs.
 const strings = window.GHORC_STRINGS;
 
@@ -59,6 +59,14 @@ document.title = strings['app.title'];
 document.getElementById('screen').textContent = strings['screen.empty'];
 tray();
 
-// The dummy of core/poll.js: 1 s, as the real poll will. Without the `measure` feature the command
-// does not exist and the call is rejected.
-setInterval(() => invoke('probe', { state: document.visibilityState }).catch(() => {}), 1000);
+// The least of core/poll.js (W3): `status` once a second, one call at a time. The watchdog in Rust
+// takes the calls as the sign that the page is alive.
+let polling = false;
+async function poll() {
+  if (polling) return;
+  polling = true;
+  await invoke('rpc', { method: 'status', params: {} }).catch(() => {});
+  polling = false;
+}
+setInterval(poll, 1000);
+poll();
