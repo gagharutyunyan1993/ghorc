@@ -426,11 +426,13 @@ fn uninstall_does_not_end_a_service_with_attempts_unless_forced() {
     let opts = [&opts[..], &["--pipe", &pipe, "--alarm-cmd", &alarm]].concat();
     let out = tool(GHORC, &[&["install"], &opts[..]].concat(), &[]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let _svc = start(&home, &pipe);
+    let svc = start(&home, &pipe);
     let uninstall = |extra: &[&str]| tool(GHORC, &[&["uninstall"], &opts[..], extra].concat(), &[]);
 
-    // Idle service: its tasks go without a word. Install again, then give it an attempt.
+    // Idle service: it is drained and its tasks go without a word. A new one, then an attempt.
     assert_eq!(uninstall(&[]).status.code(), Some(0));
+    drop(svc);
+    let _svc = start(&home, &pipe);
     let out = tool(GHORC, &[&["install"], &opts[..]].concat(), &[]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let stub = ["procs", "--n", "1", "--linger-ms", "60000"].map(String::from);
@@ -596,4 +598,77 @@ fn a_service_without_an_alarm_command_is_told_by_install_and_doctor() {
         said.contains("FAIL service warning: no alarm command"),
         "{said}"
     );
+}
+
+#[test]
+fn uninstall_without_a_named_pipe_asks_the_service_where_its_task_says() {
+    let prefix = format!("ghorc-test-own-{}", std::process::id());
+    let _tasks = Tasks(prefix.clone());
+    // A space and a quoted alarm command: the arguments of the task must still be read apart.
+    let (home, pipe, alarm) = (dir("own home"), pipe_of("own"), noop());
+    let opts = ["--prefix", &prefix, "--home", &home.to_string_lossy()];
+    let opts = [&opts[..], &["--alarm-cmd", &alarm, "--pipe", &pipe]].concat();
+    let install = || {
+        let out = tool(GHORC, &[&["install"], &opts[..]].concat(), &[]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+    };
+    // No `--pipe`, no `GHORC_PIPE`; the default pipe is of an account that is not there, so that a
+    // broken reading never reaches the service of the owner.
+    let uninstall = || {
+        Command::new(GHORC)
+            .args(["uninstall", "--prefix", &prefix])
+            .env_remove("GHORC_PIPE")
+            .env(
+                "USERNAME",
+                format!("ghorc-test-nobody-{}", std::process::id()),
+            )
+            .stdin(Stdio::null())
+            .output()
+            .expect("run")
+    };
+    let refused = |want: &str| {
+        let out = uninstall();
+        let said = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(said.lines().count() == 1 && said.contains(want), "{said}");
+        assert!(
+            task_exists(&format!("{prefix}-daemon")) && task_exists(&format!("{prefix}-check"))
+        );
+    };
+    install();
+    let svc = start(&home, &pipe);
+    let stub = ["procs", "--n", "1", "--linger-ms", "60000"].map(String::from);
+    let cmd = [vec![STUB.to_string()], stub.to_vec()].concat();
+    let args = json!({"project": "p", "run_id": "tree", "cmd": cmd, "cwd": home.to_string_lossy(),
+        "timeout_s": 900, "env": {"set": {"STUB_PIDS": home.join("pids").to_string_lossy()}},
+        "limits": {"memory_mib": 256, "cpu_max_percent": 50, "processes_warn": 16,
+                   "processes_max": 32, "log_max_bytes": 1048576}});
+    assert_eq!(rpc(&pipe, "submit", args)["ok"], true);
+    let in_flight = || {
+        let runs = &rpc(&pipe, "status", json!({}))["result"]["runs"];
+        runs["starting"].as_u64().unwrap() + runs["running"].as_u64().unwrap()
+    };
+    wait_for(20, "the attempt is in flight", || in_flight() == 1);
+
+    // Refused without a `drain`: the service and its attempt go on as before.
+    refused("1 attempt");
+    assert_eq!(in_flight(), 1);
+    assert_eq!(rpc(&pipe, "hello", json!({}))["result"]["state"], "running");
+
+    // Idle, it is drained on that pipe and the tasks go.
+    rpc(&pipe, "cancel", json!({"project": "p", "run_id": "tree"}));
+    wait_for(20, "the attempt has ended", || in_flight() == 0);
+    let out = uninstall();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(!task_exists(&format!("{prefix}-daemon")));
+    assert_eq!(
+        rpc(&pipe, "hello", json!({}))["result"]["state"],
+        "draining"
+    );
+    drop(svc);
+
+    // Something on the pipe of the task that answers nothing: refused, not ended.
+    install();
+    mute(&pipe);
+    refused("no answer on");
 }

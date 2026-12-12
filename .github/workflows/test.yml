@@ -44,8 +44,8 @@ jobs:
       - run: cargo install tauri-cli --version ${{ env.TAURI_CLI_VERSION }} --locked
       - run: cargo clippy -p ghorc-app --all-targets -- -D warnings
       - run: cargo test -p ghorc-app
-      - run: cargo tauri build --config tauri.installer.conf.json
-        working-directory: rust/ghorc-app
+      - run: npm run installer
+        working-directory: .
       - name: Installer files
         shell: bash
         working-directory: .

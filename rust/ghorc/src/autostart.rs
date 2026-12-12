@@ -18,9 +18,9 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use crate::daemon::check::{now_ms, rfc3339};
 use crate::daemon::server::{ServerOptions, default_alarm_cmd};
 use crate::daemon::{alarm, store::parse_rfc3339};
-use crate::proto::PROTO;
+use crate::proto::{ENV_PIPE, PROTO};
 use crate::run;
-use crate::transport;
+use crate::transport::{self, CallError};
 
 /// The check is silent for this long after it has called the alarm command.
 const ALARM_EVERY_MS: u64 = 60 * 60 * 1000;
@@ -58,7 +58,11 @@ pub fn main(args: &[String]) -> i32 {
                 eprintln!("ghorc install: {warning}");
             }
         }),
-        "uninstall" => uninstall(&o, &prefix, force),
+        "uninstall" => {
+            let named = passed.iter().any(|a| a == "--pipe")
+                || std::env::var_os(ENV_PIPE).is_some_and(|v| !v.is_empty());
+            uninstall(named.then_some(&o.pipe), &prefix, force)
+        }
         "doctor" if alarm => check_alarm(&o, &prefix),
         "doctor" => doctor(&o, &prefix),
         _ => Err(USAGE.to_string()),
@@ -235,15 +239,66 @@ fn install(prefix: &str, passed: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// The `--pipe` of the daemon task, where its service listens; without one, the default.
+fn task_pipe(task: &str) -> Result<String, String> {
+    let text = schtasks(&["/query", "/xml", "/tn", task])?;
+    let Some((_, exec)) = text.split_once("<Exec>") else {
+        return Err(format!("the definition of the task {task} cannot be read"));
+    };
+    let args = exec.split_once("<Arguments>").map_or("", |(_, a)| a);
+    let args = args.split_once("</Arguments>").map_or("", |(a, _)| a);
+    // Back from `xml` and `quote_arg`: a whole argument is quoted, a quote inside it is `\"`.
+    let line = args.replace("&quot;", "\"").replace("&amp;", "&");
+    let line = line.replace(r"\\", "\u{2}").replace(r#"\""#, "\u{1}");
+    let mut words = line.split('"').enumerate().flat_map(|(i, s)| match i % 2 {
+        0 => s.split_whitespace().collect(),
+        _ => vec![s],
+    });
+    let pipe = match words.any(|w| w == "--pipe") {
+        true => words.next().unwrap_or("").replace('\u{2}', r"\\"),
+        false => transport::pipe_name(),
+    };
+    // The console code page of `schtasks` does not keep every character.
+    match pipe.is_ascii() {
+        true => Ok(pipe),
+        false => Err(format!("the pipe of {task} cannot be read; set {ENV_PIPE}")),
+    }
+}
+
+/// Stops the service on `pipe` from taking attempts, unless it has some: then nothing is changed.
+/// Asked again after the `drain`, for an attempt that came in between.
+fn drain_idle(pipe: &str) -> Result<(), String> {
+    let ask = |cmd: &str| {
+        ask(pipe, cmd).map_err(|e| format!("no answer on {pipe} ({e}); --force ends the service"))
+    };
+    for drained in [false, true] {
+        // Nothing listens: no service.
+        let Some(status) = ask("status")? else {
+            break;
+        };
+        let n = |k: &str| status["runs"][k].as_u64().unwrap_or(0);
+        let busy = n("starting") + n("running");
+        if busy > 0 {
+            let now = ["", ", takes no new ones now"][usize::from(drained)];
+            return Err(format!(
+                "the service has {busy} attempt(s) in flight{now}; --force ends them"
+            ));
+        }
+        if !drained {
+            ask("drain")?;
+        }
+    }
+    Ok(())
+}
+
 /// Removes both tasks (one that is not there is not an error) and ends the service with its task,
-/// but not one with attempts in flight unless `force`; the data stays.
-fn uninstall(o: &ServerOptions, prefix: &str, force: bool) -> Result<(), String> {
+/// but not one with attempts in flight or one that does not answer, unless `force`; the data stays.
+/// `pipe` is the one named by the caller; else the daemon task says where its service is.
+fn uninstall(pipe: Option<&String>, prefix: &str, force: bool) -> Result<(), String> {
     let found: Vec<String> = tasks(prefix).into_iter().filter(|t| exists(t)).collect();
-    let busy = probe(&o.pipe).map_or(0, |(_, busy, _)| busy);
-    if busy > 0 && !found.is_empty() && !force {
-        return Err(format!(
-            "the service has {busy} attempt(s) in flight; --force ends them"
-        ));
+    let [daemon, _] = tasks(prefix);
+    if found.contains(&daemon) && !force {
+        drain_idle(&pipe.cloned().map_or_else(|| task_pipe(&daemon), Ok)?)?;
     }
     for task in &found {
         let _ = schtasks(&["/end", "/tn", task]);
@@ -256,29 +311,28 @@ fn uninstall(o: &ServerOptions, prefix: &str, force: bool) -> Result<(), String>
     Ok(())
 }
 
-/// `hello` and `status` of the service: its starts in 24 hours, its attempts in flight and, for a
-/// service of another build, what to say of it.
-fn probe(pipe: &str) -> Result<(u64, u64, Option<String>), String> {
-    let ask = |cmd: &str| -> Result<Value, String> {
-        let req = json!({"proto": PROTO, "id": "doctor", "cmd": cmd, "args": {}});
-        let wait = (Duration::from_secs(2), Duration::from_secs(5));
-        let frame = transport::call_with(pipe, req.to_string().as_bytes(), wait.0, wait.1)
-            .map_err(|e| e.to_string())?;
-        let v: Value = serde_json::from_slice(&frame).map_err(|_| "answer is not JSON")?;
-        match v["ok"] == true {
-            true => Ok(v["result"].clone()),
-            false => Err(format!("{cmd}: {}", v["error"]["code"])),
-        }
+/// One request to the service on `pipe`: its result, or `None` when nothing listens there.
+fn ask(pipe: &str, cmd: &str) -> Result<Option<Value>, String> {
+    let req = json!({"proto": PROTO, "id": "doctor", "cmd": cmd, "args": {}});
+    let wait = (Duration::from_secs(2), Duration::from_secs(5));
+    let frame = match transport::call_with(pipe, req.to_string().as_bytes(), wait.0, wait.1) {
+        Err(CallError::NoDaemon) => return Ok(None),
+        answer => answer.map_err(|e| e.to_string())?,
     };
-    let other = crate::version_note(&ask("hello")?);
-    let status = ask("status")?;
-    let n = |v: &Value| v.as_u64().unwrap_or(0);
-    let runs = &status["runs"];
-    Ok((
-        n(&status["daemon"]["restarts_24h"]),
-        n(&runs["starting"]) + n(&runs["running"]),
-        other,
-    ))
+    let v: Value = serde_json::from_slice(&frame).map_err(|_| "answer is not JSON")?;
+    match v["ok"] == true {
+        true => Ok(Some(v["result"].clone())),
+        false => Err(format!("{cmd}: {}", v["error"]["code"])),
+    }
+}
+
+/// `hello` and `status` of the service: its starts in 24 hours and, for a service of another
+/// build, what to say of it.
+fn probe(pipe: &str) -> Result<(u64, Option<String>), String> {
+    let get = |cmd| ask(pipe, cmd)?.ok_or_else(|| CallError::NoDaemon.to_string());
+    let other = crate::version_note(&get("hello")?);
+    let starts = &get("status")?["daemon"]["restarts_24h"];
+    Ok((starts.as_u64().unwrap_or(0), other))
 }
 
 /// The lines of the log of the service (it holds no secrets), the cut-off part (`service.log.1`)
@@ -320,7 +374,7 @@ fn doctor(o: &ServerOptions, prefix: &str) -> Result<(), String> {
         }
     };
     match probe(&o.pipe) {
-        Ok((n, _, other)) => {
+        Ok((n, other)) => {
             line(
                 n <= RESTARTS_MAX,
                 format!("the service answers; {n} start(s) in 24 hours"),
@@ -409,7 +463,7 @@ fn check_alarm(o: &ServerOptions, prefix: &str) -> Result<(), String> {
                 0,
             )
         }
-        Ok((n, ..)) if n > RESTARTS_MAX => (
+        Ok((n, _)) if n > RESTARTS_MAX => (
             "daemon_restarts",
             format!("the ghorc service started {n} times in 24 hours"),
             n,

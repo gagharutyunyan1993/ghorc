@@ -74,8 +74,15 @@ fn without_the_service_or_with_another_build_the_start_says_so_and_the_guards_st
         v
     };
 
-    let cases: [Case; 4] = [
-        ("note-none", None, &["not running", "install"]),
+    let none = &[
+        "does not answer",
+        "schtasks /run /tn ghorc-daemon",
+        "installer",
+    ];
+    let cases: [Case; 5] = [
+        ("note-none", None, none),
+        // Something is there and answers nothing: no word of the installer.
+        ("note-mute", None, &["does not answer", "schtasks /run"]),
         (
             "note-old",
             Some(("0.0.1", PROTO)),
@@ -93,6 +100,9 @@ fn without_the_service_or_with_another_build_the_start_says_so_and_the_guards_st
         if let Some((version, proto)) = served {
             service(&pipe, version, proto);
         }
+        if name == "note-mute" {
+            mute(&pipe);
+        }
         let start = hook("SessionStart", json!({"session_id": "s1"}), &project, &pipe);
         match said.is_empty() {
             true => assert_eq!(start, "", "{name}"),
@@ -104,6 +114,9 @@ fn without_the_service_or_with_another_build_the_start_says_so_and_the_guards_st
                 );
                 for part in said {
                     assert!(start.contains(part), "{name}: {start}");
+                }
+                if name == "note-mute" {
+                    assert!(!start.contains("installer"), "{name}: {start}");
                 }
             }
         }

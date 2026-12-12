@@ -143,10 +143,15 @@ pub fn service_note(pipe: &str) -> Option<String> {
     let hello = json!({"proto": PROTO, "id": "hook", "cmd": "hello", "args": {}});
     match transport::call_with(pipe, hello.to_string().as_bytes(), HELLO.0, HELLO.1) {
         Err(transport::CallError::Busy) => None,
-        Err(e) => Some(format!(
-            "ghorc: the ghorc service is not running ({e}), this program is {}: run the ghorc installer, then %LOCALAPPDATA%\\Programs\\ghorc-app\\ghorc.exe install. The guards work without it.",
-            crate::VERSION
-        )),
+        Err(e) => {
+            // With no pipe at all there may be no service yet.
+            let none = matches!(e, transport::CallError::NoDaemon).then_some("; without that task run the ghorc installer, then %LOCALAPPDATA%\\Programs\\ghorc-app\\ghorc.exe install");
+            Some(format!(
+                "ghorc: the ghorc service does not answer ({e}), this program is {}: run `schtasks /run /tn ghorc-daemon`{}. The guards work without it.",
+                crate::VERSION,
+                none.unwrap_or("")
+            ))
+        }
         Ok(frame) => {
             let answer: Value = serde_json::from_slice(&frame).unwrap_or_default();
             crate::version_note(&answer["result"]).map(|n| format!("ghorc: {n}"))

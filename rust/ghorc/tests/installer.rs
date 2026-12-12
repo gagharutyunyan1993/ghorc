@@ -7,6 +7,7 @@ mod common;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -137,11 +138,18 @@ fn the_installer_replaces_a_working_service_and_waits_for_its_attempts() {
             call(&pipe, "hello", json!({})).is_ok()
         });
     };
-    let env = [
-        ("GHORC_PIPE", Path::new(&pipe)),
-        ("GHORC_HOME", home.as_path()),
-    ];
-    let run = |exe: &Path, args: &[&str]| tool(&exe.to_string_lossy(), args, &env);
+    // No `GHORC_PIPE`: the pipe comes from the daemon task. The default pipe is of an account that
+    // is not there, so that a broken reading never reaches the service of the owner.
+    let nobody = format!("ghorc-test-nobody-{}", std::process::id());
+    let run = |exe: &Path, args: &[&str]| {
+        Command::new(exe)
+            .args(args)
+            .env_remove("GHORC_PIPE")
+            .env("GHORC_HOME", &home)
+            .env("USERNAME", &nobody)
+            .output()
+            .expect("run")
+    };
     let tasks = || {
         ["daemon", "check"]
             .iter()
@@ -149,7 +157,7 @@ fn the_installer_replaces_a_working_service_and_waits_for_its_attempts() {
             .count()
     };
 
-    // An attempt in flight: the installer changes nothing and ends neither service nor attempt.
+    // An attempt in flight: the installer changes nothing, does not even drain the service.
     start();
     let stub = ["procs", "--n", "1", "--linger-ms", "20000"].map(String::from);
     let cmd = [vec![STUB.to_string()], stub.to_vec()].concat();
@@ -167,11 +175,10 @@ fn the_installer_replaces_a_working_service_and_waits_for_its_attempts() {
     assert_eq!(len(&daemon), new + 3, "replaced under an attempt");
     assert_eq!(in_flight(), 1);
     assert_eq!(tasks(), 2);
+    assert_eq!(rpc(&pipe, "hello", json!({}))["result"]["state"], "running");
 
-    // The attempt ends under the drain and the service leaves; then the files are replaced.
-    wait_for(60, "the drained service has ended", || {
-        call(&pipe, "hello", json!({})).is_err()
-    });
+    // The attempt ends; then the files are replaced.
+    wait_for(60, "the attempt has ended", || in_flight() == 0);
     let done = run(&setup, &["/S"]);
     assert!(done.status.success(), "{done:?}");
     assert_eq!((len(&daemon), tasks()), (new, 0));
