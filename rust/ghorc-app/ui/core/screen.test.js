@@ -182,3 +182,10 @@ test('a lost project: the row and the strip count from its last heartbeat', () =
   assert.equal(model.groups[0].rows[0].duration, `${from} · ${span(300_000, t)}`);
   assert.equal(model.projects[0].chip.label, fill(t['project.missed'], { minutes: 5 }));
 });
+
+test('a stuck queue offers no advice to restart', () => {
+  const { verdict } = screen(poll({ alerts: [{ kind: 'queue_stuck', since: ago(90) }] }), NOW, t);
+  assert.equal(verdict.level, 'stall');
+  assert.equal(verdict.button, null);
+  assert.equal(verdict.help, null);
+});

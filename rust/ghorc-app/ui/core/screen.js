@@ -318,8 +318,8 @@ function verdict(answer, stopped, attention, now, t) {
     );
     if (first.at) card.lines.push(fill(t['verdict.sent'], { time: clock(time(first.at)) }));
     if (first.raised) card.right = fill(t['verdict.alarmSince'], { time: clock(first.raised) });
-    // The design has no advice for a service that keeps falling.
-    if (first.kind !== 'restarts') {
+    // The design has no advice for a service that keeps falling or a queue that is stuck.
+    if (first.kind !== 'restarts' && first.kind !== 'queue_stuck') {
       card.button = { action: 'help', label: t['verdict.help'] };
       card.help = fill(t[first.project ? 'verdict.helpProject' : 'verdict.helpService'], first);
     }

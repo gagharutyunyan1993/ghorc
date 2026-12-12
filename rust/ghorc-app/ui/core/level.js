@@ -22,6 +22,8 @@ function problem(alert, snapshot, tasks, now) {
     kind: alert.kind,
     project: alert.project ?? '',
     at: alert.notified?.last_at ?? null,
+    sent: alert.notified?.count ?? 0,
+    run: alert.run_id,
     raised: since + (RAISED_AFTER_MS[alert.kind] ?? 0),
   };
   switch (alert.kind) {
