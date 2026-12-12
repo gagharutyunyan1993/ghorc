@@ -1,0 +1,9 @@
+{
+  "build": { "beforeBuildCommand": "cargo build --release -p ghorc --bin ghorc --bin ghorcd" },
+  "bundle": {
+    "resources": {
+      "../target/release/ghorc.exe": "ghorc.exe",
+      "../target/release/ghorcd.exe": "ghorcd.exe"
+    }
+  }
+}

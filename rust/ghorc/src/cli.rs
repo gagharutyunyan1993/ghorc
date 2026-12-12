@@ -93,6 +93,10 @@ pub fn run(
     let text = String::from_utf8_lossy(&frame).into_owned();
     match serde_json::from_str::<Value>(&text) {
         Ok(v) if v.get("ok").is_some_and(Value::is_boolean) => {
+            let other = v.get("result").and_then(crate::version_note);
+            if let (true, Some(note)) = (inv.cmd == "hello", other) {
+                let _ = writeln!(stderr, "ghorc: warning: {note}");
+            }
             print(&inv, &text, &v, stdout, stderr)
         }
         _ => {
