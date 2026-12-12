@@ -65,6 +65,8 @@ pub enum Watch {
         processes: u32,
     },
     ProcessesNormal,
+    /// The killed tree has not left its job (`Snapshot::tree_stuck`); told once.
+    TreeStuck,
 }
 
 /// The core's side of the seam.
@@ -150,6 +152,7 @@ struct Live {
     cpu_applied: u32,
     silent: bool,
     high: bool,
+    stuck: bool,
 }
 
 type StartFn = fn(&Spec, Hooks) -> Result<Run, StartError>;
@@ -210,6 +213,7 @@ impl Executor {
                     cpu_applied: limits.cpu_max_percent,
                     silent: false,
                     high: false,
+                    stuck: false,
                 },
             );
         }
@@ -349,6 +353,11 @@ impl Executor {
         Ok(false)
     }
 
+    /// The figures of a live attempt; `None` once it is reaped.
+    pub fn snapshot(&self, key: &Key) -> Option<Snapshot> {
+        self.live().get(key)?.run.as_ref().map(|r| r.snapshot())
+    }
+
     /// The log state of a live attempt, for [`logs::read`]; `None` once it is reaped.
     pub fn log_state(&self, key: &Key) -> Option<LogState> {
         self.live().get(key).map(|l| match &l.run {
@@ -398,6 +407,10 @@ impl Executor {
                     continue;
                 }
                 if snap.outcome.is_some() {
+                    if snap.tree_stuck && !l.stuck {
+                        l.stuck = true;
+                        changes.push((key.clone(), Watch::TreeStuck));
+                    }
                     continue;
                 }
                 let last = snap.last_output.unwrap_or(run.started().at);

@@ -116,10 +116,10 @@ pub trait Executor {
     fn real_time(&self) -> bool {
         false
     }
-    /// Slot classes of attempts that have an outcome but whose process tree is not gone yet:
-    /// their slots stay taken.
-    fn lingering(&self) -> Vec<SlotClass> {
-        Vec::new()
+    /// The attempt has an outcome that is not written yet (its tree is not gone): a `cancel`
+    /// is too late for it.
+    fn decided(&self, _project: &str, _run_id: &str) -> bool {
+        false
     }
     /// `logs` of an attempt; `db` is what the store knows when the executor holds no state of
     /// it. `None`: this executor keeps no logs (the stand-in).

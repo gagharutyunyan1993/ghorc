@@ -30,8 +30,8 @@ struct Quiet {
     due: Vec<Due>,
     /// Behaves as a real executor: nothing starts in a moment already gone.
     real: bool,
-    /// Attempts with an outcome whose tree is still alive.
-    linger: Vec<SlotClass>,
+    /// An outcome is decided and not written yet.
+    decided: bool,
 }
 
 impl Executor for Quiet {
@@ -62,8 +62,8 @@ impl Executor for Quiet {
         self.real
     }
 
-    fn lingering(&self) -> Vec<SlotClass> {
-        self.linger.clone()
+    fn decided(&self, _project: &str, _run_id: &str) -> bool {
+        self.decided
     }
 }
 
@@ -511,24 +511,16 @@ fn a_real_executor_starts_nothing_in_the_past<S: Store>(make: Make<S>) {
     assert_eq!(w.started_at, Some(rfc3339(T0 + 3_600_000)), "{w:?}");
 }
 
-/// D4: the slot of an attempt is taken until its tree is gone, not until its outcome.
-fn a_slot_stays_taken_while_the_tree_lives<S: Store>(make: Make<S>) {
+/// D4: a `cancel` that comes after the outcome is decided changes nothing.
+fn a_cancel_after_the_decided_outcome_is_not_recorded<S: Store>(make: Make<S>) {
     let mut c = boot(make(), &Machine::default(), opts(4), T0);
-    let mut first = run_args("p", "h1");
-    first["slot"] = json!("heavy");
-    call(&mut c, 0, "submit", first);
-    c.exec.linger.push(SlotClass::Heavy);
-    c.finish("p", "h1", T0 + 1000, Outcome::Succeeded).unwrap();
-    let mut second = run_args("p", "h2");
-    second["slot"] = json!("heavy");
-    call(&mut c, 2, "submit", second);
-    assert_eq!(
-        state_of(&c, "p", "h2").wait_reason,
-        Some(WaitReason::HeavySlot)
-    );
-    c.exec.linger.clear();
-    c.tick(T0 + 3000).unwrap();
-    assert_eq!(state_of(&c, "p", "h2").state, RunState::Running);
+    call(&mut c, 0, "submit", run_args("p", "a"));
+    c.exec.decided = true;
+    call(&mut c, 1, "cancel", json!({"project": "p", "run_id": "a"}));
+    assert_eq!(state_of(&c, "p", "a").cancel_requested_at, None);
+    assert!(c.exec.cancelled.is_empty());
+    c.finish("p", "a", T0 + 1000, Outcome::Succeeded).unwrap();
+    assert_eq!(state_of(&c, "p", "a").outcome, Some(Outcome::Succeeded));
 }
 
 fn a_threshold_over_half_of_the_memory_is_halved<S: Store>(make: Make<S>) {
@@ -745,6 +737,7 @@ fn writes_need_atomic<S: Store>(make: Make<S>) {
         expire_at_ms: None,
         finished_ms: None,
         cancel_reason: None,
+        decided: None,
         env: None,
         stdin: None,
     };
@@ -1282,7 +1275,7 @@ both!(
     memory_default_limit_starts_two_of_three,
     a_late_tick_does_not_start_in_the_past,
     a_real_executor_starts_nothing_in_the_past,
-    a_slot_stays_taken_while_the_tree_lives,
+    a_cancel_after_the_decided_outcome_is_not_recorded,
     a_threshold_over_half_of_the_memory_is_halved,
     lease_ends_with_its_wrapper,
     restart_sweeps_leases,
