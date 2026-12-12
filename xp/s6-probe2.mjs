@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Stage 6, the probe after gate B1 (docs/v2/stage6-probe.md): way A from a temporary orphan branch `probe/s6` on GitHub,
-// way G from a local marketplace.json that points at the published zip of rc.1.
+// way G from a local marketplace.json that points at the published zip of rc.1, then of rc.2 (tree-g of each pack).
 // It PUSHES: `probe/s6` is force-pushed with tree-a of rc.1, then of rc.2, deleted once and pushed again. No other ref.
 // Only `claude plugin ...` commands, no model session. Everything lives in one new temporary directory: its own
 // CLAUDE_CONFIG_DIR and TEMP, a GHORC_PIPE nobody serves.
@@ -76,6 +76,9 @@ function account(name) {
       const exe = me.exe(version);
       const have = fs.existsSync(exe);
       say(step, { copy: short(me.cache(version)), exe: have, sha256: have && sha(exe), sameAsBuilt: have && sha(exe) === sha(path.join(packs[version], 'tree-a', 'bin', 'ghorc.exe')) });
+      const setup = path.join(packs[version], 'tree-a', 'bin', 'ghorc-setup.exe');
+      const cached = path.join(me.cache(version), 'bin', 'ghorc-setup.exe');
+      if (fs.existsSync(setup)) say(step, { setupSameAsBuilt: fs.existsSync(cached) && sha(cached) === sha(setup) });
     },
     /** The first and the second run of the cached binary as the SessionStart hook. */
     hook(step, version) {
@@ -227,6 +230,24 @@ g.copy('G P1', RC1);
 g.hook('G P6 rc.1', RC1);
 newWorktree(g, 'G P5', 'p5-g');
 rollback(g, 'G');
+
+// G P2 and P5: the entry of an installed account is replaced by the published entry of rc.2. Its own account and
+// marketplace, so that the P4 steps below still run on an installed rc.1.
+const g2 = account('config-g2');
+const mp2 = marketplace('mp-g2');
+g2.plugin('G P2', ['marketplace', 'add', mp2]);
+g2.plugin('G P2', ['install', V2]);
+g2.list('G P2 before');
+fs.copyFileSync(path.join(packs[RC2], 'tree-g', '.claude-plugin', 'marketplace.json'), path.join(mp2, '.claude-plugin', 'marketplace.json'));
+newWorktree(g2, 'G P5 before update', 'p5-g-before');
+g2.list('G P2 entry replaced, not updated');
+g2.plugin('G P2', ['marketplace', 'update', 'ghorc-v2']);
+g2.plugin('G P2', ['update', V2]);
+g2.list('G P2 after');
+g2.copy('G P2', RC2);
+say('G P2', { oldCopy: fs.existsSync(g2.cache(RC1)) ? fs.readdirSync(g2.cache(RC1)).filter((f) => f.startsWith('.')) : 'removed' });
+g2.hook('G P6 rc.2', RC2);
+newWorktree(g2, 'G P5 after P2', 'p5-g-after');
 
 const missing = { url: published.plugins[0].source.url.replaceAll(RC1, '2.0.0-rc.999') };
 for (const [step, change] of [['missing release', { ...missing, sha256: '0'.repeat(64) }], ['wrong sha256', { sha256: '0'.repeat(64) }]]) {
