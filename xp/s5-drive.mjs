@@ -1,21 +1,31 @@
 #!/usr/bin/env node
 // Stage 5 stand engine (docs/v2/stage5-plan.md, sections 1-3): plays the role of vids against the debug daemon.
 // Every ghorc call goes through xp/s5-ghorc.mjs.
-// Usage: node xp/s5-drive.mjs daemon | env-stub | p1 | stop
-import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+// Usage: node xp/s5-drive.mjs daemon | env-stub | p1 | ticket [t1|t2|t3] | review | check-reports | stop
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { EXE, HOME, PIPE, runGhorc, s5Env, startGhorc } from './s5-ghorc.mjs';
+import {
+  attemptReasons, checkReports, DENIED_TOOLS, oneTicket, reportFiles, reviewPrompt, SESSION_CAP, stageReasons, streamFacts,
+  ticketPrompt, tickets,
+} from './s5-stages.mjs';
 
 const XP = dirname(fileURLToPath(import.meta.url)).replace(/\\/g, '/');
 export const ROOT = 'D:/ghorc-s5';
 export const PLUGIN = `${ROOT}/plugin`;
-export const PROJ = `${ROOT}/proj`;
+// S5_STUB=<script> is a dry run of the stand: <script> stands for claude, with its own project, outputs and run keys.
+const STUB = process.env.S5_STUB?.replace(/\\/g, '/');
+const WORK = STUB ? `${ROOT}/stub` : ROOT;
+const PROJECT = STUB ? 's5stub' : 's5';
+export const PROJ = `${WORK}/proj`;
 export const MCP = `${ROOT}/mcp-empty.json`;
-const OUT = `${ROOT}/out`;
-const TMP = `${ROOT}/tmp`;
+// The daemon with B1 (a client inside an attempt's Job may only read).
+const DAEMON_EXE = `${ROOT}/v1/ghorc.exe`;
+const OUT = `${WORK}/out`;
+const TMP = `${WORK}/tmp`;
 const NODE = process.execPath.replace(/\\/g, '/');
 const CLAUDE = `${homedir().replace(/\\/g, '/')}/.local/bin/claude.exe`;
 
@@ -36,15 +46,15 @@ export function attemptEnv() {
 }
 
 /** The claude command line: the plan's, with the permission and model flags of vids' launch-adapters.mjs. */
-export function claudeCmd({ exe = CLAUDE, debug = false } = {}) {
-  return [exe, '-p', '--plugin-dir', PLUGIN, '--output-format', 'stream-json', '--verbose',
+export function claudeCmd({ exe = CLAUDE, debug = false, deny = false } = {}) {
+  return [...(STUB ? [process.execPath, STUB] : [exe]), '-p', '--plugin-dir', PLUGIN, '--output-format', 'stream-json', '--verbose',
     '--dangerously-skip-permissions', '--strict-mcp-config', '--mcp-config', MCP,
-    '--model', 'sonnet', '--effort', 'low', ...(debug ? ['--debug'] : [])];
+    ...(deny ? ['--disallowedTools', DENIED_TOOLS] : []), '--model', 'sonnet', '--effort', 'low', ...(debug ? ['--debug'] : [])];
 }
 
 export function request(runId, cmd, extra = {}) {
   return {
-    project: 's5', run_id: runId, cmd, cwd: PROJ, env: attemptEnv(),
+    project: PROJECT, run_id: runId, cmd, cwd: PROJ, env: attemptEnv(),
     timeout_s: 1800, silence_s: 600, slot: 'normal', ...extra,
   };
 }
@@ -104,7 +114,7 @@ export function readLog(runId, stream) {
   let offset = 0;
   let text = '';
   for (;;) {
-    const r = ok('logs', { project: 's5', run_id: runId, stream, offset, max_bytes: 512 * 1024 });
+    const r = ok('logs', { project: PROJECT, run_id: runId, stream, offset, max_bytes: 512 * 1024 });
     text += r.data;
     if (r.next_offset === offset || r.next_offset >= r.size) return text;
     offset = r.next_offset;
@@ -142,7 +152,7 @@ async function envStub() {
   console.log(`inherit ANTHROPIC_S5_CANARY: ok=${canary.ok} code=${canary.error?.code}`);
   ok('submit', request('s5-env', [NODE, `${XP}/s5-env.cjs`]));
   const run = await until('s5-env', 60_000, () => {
-    const g = ok('get', { project: 's5', run_id: 's5-env' }).run;
+    const g = ok('get', { project: PROJECT, run_id: 's5-env' }).run;
     return g.state === 'finished' && g;
   });
   const names = JSON.parse(readLog('s5-env', 'stdout'));
@@ -152,65 +162,193 @@ async function envStub() {
   if (canary.ok || canary.error?.code !== 'invalid_request' || anthropicNames(names).length) process.exitCode = 1;
 }
 
-async function p1() {
+/**
+ * One attempt under the tree watcher, cancelled when `init` breaks a stop rule. Leaves <out>/<id>-attempt.json with the
+ * facts, beside the raw output, and returns them.
+ */
+async function attempt(runId, { prompt, cmd, needAgent = false }) {
   const stub = JSON.parse(readFileSync(`${OUT}/env-names.json`, 'utf8'));
   if (anthropicNames(stub).length) throw new Error('STOP: the stub saw ANTHROPIC*');
-  writeFileSync(`${OUT}/p1-prompt.txt`, `${P1_PROMPT}\n`);
-  const [pidFile, stopFile, tree] = [`${OUT}/p1.pid`, `${OUT}/p1.stop`, `${OUT}/p1-tree.json`];
+  writeFileSync(`${OUT}/${runId}-prompt.txt`, `${prompt}\n`);
+  const [pidFile, stopFile, tree] = [`${OUT}/${runId}.pid`, `${OUT}/${runId}.stop`, `${OUT}/${runId}-tree.json`];
   for (const f of [pidFile, stopFile, tree, `${tree}.ready`]) rmSync(f, { force: true });
   const watcher = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', `${XP}/s5-tree.ps1`,
-    '-PidFile', pidFile, '-StopFile', stopFile, '-Out', tree], { stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true });
+    '-PidFile', pidFile, '-StopFile', stopFile, '-Out', tree, '-MaxSeconds', '2400'],
+  { stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true });
   const watched = new Promise((r) => watcher.on('exit', r));
   let run;
-  let stop = [];
   try {
     await until('tree watcher', 30_000, () => existsSync(`${tree}.ready`));
-    const sub = ok('submit', request('p1', claudeCmd({ debug: true }), { stdin: { path: `${OUT}/p1-prompt.txt` } }));
-    if (!sub.created) throw new Error('p1 exists already: one real session only');
+    const sub = ok('submit', request(runId, cmd, { stdin: { path: `${OUT}/${runId}-prompt.txt` } }));
+    if (!sub.created) throw new Error(`${runId} exists already`);
+    console.log(`${runId}: submitted`);
     let init = null;
-    run = await until('p1', 8 * 60_000, () => {
-      const g = ok('get', { project: 's5', run_id: 'p1' }).run;
+    // The attempt's own limit is 30 min; the rest is time in the queue.
+    run = await until(runId, 35 * 60_000, () => {
+      const g = ok('get', { project: PROJECT, run_id: runId }).run;
       if (g.pid && !existsSync(pidFile)) writeFileSync(pidFile, `${g.pid}\n`);
       if (!init && g.state !== 'queued') {
-        init = initFacts(readLog('p1', 'stdout'));
-        if (init) {
-          stop = stopReasons(init);
-          if (stop.length) ok('cancel', { project: 's5', run_id: 'p1', reason: 'stand stop rule' });
-        }
+        init = initFacts(readLog(runId, 'stdout'));
+        if (init && stopReasons(init).length) ok('cancel', { project: PROJECT, run_id: runId, reason: 'stand stop rule' });
       }
       return g.state === 'finished' && g;
     });
   } catch (e) {
-    const c = ghorc('cancel', { project: 's5', run_id: 'p1', reason: 'stand failure' });
+    const c = ghorc('cancel', { project: PROJECT, run_id: runId, reason: 'stand failure' });
     console.log(`cancel after failure: ok=${c.ok}`);
     throw e;
   } finally {
     writeFileSync(stopFile, `${run?.finished_at ?? new Date().toISOString()}\n`);
     await watched;
   }
-  const stdout = readLog('p1', 'stdout');
-  writeFileSync(`${OUT}/p1-stdout.jsonl`, stdout);
-  writeFileSync(`${OUT}/p1-stderr.log`, readLog('p1', 'stderr'));
-  writeFileSync(`${OUT}/p1-run.json`, JSON.stringify(run, null, 2));
+  const stdout = readLog(runId, 'stdout');
+  writeFileSync(`${OUT}/${runId}-stdout.jsonl`, stdout);
+  writeFileSync(`${OUT}/${runId}-stderr.log`, readLog(runId, 'stderr'));
   const init = initFacts(stdout);
-  if (init) writeFileSync(`${OUT}/p1-init.json`, JSON.stringify(init, null, 2));
-  const why = init ? stopReasons(init) : ['no init event'];
-  console.log(`outcome ${JSON.stringify(run.outcome)} pid ${run.pid} peak processes ${run.peak_processes} `
-    + `memory ${run.peak_memory_mib} MiB, ${run.started_at} -> ${run.finished_at}`);
-  console.log(`init stop reasons: ${why.join('; ') || 'none'}`);
-  if (why.length) process.exitCode = 1;
+  const stream = streamFacts(stdout);
+  const seen = existsSync(tree) ? JSON.parse(readFileSync(tree, 'utf8').replace(/^\uFEFF/, '')) : null;
+  const why = attemptReasons({ run, init, initWhy: init ? stopReasons(init) : [], stream, tree: seen, needAgent });
+  const facts = {
+    run, init, ...stream, why,
+    tree: seen && { root_seen: seen.root_seen, processes: seen.processes.length, alive: seen.alive_count },
+  };
+  saveFacts(runId, facts);
+  console.log(`${runId}: ${JSON.stringify(run.outcome)} ${run.started_at} -> ${run.finished_at}, peak ${run.peak_processes} `
+    + `processes ${run.peak_memory_mib} MiB, tree ${facts.tree?.processes} seen ${facts.tree?.alive} alive, `
+    + `turns ${stream.result?.num_turns}, denials ${stream.result?.denials.length}`);
+  console.log(`  agents: ${stream.agents.map((x) => `${x.subagent_type}${x.error === false ? '' : '!'}`).join(', ') || 'none'}`);
+  return facts;
 }
 
-async function main(verb) {
+const saveFacts = (runId, facts) => writeFileSync(`${OUT}/${runId}-attempt.json`, JSON.stringify(facts, null, 2));
+
+/** The first run id of the step that the daemon does not know, so a repeated step keeps the earlier evidence. */
+function freeId(step) {
+  for (let i = 1; ; i++) {
+    const id = i === 1 ? step : `${step}-r${i}`;
+    const g = ghorc('get', { project: PROJECT, run_id: id });
+    if (g.ok) continue;
+    if (g.error?.code !== 'not_found') throw new Error(`get: ${JSON.stringify(g.error)}`);
+    return id;
+  }
+}
+
+/** Section 6, rule 6: p1 and E7 plus every attempt of these verbs. */
+function sessionLeft() {
+  const used = 2 + readdirSync(OUT).filter((n) => n.endsWith('-attempt.json')).length;
+  if (used >= SESSION_CAP) throw new Error(`STOP: ${used} sessions used, the cap is ${SESSION_CAP}`);
+}
+
+const git = (...args) => execFileSync('git', ['-C', PROJ, ...args], { encoding: 'utf8', windowsHide: true }).trim();
+
+/** The one branch beside main. */
+function ticketBranch() {
+  const other = git('for-each-ref', '--format=%(refname:short)', 'refs/heads').split('\n').filter((b) => b !== 'main');
+  if (other.length !== 1) throw new Error(`STOP: ${other.length} branches beside main: ${other.join(', ') || '-'}`);
+  return other[0];
+}
+
+function stop(why) {
+  console.log(`STOP: ${why.join('; ')}`);
+  process.exitCode = 1;
+}
+
+function writeReports(slug) {
+  mkdirSync(`${PROJ}/.s5`, { recursive: true });
+  const list = reportFiles(PROJ, slug);
+  writeFileSync(`${PROJ}/.s5/reports.txt`, list.map((f) => `${f}\n`).join(''));
+  console.log(`reports (${list.length}): ${list.join(', ')}`);
+  return list;
+}
+
+async function ticket(from = 't1') {
+  const steps = ['t1', 't2', 't3'];
+  if (!steps.includes(from)) throw new Error('usage: ticket [t1|t2|t3]');
+  if (git('remote')) return stop(['the project has a remote']);
+  if (from === 't1' && tickets(PROJ).length) return stop(['a ticket exists already: resume with ticket t2 or t3']);
+  for (const step of steps.slice(steps.indexOf(from))) {
+    let slug;
+    if (step !== 't1') {
+      const found = oneTicket(tickets(PROJ));
+      if (found.why) return stop([found.why]);
+      slug = found.ticket.slug;
+    }
+    sessionLeft();
+    const runId = freeId(step);
+    const facts = await attempt(runId, { prompt: ticketPrompt(step, slug), cmd: claudeCmd({ deny: true }), needAgent: true });
+    const found = oneTicket(tickets(PROJ));
+    const why = [...facts.why];
+    let ahead = 0;
+    if (found.why) why.push(found.why);
+    else {
+      if (step === 't3') ahead = Number(git('rev-list', '--count', `main..${ticketBranch()}`));
+      why.push(...stageReasons(step, found.ticket, { ahead }));
+    }
+    if (git('remote')) why.push('the project has a remote');
+    Object.assign(facts, { slug: found.ticket?.slug, state: found.ticket?.status, why });
+    if (step === 't3') {
+      const test = spawnSync(NODE, ['--test'], { cwd: PROJ, encoding: 'utf8', windowsHide: true, timeout: 120_000 });
+      facts.npm_test = { status: test.status, branch: git('branch', '--show-current'), ahead };
+      if (test.status !== 0) why.push(`node --test exit ${test.status}`);
+    }
+    saveFacts(runId, facts);
+    console.log(`  ${facts.slug}: stage ${facts.state?.stage}, gates ${Object.keys(facts.state?.gates ?? {}).join('+') || 'none'}`);
+    if (why.length) return stop(why);
+  }
+  writeReports(oneTicket(tickets(PROJ)).ticket.slug);
+  console.log('ticket: done, stopped before Deliver');
+}
+
+function verifyReports() {
+  const read = (f) => (existsSync(f) ? readFileSync(f, 'utf8') : null);
+  const list = (read(`${PROJ}/.s5/reports.txt`) ?? '').split('\n').filter(Boolean);
+  const r = checkReports(PROJ, list, read(`${PROJ}/.s5/review.md`));
+  console.log(`check-reports: ${list.length} listed, verdict ${r.verdict}, ${r.why.join('; ') || 'ok'}`);
+  return r;
+}
+
+async function review() {
+  if (git('remote')) return stop(['the project has a remote']);
+  const found = oneTicket(tickets(PROJ));
+  if (found.why) return stop([found.why]);
+  const branch = ticketBranch();
+  const list = writeReports(found.ticket.slug);
+  if (!list.length) return stop(['no reports to hand over']);
+  rmSync(`${PROJ}/.s5/review.md`, { force: true });
+  sessionLeft();
+  const runId = freeId('r1');
+  const facts = await attempt(runId, { prompt: reviewPrompt(branch), cmd: claudeCmd({ deny: true }), needAgent: true });
+  const reports = verifyReports();
+  const why = [...facts.why, ...reports.why];
+  if (!facts.agents.some((x) => x.subagent_type === 'ghorc:reviewer' && x.error === false)) why.push('no ghorc:reviewer call');
+  Object.assign(facts, { branch, reports: list, verdict: reports.verdict, why });
+  saveFacts(runId, facts);
+  if (why.length) return stop(why);
+  console.log(`review: done, verdict ${reports.verdict}`);
+}
+
+async function p1() {
+  const g = ghorc('get', { project: PROJECT, run_id: 'p1' });
+  if (g.ok) throw new Error('p1 exists already: one real session only');
+  const facts = await attempt('p1', { prompt: P1_PROMPT, cmd: claudeCmd({ debug: true }) });
+  console.log(`init stop reasons: ${facts.why.join('; ') || 'none'}`);
+  if (facts.why.length) process.exitCode = 1;
+}
+
+async function main(verb, arg) {
   mkdirSync(OUT, { recursive: true });
   mkdirSync(TMP, { recursive: true });
   if (verb === 'daemon') {
     if (!existsSync(MCP)) writeFileSync(MCP, '{"mcpServers": {}}\n');
-    startDaemon();
+    if (!existsSync(DAEMON_EXE)) throw new Error(`no daemon with B1: ${DAEMON_EXE}`);
+    startDaemon(DAEMON_EXE);
   } else if (verb === 'env-stub') await envStub();
   else if (verb === 'p1') await p1();
+  else if (verb === 'ticket') await ticket(arg);
+  else if (verb === 'review') await review();
+  else if (verb === 'check-reports') process.exitCode = verifyReports().why.length ? 1 : 0;
   else if (verb === 'stop') console.log(JSON.stringify(ghorc('drain', {})));
-  else throw new Error('usage: node xp/s5-drive.mjs daemon | env-stub | p1 | stop');
+  else throw new Error('usage: node xp/s5-drive.mjs daemon | env-stub | p1 | ticket [t1|t2|t3] | review | check-reports | stop');
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main(process.argv[2]);
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main(process.argv[2], process.argv[3]);
