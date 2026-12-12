@@ -196,6 +196,7 @@ const CYRILLIC_ALLOWED = [
   /^agents\/(red-team-critic|evidence-scout)\.md:\d+:description: /,
   /^(docs\/v2|xp)\//, // v2 working docs, translated or removed before the merge into main
   /^rust\/ghorc-app\/ui\/strings\.ru\.json:/, // the string table of the window, permanent
+  /^docs\/release-2\.0\/README\.md:/, // the README of the release, in two languages, permanent
   /^[^:]+\.ico:\d+:/, // binary icons: their bytes can read as Cyrillic
 ];
 
@@ -245,6 +246,8 @@ test('the Cyrillic allowlist is narrow: it does not excuse other lines of the al
   assert.ok(!ok('tests/xp/a.md:1:x'));
   assert.ok(ok('rust/ghorc-app/ui/strings.ru.json:3:x'));
   assert.ok(!ok('rust/ghorc-app/ui/app.js:3:x'));
+  assert.ok(ok('docs/release-2.0/README.md:3:x'));
+  assert.ok(!ok('docs/release-2.0/other.md:3:x'));
   assert.ok(!CYRILLIC_ALLOWED[0].test('docs/prompt.md'));
   assert.ok(CYRILLIC_ALLOWED[0].test('evals/methodology/08-x/prompt.md'));
 });
