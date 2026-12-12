@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { recheck } from './detail.js';
 import { level } from './level.js';
 import { plural, screen, select, span } from './screen.js';
 import { clock, fill, view } from './tray.js';
@@ -114,7 +115,8 @@ test('the stall counts from the start of the condition; the alarm from when it w
 test('a dead service: the headline once, with the time of the last answer', () => {
   const state = { ...poll(), okAt: NOW - 420_000 };
   const card = screen(state, NOW, t).verdict;
-  assert.equal(card.text, fill(t['verdict.dead'], { minutes: 7, time: clock(NOW - 420_000) }));
+  const said = fill(t['verdict.dead'], { minutes: 7, time: clock(NOW - 420_000) });
+  assert.equal(card.text, `${said} ${t['verdict.wasRunning.one'].replace('{count}', 1)}`);
   assert.ok(!card.text.includes(card.word), card.text);
 });
 
@@ -183,6 +185,53 @@ test('a lost project: the row and the strip count from its last heartbeat', () =
   assert.equal(model.projects[0].chip.label, fill(t['project.missed'], { minutes: 5 }));
 });
 
+test('a silent service: one group of the last known data, nothing of the machine, no cancel', () => {
+  const runs = [
+    run('a-1', 'running', { started_at: ago(900), deadline_at: ago(-900), cpu_percent: 18 }),
+    run('a-2', 'queued', { wait_reason: 'machine_slots' }),
+    done,
+  ];
+  const state = { ...poll({ runs, sessions: [{ session_id: 's-1', project: 'vids', status: 'working', updated_at: ago(60), last_seen: ago(60) }] }), okAt: NOW - 420_000 };
+  const model = screen(state, NOW, t);
+  assert.ok(model.lost && model.stale);
+  assert.deepEqual(model.groups.map((g) => g.id), ['attention', 'last', 'sessions', 'finished']);
+  assert.equal(model.groups[0].rows[0].task, t['row.service_silent']);
+  assert.deepEqual([model.counts.all, model.counts.running, model.counts.queued, model.counts.sessions], [4, 1, 1, 0]);
+  const last = model.groups[1].rows[0];
+  assert.equal(last.chip.label, fill(t['state.was'], { state: t['state.running'] }));
+  // Frozen at the last answer: it had run for 8 minutes then.
+  assert.ok(last.duration.startsWith(span(480_000, t)), last.duration);
+  assert.equal(last.cpu, t['cell.none']);
+  assert.ok(model.machine.slice(0, 4).every((m) => m.value === t['cell.none']));
+  assert.deepEqual(select(model.groups, 'queued', '', t).map((g) => [g.id, g.rows.length]), [['last', 1]]);
+  assert.equal(model.verdict.button.action, 'check');
+});
+
+test('a closing service: the queue says it will not start, the machine strip since when', () => {
+  const state = poll({ runs: [run('a-2', 'queued', { wait_reason: 'draining' })] });
+  state.snapshot.daemon.state = 'draining';
+  state.snapshot.runs = { running: 0, starting: 0, queued: 1, silent: 0 };
+  state.drainingSince = NOW - 900_000;
+  const model = screen(state, NOW, t);
+  assert.equal(select(model.groups, 'all', '', t)[3].title, fill(t['group.queuedDraining'], { count: 1 }));
+  assert.equal(model.machine.at(-1).value, fill(t['machine.closing'], { time: clock(NOW - 900_000) }));
+  assert.equal(model.groups[3].rows[0].why, t['wait.draining'].replace(t['wait.prefix'], ''));
+});
+
+test('a closing that outlives every deadline says so', () => {
+  const state = poll({ runs: [] });
+  state.snapshot.daemon.state = 'draining';
+  state.drainingSince = NOW - 62 * 60_000;
+  const text = () => screen(state, NOW, t).verdict.text;
+  const late = fill(t['verdict.drainingLate'], { time: span(62 * 60_000, t) });
+  // The deadline of the task still going is not known: nothing is claimed.
+  assert.notEqual(text(), late);
+  state.tasks.set('vids\na-1', { deadline_at: ago(-60) });
+  assert.notEqual(text(), late);
+  state.tasks.set('vids\na-1', { deadline_at: ago(60) });
+  assert.equal(text(), late);
+});
+
 test('a stuck queue offers no advice to restart', () => {
   const { verdict } = screen(poll({ alerts: [{ kind: 'queue_stuck', since: ago(90) }] }), NOW, t);
   assert.equal(verdict.level, 'stall');
@@ -200,4 +249,39 @@ test('the verdict says what became of the alarm command, and nothing without not
     assert.equal(lines({ count: 1, last_at: ago(0), last_exit_code: code })[1], line);
   }
   assert.equal(lines(undefined).length, 1);
+});
+
+test('a closing with nothing left running says the service is about to go, with no "up to"', () => {
+  const state = poll({ runs: [] });
+  state.snapshot.daemon.state = 'draining';
+  state.snapshot.runs = { running: 0, starting: 0, queued: 0, silent: 0 };
+  state.drainingSince = NOW - 60_000;
+  // A deadline left over from a run that has gone.
+  state.tasks.set('vids\na-1', { deadline_at: ago(-1200) });
+  const { text } = screen(state, NOW, t).verdict;
+  assert.equal(text, fill(t['verdict.drainingEmpty'], { time: clock(NOW - 60_000) }));
+});
+
+test('the time of the panel is that of the last answer while the service is silent', () => {
+  const state = { ...poll({ runs: [run('a-1', 'running', { started_at: ago(600) })] }), okAt: NOW - 420_000 };
+  assert.equal(screen(state, NOW, t).at, NOW - 420_000);
+  assert.equal(screen(poll(), NOW, t).at, NOW);
+});
+
+test('the keys of runs whose names hold spaces do not meet', () => {
+  const runs = [run('c', 'queued', { project: 'a b' }), run('b c', 'queued', { project: 'a' })];
+  const { records } = screen(poll({ runs }), NOW, t);
+  assert.equal([...records.values()].filter((r) => r.type === 'run').length, 2);
+});
+
+test('a fresh get before the cancel: a run that started meanwhile is not removed from the queue', () => {
+  const queued = run('a-2', 'queued');
+  const started = run('a-2', 'running', { started_at: ago(1) });
+  assert.deepEqual(recheck('queued', { ok: true, result: { run: queued } }, NOW, t), { go: true, run: queued });
+  const moved = recheck('queued', { ok: true, result: { run: started } }, NOW, t);
+  assert.equal(moved.go, undefined);
+  assert.equal(moved.notice.title, t['cancel.changed.title']);
+  assert.equal(moved.run, started);
+  assert.equal(recheck('running', { ok: false, error: { code: 'not_found' } }, NOW, t).notice.title, t['cancel.changed.title']);
+  assert.deepEqual(recheck('queued', { ok: false, error: { code: 'busy' } }, NOW, t), { error: { code: 'busy' } });
 });
