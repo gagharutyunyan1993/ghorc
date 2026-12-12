@@ -212,6 +212,8 @@ pub enum Command {
     Session(SessionArgs),
     Hold(HoldArgs),
     Unhold(UnholdArgs),
+    Limits(LimitsArgs),
+    SetLimits(SetLimitsArgs),
 }
 
 /// Why `cmd` and `args` do not make a command of this version.
@@ -236,7 +238,7 @@ impl std::fmt::Display for CommandError {
 
 impl Command {
     /// Wire names of the commands of this version.
-    pub const NAMES: [&'static str; 13] = [
+    pub const NAMES: [&'static str; 15] = [
         "hello",
         "submit",
         "get",
@@ -250,6 +252,8 @@ impl Command {
         "session",
         "hold",
         "unhold",
+        "limits",
+        "set_limits",
     ];
 
     /// Wire name of the command.
@@ -268,6 +272,8 @@ impl Command {
             Command::Session(_) => "session",
             Command::Hold(_) => "hold",
             Command::Unhold(_) => "unhold",
+            Command::Limits(_) => "limits",
+            Command::SetLimits(_) => "set_limits",
         }
     }
 
@@ -899,6 +905,51 @@ pub struct DrainResult {
     pub running: u32,
     pub queued: u32,
 }
+
+// ---------------------------------------------------------------- limits
+
+/// The limits of the service that can be changed while it runs.
+pub const LIMITS: [&str; 4] = [
+    "slots",
+    "heavy_slots",
+    "project_limit",
+    "min_free_memory_mib",
+];
+/// Largest `slots`.
+pub const SLOTS_MAX: u32 = 256;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LimitsArgs {}
+
+/// Name of `LIMITS` -> new value; a limit left out stays.
+pub type SetLimitsArgs = BTreeMap<String, u64>;
+
+/// Result of `limits` and `set_limits`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LimitsResult {
+    /// The value in force of every name of `LIMITS`.
+    pub limits: BTreeMap<String, Limit>,
+    /// The largest `min_free_memory_mib`; absent when the machine does not tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_total_mib: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Limit {
+    pub value: u64,
+    pub source: LimitSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitSource {
+    Default,
+    Saved,
+    /// A start flag of the service: `set_limits` is refused.
+    Flag,
+}
+
+// ---------------------------------------------------------------- status
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusArgs {}

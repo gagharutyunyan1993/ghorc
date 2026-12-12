@@ -518,4 +518,79 @@ impl<S: Store, E: Executor> Core<S, E> {
             truncated,
         })
     }
+
+    pub(super) fn limits(&self) -> Reply<Value> {
+        let saved = self.store.saved_limits()?;
+        let o = &self.opts;
+        let values = [
+            u64::from(o.slots),
+            u64::from(o.heavy_slots),
+            u64::from(o.project_limit),
+            self.min_free_mib,
+        ];
+        let limits = LIMITS.iter().zip(values).map(|(&name, value)| {
+            let source = if o.pinned.contains(&name) {
+                LimitSource::Flag
+            } else if saved.contains_key(name) {
+                LimitSource::Saved
+            } else {
+                LimitSource::Default
+            };
+            (name.to_string(), Limit { value, source })
+        });
+        to_value(&LimitsResult {
+            limits: limits.collect(),
+            memory_total_mib: self.host.total_memory_mib(),
+        })
+    }
+
+    /// All or nothing: every value is checked before one is written. Running attempts and held
+    /// leases stay; the queue is walked at once under the new values.
+    pub(super) fn set_limits(&mut self, now: u64, asked: SetLimitsArgs) -> Reply<Value> {
+        for name in asked.keys() {
+            if !LIMITS.contains(&name.as_str()) {
+                let why = format!("unknown limit {}; known: {}", clip(name), LIMITS.join(", "));
+                return Err(invalid(why, "args"));
+            }
+            if self.opts.pinned.contains(&name.as_str()) {
+                let why = format!("{name} is set by a start flag of the service");
+                return Err(invalid(why, name));
+            }
+        }
+        let slots = asked
+            .get("slots")
+            .copied()
+            .unwrap_or(u64::from(self.opts.slots));
+        let memory = self.host.total_memory_mib().unwrap_or(u64::MAX);
+        let current = [self.opts.heavy_slots, self.opts.project_limit].map(u64::from);
+        let ranges = [
+            ("slots", None, 1, u64::from(SLOTS_MAX)),
+            ("heavy_slots", Some(current[0]), 1, slots),
+            ("project_limit", Some(current[1]), 1, slots),
+            ("min_free_memory_mib", None, 0, memory),
+        ];
+        for (name, current, min, max) in ranges {
+            // New `slots` bound the two other counts, also the ones left as they are.
+            let kept = current.filter(|_| asked.contains_key("slots"));
+            let Some(value) = asked.get(name).copied().or(kept) else {
+                continue;
+            };
+            if value < min || value > max {
+                let why = format!("{name} must be from {min} to {max}, not {value}");
+                return Err(ErrorBody::new(ErrorCode::InvalidRequest, why)
+                    .with_details(json!({ "field": name, "min": min, "max": max })));
+            }
+        }
+        let mut saved = self.store.saved_limits()?;
+        saved.extend(asked.clone());
+        self.store.atomic(|s| s.save_limits(&saved))?;
+        for (name, value) in &asked {
+            self.opts.put_limit(name, *value);
+        }
+        if let Some(&threshold) = asked.get("min_free_memory_mib") {
+            self.min_free_mib = threshold;
+        }
+        self.schedule(now)?;
+        self.limits()
+    }
 }

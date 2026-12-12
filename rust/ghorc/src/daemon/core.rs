@@ -54,6 +54,21 @@ pub struct CoreOptions {
     pub stuck_after_s: u64,
     /// An engine that reports ready work and has none for this long is `engine_idle`.
     pub idle_after_s: u64,
+    /// Names of `LIMITS` given by a start flag: the saved value does not replace them.
+    pub pinned: Vec<&'static str>,
+}
+
+impl CoreOptions {
+    pub(super) fn put_limit(&mut self, name: &str, value: u64) {
+        let small = u32::try_from(value).unwrap_or(u32::MAX);
+        match name {
+            "slots" => self.slots = small,
+            "heavy_slots" => self.heavy_slots = small,
+            "project_limit" => self.project_limit = small,
+            "min_free_memory_mib" => self.min_free_memory_mib = value,
+            _ => {}
+        }
+    }
 }
 
 impl Default for CoreOptions {
@@ -70,6 +85,7 @@ impl Default for CoreOptions {
             time_cap_s: TIME_CAP_S,
             stuck_after_s: 60,
             idle_after_s: 600,
+            pinned: Vec::new(),
         }
     }
 }
@@ -189,14 +205,21 @@ impl<S: Store, E: Executor> Core<S, E> {
         mut store: S,
         exec: E,
         host: Box<dyn Host + Send>,
-        opts: CoreOptions,
+        mut opts: CoreOptions,
         now_ms: u64,
     ) -> Result<Core<S, E>> {
+        let mut saved = store.saved_limits()?;
+        saved.retain(|name, _| !opts.pinned.contains(&name.as_str()));
+        for (name, value) in &saved {
+            opts.put_limit(name, *value);
+        }
         let boot = store.start_daemon(now_ms)?;
         let mut warnings = Vec::new();
         let mut min_free_mib = opts.min_free_memory_mib;
-        // A threshold over half of the memory would hold every attempt and lease back for good.
-        if let Some(total) = host.total_memory_mib()
+        // A threshold over half of the memory would hold every attempt and lease back for good;
+        // a saved one is the owner's word and stands as it is.
+        if !saved.contains_key("min_free_memory_mib")
+            && let Some(total) = host.total_memory_mib()
             && min_free_mib > total / 2
         {
             min_free_mib = total / 2;
@@ -262,13 +285,14 @@ impl<S: Store, E: Executor> Core<S, E> {
                 | Command::Status(_)
                 | Command::Logs(_)
                 | Command::Events(_)
+                | Command::Limits(_)
         );
         let result = match self.tick(now_ms) {
             Ok(()) => match (!reads).then(may_control) {
                 Some(Err(who)) => Err(invalid(
                     format!(
-                        "{who} may only read (hello, get, list, status, logs, events): {name} is \
-                         refused"
+                        "{who} may only read (hello, get, list, status, logs, events, limits): \
+                         {name} is refused"
                     ),
                     "cmd",
                 )),
@@ -387,6 +411,8 @@ impl<S: Store, E: Executor> Core<S, E> {
                 })
             }
             Command::Status(_) => self.status(now),
+            Command::Limits(_) => self.limits(),
+            Command::SetLimits(a) => self.set_limits(now, a),
             Command::Session(a) => self.session(now, a),
             Command::Hold(a) => self.hold(now, a),
             Command::Unhold(a) => {

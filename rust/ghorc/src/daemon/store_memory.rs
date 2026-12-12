@@ -22,6 +22,7 @@ struct State {
     counters: BTreeMap<Counter, u64>,
     /// `(number, at_ms)` of the starts still remembered.
     starts: Vec<(u64, u64)>,
+    limits: BTreeMap<String, u64>,
 }
 
 /// What a write replaced; applying it puts the old value back.
@@ -33,6 +34,7 @@ enum Undo {
     Doc((Doc, String), Option<String>),
     Counter(Counter, Option<u64>),
     Starts(Vec<(u64, u64)>),
+    Limits(BTreeMap<String, u64>),
 }
 
 pub struct MemoryStore {
@@ -83,6 +85,7 @@ impl MemoryStore {
                 Undo::Doc(id, old) => restore(&mut self.state.docs, id, old),
                 Undo::Counter(c, old) => restore(&mut self.state.counters, c, old),
                 Undo::Starts(old) => self.state.starts = old,
+                Undo::Limits(old) => self.state.limits = old,
             }
         }
     }
@@ -271,5 +274,15 @@ impl Store for MemoryStore {
 
     fn starts_since(&self, ms: u64) -> Result<u32> {
         Ok(self.state.starts.iter().filter(|(_, at)| *at >= ms).count() as u32)
+    }
+
+    fn saved_limits(&self) -> Result<BTreeMap<String, u64>> {
+        Ok(self.state.limits.clone())
+    }
+
+    fn save_limits(&mut self, limits: &BTreeMap<String, u64>) -> Result<()> {
+        let old = std::mem::replace(&mut self.state.limits, limits.clone());
+        self.undo.push(Undo::Limits(old));
+        Ok(())
     }
 }

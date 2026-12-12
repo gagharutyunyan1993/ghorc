@@ -1240,6 +1240,127 @@ fn a_flapping_alert_is_not_called_again_before_the_repeat<S: Store>(make: Make<S
     assert_eq!(said.matches("engine_heartbeat_missed").count(), 1, "{said}");
 }
 
+// ---------------------------------------------------------------- limits
+
+/// `(value, source)` of one limit in an answer of `limits` or `set_limits`.
+fn limit(answer: &Value, name: &str) -> (u64, String) {
+    let l = &answer["result"]["limits"][name];
+    let source = l["source"].as_str().unwrap_or_else(|| panic!("{answer}"));
+    (l["value"].as_u64().unwrap(), source.to_string())
+}
+
+fn running<S: Store>(c: &Core<S, Quiet>) -> u32 {
+    c.store.count_runs(RunState::Running).unwrap()
+}
+
+fn fewer_slots_stop_nothing_and_more_start_the_waiting<S: Store>(make: Make<S>) {
+    let mut c = boot(make(), &Machine::default(), opts(2), T0);
+    for id in ["a", "b", "c", "d"] {
+        call(&mut c, 0, "submit", run_args("p", id));
+    }
+    assert_eq!(running(&c), 2);
+    let r = call(
+        &mut c,
+        1,
+        "set_limits",
+        json!({"slots": 1, "project_limit": 1}),
+    );
+    assert_eq!(limit(&r, "slots"), (1, "saved".to_string()));
+    assert_eq!((running(&c), c.exec.cancelled.len()), (2, 0));
+    c.finish("p", "a", T0 + 2000, Outcome::Succeeded {})
+        .unwrap();
+    // One still runs: the lowered limit holds, the waiting one says why.
+    assert_eq!(running(&c), 1);
+    let waits = state_of(&c, "p", "c").wait_reason;
+    assert_eq!(waits, Some(WaitReason::MachineSlots));
+    // The answer comes after the pass: nobody has to restart or to tick.
+    call(
+        &mut c,
+        3,
+        "set_limits",
+        json!({"slots": 4, "project_limit": 4}),
+    );
+    assert_eq!(running(&c), 3);
+    assert_eq!(c.exec.started, ["a", "b", "c", "d"]);
+}
+
+fn a_refused_write_changes_nothing<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    *machine.total_mib.lock().unwrap() = Some(1000);
+    let o = CoreOptions {
+        project_limit: 3,
+        pinned: vec!["min_free_memory_mib"],
+        ..opts(4)
+    };
+    let mut c = boot(make(), &machine, o, T0);
+    let before = call(&mut c, 0, "limits", json!({}));
+    assert_eq!(limit(&before, "slots"), (4, "default".to_string()));
+    assert_eq!(
+        limit(&before, "min_free_memory_mib"),
+        (0, "flag".to_string())
+    );
+    assert_eq!(before["result"]["memory_total_mib"], 1000);
+    for (args, field) in [
+        (json!({"slots": 0}), "slots"),
+        (json!({"slots": 257}), "slots"),
+        // The project limit left as it is (3) is over the new slots.
+        (json!({"slots": 2}), "project_limit"),
+        (json!({"heavy_slots": 5}), "heavy_slots"),
+        (
+            json!({"project_limit": 0, "heavy_slots": 2}),
+            "project_limit",
+        ),
+        (json!({"min_free_memory_mib": 1}), "min_free_memory_mib"),
+        (json!({"slots": 8, "slotz": 1}), "args"),
+        (json!({"slots": -1}), "args"),
+    ] {
+        let r = call(&mut c, 1, "set_limits", args.clone());
+        assert_eq!(r["error"]["code"], "invalid_request", "{args}: {r}");
+        assert_eq!(r["error"]["details"]["field"], field, "{args}: {r}");
+        assert_eq!(c.store.saved_limits().unwrap(), BTreeMap::new(), "{args}");
+    }
+    let after = call(&mut c, 2, "limits", json!({}));
+    assert_eq!(after["result"], before["result"]);
+}
+
+#[test]
+fn saved_limits_survive_a_restart_and_a_start_flag_wins() {
+    let dir = TempDir::new();
+    let path = dir.0.join("limits.db");
+    let machine = Machine::default();
+    *machine.total_mib.lock().unwrap() = Some(1000);
+    let open = |pinned: Vec<&'static str>, now| {
+        let store = SqliteStore::open(&path, 100, now).unwrap();
+        let o = CoreOptions {
+            slots: 4,
+            pinned,
+            ..CoreOptions::default()
+        };
+        boot(store, &machine, o, now)
+    };
+    let mut c = open(Vec::new(), T0);
+    let new = json!({"slots": 50, "heavy_slots": 2, "min_free_memory_mib": 900});
+    assert_eq!(call(&mut c, 0, "set_limits", new)["ok"], true);
+    drop(c);
+    let mut c = open(Vec::new(), T0 + 1000);
+    let r = call(&mut c, 2, "limits", json!({}));
+    assert_eq!(limit(&r, "slots"), (50, "saved".to_string()));
+    assert_eq!(limit(&r, "heavy_slots"), (2, "saved".to_string()));
+    assert_eq!(limit(&r, "project_limit"), (3, "default".to_string()));
+    // Over half of the memory: a saved threshold stands, the default one is halved.
+    assert_eq!(limit(&r, "min_free_memory_mib"), (900, "saved".to_string()));
+    drop(c);
+    let mut c = open(vec!["slots"], T0 + 3000);
+    let r = call(&mut c, 4, "limits", json!({}));
+    assert_eq!(limit(&r, "slots"), (4, "flag".to_string()));
+    let r = call(&mut c, 5, "set_limits", json!({"slots": 8}));
+    assert_eq!(r["error"]["details"]["field"], "slots", "{r}");
+    // The other limits are still writable, and the saved `slots` is kept for a start without the flag.
+    let r = call(&mut c, 6, "set_limits", json!({"project_limit": 4}));
+    assert_eq!(limit(&r, "project_limit"), (4, "saved".to_string()));
+    assert_eq!(c.store.saved_limits().unwrap()["slots"], 50);
+}
+
 macro_rules! both {
     ($($name:ident),* $(,)?) => {
         mod memory {
@@ -1293,4 +1414,6 @@ both!(
     a_hung_command_is_killed_and_does_not_hold_the_next,
     a_failing_command_is_written_down,
     a_flapping_alert_is_not_called_again_before_the_repeat,
+    fewer_slots_stop_nothing_and_more_start_the_waiting,
+    a_refused_write_changes_nothing,
 );

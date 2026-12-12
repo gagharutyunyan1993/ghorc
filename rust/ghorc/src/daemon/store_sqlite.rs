@@ -6,6 +6,7 @@
 //! (state, order, `finished_ms`, key flags) sits in columns of its own, written from the same
 //! row in the same statement.
 
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 use std::time::Duration;
@@ -449,5 +450,17 @@ impl Store for SqliteStore {
         let sql = "SELECT COUNT(*) FROM starts WHERE at_ms >= ?1";
         let n: i64 = db(self.conn.query_row(sql, [int(ms)], |r| r.get(0)))?;
         Ok(n as u32)
+    }
+
+    fn saved_limits(&self) -> Result<BTreeMap<String, u64>> {
+        let sql = "SELECT value FROM meta WHERE name = 'limits'";
+        let text: Option<String> = db(self.conn.query_row(sql, [], |r| r.get(0)).optional())?;
+        Ok(text.map(|t| from_json(&t)).transpose()?.unwrap_or_default())
+    }
+
+    fn save_limits(&mut self, limits: &BTreeMap<String, u64>) -> Result<()> {
+        let sql = "INSERT OR REPLACE INTO meta(name, value) VALUES ('limits', ?1)";
+        self.guard("save_limits")?;
+        self.write(sql, [to_json(limits)?]).map(drop)
     }
 }
