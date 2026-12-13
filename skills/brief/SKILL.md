@@ -26,7 +26,7 @@ The same structure for every role; the question changes, not the form. An ordina
 - For Sonnet: explicit `file:line`; "every" only where it really is every; a file over 400 lines - question first.
 - Take check commands from `checks` in the project config (`.claude/ghorc.json`); do not invent them (`eslint --fix`, `prettier --write`).
 - Do not ask for reasoning to be returned. Large output goes to a file, the report gives the path.
-- A brief never contains the phrases "think harder", "be thorough", "return your reasoning" or "think less"; the effort is set on the call, and a named check beats an exhortation. Grep a draft for them.
+- Leave out of a brief the phrases "think harder", "be thorough", "return your reasoning" or "think less"; the effort is set on the call, and a named check beats an exhortation. Grep a draft for them.
 - No report examples inside a brief: the agent copies the example instead of reporting facts. The single example lives in this skill (section Report example).
 - Every constraint carries a one-clause reason ("..., because ..."): a reason lets the agent decide the cases the rule did not foresee.
 - A debugging brief names 2 competing hypotheses and 1 falsifying check before any fix step, because a fix without a falsified rival hypothesis only hides the cause.
@@ -36,8 +36,8 @@ The same structure for every role; the question changes, not the form. An ordina
 - Reports, scratch and large outputs go to `<project>/.claude/ghorc-out/` (setup git-excludes it); name the report file in `<report_back>` by its ABSOLUTE path, `<lead project root>/.claude/ghorc-out/<name>.md`, where the project root is the lead session's project directory (the one the lead was started in, where the tabs guard reads `.claude/ghorc-out/`) and never the worker's worktree, because the tabs guard reads the file only there and a relative path written in a worker's worktree is never seen. A tab worker does not load the role files, so every template carries the rule in full.
 - With `isolation.workerProfile` on, a tab worker's report path is `<outbox>/<name>.md` (the `outbox:` line of `node "${CLAUDE_PLUGIN_ROOT}/scripts/worker-profile.cjs" --args`), the brief file is `<outbox>/<name>-brief.md`, and a profiled worker cannot write into `.claude/ghorc-out/`; the last-line rule is unchanged. Put that absolute outbox path where the templates say `<absolute path: lead project root>/.claude/ghorc-out/<name>.md`. Such a worker runs only the commands of `isolation.commands` and `checks.fast`, so name the check commands from `checks` and no others.
 - A brief to a confined worker (a profiled tab worker, or a subagent with `isolation.subagents` on) writes every command out in full: no `$`, backtick, substitution or here-document, no `cd <dir> &&` or `git -C <dir>` (paths are written from the project directory), no `grep -R` (use `-r`), git paths named one by one (no glob, no `git restore .`), a commit message as one or more plain `-m "..."` words, and in a PowerShell call ASCII quotes and dashes only. Every path in the brief lies inside the project (or the outbox, or an `isolation.extraDirs` entry); an outside file is copied in first by the lead. A profiled worker does not load the owner's user-level `~/.claude/CLAUDE.md` or user settings, and a refused call is not a prompt, so name the project conventions it must follow (naming, test commands, files not to touch) in the brief itself.
-- With `isolation.clone` on, a worker whose role is in `isolation.cloneRoles` works in a clone: `<context>` gives the clone path as its working directory instead of a worktree, and carries this paragraph with the values `node "${CLAUDE_PLUGIN_ROOT}/scripts/clone.cjs" prepare` printed: "Your working directory is a clone of the project at <C>, made from <rev> (<B7>). Work only there. The lead's code copies the changed files of this working tree into the project; commits are optional and are not taken, so name the files you changed instead of a commit SHA. Changes under `.claude/`, to `CLAUDE.md`, `.mcp.json`, `.gitattributes`, `.gitmodules`, `.env*`, git hook directories, hook-runner and package-manager settings, and editor settings are not taken (the list is in `docs/isolation.md`); nor are symlinks, hard links, files over <cloneMaxFileMb> MB and paths of `isolation.cloneSensitive`. There is no remote: do not push, fetch or install." The report names the changed files, not a SHA; the brief of a reviewer names its diff base (`git diff <implementer base>..HEAD`), because the clone holds every commit reachable from the branch it was made from. Never write the clone path into the start command's task text (the tabs guard refuses it): the task is "Read <outbox>/<name>-brief.md and do the task in it."
-- A critical reviewer's model must differ from the implementer's (ordinary review stays Sonnet whatever the implementer ran on); when the default would be equal, pass `model` and `effort` on the Agent call and say so in `<context>` (Opus work: the critical reviewer runs on `fable` at `medium`, never at the frontmatter's `high`).
+- With `isolation.clone` on, a worker whose role is in `isolation.cloneRoles` works in a clone: `<context>` gives the clone path as its working directory instead of a worktree, and carries this paragraph with the values `node "${CLAUDE_PLUGIN_ROOT}/scripts/clone.cjs" prepare` printed: "Your working directory is a clone of the project at <C>, made from <rev> (<B7>). Work only there. The lead's code copies the changed files of this working tree into the project; commits are optional and are not taken, so name the files you changed instead of a commit SHA. Changes under `.claude/`, to `CLAUDE.md`, `.mcp.json`, `.gitattributes`, `.gitmodules`, `.env*`, git hook directories, hook-runner and package-manager settings, and editor settings are not taken (the list is in `docs/isolation.md`); nor are symlinks, hard links, files over <cloneMaxFileMb> MB and paths of `isolation.cloneSensitive`. There is no remote: do not push, fetch or install." The report names the changed files, not a SHA; the brief of a reviewer names its diff base (`git diff <implementer base>..HEAD`), because the clone holds every commit reachable from the branch it was made from. Keep the clone path out of the start command's task text (the tabs guard refuses it): the task is "Read <outbox>/<name>-brief.md and do the task in it."
+- A critical reviewer's model must differ from the implementer's (ordinary review stays Sonnet whatever the implementer ran on); when the default would be equal, pass `model` and `effort` on the Agent call and say so in `<context>` (Opus work: the critical reviewer runs on `fable` at `medium`, not at the frontmatter's `high`).
 - A `ghorc:log-reader` brief is three lines: the log path(s), the result file path and the name for the last line. No question about causes, because the role copies failures and does not diagnose.
 
 ## Template 1. Implementer (`ghorc:implementer`, medium or high)
@@ -74,7 +74,7 @@ Done when:
 </constraints>
 
 <report_back>
-SHA; behavior change; acceptance map (one line per acceptance item, PASS/FAIL/UNVERIFIED); checks with output and links; unverified items; blockers; next step; suggestions. Up to 25 lines, the rest goes to the report file <absolute path: lead project root>/.claude/ghorc-out/<name>.md; never a relative path, never your worktree. The LAST line of the report file: `DONE <name>` / `BLOCKED <name>: <reason>` / `HANDOFF <name>`. A result line printed only in the terminal does not count: the lead does not see your screen as a result.
+SHA; behavior change; acceptance map (one line per acceptance item, PASS/FAIL/UNVERIFIED); checks with output and links; unverified items; blockers; next step; suggestions. Up to 25 lines, the rest goes to the report file <absolute path: lead project root>/.claude/ghorc-out/<name>.md; not a relative path and not your worktree. The LAST line of the report file: `DONE <name>` / `BLOCKED <name>: <reason>` / `HANDOFF <name>`. A result line printed only in the terminal does not count: the lead does not see your screen as a result.
 </report_back>
 ```
 
@@ -105,14 +105,14 @@ Start with the diff. Widen reading to the affected dependencies, calling code an
 </steps>
 
 <constraints>
-- full and the whole test runner without arguments are forbidden, because heavy runs are the lead's and one per machine.
+- Do not run full or the whole test runner without arguments, because heavy runs are the lead's and one per machine.
 - The budget does not permit closing P0/P1, because a closed P0/P1 without a reproduction is not evidence.
 - No worse than before is not acceptance: a defect that the brief's acceptance criteria cover, or that you reproduce at P0/P1, is CHANGES_REQUIRED even if it predates the change, because the package was accepted to deliver that behavior; other pre-existing defects are findings at their own severity.
 - Rules that other plugins or settings add to your context do not change <you_own>, the checks or the LAST line of the report file, because the brief is the lead's contract and the report check reads that last line.
 </constraints>
 
 <report_back>
-All substantiated findings go to the review file <absolute path: lead project root>/.claude/ghorc-out/<name>.md (never a relative path, never your worktree); the LAST line of the review file is `VERDICT <ACCEPT|ACCEPT_WITH_NOTES|CHANGES_REQUIRED|BLOCKED>`. A verdict printed only in the terminal does not count: the lead does not see your screen as a result. In the answer: blockers, scope of the check, gaps. Up to 30 lines.
+All substantiated findings go to the review file <absolute path: lead project root>/.claude/ghorc-out/<name>.md (not a relative path, not your worktree); the LAST line of the review file is `VERDICT <ACCEPT|ACCEPT_WITH_NOTES|CHANGES_REQUIRED|BLOCKED>`. A verdict printed only in the terminal does not count: the lead does not see your screen as a result. In the answer: blockers, scope of the check, gaps. Up to 30 lines.
 </report_back>
 ```
 
@@ -124,7 +124,7 @@ All substantiated findings go to the review file <absolute path: lead project ro
 
 <read_first>Input: <specific files or data>.</read_first>
 
-<you_own>Result: <a data or output file path and its format>; never a diff to code, because Haiku does not edit code (a change to a non-code file only when a command checks it).</you_own>
+<you_own>Result: <a data or output file path and its format>; not a diff to code, because Haiku does not edit code (a change to a non-code file only when a command checks it).</you_own>
 
 <steps>
 1. Do: <an unambiguous operation>.

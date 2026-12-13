@@ -49,9 +49,9 @@ test('lead skill: a wait that returns without a fresh result line means the pack
   assert.ok(lead.includes('- **Delivery (herdr):**'), 'the rule the Missing result bullet points to exists');
   assert.match(missing, /result line last/);
   assert.match(missing, /close the tab and re-brief the package/);
-  assert.match(missing, /never takes a result from the screen, never records the package as delivered or accepted/);
-  assert.match(missing, /never starts a step that depends on the package until a fresh result line is in the file/);
-  assert.match(missing, /never builds a wait that polls for the file/);
+  assert.match(missing, /does not take a result from the screen or record the package as delivered or accepted/);
+  assert.match(missing, /a step that depends on the package waits until a fresh result line is in the file/);
+  assert.match(missing, /does not build a wait that polls for the file/);
 });
 
 test('lead skill: fresh means written after the last task sent; an earlier line is not a result', () => {
@@ -87,7 +87,7 @@ test('role files give the report place as the absolute path of the lead project 
 test('lead skill: one re-brief at most, then BLOCKED and the owner', () => {
   assert.match(missing, /re-brief the package once/);
   assert.match(missing, /stop delegating that package, record it as BLOCKED and report it to the owner/);
-  assert.match(missing, /never re-brief a third time/);
+  assert.match(missing, /there is no third re-brief/);
 });
 
 test('lead skill: the guard reads at SessionStart too; an hc send line is a notice, not the result', () => {
