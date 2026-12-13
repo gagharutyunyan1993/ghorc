@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.6 - 2026-12-13
+
+### Fixed
+- `UserPromptSubmit` reports `working` (protocol 4.5), so the status-only hook can run once per prompt instead of
+  once per tool call.
+- The window names a linked git worktree after its main repository, so all worktrees of a project are one row.
+
 ## 2.0.5 - 2026-12-13
 
 ### Added
