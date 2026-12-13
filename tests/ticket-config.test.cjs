@@ -26,7 +26,7 @@ function check(cfg) {
 }
 
 test('defaults: the ticket and project keys, the 0.18.0 keys kept, and the defaults validate', () => {
-  assert.deepEqual(defaults.ticket, { enabled: false, dir: '.claude/ghorc-tickets' });
+  assert.deepEqual(defaults.ticket, { enabled: false, dir: '.claude/ghorc-tickets', small: false });
   assert.deepEqual(defaults.project, {
     host: 'auto',
     repo: '',

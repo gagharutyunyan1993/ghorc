@@ -1,11 +1,11 @@
 ---
 name: ticket
 description: Take a non-trivial ticket (bug or feature) from spec to a delivered change request in eight stages, with owner gates after Spec and Analyze and an approval before any push. Use when work needs a written spec and several tasks, not for small edits.
-argument-hint: "[<id or title>] [--light|--full] [--resume <slug>]"
+argument-hint: "[<id or title>] [--small|--light|--full] [--resume <slug>]"
 ---
 # Ticket pipeline
 
-`/ghorc:ticket [<id or title>] [--light|--full] [--resume <slug>]`
+`/ghorc:ticket [<id or title>] [--small|--light|--full] [--resume <slug>]`
 
 You are the lead of one ticket. You decide, write the artifacts, record state and talk to the owner. Reading and
 coding go to agents. Nothing is pushed, opened or posted before the owner has approved it in words you record.
@@ -26,18 +26,41 @@ Guide for people: `docs/ticket.md`. State format: `references/state.md`. Project
   installed, read the ticket with it, else use the text as given. Ask once when neither id nor text is there.
 - Pick a slug (lower case words and dashes, at most 40 characters) and a short package id `t<NN>` for tab names; the
   long slug stays a directory name only (tab names are capped at 32 characters).
-- Size: `--light` or `--full` from the argument, else decide with the sizing rule below and say which and why.
-- Create state: `node "${CLAUDE_PLUGIN_ROOT}/scripts/ticket.cjs" new <slug> --size light|full`.
+- Size: `--small`, `--light` or `--full` as the argument says, else decide with the sizing rule below
+  and say which and why.
+- Create state (size `small`, `light` or `full`):
+  `node "${CLAUDE_PLUGIN_ROOT}/scripts/ticket.cjs" new <slug> --size <size>`.
 - `--resume <slug>`, or a slug that already exists: run `ticket.cjs status <slug>`, say in one paragraph where it
   stands (a `blocked` reason first), and continue at the recorded stage. State, not the conversation, is the truth.
 - Model-invoked without an argument: ask for the ticket text once and stop.
 
 ## Sizing
+Three sizes: `small`, `light`, `full`. A ticket only grows, never shrinks back: `ticket.cjs size <slug> full` puts a
+small or light ticket back at Spec, with no gate, task or reviewed commit carried over.
+
+`small` exists only when `ticket.small` is true (`check-config.cjs --get ticket.small`), because written specs and two
+gates cost more than a change of a few plain files is worth. It holds at most 3 changed files, none under
+`criticalPaths`; authentication, secrets, input validation or a design decision make the ticket larger too. See
+"Small tickets". With the key off, pick `light` or `full`.
+
 `light` only when all hold: about three files or fewer; no new interface of a service or library; no design decision;
 one repository; nothing touching a critical path from `.claude/ghorc.json`, authentication, secrets or input
-validation. Unsure means `full`. A ticket may grow from `light` to `full` mid-flight and never shrinks back. Light
+validation. Unsure means `full`. A ticket may grow from `light` to `full` mid-flight (`size <slug> full`). Light
 keeps every stage and both gates but spends less in each: one scout in Spec, a half-page plan, one or two tasks, one
 critic in Analyze. Review is the same at both sizes: the full review engine. Each stage doc says what changes.
+
+## Small tickets
+Stages: implement, review, update, deliver. No Spec, Plan, Tasks, Analyze and no owner gates; `new --size small`
+starts at `implement`.
+- Before any code, write `goal.md` in the ticket directory: the goal, checkable acceptance criteria `A1`, `A2`...,
+  the files to change (at most 3) and the checks to run. `stage <slug> implement|review` refuses without it.
+- Code: `stages/05-implement.md`, "Small ticket". Review: `stages/06-review.md`, unchanged, the full engine, with
+  `goal.md` wherever it names `spec.md`. Update and Deliver are unchanged, with the files of `goal.md` as the list.
+- `stage <slug> review` and `reviewed` measure the branch against its base and refuse more than 3 files or a critical
+  path. Then run `size <slug> full`, tell the owner why, and go on from Spec; the code already written stays on the
+  branch as material. Pass `--repo <dir>` when the ticket branch is checked out in another worktree.
+- Deliver still needs the owner's approval, recorded with `authority record`, and does not run under
+  `unattended.enabled`.
 
 ## Stages
 | # | Stage | Artifact | Who works | Ends with |

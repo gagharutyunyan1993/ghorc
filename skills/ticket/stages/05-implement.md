@@ -2,6 +2,12 @@
 
 Goal: the tasks done, wave by wave, in the worktree, with checks green after each wave.
 
+## Small ticket
+There are no waves and no `tasks.md`: the whole change is one task described by `goal.md`. Run `ticket.cjs stage <slug>
+implement`, create the branch as below, and give one implementer a brief with the goal, the criteria, the files of
+`goal.md` as `you_own` and its checks. Accept by facts, commit, go to Review. A change that needs a fourth file or a
+critical path is no longer small: `ticket.cjs size <slug> full`.
+
 ## Before the first wave
 - `ticket.cjs stage <slug> implement` (it refuses without both gates).
 - Work happens in a worktree or branch for this ticket, not on the base branch. Get the branch name from `node

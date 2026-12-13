@@ -3,7 +3,8 @@
 // ticket under <ticket.dir>/<slug>/ and checks the artifacts the stages produce. Exit 0 ok, 1 refused (one line on stderr),
 // 2 usage. Output is one line, or JSON with --json. Config comes from lib/config.cjs (project file over defaults.json); a key the
 // defaults do not carry yet falls back to the values below.
-//   new <slug> [--size light|full]     status [<slug>]     list     stage <slug> <name>     gate <slug> spec|analyze [--by <who>]
+//   new <slug> [--size small|light|full]     status [<slug>]     list     stage <slug> <name>     gate <slug> spec|analyze [--by <who>]
+//   size <slug> full (a ticket only grows)     stage and reviewed take [--repo <dir>]: the worktree of the ticket branch
 //   check-plan <slug>     profile [<slug>]     branch <slug> [--id <x>] [--author <a>]     authority record <slug> <text>
 //   docs-delta <slug>     reviewed <slug> <sha>     block <slug> <reason>
 const fs = require('node:fs');
@@ -11,11 +12,17 @@ const path = require('node:path');
 const cp = require('node:child_process');
 const { load, findConfig } = require('./lib/config.cjs');
 const { atomicWrite } = require('./lib/tmp.cjs');
+const { gitEnv } = require('./lib/clone.cjs');
+const { critForm, critMatch } = require('./lib/merge-gate.cjs');
+const { originDefaultBranch } = require('./lib/unpushed.cjs');
 
 const SCHEMA = 'ghorc-ticket/1';
 const STAGES = ['spec', 'plan', 'tasks', 'analyze', 'implement', 'review', 'update', 'deliver'];
 const GATES = ['spec', 'analyze'];
-const SIZES = ['light', 'full'];
+const SIZES = ['small', 'light', 'full'];
+// ticket.small: the short path, no spec, plan, tasks, analyze or gates; the script holds its boundary.
+const SMALL_STAGES = ['implement', 'review', 'update', 'deliver'];
+const SMALL_MAX_FILES = 3;
 const DEFAULT_DIR = '.claude/ghorc-tickets';
 const DEFAULT_PATTERN = '{author}/{id}-{slug}';
 const PROFILE = path.join('.claude', 'ghorc-profile.md');
@@ -24,7 +31,7 @@ const MAX_TEXT = 2000;
 const RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/;
 // words after this many positionals are free text, also when they start with `--`
 const TEXT_AFTER = { block: 2, authority: 3 };
-const VALUE_FLAGS = new Set(['--size', '--id', '--author', '--by', '--cwd']);
+const VALUE_FLAGS = new Set(['--size', '--id', '--author', '--by', '--cwd', '--repo']);
 
 class Refused extends Error {}
 class Usage extends Error {}
@@ -67,7 +74,10 @@ function context(cwd) {
   const p = cfg.project && typeof cfg.project === 'object' ? cfg.project : {};
   const dir = typeof t.dir === 'string' && t.dir ? t.dir : DEFAULT_DIR;
   const pattern = typeof p.branchPattern === 'string' && p.branchPattern ? p.branchPattern : DEFAULT_PATTERN;
-  return { root, dir, pattern, enabled: t.enabled === true, unattended: Boolean(cfg.unattended && cfg.unattended.enabled) };
+  return {
+    root, dir, pattern, enabled: t.enabled === true, small: t.small === true, critical: cfg.criticalPaths,
+    base: typeof p.baseBranch === 'string' ? p.baseBranch : '', unattended: Boolean(cfg.unattended && cfg.unattended.enabled),
+  };
 }
 
 // ticket.dir: relative, no `..` segment, not under .claude/ghorc-out.
@@ -366,6 +376,58 @@ function profileDocs(text) {
   return docs;
 }
 
+// ---- the boundary of a small ticket -------------------------------------------------------------------------------------------
+
+function gitOut(cwd, args) {
+  const r = cp.spawnSync('git', args, { cwd, env: gitEnv(), encoding: 'utf8', windowsHide: true, timeout: 30000, maxBuffer: 1 << 26 });
+  return r.status === 0 ? r.stdout : null;
+}
+
+// The commit the ticket branch started from: the merge base of `head` with origin/<base>, else with the local <base>.
+function baseOf(ctx, repo, head) {
+  const names = ctx.base ? [ctx.base] : [originDefaultBranch(repo), 'main', 'master'].filter(Boolean);
+  for (const n of names) {
+    for (const ref of [`refs/remotes/origin/${n}`, `refs/heads/${n}`]) {
+      const sha = gitOut(repo, ['merge-base', ref, head]);
+      if (sha) return sha.trim();
+    }
+  }
+  throw refuse('cannot find the base branch of this ticket; set project.baseBranch');
+}
+
+// Refuses a small ticket whose change left the boundary. sha null: the worktree (tracked files, committed or not) is measured.
+// free: paths that do not count towards the file limit; criticalPaths holds for them too.
+function checkSmall(ctx, slug, repo, sha, free = []) {
+  const grow = `run "size ${slug} full"`;
+  const crit = ctx.critical === undefined ? [] : ctx.critical;
+  if (!Array.isArray(crit) || !crit.every((x) => typeof x === 'string' && critForm(x))) {
+    throw refuse(`criticalPaths holds an entry that can match no path, so a small ticket cannot be checked; fix it or ${grow}`);
+  }
+  const base = baseOf(ctx, repo, sha || 'HEAD');
+  const out = gitOut(repo, ['diff', '--name-only', '-z', '--no-renames', '--end-of-options', base, ...(sha ? [sha] : []), '--']);
+  if (out === null) throw refuse('git diff failed, so the files of this ticket are unknown');
+  const files = out.split('\0').filter(Boolean);
+  if (!files.length) throw refuse('no changed file against the base branch (is the ticket branch checked out here? else pass --repo <dir>)');
+  for (const f of files) {
+    const hit = crit.find((x) => critMatch(f, x));
+    if (hit !== undefined) throw refuse(`${clean(f).slice(0, 200)} is under criticalPaths (${clean(hit).slice(0, 100)}); ${grow}`);
+  }
+  const counted = files.filter((f) => !free.includes(f)).length;
+  if (counted > SMALL_MAX_FILES) throw refuse(`${counted} files changed, a small ticket holds at most ${SMALL_MAX_FILES}; ${grow}`);
+}
+
+function repoDir(ctx, flags) {
+  return flags.repo ? path.resolve(flags.repo) : ctx.root;
+}
+
+function docsOfProfile(ctx) {
+  try {
+    return profileDocs(fs.readFileSync(path.join(ctx.root, PROFILE), 'utf8'));
+  } catch {
+    return [];
+  }
+}
+
 // ---- subcommands --------------------------------------------------------------------------------------------------------------
 
 const now = () => new Date().toISOString();
@@ -412,7 +474,10 @@ const commands = {
   new(ctx, pos, flags) {
     const slug = slugOf(pos[0]);
     const size = flags.size || 'full';
-    if (!SIZES.includes(size)) throw new Usage('--size is light or full');
+    if (!SIZES.includes(size)) throw new Usage('--size is small, light or full');
+    if (size === 'small' && !ctx.small) {
+      throw refuse('--size small needs ticket.small: true in .claude/ghorc.json (the short path for up to 3 non-critical files)');
+    }
     const root = ticketsRoot(ctx);
     fs.mkdirSync(root, { recursive: true });
     guardChain(ctx, dirParts(ctx));
@@ -423,7 +488,7 @@ const commands = {
       if (e && e.code === 'EEXIST') throw refuse(`ticket "${slug}" already exists`);
       throw e;
     }
-    const st = { schema: SCHEMA, slug, stage: 'spec', size, gates: {}, tasks: [], reviewedSha: null, createdAt: now() };
+    const st = { schema: SCHEMA, slug, stage: size === 'small' ? 'implement' : 'spec', size, gates: {}, tasks: [], reviewedSha: null, createdAt: now() };
     writeStatus(ctx, slug, st);
     return { data: summary(st), text: `created ${slug} (${size})` };
   },
@@ -441,13 +506,25 @@ const commands = {
     return { data: all, text: all.length ? all.map(line).join('\n') : 'no tickets' };
   },
 
-  stage(ctx, pos) {
+  stage(ctx, pos, flags) {
     const slug = pos[0];
     const name = pos[1];
     if (!slug || !name) throw new Usage('stage <slug> <name>');
     if (!STAGES.includes(name)) throw new Usage(`stage is one of ${STAGES.join(' ')}`);
     const st = readStatus(ctx, slug);
     const to = STAGES.indexOf(name);
+    if (st.size === 'small') {
+      if (!SMALL_STAGES.includes(name)) throw refuse(`a small ticket has no ${name} stage; run "size ${slug} full" for the full path`);
+      if (name === 'implement' || name === 'review') {
+        const goal = readArtifact(ctx, slug, 'goal.md');
+        if (goal === null || specIds(goal).size === 0) throw refuse(`goal.md with at least one acceptance id (A1, ...) is needed before ${name}`);
+        if (name === 'review') checkSmall(ctx, slug, repoDir(ctx, flags), null);
+      } else if (!st.reviewedSha) throw refuse(`reviewedSha is not set, cannot enter ${name}`);
+      st.stage = name;
+      delete st.blocked;
+      writeStatus(ctx, slug, st);
+      return { data: summary(st), text: `${slug} stage ${name}` };
+    }
     if (to > STAGES.indexOf('spec') && !st.gates.spec) throw refuse(`gate spec is not recorded, cannot enter ${name}`);
     if (to > STAGES.indexOf('analyze') && !st.gates.analyze) throw refuse(`gate analyze is not recorded, cannot enter ${name}`);
     st.stage = name;
@@ -461,6 +538,7 @@ const commands = {
     const g = pos[1];
     if (!slug || !GATES.includes(g)) throw new Usage('gate <slug> spec|analyze');
     const st = readStatus(ctx, slug);
+    if (st.size === 'small') throw refuse(`a small ticket has no gates; run "size ${slug} full" for the full path`);
     if (g === 'spec') {
       const spec = readArtifact(ctx, slug, 'spec.md');
       if (spec === null || !spec.trim()) throw refuse('spec.md is missing or empty');
@@ -476,6 +554,18 @@ const commands = {
     st.gates[g] = { at: now(), by: clean(flags.by || '') || 'owner' };
     writeStatus(ctx, slug, st);
     return { data: summary(st), text: `${slug} gate ${g} recorded` };
+  },
+
+  size(ctx, pos) {
+    const [slug, size] = pos;
+    if (!slug || size !== 'full') throw new Usage('size <slug> full');
+    const st = readStatus(ctx, slug);
+    if (st.size === 'full') throw refuse(`"${slug}" is already full`);
+    // the owner has approved nothing for the larger ticket: gates, tasks and the reviewed commit start again
+    Object.assign(st, { size: 'full', stage: 'spec', gates: {}, tasks: [], reviewedSha: null });
+    delete st.blocked;
+    writeStatus(ctx, slug, st);
+    return { data: summary(st), text: `${slug} is full now, stage spec` };
   },
 
   'check-plan'(ctx, pos) {
@@ -557,11 +647,13 @@ const commands = {
     return { data: { docs, commits: touched }, text: text2 };
   },
 
-  reviewed(ctx, pos) {
+  reviewed(ctx, pos, flags) {
     const [slug, sha] = pos;
     if (!slug || !sha) throw new Usage('reviewed <slug> <sha>');
     if (!SHA_RE.test(sha)) throw refuse('the sha must be a full lower-case commit id');
     const st = readStatus(ctx, slug);
+    // a second record (the docs commit of Update) does not count the documents the profile names
+    if (st.size === 'small') checkSmall(ctx, slug, repoDir(ctx, flags), sha, st.reviewedSha ? docsOfProfile(ctx) : []);
     st.reviewedSha = sha;
     writeStatus(ctx, slug, st);
     return { data: summary(st), text: `${slug} reviewedSha set` };
@@ -585,7 +677,7 @@ function run(argv, io = {}) {
     const { pos, flags } = parseArgs(argv);
     const name = pos.shift();
     if (!name || flags.help || name === '-h' || name === 'help') {
-      out('ticket.cjs <new|status|list|stage|gate|check-plan|profile|branch|authority|docs-delta|reviewed|block> ... [--json] [--cwd <dir>]\n');
+      out('ticket.cjs <new|status|list|stage|gate|size|check-plan|profile|branch|authority|docs-delta|reviewed|block> ... [--json] [--cwd <dir>]\n');
       return name || flags.help ? 0 : 2;
     }
     if (!Object.hasOwn(commands, name)) throw new Usage(`unknown subcommand ${clean(name).slice(0, 30)}`);

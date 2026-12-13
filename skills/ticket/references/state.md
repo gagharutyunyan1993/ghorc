@@ -8,7 +8,7 @@ lead. A subagent never opens it for writing; a hand edit may be rejected on the 
 |---|---|---|
 | `schema` | string | always `ghorc-ticket/1`; a file with another value is refused |
 | `stage` | string | one of `spec plan tasks analyze implement review update deliver` |
-| `size` | string | `light` or `full`, set by `new --size` (default `full`) |
+| `size` | string | `small`, `light` or `full`, set by `new --size` (default `full`); `size <slug> full` raises it |
 | `gates` | object | `spec` and `analyze`, each `{ "at": <iso time>, "by": <who> }` once approved; `{}` before |
 | `tasks` | array | entries `{ "id": "T1", "state": "todo" }`, seeded from `tasks.md` when `gate analyze` is recorded |
 | `reviewedSha` | string or null | full 40 or 64 hex commit id set by `ticket.cjs reviewed`; `null` until then |
@@ -27,6 +27,14 @@ for Deliver, appended by `authority record`, newest last).
 - A write is a temp file plus a rename. Two tickets never share a slug.
 - Resume reads this file first. The conversation may be new and the agent ids of the earlier session are dead.
 
+## Small tickets
+`small` needs `ticket.small: true`. It starts at `implement`, uses `implement review update deliver` only, keeps `gates`
+and `tasks` empty, and needs `goal.md` (with `A1`...) for implement and review. Review and `reviewed` refuse an empty
+change, more than 3 changed files or one under `criticalPaths`; update and deliver need `reviewedSha`. A second
+`reviewed` does not count the documents the profile names. `size <slug> full` sets the stage to `spec` and clears
+`gates`, `tasks` and `reviewedSha`; no command lowers a size.
+
 ## Artifacts beside it
-`spec.md plan.md tasks.md analysis.md review.md`. Budgets: spec 150 lines, plan 250, tasks 200, analysis 120, review
+`spec.md plan.md tasks.md analysis.md review.md`, and `goal.md` for a small ticket.
+Budgets: spec 150 lines, plan 250, tasks 200, analysis 120, review
 150. Acceptance ids in `spec.md` are `A1`, `A2`...; tasks are `## T1`, `## T2`...; a task cites the ids it satisfies.

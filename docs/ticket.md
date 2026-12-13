@@ -1,6 +1,6 @@
 # Ticket pipeline
 
-`/ghorc:ticket [<id or title>] [--light|--full] [--resume <slug>]` takes one piece of work from a written spec to a
+`/ghorc:ticket [<id or title>] [--small|--light|--full] [--resume <slug>]` takes one piece of work from a written spec to a
 reviewed branch and a request, in eight stages with two stops for the owner. It is for work that is too large or too
 risky for a plain brief: a change across several modules, a migration, anything where the plan should be read before
 code is written. For a one-file change use the lead's normal routing.
@@ -37,6 +37,15 @@ with `ticket.cjs authority record` and cites it before any push. Nothing is push
 that touches several modules or a protected area; it needs the project profile. Resume with `--resume <slug>`: the lead
 reads `status.json` and continues at the recorded stage.
 
+## Small tickets
+
+Off by default. With `ticket.small: true` a change of at most 3 files, none under `criticalPaths`, takes a short path:
+`goal.md` (goal, criteria `A1`..., files, checks), then implement, review, update, deliver. Spec, Plan, Tasks, Analyze
+and both gates are left out, because for such changes they cost more than they find. Review and the approval before
+any push stay as they are. The script, not the lead's judgement, holds the boundary: `stage <slug> review` and
+`reviewed` diff the branch against its base and refuse a larger or critical change, and `size <slug> full` then returns
+the ticket to Spec. Turn the key off to get the old behaviour for new tickets; tickets already small stay small.
+
 ## Where the state lives
 
 Each ticket is a directory `<ticket.dir>/<slug>/` (default `.claude/ghorc-tickets/<slug>/`) holding `spec.md`,
@@ -60,7 +69,8 @@ dependencies. Exit 0 is success, 1 a refusal with a one-line reason on stderr, 2
 
 | Subcommand | What it does |
 |---|---|
-| `new <slug> [--size light\|full]` | creates the ticket at stage `spec`; refuses an existing slug |
+| `new <slug> [--size small\|light\|full]` | creates the ticket at stage `spec` (`small`: `implement`); refuses an existing slug |
+| `size <slug> full` | raises a small or light ticket: stage `spec`, gates and reviewed commit cleared |
 | `status [<slug>]` | stage, gates and task counts; without a slug, all tickets |
 | `stage <slug> <name>` | moves the stage; refuses to skip a gate |
 | `gate <slug> spec\|analyze` | records the owner's approval of that gate |
