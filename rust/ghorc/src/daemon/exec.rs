@@ -38,6 +38,13 @@ pub struct Key {
     pub run_id: String,
 }
 
+impl Key {
+    pub fn new(project: &str, run_id: &str) -> Key {
+        let (project, run_id) = (project.into(), run_id.into());
+        Key { project, run_id }
+    }
+}
+
 /// What the core gives for one attempt; everything is resolved (env built by `run::build_env`).
 #[derive(Debug, Clone)]
 pub struct Launch {
@@ -376,10 +383,7 @@ impl Executor {
 
     /// `logs` for an attempt of this executor.
     pub fn read_logs(&self, args: &LogsArgs, state: LogState) -> Result<LogsResult, ErrorBody> {
-        let key = Key {
-            project: args.project.clone(),
-            run_id: args.run_id.clone(),
-        };
+        let key = Key::new(&args.project, &args.run_id);
         logs::read(&self.dir(&key), args, state)
     }
 

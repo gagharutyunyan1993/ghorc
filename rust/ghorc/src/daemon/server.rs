@@ -18,12 +18,12 @@ use super::awake::{KeepAwake, keep_awake, system_call};
 use super::check::now_ms;
 use super::core::{Core, CoreOptions, Host, MAX_PROCESSES, MAX_SPAWN_MS};
 use super::exec;
-use super::host::{PROBE_EVERY, SystemHost, probe_if_due, session_start_ms};
+use super::host::{PROBE_EVERY, SystemHost, metrics, probe_if_due, session_start_ms};
 use super::real::{self, RealExec};
 use super::store_sqlite::SqliteStore;
 use super::svclog::ServiceLog;
 use crate::pipe::Stop;
-use crate::proto::{ENV_HOME, defaults};
+use crate::proto::{Command, ENV_HOME, defaults};
 use crate::transport::{self, Conns, Handler, Incoming};
 
 /// How often the core and the executor are driven by the clock.
@@ -93,10 +93,8 @@ impl ServerOptions {
                 .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
             let number = |zero_ok: bool| {
                 (value.parse::<u64>().ok().filter(|n| zero_ok || *n > 0)).ok_or_else(|| {
-                    format!(
-                        "{flag}: not a {}number",
-                        if zero_ok { "" } else { "positive " }
-                    )
+                    let positive = if zero_ok { "" } else { "positive " };
+                    format!("{flag}: not a {positive}number")
                 })
             };
             match flag.as_str() {
@@ -198,13 +196,12 @@ impl Instance {
         // SAFETY: `name` is NUL-terminated; no security attributes.
         let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
         let taken = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        // Dropped, it closes the handle.
+        let instance = Instance(handle, None);
         if handle.is_null() || taken {
-            if !handle.is_null() {
-                unsafe { CloseHandle(handle) };
-            }
             return Err(Self::TAKEN.into());
         }
-        Ok(Instance(handle, None))
+        Ok(instance)
     }
 
     /// The file lock, taken once the directory is protected and before the database is opened.
@@ -234,7 +231,8 @@ fn word(v: &Value) -> String {
 }
 
 /// One line per request: `id`, `cmd`, the key and the code of the answer; nothing of `args`
-/// besides the key (no `env`, `stdin` or paths).
+/// besides the key (no `env`, `stdin` or paths). A read that went well is not written: the window
+/// asks every second, and those lines push the rest out of the log.
 fn log_request(log: &ServiceLog, frame: &[u8], name: Option<&str>, answer: &[u8]) {
     let req: Value = serde_json::from_slice(frame).unwrap_or(Value::Null);
     let args = &req["args"];
@@ -248,7 +246,9 @@ fn log_request(log: &ServiceLog, frame: &[u8], name: Option<&str>, answer: &[u8]
         _ => word(&reply["error"]["code"]),
     };
     let (id, cmd) = (word(&req["id"]), name.unwrap_or("?"));
-    log.line(&format!("req id={id} cmd={cmd} key={key} -> {code}"));
+    if code != "ok" || !Command::READS.contains(&cmd) {
+        log.line(&format!("req id={id} cmd={cmd} key={key} -> {code}"));
+    }
 }
 
 /// Who is refused a change. The hook tells an attempt's process by the first one.
@@ -375,9 +375,14 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         let (core, stop, log, clock) = (core.clone(), stop.clone(), log.clone(), clock.clone());
         let (drained, quit) = (drained.clone(), quit.clone());
         std::thread::spawn(move || {
-            let (mut since, mut checkpointed) = (None, Instant::now());
+            let (mut since, mut checkpointed, mut metered) = (None, Instant::now(), Instant::now());
             while !quit.load(Ordering::SeqCst) {
                 std::thread::sleep(CLOCK);
+                // Before the core is locked, so the line of this minute does not wait for the lock.
+                if metered.elapsed() >= PROBE_EVERY {
+                    metered = Instant::now();
+                    log.line(&metrics());
+                }
                 exec.tick(SystemTime::now());
                 let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut c = lock(&core);
@@ -496,6 +501,36 @@ mod tests {
         assert!(text.contains("no pid"), "{text}");
         std::fs::remove_file(&file).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_read_that_went_well_is_not_written_and_the_rest_is() {
+        let file = std::env::temp_dir().join(format!("ghorc-reqlog-{}", std::process::id()));
+        let log = ServiceLog::new(file.clone(), LOG_MAX_BYTES);
+        let ask = |cmd: &str, ok: bool| {
+            let frame = format!(r#"{{"id":"t","cmd":"{cmd}","args":{{}}}}"#);
+            let answer = format!(r#"{{"ok":{ok},"error":{{"code":"not_found"}}}}"#);
+            let name = Command::NAMES.into_iter().find(|n| *n == cmd);
+            log_request(&log, frame.as_bytes(), name, answer.as_bytes());
+        };
+        for cmd in Command::READS {
+            ask(cmd, true);
+        }
+        ask("get", false);
+        ask("submit", true);
+        ask("nonsense", true);
+        let text = std::fs::read_to_string(&file).unwrap();
+        let lines: Vec<&str> = text
+            .lines()
+            .map(|l| l.split_once(" cmd=").unwrap().1)
+            .collect();
+        let want = [
+            "get key=- -> not_found",
+            "submit key=- -> ok",
+            "? key=- -> ok",
+        ];
+        assert_eq!(lines, want, "{text}");
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]

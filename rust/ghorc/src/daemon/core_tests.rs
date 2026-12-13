@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::alarm::Alarm;
 use super::check::rfc3339;
 use super::core::*;
-use super::core_watch::PRESSURE_ALARM_S;
+use super::core_watch::{PRESSURE_ALARM_S, RECOVER_ALARM_S};
 use super::store::*;
 use super::store_memory::MemoryStore;
 use super::store_sqlite::SqliteStore;
@@ -1487,6 +1487,118 @@ fn a_loaded_machine_holds_new_starts_and_leaves_the_running<S: Store>(make: Make
     assert_eq!(waits(&c, "d"), None);
 }
 
+/// A quick start right after a slow one: the wait goes on while the slow one still counts.
+fn a_slow_start_that_still_counts_holds<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    let held = |held_ms| {
+        *machine.load.lock().unwrap() = Some(Load {
+            spawn_ms: Some(12),
+            held_ms: Some(held_ms),
+            ..Load::default()
+        });
+    };
+    held(MAX_SPAWN_MS);
+    let mut c = boot(make(), &machine, opts(8), T0);
+    call(&mut c, 1, "submit", run_args("p", "a"));
+    let waits = state_of(&c, "p", "a").wait_reason;
+    assert_eq!(waits, Some(WaitReason::MachinePressure));
+    let load = call(&mut c, 2, "status", json!({}))["result"]["load"].clone();
+    assert_eq!(
+        (&load["pressure"], &load["spawn_ms"]),
+        (&json!(true), &json!(12))
+    );
+    held(MAX_SPAWN_MS - 1);
+    c.tick(T0 + 3000).unwrap();
+    assert_eq!(c.exec.started, ["a"]);
+}
+
+/// The wait after a slow start holds quietly: only a machine that is slow now rings.
+fn only_a_machine_that_is_slow_now_rings<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    let measured = |spawn_ms, held_ms| {
+        *machine.load.lock().unwrap() = Some(Load {
+            spawn_ms: Some(spawn_ms),
+            held_ms: Some(held_ms),
+            ..Load::default()
+        });
+    };
+    measured(MAX_SPAWN_MS, MAX_SPAWN_MS);
+    let mut c = boot(make(), &machine, opts(8), T0);
+    call(&mut c, 1, "submit", run_args("p", "a"));
+    let alerts = |c: &mut Core<S, Quiet>, at_s: u64| {
+        c.tick(T0 + at_s * 1000).unwrap();
+        c.store.alerts().unwrap().len()
+    };
+    // One slow start, measured again quickly a minute later: quiet, and the wait goes on.
+    measured(12, MAX_SPAWN_MS);
+    for at in [60, 62, 130] {
+        assert_eq!(alerts(&mut c, at), 0, "{at}");
+        let waits = state_of(&c, "p", "a").wait_reason;
+        assert_eq!(waits, Some(WaitReason::MachinePressure), "{at}");
+    }
+    // The third quick one: over.
+    measured(12, 0);
+    assert_eq!(alerts(&mut c, 180), 0);
+    assert_eq!(c.exec.started, ["a"]);
+    // Two slow ones a minute apart ring; the first quick one after them ends the ringing.
+    measured(MAX_SPAWN_MS, MAX_SPAWN_MS);
+    assert_eq!(alerts(&mut c, 200), 0);
+    assert_eq!(alerts(&mut c, 260), 0);
+    assert_eq!(alerts(&mut c, 200 + PRESSURE_ALARM_S), 1);
+    measured(12, MAX_SPAWN_MS);
+    assert_eq!(alerts(&mut c, 320), 0);
+    call(&mut c, 321, "submit", run_args("p", "b"));
+    let waits = state_of(&c, "p", "b").wait_reason;
+    assert_eq!(waits, Some(WaitReason::MachinePressure));
+}
+
+/// A wait that does not end rings, whatever the starts do: neither slow enough for the alarm of
+/// a slow machine, nor calm enough to end the wait.
+fn a_wait_that_does_not_end_rings<S: Store>(make: Make<S>) {
+    // The start measured in each minute, the slowest still held being 1500 ms.
+    let run = |spawn_ms: fn(u64) -> u64| {
+        let machine = Machine::default();
+        let measured = |spawn_ms| {
+            *machine.load.lock().unwrap() = Some(Load {
+                spawn_ms: Some(spawn_ms),
+                held_ms: Some(1500),
+                ..Load::default()
+            });
+        };
+        measured(spawn_ms(0));
+        let mut c = boot(make(), &machine, opts(8), T0);
+        for at in 0..=600 {
+            measured(spawn_ms(at / 60));
+            c.tick(T0 + at * 1000).unwrap();
+            let alerts = c.store.alerts().unwrap();
+            assert_eq!(alerts.len(), usize::from(at >= RECOVER_ALARM_S), "{at}");
+        }
+        c.store.alerts().unwrap().remove(0).message
+    };
+    let message = run(|_| 400);
+    for part in ["waited 5 min", "takes 400 ms", "3 in a row under 300 ms"] {
+        assert!(message.contains(part), "{message}");
+    }
+    // Slow and quick by turns: each slow one is gone before the alarm of a slow machine.
+    run(|minute| if minute % 2 == 0 { 1500 } else { 50 });
+}
+
+/// One slow start and three quick ones: the wait is over long before it would ring.
+fn a_wait_that_ends_in_time_is_quiet<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    let mut c = boot(make(), &machine, opts(8), T0);
+    for at in 0..=600 {
+        let minute = at / 60;
+        *machine.load.lock().unwrap() = Some(Load {
+            spawn_ms: Some(if minute == 0 { 1500 } else { 50 }),
+            held_ms: Some(if minute < 3 { 1500 } else { 0 }),
+            ..Load::default()
+        });
+        c.tick(T0 + at * 1000).unwrap();
+        assert!(c.store.alerts().unwrap().is_empty(), "{at}");
+    }
+}
+
 fn pressure_that_holds_rings_and_goes<S: Store>(make: Make<S>) {
     let machine = Machine::default();
     machine.loaded(1527, None);
@@ -1597,6 +1709,10 @@ both!(
     fewer_slots_stop_nothing_and_more_start_the_waiting,
     a_refused_write_changes_nothing,
     a_loaded_machine_holds_new_starts_and_leaves_the_running,
+    a_slow_start_that_still_counts_holds,
+    only_a_machine_that_is_slow_now_rings,
+    a_wait_that_does_not_end_rings,
+    a_wait_that_ends_in_time_is_quiet,
     pressure_that_holds_rings_and_goes,
     a_count_at_the_limit_holds_until_five_percent_below,
 );

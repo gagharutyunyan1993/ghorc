@@ -114,11 +114,8 @@ pub(crate) fn quote_arg(s: &str) -> String {
     for c in s.chars() {
         match c {
             '\\' => slashes += 1,
-            '"' => out += &"\\".repeat(slashes + 1),
+            '"' => out += &"\\".repeat(std::mem::take(&mut slashes) + 1),
             _ => slashes = 0,
-        }
-        if c == '"' {
-            slashes = 0;
         }
         out.push(c);
     }

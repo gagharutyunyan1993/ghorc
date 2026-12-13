@@ -14,9 +14,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 #[cfg(debug_assertions)]
 use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
-use super::check::{Reply, rfc3339};
+use super::check::{Reply, rfc3339, unix_ms};
 use super::core::{Core, Executor, Launched, StartError};
 use super::exec::{self, Key, Launch, Sink, Watch};
 use super::logs::LogState;
@@ -24,11 +24,6 @@ use super::server::DRAIN_TREES_WAIT;
 use super::store::*;
 use crate::proto::*;
 use crate::run::{self, Snapshot, Started};
-
-fn unix_ms(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
 
 /// An outcome the sink reported, of a run that is not written `finished` yet.
 struct Decided {
@@ -173,10 +168,7 @@ impl RealExec {
 impl Executor for RealExec {
     fn start(&mut self, row: &RunRow, _now_ms: u64) -> std::result::Result<Launched, StartError> {
         let rec = &row.rec;
-        let key = Key {
-            project: rec.project.clone(),
-            run_id: rec.run_id.clone(),
-        };
+        let key = Key::new(&rec.project, &rec.run_id);
         // One key, one launch: a key held already answers with its first launch.
         if let Some(&launched) = self.shared.pending().held.get(&key) {
             return Ok(launched);
@@ -222,27 +214,17 @@ impl Executor for RealExec {
     }
 
     fn cancel(&mut self, project: &str, run_id: &str, _now_ms: u64) {
-        let key = Key {
-            project: project.to_string(),
-            run_id: run_id.to_string(),
-        };
         // `Won` is a promise, not an outcome: the outcome arrives through the sink.
-        let _ = self.exec.cancel(&key, None);
+        let _ = self.exec.cancel(&Key::new(project, run_id), None);
     }
 
     fn decided(&self, project: &str, run_id: &str) -> bool {
-        let key = Key {
-            project: project.to_string(),
-            run_id: run_id.to_string(),
-        };
+        let key = Key::new(project, run_id);
         self.shared.pending().decided.contains_key(&key)
     }
 
     fn forget(&mut self, project: &str, run_id: &str) {
-        let key = Key {
-            project: project.to_string(),
-            run_id: run_id.to_string(),
-        };
+        let key = Key::new(project, run_id);
         self.shared.pending().decided.remove(&key);
     }
 
@@ -251,10 +233,7 @@ impl Executor for RealExec {
     }
 
     fn read_logs(&self, a: &LogsArgs, db: LogState) -> Option<Reply<LogsResult>> {
-        let key = Key {
-            project: a.project.clone(),
-            run_id: a.run_id.clone(),
-        };
+        let key = Key::new(&a.project, &a.run_id);
         let state = self.exec.log_state(&key).unwrap_or(db);
         Some(self.exec.read_logs(a, state))
     }

@@ -112,6 +112,21 @@ test('the stall counts from the start of the condition; the alarm from when it w
   assert.equal(stuck.verdict.right, fill(t['verdict.alarmSince'], { time: clock(NOW - 30_000) }));
 });
 
+test('the alarm of a loaded machine: raised after 62 s of slow starts, or after 5 min of waiting', () => {
+  const alarmAt = (message) => {
+    const alerts = [{ kind: 'machine_pressure', since: ago(600), message }];
+    return screen(poll({ alerts }), NOW, t).verdict.right;
+  };
+  const after = (s) => fill(t['verdict.alarmSince'], { time: clock(NOW - (600 - s) * 1000) });
+  const said = (min) => `new attempts have waited ${min} min: 400 processes (max 1500), a process start takes 400 ms`;
+  assert.equal(alarmAt(said(5)), after(300));
+  assert.equal(alarmAt(said(12)), after(300));
+  // Slow starts: at once, or after a while of quicker waiting; and the words of 2.0.2.
+  for (const message of [said(1), said(4), 'new attempts wait: 1527 processes (max 1500)', undefined]) {
+    assert.equal(alarmAt(message), after(62), message);
+  }
+});
+
 test('a dead service: the headline once, with the time of the last answer', () => {
   const state = { ...poll(), okAt: NOW - 420_000 };
   const card = screen(state, NOW, t).verdict;
@@ -311,4 +326,21 @@ test('a loaded machine: the wait and the alarm say why, with the numbers', () =>
     assert.ok(text.includes(part), part);
   }
   assert.ok(!shown.verdict.button);
+});
+
+test('a machine that recovers after a slow start says so instead of the numbers', () => {
+  const wait = (load) => {
+    const state = poll({ runs: [run('a-2', 'queued', { wait_reason: 'machine_pressure' })] });
+    state.snapshot.load = { processes: 400, max_processes: 1500, spawn_ms: 12, max_spawn_ms: 1000, pressure: true, ...load };
+    return JSON.stringify(screen(state, NOW, t));
+  };
+  const recovering = t['wait.machine_recovering'].replace(t['wait.prefix'], '').replace('{spawn_ms}', 12);
+  for (const load of [{}, { processes: 1424 }, { max_processes: 0 }]) {
+    assert.ok(wait(load).includes(recovering), JSON.stringify(load));
+  }
+  assert.match(wait({ spawn_ms: 412 }), /412 /);
+  // Slow now, too many processes (also within the 5 % below the limit), or nothing measured.
+  for (const load of [{ spawn_ms: 1000 }, { processes: 1425 }, { processes: 1600 }, { spawn_ms: undefined }]) {
+    assert.ok(!wait(load).includes(recovering), JSON.stringify(load));
+  }
 });

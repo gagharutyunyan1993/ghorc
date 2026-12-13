@@ -100,6 +100,7 @@
   "wait.heavy_free": "Waiting: the heavy slot is taken",
   "wait.draining": "Waiting: the service is shutting down and takes no new tasks",
   "wait.machine_pressure": "Waiting: the machine is overloaded ({processes} processes, limit {max_processes}; a process start takes {spawn_ms} ms, limit {max_spawn_ms} ms)",
+  "wait.machine_recovering": "Waiting: the machine is recovering, it needs 3 quick process starts in a row (the last one took {spawn_ms} ms)",
   "session.task": "Claude session",
   "session.waitsTask": "Claude session · needs permission",
   "row.engine_idle": "project is ready but starts nothing",

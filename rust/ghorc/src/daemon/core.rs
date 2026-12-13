@@ -34,6 +34,9 @@ pub const MIN_FREE_MEMORY_MIB: u64 = 24 * 1024;
 pub const MAX_PROCESSES: u64 = 1500;
 /// A process start this slow holds new attempts back.
 pub const MAX_SPAWN_MS: u64 = 1000;
+/// After a slow start, this many in a row quicker than `CALM_MS` end the wait.
+pub const CALM_RUN: u32 = 3;
+pub const CALM_MS: u64 = 300;
 /// `timeout_s` and `start_within_s` above this are `invalid_request` (plan, section 6.1).
 pub const TIME_CAP_S: u64 = START_WITHIN_CAP_S;
 /// A service told to drain stays at least this long: a hidden window asks every 2 s.
@@ -326,16 +329,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         };
         let name = command.name();
         // The list is of the reads: a new command is refused until it is named here.
-        let reads = matches!(
-            command,
-            Command::Hello(_)
-                | Command::Get(_)
-                | Command::List(_)
-                | Command::Status(_)
-                | Command::Logs(_)
-                | Command::Events(_)
-                | Command::Limits(_)
-        );
+        let reads = Command::READS.contains(&name);
         let result = match self.tick(now_ms) {
             Ok(()) => match (!reads).then(may_control) {
                 Some(Err(who)) => Err(invalid(

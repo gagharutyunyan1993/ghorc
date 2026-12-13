@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 use serde_json::{Map, Value};
 
@@ -764,6 +765,12 @@ fn cache_key(file: &Path, bytes: &[u8]) -> Option<Value> {
     }))
 }
 
+/// Nanoseconds from 1970 to the last write; 0: Windows does not say.
+pub(super) fn mtime_ns(m: &fs::Metadata) -> u128 {
+    let since = |t: SystemTime| t.duration_since(std::time::UNIX_EPOCH).ok();
+    (m.modified().ok().and_then(since)).map_or(0, |d| d.as_nanos())
+}
+
 /// This executable's mtime and size: every alpha build is `VERSION` 2.0.0-alpha.0, and a verdict
 /// of one build must not outlive it (a later one may check more).
 fn build_stamp() -> &'static str {
@@ -771,14 +778,7 @@ fn build_stamp() -> &'static str {
     STAMP.get_or_init(|| {
         std::env::current_exe()
             .and_then(fs::metadata)
-            .map(|m| {
-                let t = m
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_nanos());
-                format!("{t}-{}", m.len())
-            })
+            .map(|m| format!("{}-{}", mtime_ns(&m), m.len()))
             .unwrap_or_default()
     })
 }

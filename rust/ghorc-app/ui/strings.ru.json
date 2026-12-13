@@ -100,6 +100,7 @@
   "wait.heavy_free": "Ждёт: тяжёлое место занято",
   "wait.draining": "Ждёт: служба закрывается, новых не берёт",
   "wait.machine_pressure": "Ждёт: машина перегружена (процессов {processes}, предел {max_processes}; запуск процесса {spawn_ms} мс, предел {max_spawn_ms} мс)",
+  "wait.machine_recovering": "Ждёт: машина приходит в себя, нужны 3 быстрых запуска подряд (последний запуск {spawn_ms} мс)",
   "session.task": "сессия Claude",
   "session.waitsTask": "сессия Claude · ждёт разрешения",
   "row.engine_idle": "проект готов, но ничего не запускает",
