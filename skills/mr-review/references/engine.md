@@ -75,7 +75,8 @@ never from reading the diff. Unsure, on a change of more than about 200 lines or
 
 - `ghorc:reviewer-critical` also runs at any depth when the diff touches a path of `criticalPaths`. In this review it
   covers those paths, so a lens finder does not stop or end BLOCKED because the diff touches one (the brief says so).
-- Every finding of every finder report is sent to the verifier, at every depth.
+- Every finding of every finder report is sent to the verifier, at every depth (`review.verify: p0p1`: only the P0 and
+  P1 ones, "Verifier step").
 - Depth means a deeper `code-review` level and more lenses. It never changes the model or the effort of a tab or an
   agent.
 
@@ -299,6 +300,21 @@ finding means the defect is not real. A MISSED line is listed in the report; a M
 verifier row for an id no finder reported, or for a critical reviewer finding, is ignored with a `reason:` line. Every
 finder report that holds findings needs exactly one usable verifier file covering its non-critical findings; a
 verifier file whose VERIFY ids come from more than one finder report, or are all unknown, is unusable.
+
+### `review.verify: p0p1`
+The paragraphs above are the mode `each`, the default. A verifier after every step adds much cost and little accuracy,
+so a project can set `review.verify` to `p0p1` (`verify: p0p1` in the settings output). Then:
+- after all finders, the lead collects the P0 and P1 findings of all finder reports; critical reviewer findings
+  (confirmed already) and `simplify` findings (P2 at most) stay out;
+- with none, no verifier runs; otherwise one `ghorc:finding-verifier` run (opus, high) gets all of them, in the brief
+  above with `<check>` naming the check of each id, a VERIFY line for each; MISSED lines are optional. Its name is
+  `mr<n>-p0p1-finding-verifier`;
+- the map is called with `--verify p0p1` and `--expect-verifiers` 0 or 1. It works out the number itself from the
+  findings, and a different number of files is BLOCKED. The one file may hold ids of several reports;
+- a P0 or P1 without a VERIFY row is BLOCKED, a MISSED P0 or P1 still blocks, and a P2 or P3 without a row is left
+  unverified: at least `ACCEPT_WITH_NOTES`, with `reason: verify p0p1: <n> P2/P3 finding(s) not sent to the verifier`.
+  The verdict table of "Map" applies otherwise; its "verifier file of its own" row and the count rules above are for
+  `each`.
 
 ## Skill-runner brief
 One brief per skill report, started as an Agent call of `ghorc:skill-reviewer` (model of the table in "Skill

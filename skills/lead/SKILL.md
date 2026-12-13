@@ -142,7 +142,7 @@ Triage line, written before any package starts: `Route: trivial | standard | tic
 | Critical review of Opus work (migration, performance) | `ghorc:reviewer-critical` | fable / medium | disputed P0: the arbiter |
 | Scouting (facts about code, git) | `ghorc:scout` | sonnet / medium | high |
 | Logs, test output, the output of a background `full` | `ghorc:log-reader` | haiku / medium | `ghorc:scout` |
-| One review finding checked against code (`/ghorc:mr-review`) | `ghorc:finding-verifier` | opus / max | none |
+| One review finding checked against code (`/ghorc:mr-review`) | `ghorc:finding-verifier` | opus / max (`review.verify: each`); opus / high (`p0p1`) | none |
 | A bundled review skill in a review (`code-review`, `security-review`; `simplify` on sonnet / medium) | `ghorc:skill-reviewer` | opus / high | none |
 | Mechanical work with a machine check | ad hoc, brief Template 3 | haiku / medium | sonnet / low |
 | Attachments (PDFs, screenshots) | `ghorc:media` | sonnet / medium | high; opus / medium for a long vision-heavy loop |
