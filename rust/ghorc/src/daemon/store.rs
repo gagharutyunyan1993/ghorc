@@ -729,11 +729,11 @@ pub trait Store: Sized {
     /// `start_within_s` -> `expired`; `finished_at` is `now_ms`. Other queued runs stay.
     ///
     /// The start follows a crash unless there was no instance before, that instance began a
-    /// `drain` (2.0.2 writes the same event), or it started before the machine did (`boot_ms`).
-    fn start_daemon(&mut self, now_ms: u64, boot_ms: u64) -> Result<DaemonStart> {
+    /// `drain` (2.0.2 writes the same event), or it started before this logon (`session_ms`).
+    fn start_daemon(&mut self, now_ms: u64, session_ms: u64) -> Result<DaemonStart> {
         self.atomic(|s| {
             let start_no = s.bump(Counter::Start)?;
-            if let Some(last) = s.last_start()?.filter(|at| *at >= boot_ms) {
+            if let Some(last) = s.last_start()?.filter(|at| *at >= session_ms) {
                 // An event this build cannot read never keeps the service down.
                 let events = s.events_after(0, usize::MAX).unwrap_or_default();
                 let state = DaemonState::Draining;

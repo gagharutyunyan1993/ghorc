@@ -115,7 +115,7 @@ impl Rig {
     }
 
     fn stamp(&self) -> PathBuf {
-        self.home.join("doctor-alarm.txt")
+        self.home.join("alarm-stamp.txt")
     }
 
     /// The stamp as the check wrote it, with its moment set two hours back.
@@ -168,10 +168,14 @@ fn a_dead_or_crashing_service_is_told_once_an_hour_and_a_calm_one_is_not() {
 #[test]
 fn a_crash_loop_is_told_once_per_growth_of_the_crashes() {
     let rig = Rig::new("loop");
+    // The stamp of 2.0.2 counted starts: its "4" silences nothing, and the file goes.
+    let old = rig.home.join("doctor-alarm.txt");
+    std::fs::write(&old, format!("{} 4", now_ms() - 2 * HOUR_MS)).unwrap();
     crash(start(&rig.home, &rig.pipe));
     let _svc = start(&rig.home, &rig.pipe);
     rig.check();
     assert_eq!(rig.api.count(), 1);
+    assert!(!old.exists());
     // Two hours on, the same crash: nothing new to tell.
     rig.age_stamp();
     rig.check();

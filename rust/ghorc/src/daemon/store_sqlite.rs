@@ -225,16 +225,9 @@ impl Store for SqliteStore {
     fn atomic<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.write("SAVEPOINT s", [])?;
         match catch_unwind(AssertUnwindSafe(|| f(self))) {
-            Ok(Ok(v)) => match self.write("RELEASE s", []) {
-                Ok(_) => Ok(v),
-                Err(e) => {
-                    self.rollback();
-                    Err(e)
-                }
-            },
-            Ok(Err(e)) => {
-                self.rollback();
-                Err(e)
+            Ok(done) => {
+                let done = done.and_then(|v| self.write("RELEASE s", []).map(|_| v));
+                done.inspect_err(|_| self.rollback())
             }
             Err(panic) => {
                 self.rollback();
@@ -329,12 +322,8 @@ impl Store for SqliteStore {
         );
         let mut stmt = db(self.conn.prepare_cached(sql))?;
         let rows = db(stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-            .and_then(|(p, id, ord)| Ok((p, id, ord, r.get::<_, String>(3)?)))
+            let fields: String = r.get(3)?;
+            Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)?, fields))
         }))?;
         let mut out = Vec::new();
         for row in rows {
@@ -444,6 +433,7 @@ impl Store for SqliteStore {
         self.guard("write_start")?;
         let old = int(at_ms.saturating_sub(START_KEEP_MS));
         self.write("DELETE FROM starts WHERE at_ms < ?1", [old])?;
+        self.write("DELETE FROM crashes WHERE data + 0 < ?1", [old])?;
         let sql = "INSERT OR REPLACE INTO starts(n, at_ms) VALUES (?1, ?2)";
         self.write(sql, [int(n), int(at_ms)]).map(|_| ())
     }

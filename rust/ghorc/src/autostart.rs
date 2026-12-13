@@ -5,7 +5,7 @@
 //! `<prefix>-check` runs `ghorcd.exe doctor --alarm` every 5 minutes. Both run the program of the
 //! Windows subsystem: a console program started by the scheduler would flash a window. The
 //! check calls the alarm command when the service is dead or has crashed, at most once an
-//! hour (the moment of the last call is the file `doctor-alarm.txt` of the state directory).
+//! hour (the moment of the last call is the file `alarm-stamp.txt` of the state directory).
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -366,15 +366,12 @@ fn probe(pipe: &str) -> Result<(u64, Option<String>), String> {
 /// The lines of the log of the service (it holds no secrets), the cut-off part (`service.log.1`)
 /// first, so that a start line survives one cut.
 fn log_lines(home: &Path) -> Vec<String> {
-    ["service.log.1", "service.log"]
+    let read = |f| std::fs::read_to_string(home.join(f)).unwrap_or_default();
+    let parts = ["service.log.1", "service.log"].map(read);
+    parts
         .iter()
-        .flat_map(|f| {
-            std::fs::read_to_string(home.join(f))
-                .unwrap_or_default()
-                .lines()
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
+        .flat_map(|t| t.lines())
+        .map(str::to_string)
         .collect()
 }
 
@@ -413,14 +410,10 @@ fn doctor(o: &ServerOptions, prefix: &str) -> Result<(), String> {
     for task in tasks(prefix) {
         line(exists(&task), format!("task {task}"));
     }
-    let profile = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_default();
+    let profile = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
+    let secrets = profile.join(".ghorc");
     for file in ["telegram-token.txt", "telegram-chat-id.txt"] {
-        line(
-            profile.join(".ghorc").join(file).is_file(),
-            format!("{file} is there"),
-        );
+        line(secrets.join(file).is_file(), format!("{file} is there"));
     }
     for w in warnings(&o.home) {
         line(false, format!("service warning: {w}"));
@@ -497,15 +490,12 @@ fn check_alarm(o: &ServerOptions, prefix: &str) -> Result<(), String> {
     };
     // The stamp: the moment of the last call and the number of crashes it told. A moment in the
     // future (a clock set back, a broken file) is no stamp.
-    let stamp = o.home.join("doctor-alarm.txt");
+    // Not `doctor-alarm.txt` of 2.0.2: its number counts starts and would silence the crashes.
+    let stamp = o.home.join("alarm-stamp.txt");
     let text = std::fs::read_to_string(&stamp).unwrap_or_default();
-    let field = |i| {
-        text.split_whitespace()
-            .nth(i)
-            .and_then(|t| t.parse::<u64>().ok())
-    };
-    let age = field(0).filter(|at| *at <= now).map(|at| now - at);
-    let told = field(1).unwrap_or(0);
+    let mut fields = text.split_whitespace().map(|t| t.parse::<u64>().ok());
+    let at = fields.next().flatten().filter(|at| *at <= now);
+    let (age, told) = (at.map(|at| now - at), fields.next().flatten().unwrap_or(0));
     if age.is_some_and(|a| a < ALARM_EVERY_MS)
         || (kind == "daemon_restarts" && age.is_some_and(|a| a < DAY_MS) && starts <= told)
     {
@@ -517,6 +507,7 @@ fn check_alarm(o: &ServerOptions, prefix: &str) -> Result<(), String> {
         && (!created || crate::daemon::acl::secure_dir(&o.home, true).is_ok());
     // The moment is written first: a command that hangs or fails is not called again at once.
     if home_ok {
+        let _ = std::fs::remove_file(o.home.join("doctor-alarm.txt"));
         let _ = std::fs::write(&stamp, format!("{now} {starts}"));
     }
     let why = match last.is_empty() {

@@ -390,9 +390,16 @@ fn drain<S: Store>(s: &mut S, at_ms: u64) {
     s.emit(at_ms, EventBody::DaemonState { state }).unwrap();
 }
 
+fn a_start_before_the_logon_is_no_crash<S: Store>(make: Make<S>) {
+    let mut s = make(100);
+    s.start_daemon(1000, 0).unwrap();
+    s.start_daemon(9000, 5000).unwrap();
+    assert_eq!(s.restarts_24h(9000).unwrap(), 0);
+}
+
 fn only_crashes_are_counted<S: Store>(make: Make<S>) {
     let mut s = make(100);
-    // (moment of the start, boot of the machine) -> crashes afterwards.
+    // (moment of the start, moment of the logon) -> crashes afterwards.
     let start = |s: &mut S, at, boot| {
         s.start_daemon(at, boot).unwrap();
         s.restarts_24h(at).unwrap()
@@ -405,8 +412,8 @@ fn only_crashes_are_counted<S: Store>(make: Make<S>) {
         1,
         "the drain of an older instance does not count"
     );
-    assert_eq!(start(&mut s, 9000, 5000), 1, "after a reboot");
-    assert_eq!(start(&mut s, 10_000, 5000), 2, "no drain since the boot");
+    assert_eq!(start(&mut s, 9000, 5000), 1, "started before the logon");
+    assert_eq!(start(&mut s, 10_000, 5000), 2, "no drain since the logon");
     assert_eq!(s.restarts_24h(3001 + START_KEEP_MS).unwrap(), 1);
     assert_eq!(s.restarts_24h(10_001 + START_KEEP_MS).unwrap(), 0);
 }
@@ -740,6 +747,7 @@ macro_rules! both {
 }
 
 both!(
+    a_start_before_the_logon_is_no_crash,
     only_crashes_are_counted,
     keys_stay_taken,
     start_order,
@@ -863,6 +871,23 @@ fn old_starts_of_a_2_0_2_database_are_not_crashes() {
     assert_eq!(s.restarts_24h(5000).unwrap(), 0, "before the new start");
     s.start_daemon(5000, 0).unwrap();
     assert_eq!(s.restarts_24h(5000).unwrap(), 0, "after it");
+}
+
+#[test]
+fn a_start_removes_starts_and_crashes_older_than_a_day() {
+    let dir = TempDir::new();
+    let path = dir.0.join("s.db");
+    let mut s = SqliteStore::open(&path, 100, 1000).unwrap();
+    for at in [1000, 2000, 3000 + START_KEEP_MS] {
+        s.start_daemon(at, 0).unwrap();
+    }
+    drop(s);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for table in ["starts", "crashes"] {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        let rows: i64 = db.query_row(&sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1, "{table}");
+    }
 }
 
 #[test]
