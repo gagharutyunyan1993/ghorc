@@ -843,6 +843,15 @@ test('p0p1: a confirmed P1 is CHANGES_REQUIRED; without its row, or without the 
   assert.match(reasons(wrongCount), /--expect-verifiers is 2, 1 expected/);
 });
 
+test('p0p1: a [pre-existing] P0 or P1 needs a row like any other; NEW puts it back into the verdict', () => {
+  const fs1 = () => [finder(F('a1', 'P1', '[pre-existing] '), F('a2', 'P0', '[pre-existing] '))];
+  const noRow = p({ finders: fs1() });
+  assert.equal(noRow.verdict, 'BLOCKED');
+  assert.match(reasons(noRow), /0 verifier file\(s\) given, 1 expected/);
+  const fresh = p({ finders: fs1(), verifier: verifier('VERIFY a1 NEW', 'VERIFY a2 NEW') });
+  assert.equal(fresh.verdict, 'CHANGES_REQUIRED', reasons(fresh));
+});
+
 test('p0p1: a simplify P1 counts as P2 and a critical finding needs no row', () => {
   const sim = p({ finders: [finder()], simplify: [finder(F('sim1', 'P1'))] });
   assert.equal(sim.verdict, 'ACCEPT_WITH_NOTES', reasons(sim));
@@ -867,5 +876,7 @@ test('--verify on the command line: each by default, another word is BLOCKED', (
   assert.equal(run(['--verify', 'p0p1']), 'VERDICT ACCEPT_WITH_NOTES');
   assert.equal(run([]), 'VERDICT BLOCKED');
   assert.equal(run(['--verify', 'each']), 'VERDICT BLOCKED');
-  assert.equal(run(['--verify', 'none']), 'VERDICT BLOCKED');
+  const bad = runScript('review-map.cjs', '', { args: [...args, '--verify', 'none'] }).out;
+  assert.match(bad, /--verify must be /);
+  assert.match(bad, /VERDICT BLOCKED\s*$/);
 });

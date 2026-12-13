@@ -3,7 +3,8 @@
 `/ghorc:mr-review [ticket] <MR|PR URL> [level] [--simplify]` reads one GitLab merge request or GitHub pull request,
 runs the three bundled Claude Code review skills over its exact range (`/code-review` at the depth with every finding
 kept, `/security-review`, and `/simplify` in report-only mode), each in its own subagent and all three in parallel,
-adds ghorc's lens finders at the higher depths, has every report checked by `ghorc:finding-verifier`, and writes one
+adds ghorc's lens finders at the higher depths, has the findings checked by `ghorc:finding-verifier`
+(see "Verification mode"), and writes one
 report that ends with a verdict. It posts nothing on its own. It is not the headless reviewer of `docs/unattended.md`,
 which reviews a task queue.
 
@@ -66,7 +67,8 @@ the request's own range, keeps `/simplify` from applying anything, and turns eac
 grammar below. The skills' own subagents run inside the runner. A skill that did not load ends the review BLOCKED; it
 is never read as a clean report. `/security-review` needs `refs/remotes/origin/HEAD`: without it the review runs the
 security lens instead and says so (`git remote set-head origin --auto` sets the ref).
-Every finding is sent to the verifier at every depth;
+In mode `each` every finding is sent to the verifier at every depth,
+in mode `p0p1` only P0 and P1;
 one the verifier leaves open is listed as UNVERIFIED and never counts as confirmed.
 
 ## Verification mode

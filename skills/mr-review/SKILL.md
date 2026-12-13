@@ -9,8 +9,9 @@ argument-hint: "[ticket] <MR|PR URL> [level] [--simplify]"
 
 You are the lead of this review. You read the change by SHA, run the three bundled Claude Code review skills over it
 (`code-review` at the depth, `security-review`, `simplify` report-only), each in its own `ghorc:skill-reviewer`,
-add lens finders where the depth asks for them, have every report checked by `ghorc:finding-verifier`, map the
-answers to one verdict with a script and write one report. You post nothing unless
+add lens finders where the depth asks for them, have the findings checked by `ghorc:finding-verifier`
+(every report, or in mode `p0p1` only the P0 and P1 findings), map the answers to one verdict with a script
+and write one report. You post nothing unless
 the user says yes at the end, and then only drafts. A review the model started on its own (a rule says to review
 after delivery) stops at the offer of step 8 and asks; the user's go in this conversation is the only key to step 9.
 This is not the unattended reviewer of `docs/unattended.md`.
@@ -125,7 +126,8 @@ Findings of `ghorc:reviewer-critical` count as confirmed and have no verifier.
 
 Mode `p0p1` (`verify: p0p1` of step 2): a verifier at every report costs much and adds little, so only what can
 change the verdict is checked. In place of the paragraph above, when every finder is done, collect the P0 and P1
-findings of all finder reports, without those of `ghorc:reviewer-critical` (already confirmed) and of the `simplify`
+findings of all finder reports,
+`[pre-existing]` ones included, without those of `ghorc:reviewer-critical` (already confirmed) and of the `simplify`
 runner (they count as P2). None: start no verifier. Otherwise run exactly one `ghorc:finding-verifier` (opus, effort
 high) with all of them in one brief, a VERIFY line for each; MISSED lines are optional. Its answer is one file with
 the same grammar, named `mr<n>-p0p1-finding-verifier`.
