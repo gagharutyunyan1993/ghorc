@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.3 - 2026-12-13
+
+### Fixed
+- `restarts_24h` in `ghorc status` is now the number of service crashes in 24 h (normally 0), not of all starts. A planned
+  restart (a drain: update, install), the first start and a start in a new Windows session (restart, "Shut down" with
+  fast startup, sign-out) are not crashes. The window is yellow from 1 crash and red from 2. The alarm of the check is
+  raised from 1 crash; its stamp is now the file `alarm-stamp.txt`.
+
+Why: after three updates in one night the window showed "The service keeps crashing: 4 restarts in 24 h."
+
+A rollback to 2.0.2 works: it reads the database.
+
 ## 2.0.2 - 2026-12-13
 
 ### Added
