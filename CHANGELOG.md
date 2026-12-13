@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.5 - 2026-12-13
+
+### Added
+- `ghorc hook <Event> --status-only`: for a project that keeps the 1.1.x guards. The hook only tells the service the
+  status of the session, so the window shows it: no check, no output, no deny, exit code 0, silent without the service.
+  The hooks block for `.claude/settings.local.json` is in `docs/release-2.0/README.md`.
+
+Note: this build is needed. An older one does not know the flag and runs the guards.
+
 ## 2.0.4 - 2026-12-13
 
 ### Added
