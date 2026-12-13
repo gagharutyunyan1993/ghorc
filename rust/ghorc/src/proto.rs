@@ -633,6 +633,9 @@ pub enum WaitReason {
     MachinePressure,
     /// The daemon is draining; the run starts after the next daemon start.
     Draining,
+    /// A reason of a later version, met in its database.
+    #[serde(other)]
+    Unknown,
 }
 
 /// How a finished run ended. ghorc never repeats a run on its own.
@@ -868,6 +871,9 @@ pub enum EventBody {
         session_id: String,
         status: SessionStatus,
     },
+    /// An event of a later version, met in its database.
+    #[serde(other)]
+    Unknown,
 }
 
 // ---------------------------------------------------------------- heartbeat, drain, status
@@ -1117,6 +1123,9 @@ pub enum AlertKind {
     EngineIdle,
     /// The machine has been under pressure (`Load::pressure`) for about a minute.
     MachinePressure,
+    /// A kind of a later version, met in its database.
+    #[serde(other)]
+    Unknown,
 }
 
 // ---------------------------------------------------------------- session

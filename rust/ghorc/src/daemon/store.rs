@@ -105,12 +105,29 @@ pub fn parse_rfc3339(text: &str) -> Option<u64> {
     u64::try_from(secs * 1000 + milli).ok()
 }
 
+/// 2.0.1 reads this database after a rollback and knows no `machine_pressure`. It is written as
+/// an older value in the other JSON form of a unit variant, `{"name":null}`: that reads as the
+/// older value there and as `machine_pressure` here.
+const OLDER: [(&str, &str); 2] = [
+    ("wait_reason", r#"{"memory":null}"#),
+    ("kind", r#"{"queue_stuck":null}"#),
+];
+
 pub(crate) fn to_json<T: Serialize>(v: &T) -> Result<String> {
-    Ok(serde_json::to_string(v)?)
+    let mut text = serde_json::to_string(v)?;
+    for (key, older) in OLDER {
+        let new = format!(r#""{key}":"machine_pressure""#);
+        text = text.replace(&new, &format!(r#""{key}":{older}"#));
+    }
+    Ok(text)
 }
 
 pub(crate) fn from_json<T: DeserializeOwned>(text: &str) -> Result<T> {
-    Ok(serde_json::from_str(text)?)
+    let mut text = text.to_string();
+    for (_, older) in OLDER {
+        text = text.replace(older, r#""machine_pressure""#);
+    }
+    Ok(serde_json::from_str(&text)?)
 }
 
 // ---------------------------------------------------------------- rows
@@ -825,5 +842,65 @@ pub trait Store: Sized {
             s.emit(now_ms, body)?;
             Ok(true)
         })
+    }
+}
+
+#[cfg(test)]
+mod older_readers {
+    use super::*;
+
+    /// The enums of 2.0.1: no `machine_pressure`.
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Reason {
+        Memory,
+    }
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum Body {
+        RunQueued { wait_reason: Reason },
+    }
+
+    #[derive(Deserialize)]
+    struct Queued {
+        #[serde(flatten)]
+        body: Body,
+    }
+
+    #[test]
+    fn what_is_written_for_pressure_reads_as_an_older_value_there() {
+        let event = Event {
+            seq: 1,
+            at: rfc3339(0),
+            body: EventBody::RunQueued {
+                project: "p".into(),
+                run_id: "a".into(),
+                task: None,
+                wait_reason: WaitReason::MachinePressure,
+            },
+        };
+        let text = to_json(&event).unwrap();
+        assert!(!text.contains("machine_pressure"), "{text}");
+        assert_eq!(from_json::<Event>(&text).unwrap(), event);
+        let old: Queued = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            old.body,
+            Body::RunQueued {
+                wait_reason: Reason::Memory
+            }
+        );
+    }
+
+    #[test]
+    fn values_of_a_later_version_are_read_as_unknown() {
+        let reason: WaitReason = from_json(r#""later""#).unwrap();
+        assert_eq!(reason, WaitReason::Unknown);
+        let alert: Alert =
+            from_json(r#"{"id":"x","kind":"later","since":"s","message":"m"}"#).unwrap();
+        assert_eq!(alert.kind, AlertKind::Unknown);
+        let event: Event =
+            from_json(r#"{"seq":1,"at":"t","kind":"later","more":{"a":1}}"#).unwrap();
+        assert_eq!(event.body, EventBody::Unknown);
     }
 }
