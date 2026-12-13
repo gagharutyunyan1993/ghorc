@@ -49,7 +49,7 @@ Since 1.0.0 every key below is part of the stable surface ([stability.md](stabil
     "branchPattern": "{author}/{id}-{slug}",
     "commitLanguage": "en"
   },
-  "ticket": { "enabled": false, "dir": ".claude/ghorc-tickets" },
+  "ticket": { "enabled": false, "dir": ".claude/ghorc-tickets", "small": false },
   "backend": { "prefer": "hc" },
   "host": { "prefer": "auto", "disabled": [], "warpChannel": "auto" },
   "worker": {
@@ -434,7 +434,9 @@ The ticket pipeline `/ghorc:ticket` ([ticket.md](ticket.md)). `enabled` (false):
 work in this project only when it is true; the features screen of `/ghorc:setup` offers the box, unchecked. `dir`
 (`.claude/ghorc-tickets`): where each ticket keeps `spec.md`, `plan.md`, `tasks.md`, `analysis.md`, `review.md` and
 `status.json`. It must be relative, contain no `..` and not lie under `.claude/ghorc-out`. A wrong `enabled` or `dir`
-is fatal. Setup adds `dir` and `.claude/ghorc-profile.md` to `.git/info/exclude`.
+is fatal. `small` (false): allows `--size small`, the short path without written spec and gates for up to 3 changed
+files outside `criticalPaths` ([ticket.md](ticket.md#small-tickets)); the script checks that boundary before Review.
+Setup adds `dir` and `.claude/ghorc-profile.md` to `.git/info/exclude`.
 
 ### criticalPaths
 Critical areas of the project (money, contracts, policy, hooks). Edits there go to `ghorc:reviewer-critical`.
