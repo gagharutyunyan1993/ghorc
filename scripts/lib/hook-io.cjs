@@ -94,6 +94,10 @@ function dumpPayload(raw) {
   }
 }
 
+// The session of the hook this process runs ('' outside a hook): the proof a worker's pid map is judged by (workers.lookup).
+let session = '';
+const hookSession = () => session;
+
 // Wrapper: any failure exits 0 silently (allow).
 function run(fn, hookName) {
   try {
@@ -101,6 +105,7 @@ function run(fn, hookName) {
     dumpPayload(raw);
     const input = parseInput(raw);
     if (input) {
+      session = typeof input.session_id === 'string' ? input.session_id : '';
       if (hookName) denyCtx = { sid: input.session_id, hook: hookName };
       fn(input);
     }
@@ -110,4 +115,4 @@ function run(fn, hookName) {
   process.exit(0);
 }
 
-module.exports = { readStdin, parseInput, deny, block, logDenial, safeId, stateDir, readState, writeState, run };
+module.exports = { readStdin, parseInput, deny, block, logDenial, safeId, stateDir, readState, writeState, run, hookSession };

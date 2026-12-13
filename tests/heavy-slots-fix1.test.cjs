@@ -235,7 +235,7 @@ test('P1.4: in a linked worktree the wrapper finds the config of the main checko
   assert.equal(isDeny(h), true, 'the hook sees the same config');
 });
 
-test('P2-1: when the root lookup timed out in git, run and status warn on stderr; the command still runs, its exit code is kept', () => {
+test('P2-1: the config of a linked worktree is found without git, so a hanging git does not switch the slots off', () => {
   const w = world({ slots: 1 });
   const main = mkTmp('ghorc-main-');
   const git = (cwd, ...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd, encoding: 'utf8' });
@@ -245,28 +245,19 @@ test('P2-1: when the root lookup timed out in git, run and status warn on stderr
   fs.writeFileSync(path.join(main, '.claude', 'ghorc.json'), JSON.stringify({ heavySlots: { slots: 1 } }));
   const linked = mkTmp('ghorc-linked-');
   assert.equal(git(main, 'worktree', 'add', '-q', linked, '-b', 'linked-t').status, 0);
-  // A real git can answer within 1 ms on a fast Linux runner, so off Windows a fake git that hangs comes first on PATH
-  // (exec: the timeout kills the sleep itself, nothing keeps the pipes open). On Windows spawnSync finds only git.exe,
-  // and starting a process there always takes longer than 1 ms.
+  // a git that cannot answer in time: 1 ms on Windows, a hanging fake first on PATH elsewhere
   let env = { CLAUDE_PROJECT_DIR: '', GHORC_HOOK_GIT_TIMEOUT_MS: '1' };
   if (process.platform !== 'win32') {
     const bin = mkTmp('ghorc-fakegit-');
     fs.writeFileSync(path.join(bin, 'git'), '#!/bin/sh\nexec sleep 30\n', { mode: 0o755 });
     env = { CLAUDE_PROJECT_DIR: '', GHORC_HOOK_GIT_TIMEOUT_MS: '200', PATH: `${bin}${path.delimiter}${process.env.PATH}` };
   }
-  const ms = env.GHORC_HOOK_GIT_TIMEOUT_MS;
-  const warn = new RegExp(`warning: git did not answer within ${ms} ms`);
   const st = w.wrap(['status'], { cwd: linked, env });
   assert.equal(st.status, 0, st.stderr);
-  assert.match(st.stdout, /heavy slots: off/, 'the lookup missed the config of the main checkout');
-  assert.match(st.stderr, warn);
+  assert.match(st.stdout, /heavy slots: 1/);
   const r = w.wrap(['run', ...exitNode(7)], { cwd: linked, env });
   assert.equal(r.status, 7, 'the command ran and its exit code is passed');
-  assert.match(r.stderr, warn);
-  // no timeout: no warning
-  const ok = w.wrap(['run', ...exitNode(0)], { cwd: linked, env: { CLAUDE_PROJECT_DIR: '' } });
-  assert.equal(ok.status, 0, ok.stderr);
-  assert.doesNotMatch(ok.stderr, /warning/);
+  assert.doesNotMatch(r.stderr, /warning/);
 });
 
 // ---- P1.5: --help and -h belong to the command after -- ----

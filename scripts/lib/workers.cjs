@@ -184,16 +184,11 @@ function writeStop(uuid, reason, now = Date.now()) {
   if (!c.isUuid(uuid)) return false;
   return writeJson(paths(uuid).stop, { reason: c.cleanText(reason, 200, true), ts: now });
 }
-// claude_start: the start time of the claude process (processId().start), so a leftover map of a dead process is not taken for a
-// later process that got the same pid (F3). m.start / opts override the probe (tests); unknown start = a map no lookup accepts.
-function writePidMap(pid, m, opts = {}) {
+// session_id is the proof of the map (lookup); cleared_at: the time of a /clear of that session, after which the next session of
+// the same process takes the map over.
+function writePidMap(pid, m) {
   if (!Number.isInteger(pid) || pid <= 0 || !m || !c.isUuid(m.uuid)) return false;
-  let start = m.start;
-  if (!start) {
-    const id = processId(pid, opts);
-    start = id && id.start;
-  }
-  return writeJson(pidMapPath(pid), { uuid: m.uuid, session_id: String(m.session_id || ''), ...(start ? { claude_start: String(start) } : {}) });
+  return writeJson(pidMapPath(pid), { uuid: m.uuid, session_id: String(m.session_id || ''), ...(m.cleared_at ? { cleared_at: m.cleared_at } : {}) });
 }
 // Removes pid-<pid>.json, only when it names this registration (a map of another worker is not ours to delete).
 function removePidMap(pid, uuid) {
@@ -212,7 +207,9 @@ const readPidMap = (pid) => (Number.isInteger(pid) && pid > 0 ? readJson(pidMapP
 // ---------------------------------------------------------------------------------------------------------------------
 // The lookup chain (A-01)
 const STATUS_FILE = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.json$/;
-function lookup({ sessionId, claudePid: cpid, env = process.env, proc = {} } = {}) {
+const CLEAR_MS = 60 * 1000; // from SessionEnd (clear) to the SessionStart that follows it
+// Called by the guards on every tool call: it reads files only and asks the system nothing (P0 13.12).
+function lookup({ sessionId, mapSession = sessionId, claudePid: cpid, env = process.env } = {}) {
   try {
     const w = dir();
     if (!fs.existsSync(w)) return null;
@@ -233,9 +230,12 @@ function lookup({ sessionId, claudePid: cpid, env = process.env, proc = {} } = {
     }
     if (Number.isInteger(cpid) && cpid > 0) {
       const pm = readPidMap(cpid);
-      // F3: the map counts only while the process is the one that wrote it; an unreadable start is "not proven"
-      const now = pm && pm.claude_start ? processId(cpid, proc) : null;
-      const h = pm && now && String(now.start) === String(pm.claude_start) && hit(pm.uuid);
+      // F3/H6: a pid can be given to a later process, so the map counts only for the session that wrote it, or right after a /clear
+      // of that session; anything else is "not proven"
+      const age = pm ? Date.now() - Number(pm.cleared_at) : NaN;
+      const own = sessionId || mapSession;
+      const mine = pm && ((own && pm.session_id === String(own)) || (age >= 0 && age < CLEAR_MS));
+      const h = mine && hit(pm.uuid);
       if (h) return h;
     }
     const e = env && env[c.ENV.uuid];

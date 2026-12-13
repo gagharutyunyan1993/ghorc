@@ -243,9 +243,11 @@ test('worker-store: lookup follows the chain session id, pid map, env, and answe
   assert.equal(e.w.lookup({ sessionId: U1, env: {} }).uuid, U1, 'the first session id is the uuid');
   e.w.setState(U2, 'working', { session_id: 'after-clear' });
   assert.equal(e.w.lookup({ sessionId: 'after-clear', env: {} }).uuid, U2, 'status.session_id');
-  e.w.writePidMap(process.pid, { uuid: U1, session_id: 'x' }); // F3: the map is taken only for the process that wrote it
-  assert.equal(e.w.lookup({ sessionId: 'unknown', claudePid: process.pid, env: {} }).uuid, U1, 'pid map');
-  assert.equal(e.w.readPidMap(process.pid).claude_start, String(e.w.processId(process.pid).start));
+  e.w.writePidMap(process.pid, { uuid: U1, session_id: 'x' }); // F3: the map is taken only for the session that wrote it
+  assert.equal(e.w.lookup({ sessionId: 'x', claudePid: process.pid, env: {} }).uuid, U1, 'pid map');
+  assert.equal(e.w.lookup({ sessionId: 'unknown', claudePid: process.pid, env: {} }), null, 'another session under the same pid');
+  e.w.writePidMap(process.pid, { uuid: U1, session_id: 'x', cleared_at: Date.now() });
+  assert.equal(e.w.lookup({ sessionId: 'unknown', claudePid: process.pid, env: {} }).uuid, U1, 'right after /clear');
   assert.equal(e.w.removePidMap(process.pid, U2), false, 'a map of another registration stays');
   assert.equal(e.w.removePidMap(process.pid, U1), true);
   assert.equal(e.w.lookup({ sessionId: 'unknown', claudePid: process.pid, env: {} }), null, 'removed');

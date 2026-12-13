@@ -39,17 +39,11 @@ function samePath(a, b, cwd) {
   }
 }
 
-// The A-01 chain. The process ancestry is walked only where it is worth it (SessionStart, or a session that says it is a
-// worker): a PreToolUse of an ordinary session must stay one existsSync.
-function find(W, C, input, env, event) {
+// The A-01 chain. The process ancestry is never walked here: a hook starts no process (P0 13.12), so without CLAUDE_PID there is
+// no pid map and no claude_pid (worker.cjs then reads "cannot be told").
+function find(W, input, env) {
   const sessionId = typeof input.session_id === 'string' ? input.session_id : '';
-  let hit = W.lookup({ sessionId, claudePid: posInt(env.CLAUDE_PID), env });
-  // F5: only a session that says it is a worker walks (GHORC_ROLE=worker or GHORC_WORKER_UUID); SessionStart of an ordinary one does not
-  if (!hit && (String(env[C.ENV.role] || '').trim().toLowerCase() === 'worker' || env[C.ENV.uuid])) {
-    const pid = W.claudePid({ env });
-    if (pid) hit = W.lookup({ sessionId, claudePid: pid, env });
-  }
-  return hit || null;
+  return W.lookup({ sessionId, claudePid: posInt(env.CLAUDE_PID), env });
 }
 
 // step(input, opts) -> { deny: <reason> } | null. opts: { event (default input.hook_event_name), env, now, workers (test seam) }.
@@ -72,7 +66,7 @@ function run(input, opts) {
   // the common case, an ordinary session or a lead without workers: one directory probe and out
   if (!fs.existsSync(path.join(require('./lib/tmp.cjs').tmpDir(), C.WORKERS_DIR))) return null;
   const W = opts.workers || require('./lib/workers.cjs');
-  const hit = find(W, C, input, env, event);
+  const hit = find(W, input, env);
   if (!hit) return null;
   const { uuid, reg } = hit;
   const status = W.readStatus(uuid);
@@ -113,7 +107,7 @@ function run(input, opts) {
   switch (event) {
     case 'SessionStart': {
       if (input.source === 'compact') return null; // a compaction is not a start
-      const claudePid = posInt(env.CLAUDE_PID) || W.claudePid({ env }) || null;
+      const claudePid = posInt(env.CLAUDE_PID);
       const extra = { claude_pid: claudePid, waiting_for: '' };
       if (input.source === 'clear') put('idle', { ...extra, detail: 'cleared' }); // B-37
       else put('starting', { ...extra, detail: '' });
@@ -150,12 +144,16 @@ function run(input, opts) {
       put(fresh ? 'done' : nonEmpty(input.background_tasks) ? 'idle-bg' : 'idle', extra);
       return null;
     }
-    case 'SessionEnd':
+    case 'SessionEnd': {
       put('exited', { detail: '', waiting_for: '' });
-      // F3: the pid map ends with the session (a later process with the same pid must not inherit it)
-      // (not on /clear: the same process starts a new session at once and finds its worker through this map)
-      if (input.reason !== 'clear' && typeof W.removePidMap === 'function') W.removePidMap((status && status.claude_pid) || posInt(env.CLAUDE_PID), uuid);
+      // F3: the pid map ends with the session (a later process with the same pid must not inherit it). On /clear the same process
+      // starts a new session at once: the map is marked, so that SessionStart finds its worker without asking the system.
+      const pid = (status && status.claude_pid) || posInt(env.CLAUDE_PID);
+      if (input.reason === 'clear') {
+        if (pid) W.writePidMap(pid, { uuid, session_id: String(input.session_id || ''), cleared_at: now });
+      } else if (typeof W.removePidMap === 'function') W.removePidMap(pid, uuid);
       return null;
+    }
     case 'PermissionRequest':
       blocked('permission');
       return null;

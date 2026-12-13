@@ -199,7 +199,7 @@ run((input) => {
 
   try {
     if (isLead) {
-      const r = require('./setup.cjs').check(cwd);
+      const r = require('./setup.cjs').check(cwd, { hook: true });
       if (r.items.some((i) => !i.ok && !i.owner && !i.warn) || r.settingsError) reminders.push({ t: 'run /ghorc:setup', p: 5 });
       else if (r.items.some((i) => i.id === 'permissions' && !i.ok)) reminders.push({ t: 'tab worker permission mode not chosen: /ghorc:setup asks', p: 5 });
     }

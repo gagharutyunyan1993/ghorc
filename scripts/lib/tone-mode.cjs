@@ -34,7 +34,7 @@ function effectiveMode({ env, project, user } = {}) {
 
 // The commentTone object of the project file as the guard finds it (CLAUDE_PROJECT_DIR, the cwd ancestors, and from a linked
 // worktree the main checkout), or undefined: no file, an unreadable file or no such key. The status line and the setup items call
-// this too, so what they show is what the guard acts on. Reads the file; a linked worktree without its own file may start one `git`.
+// this too, so what they show is what the guard acts on. Reads files only.
 function projectTone(cwd) {
   try {
     const config = require('./config.cjs');

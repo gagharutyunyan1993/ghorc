@@ -133,7 +133,7 @@ const STATUS_FIELDS = [
 const LAUNCH_FIELDS = ['v', 'launcher_pid', 'claude_child_pid', 'started_ms'];
 const ENDED_FIELDS = ['v', 'exit_code', 'ts'];
 const STOP_FIELDS = ['v', 'reason', 'ts'];
-const PIDMAP_FIELDS = ['v', 'uuid', 'session_id', 'claude_start'];
+const PIDMAP_FIELDS = ['v', 'uuid', 'session_id', 'cleared_at'];
 const LOCK_FIELDS = ['pid', 'started_ms', 'ts']; // stale when the holder is dead or older than 2x its timeout (B-31, B-38)
 
 // Hook event names written into status.event; 'lead' and 'launcher' are the writes of worker.cjs and launch.cjs.
@@ -481,9 +481,9 @@ const API = {
     readEnded: 'readEnded(uuid) -> ENDED | null',
     writeStop: 'writeStop(uuid, reason, now = Date.now()) -> boolean',
     readStop: 'readStop(uuid) -> STOP | null',
-    writePidMap: 'writePidMap(pid, { uuid, session_id }) -> boolean',
+    writePidMap: 'writePidMap(pid, { uuid, session_id, cleared_at? }) -> boolean',
     readPidMap: 'readPidMap(pid) -> PIDMAP | null',
-    lookup: 'lookup({ sessionId, claudePid, env = process.env }) -> { uuid, reg } | null: A-01 chain: a registration whose status.session_id or reg uuid equals sessionId -> pid-<claudePid>.json -> env.GHORC_WORKER_UUID; none -> null. Cheap: one existsSync when W is absent',
+    lookup: 'lookup({ sessionId, claudePid, env = process.env }) -> { uuid, reg } | null: A-01 chain: a registration whose status.session_id or reg uuid equals sessionId -> pid-<claudePid>.json (only for the session_id it names, or within 60 s of its /clear) -> env.GHORC_WORKER_UUID; none -> null. Files only, no system query; one existsSync when W is absent',
     claudePid: 'claudePid({ env = process.env, startPid = process.ppid, exec }) -> integer | null: env.CLAUDE_PID, else the nearest ancestor whose image is claude* or node* with the Claude Code entry in its command line (H6 / L-P1); null when not found',
     processId: 'processId(pid, { platform = process.platform, exec }) -> PID_ID | null: win32 one CIM call (Get-CimInstance Win32_Process, CreationDate, ExecutablePath), linux /proc/<pid>/stat field 22, darwin ps -o lstart=,comm=',
     sameProcess: 'sameProcess(pidId, opts) -> true | false | null: processId(pidId.pid) has the same image and start; null when it cannot be told (then no kill, no dead verdict: H6)',

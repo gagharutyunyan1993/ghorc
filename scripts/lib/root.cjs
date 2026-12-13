@@ -1,6 +1,6 @@
 'use strict';
 // The single project-root rule, shared by every writer and reader of <root>/.claude:
-// Hooks and the status line: CLAUDE_PROJECT_DIR if set, else the main git root (git common dir, also from a worktree), else cwd (with git unavailable: the nearest ancestor holding .git).
+// Hooks and the status line: CLAUDE_PROJECT_DIR if set, else the main git root (git common dir, also from a worktree), else cwd (no git checkout: the nearest ancestor holding .git).
 const fs = require('node:fs');
 const path = require('node:path');
 const cp = require('node:child_process'); // called as cp.spawnSync so tests can stub it
@@ -31,9 +31,6 @@ function git(args, cwd) {
   }
 }
 
-// True once a git call of this process timed out: a root looked up after that may be the fallback, not the real one.
-const gitTimedOut = () => gitDead;
-
 // Tests only: forget the budget and the kill switch.
 function resetGit() {
   gitSpent = 0;
@@ -45,20 +42,34 @@ function envProjectDir() {
   return v && v.trim() ? v : null;
 }
 
-// Main repository root when working in a worktree: the parent of `git rev-parse --git-common-dir`.
-// null: not git, git unavailable, or a bare repository.
-function gitCommonRoot(cwd) {
+// The git work tree of cwd, read from its files and never through a git process (hooks ask on every call, P0 13.12):
+// { top, common } (the work tree root and the git common dir), or null when cwd is in no checkout.
+function gitDirs(cwd) {
   try {
-    const base = path.resolve(cwd || process.cwd());
-    const r = git(['rev-parse', '--git-common-dir'], base);
-    if (r.status !== 0) return null;
-    const out = String(r.stdout).trim();
-    if (!out) return null;
-    const common = path.resolve(base, out);
-    return path.basename(common) === '.git' ? path.dirname(common) : null;
+    const top = ancestors(cwd).pop();
+    const dot = path.join(top, '.git');
+    let dir = dot;
+    if (!fs.statSync(dot).isDirectory()) {
+      const m = /^gitdir:\s*(.+)/.exec(fs.readFileSync(dot, 'utf8')); // a linked worktree or a submodule
+      if (!m) return null;
+      dir = path.resolve(top, m[1].trim());
+    }
+    let common = dir;
+    try {
+      common = path.resolve(dir, fs.readFileSync(path.join(dir, 'commondir'), 'utf8').trim());
+    } catch {
+      /* the main checkout and a submodule have no commondir file */
+    }
+    return { top, common };
   } catch {
     return null;
   }
+}
+
+// Main repository root when working in a worktree: the parent of the git common dir. null: not git, or a submodule.
+function gitCommonRoot(cwd) {
+  const d = gitDirs(cwd);
+  return d && path.basename(d.common) === '.git' ? path.dirname(d.common) : null;
 }
 
 // One spelling of a path, for comparing and hashing only (never for writing): links, junctions and Windows 8.3 short
@@ -103,7 +114,7 @@ function projectRoot(cwd) {
   if (env) return path.resolve(env);
   const common = gitCommonRoot(cwd);
   if (common) return common;
-  // git unavailable: nearest ancestor holding .git, else cwd
+  // no main checkout (a bare repository, a submodule): nearest ancestor holding .git, else cwd
   const last = ancestors(cwd).pop();
   return fs.existsSync(path.join(last, '.git')) ? last : path.resolve(cwd || process.cwd());
 }
@@ -130,18 +141,11 @@ function cliRoot(cwd) {
 function sessionRoot(cwd) {
   const env = envProjectDir();
   if (env) return path.resolve(env);
-  try {
-    const base = path.resolve(cwd || process.cwd());
-    const common = gitCommonRoot(base);
-    if (!common) return projectRoot(base);
-    const r = git(['rev-parse', '--show-toplevel'], base);
-    const top = r.status === 0 ? String(r.stdout).trim() : '';
-    if (!top) return projectRoot(base);
-    const t = path.resolve(base, top);
-    return canonPath(t) === canonPath(common) ? projectRoot(base) : t;
-  } catch {
-    return projectRoot(cwd);
-  }
+  const base = path.resolve(cwd || process.cwd());
+  const common = gitCommonRoot(base);
+  if (!common) return projectRoot(base);
+  const top = gitDirs(base).top;
+  return canonPath(top) === canonPath(common) ? projectRoot(base) : top;
 }
 
-module.exports = { git, canonPath, sessionRoot, resetGit, gitTimedOut, GIT_TIMEOUT_MS, cliRoot, projectRoot, gitCommonRoot, ancestors, envProjectDir };
+module.exports = { git, canonPath, sessionRoot, resetGit, GIT_TIMEOUT_MS, cliRoot, projectRoot, gitCommonRoot, gitDirs, ancestors, envProjectDir };

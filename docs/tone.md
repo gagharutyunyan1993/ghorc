@@ -40,9 +40,8 @@ every project, with or without a project file.
 A command that does not contain `gh ` or `glab ` as a word exits at once, before any file is read: one node start and
 nothing else. A command that only mentions them (`gh pr list`, a commit message with the word) is checked for the
 comment verbs first and is dropped there, before the mode is read. Only a recognised comment call reads the mode.
-The guard makes no network call. The only process it can start is one `git` call that finds the project file from a
-linked worktree; it runs only for a recognised comment call (a command or a note tool), when `GHORC_COMMENT_GUARD` is
-not set and your user mode is below `enforce`.
+The guard makes no network call and starts no process (the project file of a linked worktree is found from the `.git`
+files).
 
 ### When the body cannot be read
 

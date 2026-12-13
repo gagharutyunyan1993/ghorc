@@ -3162,7 +3162,7 @@ function backendKind(env = process.env, cwd, session) {
   try {
     if (env.GHORC_CAPACITY_HC_JSON !== undefined) return 'hc';
     if (env.GHORC_CAPACITY_HERDR_JSON !== undefined) return 'herdr';
-    return backend.detect({ env, cwd, timeoutMs: listMs(env), session, verdictOnly: true, exec: bounded() }).backend;
+    return backend.detect({ env, cwd, timeoutMs: listMs(env), session, verdictOnly: true, exec: backend.cachedExec(session, bounded()) }).backend;
   } catch {
     return 'none';
   }
@@ -3221,7 +3221,7 @@ function writeTabState(session, state, now = Date.now()) {
 // prefer ('hc' | 'herdr'): which backend to take when both are present (the PreToolUse check passes the backend of the command; the
 // caller compares kind). Seams like capacity.liveWorkers: GHORC_CAPACITY_HC_JSON and GHORC_CAPACITY_HERDR_JSON (prefer picks
 // which is read first). Otherwise backend.detect decides, honouring GHORC_HC_BIN / GHORC_HERDR_BIN; its herdr probe is the list.
-function readLive(env = process.env, cwd, prefer, session) {
+function readLive(env = process.env, cwd, prefer, session, run = bounded()) {
   try {
     const seams = {
       hc: () => (env.GHORC_CAPACITY_HC_JSON !== undefined ? { kind: 'hc', entries: parseHcList(env.GHORC_CAPACITY_HC_JSON), self: String(env.HC_TERMINAL_ID || '').trim() } : null),
@@ -3231,10 +3231,10 @@ function readLive(env = process.env, cwd, prefer, session) {
       const r = seams[k]();
       if (r) return r.entries ? r : null;
     }
-    // the verdict may come from the 30 s cache, the list never does: the probe below is a fresh `herdr agent list`
-    const d = backend.detect({ env, cwd, prefer, timeoutMs: listMs(env), session, exec: bounded() });
+    // the verdict may come from the 30 s cache; the list is as fresh as `run` gives it (the tab rules: a new `herdr agent list`)
+    const d = backend.detect({ env, cwd, prefer, timeoutMs: listMs(env), session, exec: run });
     if (d.backend === 'hc') {
-      const raw = backend.hcText(env, bounded());
+      const raw = backend.hcText(env, run);
       const entries = raw === null ? null : parseHcList(raw);
       return entries ? { kind: 'hc', entries, self: d.terminal } : null;
     }
@@ -3777,6 +3777,7 @@ module.exports = {
   devReason,
   backendKind,
   readLive,
+  bounded,
   evaluate,
   markStopped,
   markShown,

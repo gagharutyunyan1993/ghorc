@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.1.2 - 2026-12-13
+
+### Fixed
+- Hooks started child processes on every tool call. A session that was a registered worker asked Windows about its own
+  process through `powershell` and `Get-CimInstance Win32_Process` in almost every hook, and several hooks run on one
+  call. With many sessions open this meant hundreds of short processes and a busy WMI service, until the machine could
+  not start new processes. Now a hook that runs on every call, prompt or turn starts no process once it has run.
+
+### Changed
+- A worker's pid map is proven by the session id written in it, or by the mark that `SessionEnd` leaves on `/clear`,
+  not by the start time of the process. A pid given to another process is still not taken for the worker. Hooks no longer
+  walk the process tree: without `CLAUDE_PID` there is no pid map. `worker.cjs`, which is not a hook, asks the system
+  as before.
+- The git root of a worktree is read from the `.git` files; no hook starts `git` for it.
+- What the hooks ask a terminal on every prompt or turn (`hc ls`, `hc get`, `herdr agent list`) is kept for 30 seconds
+  per session, so these reports can be up to 30 seconds old. A terminal command of the session drops the cache, and the
+  rules that judge a command still read a fresh list.
+- The `/ghorc:setup` hint of `SessionStart` is computed without starting a process.
+
+### Added
+- `tests/hook-spawns.test.cjs` runs every command of `hooks/hooks.json` with process launches counted and fails when a
+  hook starts one it is not allowed to.
+
 ## 1.1.1 - 2026-12-11
 
 ### Changed

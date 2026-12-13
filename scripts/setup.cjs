@@ -4,7 +4,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { cliRoot, git } = require('./lib/root.cjs');
+const { cliRoot, git, gitDirs } = require('./lib/root.cjs');
 const cmdlib = require('./lib/cmd.cjs');
 const { slotConfig } = require('./lib/slots.cjs');
 
@@ -320,19 +320,8 @@ function projectRoles(root) {
 }
 
 function excludePath(root) {
-  try {
-    const r = git(['rev-parse', '--git-path', 'info/exclude'], root);
-    if (r.status === 0 && String(r.stdout).trim()) return { file: path.resolve(root, String(r.stdout).trim()), git: true };
-  } catch {
-    /* no git */
-  }
-  let isDir = false;
-  try {
-    isDir = fs.statSync(path.join(root, '.git')).isDirectory();
-  } catch {
-    /* no .git */
-  }
-  return { file: path.join(root, '.git', 'info', 'exclude'), git: isDir };
+  const d = gitDirs(root);
+  return d ? { file: path.join(d.common, 'info', 'exclude'), git: true } : { file: path.join(root, '.git', 'info', 'exclude'), git: false };
 }
 
 function readText(file) {
@@ -421,8 +410,7 @@ function findDupMethods(root) {
 
 // The checkbox screen: { screen, project, boxes: [{ id, label, key, checked }] }. Without a project file there is no box to
 // show (the project is not opted in); `checked` is the current value, true while the key is unset (the default).
-function featuresScreen(cwd) {
-  const root = findRoot(cwd);
+function featuresScreen(cwd, root = findRoot(cwd)) {
   const file = path.join(root, '.claude', 'ghorc.json');
   const project = fs.existsSync(file);
   const cfg = project ? readJson(file) || {} : {};
@@ -624,8 +612,10 @@ const ANSWER_EXAMPLE = { features: '{"checked": ["methods"]} (a checked "comment
 // Builds the item list: { id, scope, what, current, recommended, why, ok, owner, warn }.
 // opts.project: the autocompact item targets <root>/.claude/settings.local.json instead of the global user settings.
 // warn items do not make the setup unclean and are not part of "all"; with applicable they can still be applied by name.
+// opts.hook (the SessionStart hint): no process is started (P0 13.12). The root is read from the files, and the two report-only
+// items that need git or a terminal program (localFiles, host; both warn, so the hint does not depend on them) are left out.
 function check(cwd, opts = {}) {
-  const root = findRoot(cwd);
+  const root = opts.hook ? (gitDirs(cwd) || { top: path.resolve(cwd) }).top : findRoot(cwd);
   const settingsFile = path.join(home(), '.claude', 'settings.json');
   let settings = {};
   let settingsError = null;
@@ -986,7 +976,7 @@ function check(cwd, opts = {}) {
         : 'show the checkbox screen: --interview features; then pass the answers: --interview features --answers-stdin',
     why: 'decision methods and red-team critic (skill, /ghorc:method, the two agents and their report check); unchecked, the skill stops at its preamble and the report check stays off in this project. The comment-tone guard checks the text of an MR, PR or issue comment before it is posted; checked, it asks observe or enforce. MR review (/ghorc:mr-review) is on unless unchecked; checked, it may ask the default depth. The ticket pipeline (/ghorc:ticket) is off until checked; checked, it may ask the base branch, the branch pattern, the commit language and your author prefix',
     ok: !hasProject || (methodsChosen && toneChosen && reviewChosen),
-    boxes: featuresScreen(cwd).boxes,
+    boxes: featuresScreen(cwd, root).boxes,
   });
   // A second copy of the decision methods (the standalone methodology-toolkit, or the dependency copy of ghorc 0.14.2 and older)
   // at user, project or local scope: listed so the owner can remove it; the removal is a `claude plugin` command, not an apply.
@@ -1003,32 +993,34 @@ function check(cwd, opts = {}) {
     ok: dups.length === 0,
     found: dups,
   });
-  // Local-files mode (a shared repository): the project file stays out of git. State is derived from git; a "no" is not stored.
-  // Answered through --interview localFiles, never through --apply. Never part of "all".
-  const lf = localFilesState(root);
-  let lfCurrent = 'not decided';
-  let lfOk = false;
-  if (!lf.project) [lfCurrent, lfOk] = ['no project file', true];
-  else if (!lf.hasGit) [lfCurrent, lfOk] = ['n/a (not a git repository)', true];
-  else if (lf.excluded && lf.tracked) lfCurrent = 'excluded, but the file is already tracked';
-  else if (lf.excluded) [lfCurrent, lfOk] = ['local (excluded)', true];
-  else if (lf.tracked) [lfCurrent, lfOk] = ['tracked (shared with the repository)', true];
-  add({
-    id: 'localFiles',
-    scope: 'project',
-    warn: true,
-    applicable: false,
-    what: `${lf.excludeFile}: ${LOCAL_FILE_LINES.join(', ')}`,
-    current: lfCurrent,
-    recommended: lf.excluded && lf.tracked
-      ? 'run `git rm --cached .claude/ghorc.json` yourself and commit: the exclude line does not hide a tracked file'
-      : lfOk
-        ? 'as it is'
-        : `ask "${LOCAL_FILES_QUESTION}", then pass the answer: --interview localFiles --answers-stdin${lf.public ? `; ${lf.public}, so only yes is accepted` : ''}`,
-    why: 'a shared repository must not receive ghorc files you do not own: yes adds .claude/ghorc.json to the git exclude file; no changes nothing and is refused in a public repository',
-    ok: lfOk,
-    public: lf.public !== null,
-  });
+  if (!opts.hook) {
+    // Local-files mode (a shared repository): the project file stays out of git. State is derived from git; a "no" is not stored.
+    // Answered through --interview localFiles, never through --apply. Never part of "all".
+    const lf = localFilesState(root);
+    let lfCurrent = 'not decided';
+    let lfOk = false;
+    if (!lf.project) [lfCurrent, lfOk] = ['no project file', true];
+    else if (!lf.hasGit) [lfCurrent, lfOk] = ['n/a (not a git repository)', true];
+    else if (lf.excluded && lf.tracked) lfCurrent = 'excluded, but the file is already tracked';
+    else if (lf.excluded) [lfCurrent, lfOk] = ['local (excluded)', true];
+    else if (lf.tracked) [lfCurrent, lfOk] = ['tracked (shared with the repository)', true];
+    add({
+      id: 'localFiles',
+      scope: 'project',
+      warn: true,
+      applicable: false,
+      what: `${lf.excludeFile}: ${LOCAL_FILE_LINES.join(', ')}`,
+      current: lfCurrent,
+      recommended: lf.excluded && lf.tracked
+        ? 'run `git rm --cached .claude/ghorc.json` yourself and commit: the exclude line does not hide a tracked file'
+        : lfOk
+          ? 'as it is'
+          : `ask "${LOCAL_FILES_QUESTION}", then pass the answer: --interview localFiles --answers-stdin${lf.public ? `; ${lf.public}, so only yes is accepted` : ''}`,
+      why: 'a shared repository must not receive ghorc files you do not own: yes adds .claude/ghorc.json to the git exclude file; no changes nothing and is refused in a public repository',
+      ok: lfOk,
+      public: lf.public !== null,
+    });
+  }
   // Per-user answers (<home>/.ghorc/user.json, written by scripts/user-prefs.cjs). Asked of the owner (GHORC_OWNER=1) or when the
   // user names it; an unreadable file is always reported.
   const ownerEnv = process.env.GHORC_OWNER === '1';
@@ -1077,20 +1069,22 @@ function check(cwd, opts = {}) {
     why: 'a comment that reads as a verdict is denied only in enforce; below it the guard allows the call (observe logs rule ids, off does nothing)',
     ok: !ownerEnv || tone.mode === 'enforce',
   });
-  // The terminal host the workers would start in (0.21.0). Report only: detection reads env markers and runs the cheap
-  // verify calls of the adapters, it never spawns a worker; never part of "all" and never written.
-  const hostNow = hostLine(cwd);
-  add({
-    id: 'host',
-    scope: 'project',
-    warn: true,
-    applicable: false,
-    what: 'the terminal host for worker tabs (host.prefer, host.disabled, host.warpChannel; worker.fileModeEnd, worker.startTimeoutS, worker.window)',
-    current: hostNow.text,
-    recommended: hostNow.ok ? 'as detected' : 'run ghorc inside a supported terminal (herdr, hc, tmux, WezTerm, Windows Terminal, Warp), or name one with host.prefer in .claude/ghorc.json',
-    why: 'workers start through scripts/worker.cjs in the detected host; "weak" means the host is only suggested by environment markers, "none" means no worker tabs. host has no apply: it only reports, and it starts nothing',
-    ok: hostNow.ok,
-  });
+  if (!opts.hook) {
+    // The terminal host the workers would start in (0.21.0). Report only: detection reads env markers and runs the cheap
+    // verify calls of the adapters, it never spawns a worker; never part of "all" and never written.
+    const hostNow = hostLine(cwd);
+    add({
+      id: 'host',
+      scope: 'project',
+      warn: true,
+      applicable: false,
+      what: 'the terminal host for worker tabs (host.prefer, host.disabled, host.warpChannel; worker.fileModeEnd, worker.startTimeoutS, worker.window)',
+      current: hostNow.text,
+      recommended: hostNow.ok ? 'as detected' : 'run ghorc inside a supported terminal (herdr, hc, tmux, WezTerm, Windows Terminal, Warp), or name one with host.prefer in .claude/ghorc.json',
+      why: 'workers start through scripts/worker.cjs in the detected host; "weak" means the host is only suggested by environment markers, "none" means no worker tabs. host has no apply: it only reports, and it starts nothing',
+      ok: hostNow.ok,
+    });
+  }
   const permArgs = sub('handoff').candidatePermissionArgs;
   const permSet = Array.isArray(permArgs) && permArgs.length > 0;
   const real = items.filter((i) => !i.warn);
