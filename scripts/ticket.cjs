@@ -424,9 +424,12 @@ function untracked(ctx, repo, prefix) {
     .map((f) => prefix + f);
 }
 
-// A Docs entry of the profile frees the file it names, or everything inside the directory it names.
+// A Docs entry of the profile frees the file it names, or everything inside the directory it names. Only documentation files
+// are freed: the profile is a local file anyone can edit, so an entry like "src" must not take code out of the count.
+const DOC_FILE_RE = /\.(?:md|mdx|txt|rst|adoc)$/i;
+
 function isDoc(rel, docs) {
-  return docs.some((d) => {
+  return DOC_FILE_RE.test(rel) && docs.some((d) => {
     const e = d.replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
     return e !== '' && e !== '.' && (rel === e || rel.startsWith(`${e}/`));
   });
@@ -475,6 +478,29 @@ function repoDir(ctx, flags) {
   const own = commonDir(ctx.root);
   if (own === null || commonDir(dir) !== own) throw refuse('--repo must be a directory of the same git repository as the project');
   return dir;
+}
+
+// The branch checked out in `repo`; null when HEAD is detached.
+function branchOf(repo) {
+  const ref = gitOut(repo, ['symbolic-ref', '--quiet', 'HEAD']);
+  return ref === null ? null : ref.trim().replace(/^refs\/heads\//, '');
+}
+
+// No gate stands behind a small ticket, so what is delivered is exactly what was recorded as reviewed: the recorded branch,
+// checked out, with its tip at reviewedSha. A HEAD alone proves nothing, another worktree can sit detached on that commit.
+function checkDelivery(st, slug, repo) {
+  const again = `run "reviewed ${slug} <sha>" again`;
+  const hint = '(ticket branch in another worktree: --repo <dir>)';
+  if (typeof st.reviewedBranch !== 'string' || !st.reviewedBranch) throw refuse(`no reviewed branch is recorded; ${again} ${hint}`);
+  const branch = branchOf(repo);
+  if (branch === null) throw refuse(`HEAD is detached; check out the reviewed branch ${hint}`);
+  if (branch !== st.reviewedBranch) {
+    throw refuse(`the branch ${clean(branch).slice(0, 80)} is not the reviewed branch ${clean(st.reviewedBranch).slice(0, 80)} ${hint}`);
+  }
+  const tip = gitOut(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
+  if (tip === null || tip.trim() !== st.reviewedSha) {
+    throw refuse(`the reviewed branch is not at reviewedSha: review the new commits and ${again}`);
+  }
 }
 
 function requireGoal(ctx, slug, what) {
@@ -581,13 +607,7 @@ const commands = {
         requireGoal(ctx, slug, name);
         if (name === 'review') checkSmall(ctx, slug, repoDir(ctx, flags), null);
       } else if (!st.reviewedSha) throw refuse(`reviewedSha is not set, cannot enter ${name}`);
-      else if (name === 'deliver') {
-        // no gate stands behind a small ticket, so what is delivered is exactly what was recorded as reviewed
-        const head = gitOut(repoDir(ctx, flags), ['rev-parse', 'HEAD']);
-        if (head === null || head.trim() !== st.reviewedSha) {
-          throw refuse(`HEAD is not reviewedSha: review the new commits and run "reviewed ${slug} <sha>" (ticket branch in another worktree: --repo <dir>)`);
-        }
-      }
+      else if (name === 'deliver') checkDelivery(st, slug, repoDir(ctx, flags));
       st.stage = name;
       delete st.blocked;
       writeStatus(ctx, slug, st);
@@ -631,6 +651,7 @@ const commands = {
     if (st.size === 'full') throw refuse(`"${slug}" is already full`);
     // the owner has approved nothing for the larger ticket: gates, tasks and the reviewed commit start again
     Object.assign(st, { size: 'full', stage: 'spec', gates: {}, tasks: [], reviewedSha: null });
+    delete st.reviewedBranch;
     delete st.blocked;
     writeStatus(ctx, slug, st);
     return { data: summary(st), text: `${slug} is full now, stage spec` };
@@ -726,7 +747,11 @@ const commands = {
       const stages = st.reviewedSha ? ['review', 'update', 'deliver'] : ['review'];
       if (!stages.includes(st.stage)) throw refuse(`a small ticket records reviewed from the review stage; run "stage ${slug} review" first`);
       // only that second record leaves the documents the profile names out of the file count
-      checkSmall(ctx, slug, repoDir(ctx, flags), sha, st.reviewedSha ? docsOfProfile(ctx) : []);
+      const repo = repoDir(ctx, flags);
+      const branch = branchOf(repo);
+      if (branch === null) throw refuse('HEAD is detached; check out the ticket branch before "reviewed" (other worktree: --repo <dir>)');
+      checkSmall(ctx, slug, repo, sha, st.reviewedSha ? docsOfProfile(ctx) : []);
+      st.reviewedBranch = branch;
     }
     st.reviewedSha = sha;
     writeStatus(ctx, slug, st);
