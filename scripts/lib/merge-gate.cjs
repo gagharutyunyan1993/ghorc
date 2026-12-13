@@ -318,4 +318,4 @@ function scheduleLines(root, opts = {}) {
   return lines;
 }
 
-module.exports = { gate, fastForward, scheduleLines, scheduleProblem, critForm, TEXTS: G, TR_LIMIT };
+module.exports = { gate, fastForward, scheduleLines, scheduleProblem, critForm, critMatch, TEXTS: G, TR_LIMIT };

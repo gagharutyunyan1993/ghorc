@@ -65,7 +65,8 @@
   },
   "ticket": {
     "enabled": false,
-    "dir": ".claude/ghorc-tickets"
+    "dir": ".claude/ghorc-tickets",
+    "small": false
   },
   "backend": {
     "prefer": "hc"
