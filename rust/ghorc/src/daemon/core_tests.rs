@@ -1512,6 +1512,46 @@ fn a_slow_start_that_still_counts_holds<S: Store>(make: Make<S>) {
     assert_eq!(c.exec.started, ["a"]);
 }
 
+/// The wait after a slow start holds quietly: only a machine that is slow now rings.
+fn only_a_machine_that_is_slow_now_rings<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    let measured = |spawn_ms, held_ms| {
+        *machine.load.lock().unwrap() = Some(Load {
+            spawn_ms: Some(spawn_ms),
+            held_ms: Some(held_ms),
+            ..Load::default()
+        });
+    };
+    measured(MAX_SPAWN_MS, MAX_SPAWN_MS);
+    let mut c = boot(make(), &machine, opts(8), T0);
+    call(&mut c, 1, "submit", run_args("p", "a"));
+    let rings = |c: &mut Core<S, Quiet>, at_s: u64| {
+        c.tick(T0 + at_s * 1000).unwrap();
+        c.store.alerts().unwrap().len() == 1
+    };
+    // One slow start, measured again quickly a minute later: quiet, and the wait goes on.
+    measured(12, MAX_SPAWN_MS);
+    for at in [60, 62, 130] {
+        assert!(!rings(&mut c, at), "{at}");
+        let waits = state_of(&c, "p", "a").wait_reason;
+        assert_eq!(waits, Some(WaitReason::MachinePressure), "{at}");
+    }
+    // The third quick one: over.
+    measured(12, 0);
+    assert!(!rings(&mut c, 180));
+    assert_eq!(c.exec.started, ["a"]);
+    // Two slow ones a minute apart ring; the first quick one after them ends the ringing.
+    measured(MAX_SPAWN_MS, MAX_SPAWN_MS);
+    assert!(!rings(&mut c, 200));
+    assert!(!rings(&mut c, 260));
+    assert!(rings(&mut c, 200 + PRESSURE_ALARM_S));
+    measured(12, MAX_SPAWN_MS);
+    assert!(!rings(&mut c, 320));
+    call(&mut c, 321, "submit", run_args("p", "b"));
+    let waits = state_of(&c, "p", "b").wait_reason;
+    assert_eq!(waits, Some(WaitReason::MachinePressure));
+}
+
 fn pressure_that_holds_rings_and_goes<S: Store>(make: Make<S>) {
     let machine = Machine::default();
     machine.loaded(1527, None);
@@ -1623,6 +1663,7 @@ both!(
     a_refused_write_changes_nothing,
     a_loaded_machine_holds_new_starts_and_leaves_the_running,
     a_slow_start_that_still_counts_holds,
+    only_a_machine_that_is_slow_now_rings,
     pressure_that_holds_rings_and_goes,
     a_count_at_the_limit_holds_until_five_percent_below,
 );

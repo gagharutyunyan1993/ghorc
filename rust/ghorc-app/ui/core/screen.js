@@ -73,6 +73,14 @@ function memory(run, t) {
   return fill(t['cell.memory'], { used: gb(used, t), limit: gb(limit, t) });
 }
 
+/** The wait is only for the quick starts that end it: the last one is quick and the count is low. */
+function recovering(load) {
+  if (!load?.pressure || !(load.spawn_ms < load.max_spawn_ms)) return false;
+  // Down to 5 % below the limit the count may still be what holds (the service lets go only there).
+  const max = load.max_processes;
+  return max === 0 || load.processes < max - Math.floor(max / 20);
+}
+
 /** Why a queued run waits, with the numbers the snapshot has. */
 export function waitReason(run, runs, snapshot, t) {
   const { slots, load } = snapshot;
@@ -90,6 +98,7 @@ export function waitReason(run, runs, snapshot, t) {
   };
   if (run.wait_reason === 'heavy_slot' && !holder) return t['wait.heavy_free'];
   if (run.wait_reason === 'machine_slots') return plural(t, 'wait.machine_slots', slots.used, values);
+  if (run.wait_reason === 'machine_pressure' && recovering(load)) return t['wait.machine_recovering'];
   const template = t[`wait.${run.wait_reason}`];
   return template ? fill(template, values) : null;
 }
