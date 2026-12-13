@@ -261,3 +261,13 @@ test('1.1.0: --repo reads another repository than the current directory; a missi
   assert.equal(bad.code, 2);
   assert.match(bad.err, /--repo is not a directory/);
 });
+
+test('review.verify is printed only when the project file sets it; another word works as each with a warning', () => {
+  const out = (verify) => parse(run(repo({ project: { review: verify === undefined ? {} : { verify } } })).out);
+  assert.equal(first(out(undefined), 'verify'), undefined, 'unset: the output is as before');
+  assert.equal(first(out('each'), 'verify'), 'each');
+  assert.equal(first(out('p0p1'), 'verify'), 'p0p1');
+  const bad = out('p0');
+  assert.equal(first(bad, 'verify'), 'each');
+  assert.match(first(bad, 'warning'), /review\.verify/);
+});
