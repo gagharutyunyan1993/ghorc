@@ -9,7 +9,7 @@ const HEARTBEAT_RED_MS = 240_000;
 /** The service stops a task at its deadline: one still going this long after is not leaving. */
 const OVERDUE_MS = 10_000;
 // The service raises these only after they held this long (core_watch.rs, `timed`; its defaults).
-const RAISED_AFTER_MS = { engine_idle: 600_000, queue_stuck: 60_000 };
+const RAISED_AFTER_MS = { engine_idle: 600_000, queue_stuck: 60_000, machine_pressure: 62_000 };
 
 const time = (iso) => (iso ? Date.parse(iso) : NaN);
 const minutes = (ms) => Math.max(0, Math.floor(ms / 60_000));
@@ -46,6 +46,7 @@ function problem(alert, snapshot, tasks, now) {
     // `since` of the service is when the condition began, not when the alert was raised.
     case 'engine_idle':
     case 'queue_stuck':
+    case 'machine_pressure':
       return { ...base, red: true, from: since, minutes: minutes(now - since) };
     case 'engine_heartbeat_missed': {
       const engine = snapshot.engines?.find((e) => e.project === alert.project);

@@ -64,6 +64,8 @@ struct Usage {
     by_project: BTreeMap<String, u32>,
     /// Free memory as read now, less `reserved_mib`; `None`: unknown, nothing waits for it.
     free_mib: Option<u64>,
+    /// The machine is under pressure (`Core::load`).
+    pressed: bool,
 }
 
 impl Usage {
@@ -94,6 +96,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             heavy: 0,
             by_project: BTreeMap::new(),
             free_mib: None,
+            pressed: self.load().is_some_and(|l| l.pressure),
         };
         let mut reserved = 0u64;
         let mut live = BTreeSet::new();
@@ -141,8 +144,23 @@ impl<S: Store, E: Executor> Core<S, E> {
         Ok(all)
     }
 
+    /// The load of the machine against the limits in force.
+    pub(super) fn load(&self) -> Option<Load> {
+        let mut l = self.host.load()?;
+        l.max_processes = self.opts.max_processes;
+        l.max_spawn_ms = self.opts.max_spawn_ms;
+        // Held from the limit on, let go only 5 % below it: the count jitters.
+        let max = l.max_processes;
+        let floor = max - if self.crowded.get() { max / 20 } else { 0 };
+        self.crowded.set(max > 0 && l.processes >= floor);
+        l.pressure = self.crowded.get()
+            || (l.max_spawn_ms > 0 && l.spawn_ms.is_some_and(|ms| ms >= l.max_spawn_ms));
+        Some(l)
+    }
+
     /// Why `item` cannot start now, in the order the reasons are reported: machine slots, the
-    /// project's limit, the heavy slot, free memory (the larger of the threshold and the limit of the item).
+    /// project's limit, the heavy slot, free memory (the larger of the threshold and the limit of
+    /// the item), the pressure on the machine.
     fn block(&self, item: &Item, usage: &Usage) -> Option<WaitReason> {
         if usage.used >= self.opts.slots {
             return Some(WaitReason::MachineSlots);
@@ -157,7 +175,10 @@ impl<S: Store, E: Executor> Core<S, E> {
             return Some(WaitReason::HeavySlot);
         }
         let need = self.min_free_mib.max(item.limit_mib());
-        (usage.free_mib.is_some_and(|free| free < need)).then_some(WaitReason::Memory)
+        if usage.free_mib.is_some_and(|free| free < need) {
+            return Some(WaitReason::Memory);
+        }
+        usage.pressed.then_some(WaitReason::MachinePressure)
     }
 
     /// Starts queued work while slots allow, then records why the rest waits. The queue is read
@@ -198,6 +219,8 @@ impl<S: Store, E: Executor> Core<S, E> {
                 };
                 if started {
                     usage.take(&item);
+                    // The start itself was measured: a slow one holds the rest back.
+                    usage.pressed = self.load().is_some_and(|l| l.pressure);
                 }
                 continue;
             };

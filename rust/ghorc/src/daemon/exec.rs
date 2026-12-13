@@ -250,6 +250,7 @@ impl Executor {
                 Some(Box::new(move |o: &Outcome| sink.outcome(&key, o)))
             },
         };
+        let from = std::time::Instant::now();
         // A panic of the start or of `Sink::running` must not leave the key held for good.
         let started =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.start)(&spec, hooks)));
@@ -266,6 +267,7 @@ impl Executor {
                 Err(e)
             }
             Ok(run) => {
+                super::host::record_spawn(from.elapsed());
                 let run = Arc::new(run);
                 let deferred = {
                     let mut live = self.live();

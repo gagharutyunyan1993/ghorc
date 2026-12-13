@@ -12,6 +12,7 @@
 //!
 //! The scheduler is in `core_sched.rs`, the commands in `core_cmds.rs`.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
@@ -29,6 +30,10 @@ pub const HEAVY_SLOTS: u32 = 1;
 pub const PROJECT_LIMIT: u32 = 3;
 /// Free memory below which no new attempt starts (plan, section 6.1): 24 GiB.
 pub const MIN_FREE_MEMORY_MIB: u64 = 24 * 1024;
+/// Processes of the machine from which no new attempt starts.
+pub const MAX_PROCESSES: u64 = 1500;
+/// A process start this slow holds new attempts back.
+pub const MAX_SPAWN_MS: u64 = 1000;
 /// `timeout_s` and `start_within_s` above this are `invalid_request` (plan, section 6.1).
 pub const TIME_CAP_S: u64 = START_WITHIN_CAP_S;
 /// A service told to drain stays at least this long: a hidden window asks every 2 s.
@@ -49,6 +54,11 @@ pub struct CoreOptions {
     pub memory_ceiling_mib: u64,
     /// While free memory is below this, queued work waits with `memory`. 0: no such wait.
     pub min_free_memory_mib: u64,
+    /// With this many processes on the machine queued work waits with `machine_pressure`, until
+    /// there are 5 % fewer than this; 0: no check.
+    pub max_processes: u64,
+    /// The same for a process start that took this long; 0: no check.
+    pub max_spawn_ms: u64,
     pub time_cap_s: u64,
     /// A ready queue that starts nothing for this long is `queue_stuck` (plan, section 1.4).
     pub stuck_after_s: u64,
@@ -66,6 +76,8 @@ impl CoreOptions {
             "heavy_slots" => self.heavy_slots = small,
             "project_limit" => self.project_limit = small,
             "min_free_memory_mib" => self.min_free_memory_mib = value,
+            "max_processes" => self.max_processes = value,
+            "max_spawn_ms" => self.max_spawn_ms = value,
             _ => {}
         }
     }
@@ -82,6 +94,8 @@ impl Default for CoreOptions {
             project_limit: PROJECT_LIMIT,
             memory_ceiling_mib: u64::MAX,
             min_free_memory_mib: MIN_FREE_MEMORY_MIB,
+            max_processes: MAX_PROCESSES,
+            max_spawn_ms: MAX_SPAWN_MS,
             time_cap_s: TIME_CAP_S,
             stuck_after_s: 60,
             idle_after_s: 600,
@@ -95,6 +109,8 @@ pub(super) fn limit_range(name: &str, slots: u64, memory: u64) -> (u64, u64) {
     match name {
         "slots" => (1, SLOTS_MAX.into()),
         "min_free_memory_mib" => (0, memory),
+        "max_processes" => (0, 1_000_000),
+        "max_spawn_ms" => (0, super::host::PROBE_TIMEOUT.as_millis() as u64),
         _ => (1, slots),
     }
 }
@@ -165,6 +181,10 @@ pub trait Host {
     fn total_memory_mib(&self) -> Option<u64> {
         None
     }
+    /// The load of the machine, without the limits of it; `None`: unknown, nothing waits for it.
+    fn load(&self) -> Option<Load> {
+        None
+    }
 }
 
 /// The host of the stand-in: it reads no process and no memory; a lease ends with `unhold`.
@@ -205,6 +225,8 @@ pub struct Core<S: Store, E: Executor> {
     pub(super) started: BTreeMap<(String, String), u64>,
     /// What the watchers (`core_watch.rs`) remember between ticks.
     pub(super) watch: WatchState,
+    /// The process count holds new work back (`Core::load`).
+    pub(super) crowded: Cell<bool>,
 }
 
 impl<S: Store, E: Executor> Core<S, E> {
@@ -265,6 +287,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             min_free_mib,
             started: BTreeMap::new(),
             watch: WatchState::default(),
+            crowded: Cell::new(false),
         };
         core.tick(now_ms)?;
         Ok(core)

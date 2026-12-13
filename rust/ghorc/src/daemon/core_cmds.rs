@@ -166,6 +166,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             as_of_seq: self.store.latest_seq()?,
             truncated,
             epoch: self.store.epoch().to_string(),
+            load: self.load().filter(|l| l.pressure),
         })
     }
 
@@ -515,6 +516,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 .collect(),
             latest_seq: self.store.latest_seq()?,
             epoch: self.store.epoch().to_string(),
+            load: self.load(),
             truncated,
         })
     }
@@ -528,6 +530,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             u64::from(o.heavy_slots),
             u64::from(o.project_limit),
             self.min_free_mib,
+            o.max_processes,
+            o.max_spawn_ms,
         ];
         let limits = LIMITS.iter().zip(values).map(|(&name, value)| {
             let source = if o.pinned.contains(&name) {
@@ -567,7 +571,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             .unwrap_or(u64::from(self.opts.slots));
         let memory = self.host.total_memory_mib().unwrap_or(u64::MAX);
         let current = [self.opts.heavy_slots, self.opts.project_limit].map(u64::from);
-        let kept_of = [None, Some(current[0]), Some(current[1]), None];
+        let kept_of = [None, Some(current[0]), Some(current[1]), None, None, None];
         for (name, current) in LIMITS.into_iter().zip(kept_of) {
             // New `slots` bound the two other counts, also the ones left as they are.
             let kept = current.filter(|_| asked.contains_key("slots"));
@@ -590,6 +594,8 @@ impl<S: Store, E: Executor> Core<S, E> {
         for (name, value) in &asked {
             self.opts.put_limit(name, *value);
         }
+        // A new limit of processes is judged afresh, without the band of the old one.
+        (self.crowded).set(self.crowded.get() && !asked.contains_key("max_processes"));
         if let Some(&threshold) = asked.get("min_free_memory_mib") {
             self.min_free_mib = threshold;
         }

@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::proto::{EffectiveLimits, KillLimit, Outcome, StartFailure, command_line};
 
 pub use cmd::{EnvVars, build_env, resolve_program};
+pub(crate) use win::SPAWN;
 pub use win::{creation_time, is_alive, open_running};
 
 use output::{Reader, Stream};

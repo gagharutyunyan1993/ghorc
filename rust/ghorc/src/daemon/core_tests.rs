@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use super::alarm::Alarm;
 use super::check::rfc3339;
 use super::core::*;
+use super::core_watch::PRESSURE_ALARM_S;
 use super::store::*;
 use super::store_memory::MemoryStore;
 use super::store_sqlite::SqliteStore;
@@ -74,6 +75,17 @@ struct Machine {
     alive: Arc<Mutex<BTreeMap<u32, u64>>>,
     free_mib: Arc<Mutex<Option<u64>>>,
     total_mib: Arc<Mutex<Option<u64>>>,
+    load: Arc<Mutex<Option<Load>>>,
+}
+
+impl Machine {
+    fn loaded(&self, processes: u64, spawn_ms: Option<u64>) {
+        *self.load.lock().unwrap() = Some(Load {
+            processes,
+            spawn_ms,
+            ..Load::default()
+        });
+    }
 }
 
 impl Host for Machine {
@@ -88,6 +100,9 @@ impl Host for Machine {
     }
     fn total_memory_mib(&self) -> Option<u64> {
         *self.total_mib.lock().unwrap()
+    }
+    fn load(&self) -> Option<Load> {
+        *self.load.lock().unwrap()
     }
 }
 
@@ -1340,7 +1355,8 @@ fn saved_limits_survive_a_restart_and_a_start_flag_wins() {
         boot(store, &machine, o, now)
     };
     let mut c = open(Vec::new(), T0);
-    let new = json!({"slots": 50, "heavy_slots": 2, "min_free_memory_mib": 900});
+    let new = json!({"slots": 50, "heavy_slots": 2, "min_free_memory_mib": 900,
+                     "max_processes": 2000, "max_spawn_ms": 0});
     assert_eq!(call(&mut c, 0, "set_limits", new)["ok"], true);
     drop(c);
     let mut c = open(Vec::new(), T0 + 1000);
@@ -1348,6 +1364,8 @@ fn saved_limits_survive_a_restart_and_a_start_flag_wins() {
     assert_eq!(limit(&r, "slots"), (50, "saved".to_string()));
     assert_eq!(limit(&r, "heavy_slots"), (2, "saved".to_string()));
     assert_eq!(limit(&r, "project_limit"), (3, "default".to_string()));
+    assert_eq!(limit(&r, "max_processes"), (2000, "saved".to_string()));
+    assert_eq!(limit(&r, "max_spawn_ms"), (0, "saved".to_string()));
     // Over half of the memory: a saved threshold stands and is warned about.
     assert_eq!(limit(&r, "min_free_memory_mib"), (900, "saved".to_string()));
     let warning = r["result"]["warning"].as_str().unwrap();
@@ -1414,6 +1432,115 @@ fn saved_limits_that_cannot_stand_give_the_defaults_and_a_warning() {
     assert!(why.ends_with("lower it in the same request"), "{why}");
 }
 
+/// Too many processes or a slow process start holds new attempts and leases back; the running
+/// one is not touched, `status` and `list` give the numbers, and all starts once it is over.
+fn a_loaded_machine_holds_new_starts_and_leaves_the_running<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    machine.alive.lock().unwrap().insert(4242, 5000);
+    let mut c = boot(make(), &machine, opts(8), T0);
+    call(&mut c, 0, "submit", run_args("p", "a"));
+    fn waits<S: Store>(c: &Core<S, Quiet>, id: &str) -> Option<WaitReason> {
+        state_of(c, "p", id).wait_reason
+    }
+    for (at, processes, spawn_ms) in [(1, MAX_PROCESSES, Some(11)), (2, 100, Some(MAX_SPAWN_MS))] {
+        machine.loaded(processes, spawn_ms);
+        call(&mut c, at, "submit", run_args("p", &format!("b{at}")));
+        assert_eq!(
+            waits(&c, &format!("b{at}")),
+            Some(WaitReason::MachinePressure)
+        );
+    }
+    let lease = call(&mut c, 3, "hold", hold_args("w1", 4242, 5000));
+    assert_eq!(
+        lease["result"]["lease"]["wait_reason"], "machine_pressure",
+        "{lease}"
+    );
+    assert_eq!((running(&c), c.exec.cancelled.len()), (1, 0));
+    for cmd in ["status", "list"] {
+        let r = call(&mut c, 4, cmd, json!({}));
+        let load = &r["result"]["load"];
+        assert_eq!(load["pressure"], true, "{r}");
+        assert_eq!(load["spawn_ms"], MAX_SPAWN_MS, "{r}");
+        assert_eq!(load["max_processes"], MAX_PROCESSES, "{r}");
+    }
+    machine.loaded(
+        MAX_PROCESSES - MAX_PROCESSES / 20 - 1,
+        Some(MAX_SPAWN_MS - 1),
+    );
+    c.tick(T0 + 5000).unwrap();
+    assert_eq!(c.exec.started, ["a", "b1", "b2"]);
+    let r = call(&mut c, 6, "list", json!({}));
+    assert_eq!(r["result"].get("load"), None, "{r}");
+    // 0 switches a check off; above the range is refused.
+    machine.loaded(5000, Some(9000));
+    for (args, field) in [
+        (json!({"max_processes": 1_000_001}), "max_processes"),
+        (json!({"max_spawn_ms": 10_001}), "max_spawn_ms"),
+    ] {
+        let r = call(&mut c, 7, "set_limits", args);
+        assert_eq!(r["error"]["details"]["field"], field, "{r}");
+    }
+    call(&mut c, 8, "submit", run_args("p", "d"));
+    assert_eq!(waits(&c, "d"), Some(WaitReason::MachinePressure));
+    let off = json!({"max_processes": 0, "max_spawn_ms": 0});
+    assert_eq!(call(&mut c, 9, "set_limits", off)["ok"], true);
+    assert_eq!(waits(&c, "d"), None);
+}
+
+fn pressure_that_holds_rings_and_goes<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    machine.loaded(1527, None);
+    let mut c = boot(make(), &machine, opts(4), T0);
+    let alerts = |c: &Core<S, Quiet>| c.store.alerts().unwrap();
+    c.tick(T0 + 61_000).unwrap();
+    assert!(alerts(&c).is_empty());
+    c.tick(T0 + PRESSURE_ALARM_S * 1000).unwrap();
+    let a = &alerts(&c)[0];
+    assert_eq!(a.kind, AlertKind::MachinePressure);
+    assert!(
+        a.message.contains("1527 processes (max 1500)"),
+        "{}",
+        a.message
+    );
+    machine.loaded(1000, Some(12));
+    c.tick(T0 + 70_000).unwrap();
+    assert!(alerts(&c).is_empty());
+}
+
+/// Waiting starts at the limit of processes and ends 5 % below it; a count that jitters at the
+/// limit does not restart the clock of the alarm. A new limit is judged without the old band.
+fn a_count_at_the_limit_holds_until_five_percent_below<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    machine.loaded(MAX_PROCESSES - 1, None);
+    let mut c = boot(make(), &machine, opts(8), T0);
+    let pressed = |c: &mut Core<S, Quiet>, at: u64| {
+        c.tick(T0 + at).unwrap();
+        call(c, at / 1000, "status", json!({}))["result"]["load"]["pressure"] == true
+    };
+    assert!(!pressed(&mut c, 1000));
+    let floor = MAX_PROCESSES - MAX_PROCESSES / 20;
+    for (at, processes) in [
+        (2000, MAX_PROCESSES),
+        (30_000, floor),
+        (50_000, MAX_PROCESSES - 1),
+    ] {
+        machine.loaded(processes, None);
+        assert!(pressed(&mut c, at), "{processes}");
+    }
+    assert!(c.store.alerts().unwrap().is_empty());
+    assert!(pressed(&mut c, 2000 + PRESSURE_ALARM_S * 1000));
+    assert_eq!(c.store.alerts().unwrap().len(), 1);
+    machine.loaded(floor - 1, None);
+    assert!(!pressed(&mut c, 70_000));
+    assert!(c.store.alerts().unwrap().is_empty());
+    machine.loaded(MAX_PROCESSES, None);
+    assert!(pressed(&mut c, 71_000));
+    machine.loaded(MAX_PROCESSES - 1, None);
+    let raised = json!({"max_processes": MAX_PROCESSES + 1});
+    assert_eq!(call(&mut c, 72, "set_limits", raised)["ok"], true);
+    assert!(!pressed(&mut c, 73_000));
+}
+
 macro_rules! both {
     ($($name:ident),* $(,)?) => {
         mod memory {
@@ -1469,4 +1596,7 @@ both!(
     a_flapping_alert_is_not_called_again_before_the_repeat,
     fewer_slots_stop_nothing_and_more_start_the_waiting,
     a_refused_write_changes_nothing,
+    a_loaded_machine_holds_new_starts_and_leaves_the_running,
+    pressure_that_holds_rings_and_goes,
+    a_count_at_the_limit_holds_until_five_percent_below,
 );

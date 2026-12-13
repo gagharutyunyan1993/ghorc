@@ -16,6 +16,9 @@ use crate::proto::*;
 
 /// Heartbeat periods without a heartbeat that make an engine `missed`.
 pub const MISSED_PERIODS: u64 = 3;
+/// Pressure that holds this long rings. Over the 60 s between probes: one slow start is measured
+/// again before the alarm.
+pub const PRESSURE_ALARM_S: u64 = 62;
 
 #[derive(Default)]
 pub(super) struct WatchState {
@@ -175,6 +178,15 @@ impl<S: Store, E: Executor> Core<S, E> {
                     self.opts.idle_after_s,
                 ));
             }
+        }
+        if let Some(l) = self.load().filter(|l| l.pressure) {
+            let spawn = l.spawn_ms.map_or("?".to_string(), |ms| ms.to_string());
+            let message = format!(
+                "new attempts wait: {} processes (max {}), a process start takes {spawn} ms (max {})",
+                l.processes, l.max_processes, l.max_spawn_ms
+            );
+            let w = want(MachinePressure, [None, None], message, now);
+            out.extend(timed(w, PRESSURE_ALARM_S));
         }
         if !self.draining {
             let busy = self.store.count_runs(RunState::Starting)? + running.len() as u32 > 0;

@@ -426,6 +426,8 @@ mod tests {
         let exec = RealExec::new(exec::Config::new(dir.join("runs")));
         let opts = CoreOptions {
             min_free_memory_mib: 0,
+            max_processes: 0,
+            max_spawn_ms: 0,
             ..CoreOptions::default()
         };
         Core::new(store, exec, Box::new(SystemHost), opts, now_ms()).unwrap()

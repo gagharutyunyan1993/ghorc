@@ -16,9 +16,9 @@ use windows_sys::Win32::System::Threading::CreateMutexW;
 use super::alarm::Alarm;
 use super::awake::{KeepAwake, keep_awake, system_call};
 use super::check::now_ms;
-use super::core::{Core, CoreOptions, Host};
+use super::core::{Core, CoreOptions, Host, MAX_PROCESSES, MAX_SPAWN_MS};
 use super::exec;
-use super::host::SystemHost;
+use super::host::{PROBE_EVERY, SystemHost, probe_if_due};
 use super::real::{self, RealExec};
 use super::store_sqlite::SqliteStore;
 use super::svclog::ServiceLog;
@@ -39,7 +39,7 @@ pub(super) const DRAIN_TREES_WAIT: Duration = Duration::from_secs(60);
 /// The write-ahead log is folded into the database and emptied this often.
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(300);
 const LOG_MAX_BYTES: u64 = 1 << 20;
-const USAGE: &str = "usage: ghorc daemon [--home DIR] [--pipe NAME] [--slots N] [--max-connections N] [--min-free-memory-mib N]\n  [--alarm-cmd JSON_ARRAY] [--alarm-repeat-s N] [--stuck-after-s N] [--idle-after-s N]\n  --alarm-cmd defaults to `ghorc notify telegram` only without --home and GHORC_HOME; else there is none";
+const USAGE: &str = "usage: ghorc daemon [--home DIR] [--pipe NAME] [--slots N] [--max-connections N] [--min-free-memory-mib N]\n  [--max-processes N] [--max-spawn-ms N]  [--alarm-cmd JSON_ARRAY] [--alarm-repeat-s N] [--stuck-after-s N] [--idle-after-s N]\n  --alarm-cmd defaults to `ghorc notify telegram` only without --home and GHORC_HOME; else there is none";
 
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
@@ -50,6 +50,8 @@ pub struct ServerOptions {
     pub max_connections: usize,
     /// Free memory below which nothing starts; `None`: the default of the core.
     pub min_free_memory_mib: Option<u64>,
+    pub max_processes: Option<u64>,
+    pub max_spawn_ms: Option<u64>,
     /// The alarm command, program first; `None`: `ghorc.exe notify telegram` beside it; empty: none.
     pub alarm_cmd: Option<Vec<String>>,
     /// The alarm command is called again this often while the alert burns; 0: once.
@@ -73,6 +75,8 @@ impl ServerOptions {
             slots: None,
             max_connections: MAX_CONNECTIONS,
             min_free_memory_mib: None,
+            max_processes: None,
+            max_spawn_ms: None,
             alarm_cmd: None,
             alarm_repeat_s: defaults::ALARM_REPEAT_MIN * 60,
             stuck_after_s: CoreOptions::default().stuck_after_s,
@@ -101,6 +105,8 @@ impl ServerOptions {
                 "--slots" => o.slots = Some(number(false)? as u32),
                 "--max-connections" => o.max_connections = number(false)? as usize,
                 "--min-free-memory-mib" => o.min_free_memory_mib = Some(number(true)?),
+                "--max-processes" => o.max_processes = Some(number(true)?),
+                "--max-spawn-ms" => o.max_spawn_ms = Some(number(true)?),
                 "--alarm-cmd" => {
                     let cmd = serde_json::from_str::<Vec<String>>(value).ok();
                     o.alarm_cmd = Some(
@@ -320,6 +326,8 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         pinned: [
             o.slots.map(|_| "slots"),
             o.min_free_memory_mib.map(|_| "min_free_memory_mib"),
+            o.max_processes.map(|_| "max_processes"),
+            o.max_spawn_ms.map(|_| "max_spawn_ms"),
         ]
         .into_iter()
         .flatten()
@@ -328,6 +336,8 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         min_free_memory_mib: o
             .min_free_memory_mib
             .unwrap_or(CoreOptions::default().min_free_memory_mib),
+        max_processes: o.max_processes.unwrap_or(MAX_PROCESSES),
+        max_spawn_ms: o.max_spawn_ms.unwrap_or(MAX_SPAWN_MS),
         stuck_after_s: o.stuck_after_s,
         idle_after_s: o.idle_after_s,
         ..CoreOptions::default()
@@ -352,6 +362,14 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
     let core: Shared = Arc::new(Mutex::new(core));
     let drained = Arc::new(AtomicBool::new(false));
     let quit = Arc::new(AtomicBool::new(false));
+    // On its own thread: a process start may hang, the clock of the service must not.
+    let (done, probe_log) = (quit.clone(), log.clone());
+    std::thread::spawn(move || {
+        while !done.load(Ordering::SeqCst) {
+            let failed = probe_if_due().map(|e| probe_log.line(&format!("no probe: {e}")));
+            std::thread::sleep(failed.map_or(CLOCK, |()| PROBE_EVERY));
+        }
+    });
     let clockwork = {
         let (core, stop, log, clock) = (core.clone(), stop.clone(), log.clone(), clock.clone());
         let (drained, quit) = (drained.clone(), quit.clone());

@@ -436,8 +436,9 @@ impl Drop for AttrList {
 
 /// Our process creations, so that the stdio handles one makes inheritable for a moment are
 /// never caught by another one. Code that creates processes another way with inheritance
-/// (`std::process::Command`) can still catch them in that moment; the daemon does not.
-static SPAWN: Mutex<()> = Mutex::new(());
+/// (`std::process::Command`) can still catch them in that moment; the daemon takes this lock
+/// for the one start of that kind (`daemon::host::probe`).
+pub(crate) static SPAWN: Mutex<()> = Mutex::new(());
 
 fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()

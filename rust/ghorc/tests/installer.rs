@@ -127,6 +127,10 @@ fn the_installer_replaces_a_working_service_and_waits_for_its_attempts() {
             &pipe,
             "--min-free-memory-mib",
             "0",
+            "--max-processes",
+            "0",
+            "--max-spawn-ms",
+            "0",
             "--alarm-cmd",
             &noop,
         ];
