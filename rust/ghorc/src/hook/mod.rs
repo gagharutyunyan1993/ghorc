@@ -133,10 +133,7 @@ pub fn finish<W: Write>(out: &Output<W>, state: &State, d: Decision) -> bool {
 /// The deadline thread's body: waits until `deadline`, then answers for the main thread (a deny
 /// for a guarding event in a project with a config, else empty). True when it won the flag.
 pub fn watchdog<W: Write>(out: &Output<W>, state: &State, guard: bool, deadline: Instant) -> bool {
-    let now = Instant::now();
-    if deadline > now {
-        std::thread::sleep(deadline - now);
-    }
+    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
     let d = if guard && state.config.load(Ordering::Acquire) != 1 {
         match confine::deadline_text() {
             Some(t) => Decision::Deny(1, "context-guard", t),
@@ -419,9 +416,7 @@ pub(crate) fn private_dir(dir: &Path) -> bool {
 /// (`FILE_FLAG_OPEN_REPARSE_POINT`) and refused; elsewhere the opened file must be the one `lstat`
 /// sees, a regular file.
 fn open_plain(file: &Path) -> std::io::Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.append(true).create(true);
-    open_checked(file, opts)
+    open_checked(file, std::fs::OpenOptions::new().append(true).create(true))
 }
 
 /// Reads `file` whole from a private directory, with the checks of [`open_plain`]: no link, one name.
@@ -429,14 +424,12 @@ pub(crate) fn read_private(file: &Path) -> std::io::Result<Vec<u8>> {
     if !file.parent().is_some_and(private_dir) {
         return Err(std::io::Error::other("not a private directory"));
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
     let mut bytes = Vec::new();
-    open_checked(file, opts)?.read_to_end(&mut bytes)?;
+    open_checked(file, std::fs::OpenOptions::new().read(true))?.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
-fn open_checked(file: &Path, mut opts: std::fs::OpenOptions) -> std::io::Result<std::fs::File> {
+fn open_checked(file: &Path, opts: &mut std::fs::OpenOptions) -> std::io::Result<std::fs::File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;

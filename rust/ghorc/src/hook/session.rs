@@ -78,7 +78,7 @@ pub fn plan(
         ("SessionEnd", _) => SessionStatus::Ended,
         _ => return None,
     };
-    let name = root.file_name().map(|n| n.to_string_lossy().into_owned());
+    let name = super::config::project_name(root);
     Some(Report {
         event: event.to_string(),
         session_id: session_id.to_string(),

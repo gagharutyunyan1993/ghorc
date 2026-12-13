@@ -73,6 +73,7 @@ ghorc 2.0 — только для Windows 11. Фоновая служба ста
 Блоку ниже нужна сборка ≥ 2.0.6: более ранняя не шлёт статус на `UserPromptSubmit`. Этот хук вместо
 `PreToolUse` запускает ghorc один раз на запрос, а не на каждый вызов инструмента. Цена: после одобренного разрешения
 статус «ждёт разрешения» держится до `Stop`.
+Имя проекта в окне берётся по корню git: у worktree это имя основного репозитория.
 
 Блок для `.claude/settings.local.json` проекта — путь личный, в общий `.claude/settings.json` в git его не кладите (`<user>` — имя пользователя Windows):
 
@@ -192,6 +193,7 @@ The `hooks` block for `.claude/settings.local.json` of the project (the path is 
 The block needs a build ≥ 2.0.6: an earlier one sends no status on `UserPromptSubmit`. That hook in place of
 `PreToolUse` starts ghorc once per prompt, not once per tool call. The price: after a permission is granted, the status
 "waiting for permission" stays until `Stop`.
+The project name in the window follows the git root: a worktree shows the name of its main repository.
 
 ### Updating
 
