@@ -64,13 +64,13 @@ ghorc 2.0 — только для Windows 11. Фоновая служба ста
 `.claude/ghorc.json`; без этого файла статус не шлётся. Без службы вызов молча кончается.
 
 **Сначала поставьте сборку ghorc с этим режимом.** Более старая не знает флага и работает как обычный хук — с
-защитами и отказами. Проверка из каталога проекта (PowerShell): пустой вывод — режим есть, `deny` — сборка старая.
+защитами и отказами. Проверка — только из каталога проекта с `.claude/ghorc.json` (PowerShell): пустой вывод — режим есть, `deny` — сборка старая. Вне такого каталога обе сборки молчат, и проверка ничего не говорит.
 
 ```powershell
 '{}' | & "$env:LOCALAPPDATA\Programs\ghorc-app\ghorc.exe" hook PreToolUse --status-only
 ```
 
-Блок для `.claude/settings.json` проекта (`<user>` — имя пользователя Windows):
+Блок для `.claude/settings.local.json` проекта — путь личный, в общий `.claude/settings.json` в git его не кладите (`<user>` — имя пользователя Windows):
 
 ```json
 {
@@ -176,14 +176,15 @@ project in the window is the directory with `.claude/ghorc.json`; without that f
 service the call ends silently.
 
 **Install a ghorc build with this mode first.** An older one does not know the flag and runs as the ordinary hook, with
-guards and denies. Check from the project directory (PowerShell): empty output means the mode is there, a `deny` means
-the build is old.
+guards and denies. Check only from a project directory that holds `.claude/ghorc.json` (PowerShell): empty output means the mode is there, a
+`deny` means the build is old. Outside such a directory both builds print nothing and the check tells nothing.
 
 ```powershell
 '{}' | & "$env:LOCALAPPDATA\Programs\ghorc-app\ghorc.exe" hook PreToolUse --status-only
 ```
 
-The `hooks` block for `.claude/settings.json` of the project is in the Russian part, under «Только статус сессии».
+The `hooks` block for `.claude/settings.local.json` of the project (the path is personal: keep it out of the shared
+`.claude/settings.json`) is in the Russian part, under «Только статус сессии».
 
 ### Updating
 
