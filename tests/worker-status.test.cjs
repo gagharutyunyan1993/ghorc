@@ -147,30 +147,6 @@ function livePid() {
   kids.push(k);
   return k.pid;
 }
-const startOf = (pid) => String(require('../scripts/lib/workers.cjs').processId(pid).start);
-
-// The hook runs as a child process, so the exec seam of processId cannot be reached from here. On Windows the identity read is
-// a PowerShell CIM call, which took longer than its timeout on a loaded CI runner and left the pid map without a start time.
-// A preload answers that one call (a live pid has a fixed start, a dead pid no answer); other child calls run as usual.
-const FAKE_START = (pid) => `638000000${String(pid).padStart(9, '0')}`;
-const FAKE_PRELOAD = `
-const cp = require('node:child_process');
-const real = cp.execFileSync;
-cp.execFileSync = function (program, args, ...rest) {
-  const m = /ProcessId=([0-9]+)[^]*CreationDate/.exec(String((args || [])[(args || []).length - 1] || ''));
-  if (!m) return real.call(this, program, args, ...rest);
-  const pid = Number(m[1]);
-  try { process.kill(pid, 0); } catch (e) { if (e.code !== 'EPERM') return ''; }
-  return '638000000' + String(pid).padStart(9, '0') + '|C:/fake/node.exe|node.exe';
-};
-`;
-function fakeIdentityEnv(sb) {
-  if (process.platform !== 'win32') return {};
-  const file = path.join(sb.dir, 'fake-identity.cjs');
-  fs.writeFileSync(file, FAKE_PRELOAD);
-  return { NODE_OPTIONS: `--require "${file.split(path.sep).join('/')}"` };
-}
-
 function childEnv(sb, extra = {}) {
   return {
     ...process.env,
@@ -278,7 +254,7 @@ test('P-F7 clear-chain: after /clear a tmux worker without launcher env is found
   const sb = sandbox();
   const reg = register(sb, 1, { host: 'tmux' });
   const pid = livePid();
-  const env = { CLAUDE_PID: String(pid), ...fakeIdentityEnv(sb) }; // no GHORC_WORKER_UUID, no GHORC_ROLE
+  const env = { CLAUDE_PID: String(pid) }; // no GHORC_WORKER_UUID, no GHORC_ROLE
   ok(hook(sb, 'session-start.cjs', payload(sb, reg, 'SessionStart', { source: 'startup' }), { env }));
   let st = readStatus(sb, reg);
   assert.equal(st.state, 'starting');
@@ -286,8 +262,8 @@ test('P-F7 clear-chain: after /clear a tmux worker without launcher env is found
   assert.equal(st.session_id, reg.uuid);
   const map = JSON.parse(fs.readFileSync(path.join(sb.W, C.fileName('pidmap', pid)), 'utf8'));
   assert.deepEqual([map.uuid, map.session_id], [reg.uuid, reg.uuid]);
-  assert.equal(map.claude_start, process.platform === 'win32' ? FAKE_START(pid) : startOf(pid), 'the map carries the start time of the claude process');
-  // /clear: a new session id; only the pid map can find the registration
+  // /clear: SessionEnd of the old session marks the map, then a new session id starts; only the pid map can find the registration
+  hook(sb, 'ledger.cjs', { ...payload(sb, reg, 'SessionEnd', {}), reason: 'clear' }, { env, args: ['end'] });
   const cleared = { session_id: 'sess-after-clear', hook_event_name: 'SessionStart', source: 'clear', cwd: sb.root, transcript_path: sb.transcript };
   hook(sb, 'session-start.cjs', cleared, { env });
   st = readStatus(sb, reg);
@@ -314,7 +290,7 @@ test('A-01 lookup chain: session id, then the pid map, then GHORC_WORKER_UUID', 
   // second link: the pid map
   putStatus(sb, reg, { state: 'idle', session_id: 'other' });
   const p777 = livePid();
-  fs.writeFileSync(path.join(sb.W, C.fileName('pidmap', p777)), JSON.stringify({ v: 1, uuid: reg.uuid, session_id: 'other', claude_start: startOf(p777) }));
+  fs.writeFileSync(path.join(sb.W, C.fileName('pidmap', p777)), JSON.stringify({ v: 1, uuid: reg.uuid, session_id: 'unknown-session' }));
   cg(sb, reg, 'UserPromptSubmit', { session_id: 'unknown-session', prompt: 'c' }, { env: { CLAUDE_PID: String(p777) } });
   assert.equal(readStatus(sb, reg).state, 'working');
   // no link: an ordinary session changes nothing
@@ -324,24 +300,20 @@ test('A-01 lookup chain: session id, then the pid map, then GHORC_WORKER_UUID', 
   assert.equal(rawStatus(sb, reg), before);
 });
 
-test('P-F8 no-claude-pid: without CLAUDE_PID a worker session finds its pid by the ancestor walk; an ordinary session never walks', () => {
+test('P-F8 no-claude-pid: without CLAUDE_PID no hook walks the process tree; the worker is found by session id or GHORC_WORKER_UUID only', () => {
   const sb = sandbox();
   const reg = register(sb, 1);
   putStatus(sb, reg, { state: 'idle', session_id: 'old' });
-  const live = livePid();
-  fs.writeFileSync(path.join(sb.W, C.fileName('pidmap', live)), JSON.stringify({ v: 1, uuid: reg.uuid, session_id: 'old', claude_start: startOf(live) }));
   const mod = require(path.join(plugin(), 'lib', 'workers.cjs'));
   let walks = 0;
-  const workers = { ...mod, claudePid: () => { walks++; return live; } };
+  const workers = { ...mod, claudePid: () => { walks++; return 1; } };
   const step = require(path.join(plugin(), 'worker-status.cjs')).step;
   const input = payload(sb, reg, 'UserPromptSubmit', { session_id: 'new-session', prompt: 'p' });
-  // an ordinary session (no role): PreToolUse and UserPromptSubmit stay cheap, no walk
-  assert.equal(step(input, { env: { GHORC_ROLE: '' }, workers }), null);
+  assert.equal(step(input, { env: { GHORC_ROLE: 'worker' }, workers }), null);
   assert.equal(walks, 0);
   assert.equal(readStatus(sb, reg).state, 'idle');
-  // a session that says it is a worker walks once and is found
-  assert.equal(step(input, { env: { GHORC_ROLE: 'worker' }, workers }), null);
-  assert.equal(walks, 1);
+  assert.equal(step(input, { env: { GHORC_ROLE: 'worker', GHORC_WORKER_UUID: reg.uuid }, workers }), null);
+  assert.equal(walks, 0);
   assert.equal(readStatus(sb, reg).state, 'working');
 });
 
@@ -858,20 +830,23 @@ test('the status step is the first statement of context-guard run(), the first o
   assert.match(l, /require\('\.\/worker-status\.cjs'\)\.step\(\{ \.\.\.input, hook_event_name: 'SessionEnd' \}\)/);
 });
 
-test('F3 stale-pid-map: a leftover pid map of a dead claude is not taken for a later process with the same pid', () => {
+test('F3 stale-pid-map: a leftover pid map is not taken for a later process with the same pid', () => {
   const sb = sandbox();
   const reg = register(sb, 1);
   putStatus(sb, reg, { state: 'idle', session_id: 'old' });
-  const pid = livePid();
+  const pid = 4242;
   const W = require('../scripts/lib/workers.cjs');
-  // a map written for another process that once had this pid (another start time), and one without any start time
-  fs.writeFileSync(path.join(sb.W, C.fileName('pidmap', pid)), JSON.stringify({ v: 1, uuid: reg.uuid, session_id: 'old', claude_start: '1' }));
+  const map = (over) => fs.writeFileSync(path.join(sb.W, C.fileName('pidmap', pid)), JSON.stringify({ v: 1, uuid: reg.uuid, session_id: 'old', ...over }));
+  // the session that wrote the map is the only proof: another one that got the pid is not it, and neither is a session without an id
+  map({ claude_start: '1' });
   assert.equal(W.lookup({ sessionId: 'ordinary', claudePid: pid, env: {} }), null);
-  fs.writeFileSync(path.join(sb.W, C.fileName('pidmap', pid)), JSON.stringify({ v: 1, uuid: reg.uuid, session_id: 'old' }));
-  assert.equal(W.lookup({ sessionId: 'ordinary', claudePid: pid, env: {} }), null, 'an unknown start is not accepted');
+  assert.equal(W.lookup({ claudePid: pid, env: {} }), null);
   assert.equal(require('../scripts/lib/role.cjs').role({ env: { CLAUDE_PID: String(pid) }, sessionId: 'ordinary' }), '');
-  // the real record of this very process is accepted
-  assert.equal(W.writePidMap(pid, { uuid: reg.uuid, session_id: 'old' }), true);
+  assert.equal(W.lookup({ sessionId: 'old', claudePid: pid, env: {} }).uuid, reg.uuid);
+  // /clear: the mark lets the next session of the process in, for a short time only
+  map({ cleared_at: Date.now() - 10 * 60 * 1000 });
+  assert.equal(W.lookup({ sessionId: 'ordinary', claudePid: pid, env: {} }), null);
+  map({ cleared_at: Date.now() });
   assert.equal(W.lookup({ sessionId: 'ordinary', claudePid: pid, env: {} }).uuid, reg.uuid);
 });
 

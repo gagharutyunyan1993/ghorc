@@ -2465,7 +2465,7 @@ test('confine on: no process is spawned for a subagent call in a project that ne
   assert.equal(count(path.join(withGit, 'sub')), 0, 'a subdirectory of such a repository');
   const linked = bareProject();
   fs.writeFileSync(path.join(linked, '.git'), 'gitdir: /nonexistent/.git/worktrees/x\n');
-  assert.ok(count(linked) >= 1, 'a linked worktree (.git is a file) still asks git for the main checkout');
+  assert.equal(count(linked), 0, 'a linked worktree (.git is a file): the main checkout is read from the files');
 });
 
 test('confine on: the off switch: a session that saw the key on stays confined (finding 2)', () => {

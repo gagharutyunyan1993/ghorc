@@ -8,6 +8,7 @@ const { sessionRoot } = require('./lib/root.cjs');
 const cg = require('./lib/ctxguard.cjs');
 const { isWorker, provenLead } = require('./lib/role.cjs');
 const cap = require('./lib/capacity.cjs');
+const { cachedExec } = require('./lib/backend.cjs');
 
 if (process.argv.includes('--help')) {
   console.log(
@@ -92,7 +93,7 @@ run((input) => {
       let own = fromTasks;
       if (fromTasks === null) own = mine;
       else if (cap.otherAgentTaskInFlight(input.background_tasks)) own = Math.max(fromTasks, mine);
-      const workers = cap.liveWorkers(session, s.leadNamePrefix, log);
+      const workers = cap.liveWorkers(session, s.leadNamePrefix, log, { exec: cachedExec(session) });
       const reason = cap.stopDecision(input, s, {
         agents: workers === null ? null : own + workers,
         workers: workers || 0,
@@ -106,7 +107,7 @@ run((input) => {
 
     // UserPromptSubmit
     const own = cap.readLedger(ledgerFile).filter((e) => e.session === session).length;
-    const workers = cap.liveWorkers(session, s.leadNamePrefix, log);
+    const workers = cap.liveWorkers(session, s.leadNamePrefix, log, { exec: cachedExec(session) });
     const line = cap.promptLine(s, {
       agents: workers === null ? null : own + workers,
       workers: workers || 0,

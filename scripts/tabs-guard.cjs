@@ -8,6 +8,7 @@ const { isWorker } = require('./lib/role.cjs');
 const { projectRoot, sessionRoot } = require('./lib/root.cjs');
 const { handoffSentBy } = require('./lib/ctxguard.cjs');
 const tabs = require('./lib/tabs.cjs');
+const backend = require('./lib/backend.cjs');
 const { matches, AGENT_START } = require('./lib/cmd.cjs');
 
 if (process.argv.includes('--help')) {
@@ -117,6 +118,7 @@ run((input) => {
       return;
     }
     if (!TAB_WORD.test(command)) return;
+    backend.dropProbes(String(input.session_id || ''));
     // one list call per run: the backend of the first tab command (backend.detect decides when both are present); the rules of
     // another backend's commands are skipped, never read a second time. The list is always fresh (only the backend verdict is cached).
     let live;
@@ -167,7 +169,8 @@ run((input) => {
   const session = String(input.session_id || 'unknown');
   // SessionStart with isolation.clone: the project's clones (one readdir of the registry and one read per entry)
   const clonesText = event === 'SessionStart' && clones.length ? tabs.clonesLine(root) : '';
-  const live = tabs.readLive(process.env, cwd, undefined, session);
+  // the report runs on every prompt and turn: its list is at most 30 s old (no program per call)
+  const live = tabs.readLive(process.env, cwd, undefined, session, backend.cachedExec(session, tabs.bounded()));
   // the registered workers are judged from their files on every host, file mode included (G-d): no host list is no reason to stay silent
   const now = Date.now();
   const regs = tabs.readRegistered({ root, session, env: process.env, now, leadPrefix: s.leadPrefix });

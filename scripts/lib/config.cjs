@@ -40,9 +40,9 @@ function findConfig(cwd, opts = {}) {
     }
     return null;
   };
-  // git is spawned only when the cheap lookups (CLAUDE_PROJECT_DIR, cwd ancestors) found nothing and the cwd is inside a linked
-  // worktree or a submodule (the first ancestor holding .git has it as a FILE): for a .git directory the main root is that
-  // ancestor, which was probed already, so a project without a config costs no process.
+  // the main root is looked up (from the files, no process) only when the cheap lookups (CLAUDE_PROJECT_DIR, cwd ancestors) found
+  // nothing and the cwd is inside a linked worktree or a submodule (the first ancestor holding .git has it as a FILE): for a .git
+  // directory the main root is that ancestor, which was probed already.
   const hit = probe(dirs);
   if (hit) return hit;
   if (opts.cli) return null;

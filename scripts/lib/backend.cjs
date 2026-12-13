@@ -7,10 +7,12 @@
 // an hc terminal) herdr wins only on the session proof (X1), else the caller's `prefer`, host.prefer or `backend.prefer` (hc by
 // default) decides; the config is read only then (host selection of the other terminals is scripts/lib/hosts/index.cjs).
 // Nothing else here reads a project file.
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { tmpDir, atomicWrite } = require('./tmp.cjs');
+const { stateDir, readState, writeState } = require('./hook-io.cjs');
 
 // GHORC_TOOL_TIMEOUT_MS: for tests on a loaded machine (a fake program started twice can exceed 3 s)
 const timeoutMs = () => Number(process.env.GHORC_TOOL_TIMEOUT_MS) || 3000;
@@ -78,6 +80,45 @@ function herdrHoldsSession(raw, session, pane) {
     );
   } catch {
     return false;
+  }
+}
+
+// The terminal questions of the hooks that run on every prompt, turn or tool call (P0 13.12): a program is started at most once
+// per 30 s per session for the same arguments. -> an execFileSync-like function; the answer, a failure too, is kept in the state
+// directory of the session (probe-*.json). Never for a check of one command (tab rules, `hc send`): those read a fresh list.
+// GHORC_PROBE_CACHE_MS: for tests (0 switches the cache off).
+const probeTtl = () => {
+  const v = process.env.GHORC_PROBE_CACHE_MS;
+  return v === undefined || v === '' ? 30 * 1000 : Number(v) || 0;
+};
+function cachedExec(session, run = execFileSync) {
+  if (!session) return run;
+  return (file, args, o) => {
+    const ttl = probeTtl();
+    if (!ttl) return run(file, args, o);
+    const name = `probe-${crypto.createHash('sha1').update(JSON.stringify([file, ...args])).digest('hex').slice(0, 12)}.json`;
+    let hit = readState(session, name);
+    const age = Date.now() - hit.at;
+    if (!(age >= 0 && age < ttl)) {
+      hit = { at: Date.now() };
+      try {
+        hit.out = String(run(file, args, o));
+      } catch (e) {
+        hit.error = { message: String(e && e.message), code: e && e.code, status: e && e.status, stdout: String((e && e.stdout) || ''), stderr: String((e && e.stderr) || '') };
+      }
+      writeState(session, name, hit);
+    }
+    if (hit.error) throw Object.assign(new Error(hit.error.message), hit.error);
+    return hit.out;
+  };
+}
+// A tab command is about to change what the terminal would answer: the next report asks again.
+function dropProbes(session) {
+  if (!session) return;
+  try {
+    for (const f of fs.readdirSync(stateDir(session))) if (/^probe-.*\.json$/.test(f)) fs.rmSync(path.join(stateDir(session), f), { force: true });
+  } catch {
+    /* nothing cached */
   }
 }
 
@@ -365,7 +406,7 @@ function herdrIsLead(raw, session, leadPrefix) {
 function terminalIsLead(opts = {}) {
   try {
     const env = opts.env || process.env;
-    const run = opts.exec || execFileSync;
+    const run = opts.exec || cachedExec(opts.session);
     const ms = lookupMs(env);
     const d = detect({ env, exec: run, prefer: opts.prefer, cwd: opts.cwd, timeoutMs: ms, session: opts.session });
     if (d.backend === 'hc') return hcIsLead(env, run, opts.leadPrefix, ms) === true;
@@ -376,4 +417,4 @@ function terminalIsLead(opts = {}) {
   }
 }
 
-module.exports = { detect, herdrHoldsSession, herdrStatus, isYes, terminalIsLead, runTool, binSpec, hcSpec, herdrSpec, workersFromHc, leadsFromHc, hcText, hcParent, hcSendTargets, LIVE_WORKER };
+module.exports = { cachedExec, dropProbes, detect, herdrHoldsSession, herdrStatus, isYes, terminalIsLead, runTool, binSpec, hcSpec, herdrSpec, workersFromHc, leadsFromHc, hcText, hcParent, hcSendTargets, LIVE_WORKER };

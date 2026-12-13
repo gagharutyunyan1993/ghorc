@@ -9,8 +9,7 @@
 // (publish_draft_note, bulk_publish_draft_notes: in enforce mode the user is asked, since the call carries no text). Unlike the other guards it does not wait for .claude/ghorc.json: the
 // user's own mode (the per-user file) applies everywhere; a project file can only raise it.
 // It reads the comment being posted and stores rule ids only: the observe log and the denial log never hold comment text.
-// No network call. Processes: at most one `git` call per hook run, only for a recognised comment call, only to find the project
-// file from a linked worktree (lib/config.cjs), and only when the env switch is unset and the user mode is below enforce.
+// No network call and no child process (the project file of a linked worktree is found from the git files, lib/config.cjs).
 // Not covered (docs/tone.md): gh api / glab api, a body the scan cannot read, task-tracker comments.
 // Any internal error allows the call, like every other guard of ghorc (hook-io run(): fail open), with one stderr line.
 // Weight on the hot path: a shell command without `gh ` or `glab ` as a word exits before any library but hook-io is loaded; one
@@ -28,9 +27,7 @@ if (process.argv.includes('--help')) {
       '<tmp>/ghorc-<user>/tone-observe.log, enforce = deny with the rules found. The draft publish tools publish_draft_note ' +
       'and bulk_publish_draft_notes carry no text: enforce answers ask (the client asks the user first), observe logs ' +
       'publish would-ask, off allows. Works without .claude/ghorc.json. Reads the ' +
-      'comment, stores rule ids only, no network. At most one `git` call, only for a recognised comment call, only to find the ' +
-      'project file from a linked worktree, only when GHORC_COMMENT_GUARD is unset and the user mode is below enforce; no other ' +
-      'process. Any internal error allows the call.',
+      'comment, stores rule ids only, no network, starts no process. Any internal error allows the call.',
   );
   process.exit(0);
 }

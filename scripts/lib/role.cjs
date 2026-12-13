@@ -14,6 +14,7 @@ function registeredRole(opts = {}) {
     const W = require('./workers.cjs');
     const hit = W.lookup({
       sessionId: opts.sessionId || opts.session,
+      mapSession: require('./hook-io.cjs').hookSession(),
       claudePid: Number.isInteger(pid) && pid > 0 ? pid : undefined,
       env,
     });

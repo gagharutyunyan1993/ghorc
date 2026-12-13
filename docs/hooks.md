@@ -353,7 +353,7 @@ numbers silences it for every session.
   unknown and the hook silent (logged). If both variables are set, `hc` wins. Only the backend verdict is cached (30 s
   per session, `<tmp>/ghorc-<user>/backend-<session>.json`): a `herdr agent list` that times out or exits oddly within
   30 s of a good answer keeps the backend `herdr` with an unknown count instead of flipping to `none`; the list itself is
-  always read fresh, and a stopped server or a missing herdr drops the cache. A verdict younger than 10 s is not rewritten, and
+  at most 30 s old (one program start per session in that time), and a stopped server or a missing herdr drops the cache. A verdict younger than 10 s is not rewritten, and
   cache files older than 7 days are removed with the old tabs state files. The reason of a failed probe carries up to
   200 characters of herdr's stderr. When `herdr` is not on PATH, `HERDR_BIN_PATH` (set by herdr in its panes) is tried.
 - The worker count is machine-wide on purpose: the limit protects the machine, not one project. Workers of other
@@ -782,7 +782,8 @@ starts the watchdog.
 **When it fires.** PermissionRequest, Notification, StopFailure and PreCompact: four rare events, each with its own
 `hooks.json` entry (no PostToolUse entry without a matcher). It prints nothing, exits 0 always and never denies. It acts
 only for a session that is a registered worker (`worker.cjs spawn`): the lookup is the session id, then
-`<tmp>/workers/pid-<PID>.json`, then `GHORC_WORKER_UUID`. For any other session it does nothing.
+`<tmp>/workers/pid-<PID>.json` (only for the session id written in it, or within 60 s after that session's `/clear`), then
+`GHORC_WORKER_UUID`. It asks the system about no process. For any other session it does nothing.
 
 **What it writes.** `<tmp>/workers/<uuid>.json` (mode 0700 directory, atomic write): `blocked` for a permission or
 elicitation dialog and `agent_needs_input`, `idle` for `idle_prompt` only when nothing happened for 55 s, `failed`
@@ -825,9 +826,7 @@ not written when the tmp directory is not private or the log is a link, and the 
 
 **Failure behavior.** Any internal error or unreadable input allows the call; an unreadable user or project file
 contributes nothing. At Claude Code's 10 s timeout the call goes through. An internal error also writes one stderr line
-without any comment text. No network call. The one child process it can start is a `git` call that finds the project
-file from a linked worktree, and only for a recognised comment call when `GHORC_COMMENT_GUARD` is unset and the user
-mode is below `enforce`.
+without any comment text. No network call and no child process.
 
 ## Denial log
 
@@ -955,14 +954,20 @@ the unattended runner run git with an empty hooks directory, so they never trigg
 ## Project root and config lookup
 
 Hooks look for `.claude/ghorc.json` in `CLAUDE_PROJECT_DIR`, then in each directory from the cwd up to the nearest
-`.git`, then in the main repository root (parent of `git rev-parse --git-common-dir`, so a worktree finds the main
-repository's config). With no file the defaults apply: the read guard works, `heavyCommands` is empty, nothing is
+`.git`, then in the main repository root (the parent of the git common dir, read from the `.git` files, so a worktree finds the
+main repository's config). With no file the defaults apply: the read guard works, `heavyCommands` is empty, nothing is
 denied as heavy.
 
 Hooks, the status line and `ctx.cjs` agree on one root (`scripts/lib/root.cjs`): `CLAUDE_PROJECT_DIR` if set, else
 the main git root of the cwd (a worktree maps to the main repository), else the cwd. `setup.cjs`, `check-config.cjs`
 and `watchdog.cjs --stop` use the git toplevel of the directory they run in (`--cwd` or `--project-root` overrides),
 so a worktree is its own root for them; they ignore `CLAUDE_PROJECT_DIR`.
+
+**Processes.** A hook that runs on every tool call, prompt or turn starts no child process once it has run: no WMI, no
+`git`, no `powershell`. The exceptions are the checks of a command that starts a program itself (a tab command of `hc` or
+`herdr`, a worker's `hc send`, the start of a lead candidate with `handoff.pushGuard`, a start of `claude` with the worker
+profile), one notification per finished or blocked worker, and terminal questions (`hc ls`, `hc get`, `herdr agent list`),
+asked at most once per 30 s per session. `tests/hook-spawns.test.cjs` holds this.
 
 Every git call of these scripts goes through one helper (`git()` in `scripts/lib/root.cjs`): 1 s per call, 2.5 s for
 all calls of one process, and after the first timeout no further git is started. A hanging git therefore costs
