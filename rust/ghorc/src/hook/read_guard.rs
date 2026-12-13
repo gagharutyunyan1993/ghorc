@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
+use super::config::mtime_ns;
 use super::paths;
 use super::rules::truthy;
 
@@ -196,12 +197,7 @@ pub fn p7(input: &Value, cfg: &Value, tmp: &Path, proc_cwd: &str) -> Option<Stri
     }
     let (mut bytes, mut stamp) = (0f64, Value::Null);
     if let Ok(m) = std::fs::metadata(&resolved) {
-        let t = m
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
-        stamp = json!(format!("{t}:{}", m.len()));
+        stamp = json!(format!("{}:{}", mtime_ns(&m), m.len()));
         if is_image {
             bytes = m.len() as f64;
         }

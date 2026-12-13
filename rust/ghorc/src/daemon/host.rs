@@ -8,6 +8,9 @@ use std::ptr::null_mut;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use windows_sys::Wdk::System::SystemInformation::{
+    NtQuerySystemInformation, SystemProcessInformation,
+};
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows_sys::Win32::System::RemoteDesktop::{
@@ -18,6 +21,7 @@ use windows_sys::Win32::System::SystemInformation::{
     GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
+use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 
 use super::core::Host;
 use crate::proto::Load;
@@ -28,17 +32,26 @@ pub const PROBE_EVERY: Duration = Duration::from_secs(60);
 /// A probe not over in this time counts as one that took it; the largest `max_spawn_ms`.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// After a slow start, this many in a row quicker than `CALM` end the wait.
+const CALM_RUN: u32 = 3;
+const CALM: Duration = Duration::from_millis(300);
+
 /// The measurements of process starts of this process.
 pub struct Spawns {
     /// When the last one was taken, and how long the start took.
     last: Option<(Instant, Duration)>,
     /// A probe that is not over: its start may hang in the system.
     probing: Option<Instant>,
+    /// The slowest start not yet followed by `CALM_RUN` calm ones, and the calm ones in a row.
+    held: Duration,
+    calm: u32,
 }
 
 static SPAWNS: Mutex<Spawns> = Mutex::new(Spawns {
     last: None,
     probing: None,
+    held: Duration::ZERO,
+    calm: 0,
 });
 
 fn spawns() -> MutexGuard<'static, Spawns> {
@@ -46,18 +59,32 @@ fn spawns() -> MutexGuard<'static, Spawns> {
 }
 
 impl Spawns {
-    fn ms(&self) -> Option<u64> {
-        // A measurement two periods old says nothing: no probe replaced it.
+    /// A measurement two periods old says nothing: no probe replaced it.
+    fn fresh(&self) -> Option<Duration> {
         let fresh = self.last.filter(|(at, _)| at.elapsed() < 2 * PROBE_EVERY);
-        let last = fresh.map(|(_, took)| took);
-        let slowest = last.max(self.probing.map(|at| at.elapsed()));
+        fresh.map(|(_, took)| took)
+    }
+
+    fn record(&mut self, took: Duration) {
+        self.calm = if took < CALM { self.calm + 1 } else { 0 };
+        let held = (self.calm < CALM_RUN).then(|| self.held.max(took));
+        self.held = held.unwrap_or_default();
+        self.last = Some((Instant::now(), took));
+    }
+
+    fn held_ms(&self) -> Option<u64> {
+        self.fresh().map(|_| self.held.as_millis() as u64)
+    }
+
+    fn ms(&self) -> Option<u64> {
+        let slowest = self.fresh().max(self.probing.map(|at| at.elapsed()));
         slowest.map(|t| t.as_millis() as u64)
     }
 }
 
 /// The process of an attempt took `took` to start.
 pub fn record_spawn(took: Duration) {
-    spawns().last = Some((Instant::now(), took));
+    spawns().record(took);
 }
 
 /// Starts a process of our own if nothing was measured for `PROBE_EVERY`. The answer is why it
@@ -159,20 +186,74 @@ impl Host for SystemHost {
     }
 
     fn load(&self) -> Option<Load> {
-        let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
-        let mut info = PERFORMANCE_INFORMATION::default();
-        // SAFETY: a valid out-pointer of the size passed.
-        if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 {
-            return None;
-        }
+        let info = performance()?;
+        let spawns = spawns();
         Some(Load {
             processes: info.ProcessCount.into(),
             handles: info.HandleCount.into(),
             commit_percent: info.CommitTotal as u64 * 100 / (info.CommitLimit as u64).max(1),
-            spawn_ms: spawns().ms(),
+            spawn_ms: spawns.ms(),
+            held_ms: spawns.held_ms(),
             ..Load::default()
         })
     }
+}
+
+fn performance() -> Option<PERFORMANCE_INFORMATION> {
+    let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
+    let mut info = PERFORMANCE_INFORMATION::default();
+    // SAFETY: a valid out-pointer of the size passed.
+    (unsafe { K32GetPerformanceInfo(&mut info, size) } != 0).then_some(info)
+}
+
+/// The handles of the System process (PID 4), which `OpenProcess` refuses without an
+/// administrator: from the list of all processes, as the Task Manager reads it.
+fn system_handles() -> Option<u64> {
+    let class = SystemProcessInformation;
+    let mut need = 0u32;
+    // SAFETY: an empty buffer: only the length needed is written.
+    unsafe { NtQuerySystemInformation(class, null_mut(), 0, &mut need) };
+    // Room for what starts between the two calls; `u64` for the alignment of the entries.
+    let mut list = vec![0u64; need as usize / 8 + 8192];
+    let size = (list.len() * 8) as u32;
+    // SAFETY: `list` is writable for `size` bytes.
+    if unsafe { NtQuerySystemInformation(class, list.as_mut_ptr().cast(), size, &mut need) } < 0 {
+        return None;
+    }
+    let mut at = list.as_ptr().cast::<u8>();
+    loop {
+        // SAFETY: an entry of the list that Windows wrote into `list`.
+        let p = unsafe { &*at.cast::<SYSTEM_PROCESS_INFORMATION>() };
+        if p.UniqueProcessId as usize == 4 {
+            return Some(p.HandleCount.into());
+        }
+        if p.NextEntryOffset == 0 {
+            return None;
+        }
+        // SAFETY: the next entry lies this far on, inside `list`.
+        at = unsafe { at.add(p.NextEntryOffset as usize) };
+    }
+}
+
+/// The line of the log with the figures of the machine; `-`: Windows does not say.
+pub fn metrics() -> String {
+    let dash = |v: Option<u64>| v.map_or("-".into(), |v| v.to_string());
+    let (Some(l), Some(i)) = (SystemHost.load(), performance()) else {
+        return "load -".into();
+    };
+    let mib = |pages: usize| (pages as u64 * i.PageSize as u64) >> 20;
+    format!(
+        "load spawn_ms={} procs={} threads={} commit_mib={} commit_pct={} paged_mib={} nonpaged_mib={} handles={} system_handles={}",
+        dash(l.spawn_ms),
+        l.processes,
+        i.ThreadCount,
+        mib(i.CommitTotal),
+        l.commit_percent,
+        mib(i.KernelPaged),
+        mib(i.KernelNonpaged),
+        l.handles,
+        dash(system_handles()),
+    )
 }
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
@@ -222,6 +303,8 @@ mod tests {
         let mut s = Spawns {
             last: Some((ago, Duration::from_millis(12))),
             probing: None,
+            held: Duration::ZERO,
+            calm: 0,
         };
         assert_eq!(s.ms(), Some(12));
         s.probing = Some(ago);
@@ -240,10 +323,13 @@ mod tests {
             let s = Spawns {
                 last: Some((at, PROBE_TIMEOUT)),
                 probing: None,
+                held: PROBE_TIMEOUT,
+                calm: 0,
             };
-            s.ms()
+            (s.ms(), s.held_ms())
         };
-        assert_eq!((ms(young), ms(old)), (Some(10_000), None));
+        let slow = Some(10_000);
+        assert_eq!((ms(young), ms(old)), ((slow, slow), (None, None)));
     }
 
     /// The probe starts under the lock of the attempts, so it cannot catch the stdio that one
@@ -278,5 +364,39 @@ mod tests {
             host.total_memory_mib().unwrap(),
         );
         assert!(total >= free / 2 && total > 0);
+    }
+    #[test]
+    fn a_slow_start_holds_until_three_calm_ones_in_a_row() {
+        let mut s = Spawns {
+            last: None,
+            probing: None,
+            held: Duration::ZERO,
+            calm: 0,
+        };
+        let mut held = |ms| {
+            s.record(Duration::from_millis(ms));
+            s.held_ms().unwrap()
+        };
+        assert_eq!(held(12), 12);
+        assert_eq!(held(1500), 1500);
+        // Two calm ones and a slow one: still held; 299 ms is calm, 300 ms is not.
+        for ms in [12, 299, 300, 12, 299] {
+            assert_eq!(held(ms), 1500, "{ms}");
+        }
+        assert_eq!(held(299), 0);
+    }
+
+    #[test]
+    fn the_line_of_the_log_has_the_figures_of_this_machine() {
+        record_spawn(Duration::from_millis(5));
+        let line = metrics();
+        println!("{line}");
+        let figures = line.strip_prefix("load ").expect("a load line").split(' ');
+        let (names, values): (Vec<_>, Vec<_>) = figures.map(|f| f.split_once('=').unwrap()).unzip();
+        let want = "spawn_ms procs threads commit_mib commit_pct paged_mib nonpaged_mib handles system_handles";
+        assert_eq!(names.join(" "), want);
+        assert!(values.iter().all(|v| v.parse::<u64>().is_ok()), "{line}");
+        // Three days of these, one a minute and each with its time, fit into the log.
+        assert!((line.len() + 26) * 3 * 24 * 60 < 1 << 20, "{line}");
     }
 }

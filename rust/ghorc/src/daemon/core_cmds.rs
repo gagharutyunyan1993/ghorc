@@ -427,9 +427,12 @@ impl<S: Store, E: Executor> Core<S, E> {
                 since: r.rec.started_at.clone().unwrap_or_default(),
             })
             .collect();
+        let mut held = self.store.leases()?;
+        held.retain(|l| l.lease.state == LeaseState::Held);
+        let used = (started.len() + held.len()) as u32;
         holders.extend(
-            (self.store.leases()?.into_iter())
-                .filter(|l| l.lease.class == SlotClass::Heavy && l.lease.state == LeaseState::Held)
+            (held.into_iter())
+                .filter(|l| l.lease.class == SlotClass::Heavy)
                 .map(|l| HeavyHolder {
                     project: None,
                     run_id: None,
@@ -449,13 +452,6 @@ impl<S: Store, E: Executor> Core<S, E> {
         sessions.sort_by_key(|s| (std::cmp::Reverse(s.last_ms), s.info.session_id.clone()));
         let (sessions, cut_sessions) = capped(sessions, defaults::STATUS_SESSIONS_MAX);
         let truncated = (cut_holders || cut_sessions).then_some(true);
-        let used = self
-            .store
-            .leases()?
-            .iter()
-            .fold(started.len() as u32, |n, l| {
-                n + u32::from(l.lease.state == LeaseState::Held)
-            });
         to_value(&StatusResult {
             daemon: DaemonInfo {
                 version: crate::VERSION.to_string(),

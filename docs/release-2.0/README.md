@@ -53,7 +53,8 @@ ghorc 2.0 — только для Windows 11. Фоновая служба ста
 
 Когда процессов на машине `max_processes` или больше, или запуск процесса занял `max_spawn_ms` или дольше, новые задачи
 ждут, а идущие доживают; окно и `.\ghorc.exe status` называют причину с числами. По числу процессов ожидание кончается,
-когда их становится на 5 % меньше предела. Если так держится около минуты, поднимается тревога. 0 — не проверять.
+когда их становится на 5 % меньше предела, а после медленного запуска — когда три замера подряд быстрее 300 мс (это
+около трёх минут). Если так держится около минуты, поднимается тревога. 0 — не проверять.
 
 ### Обновление
 
@@ -118,7 +119,8 @@ here.
 
 When the machine has `max_processes` processes or more, or a process start took `max_spawn_ms` or longer, new tasks wait
 and running ones go on; the window and `.\ghorc.exe status` say why, with the numbers. The wait for the process count ends
-5 % below the limit. If that holds for about a minute, an alarm is raised. 0: no check.
+5 % below the limit; the wait after a slow start ends after three measurements in a row under 300 ms (about three
+minutes). If that holds for about a minute, an alarm is raised. 0: no check.
 
 ### Updating
 

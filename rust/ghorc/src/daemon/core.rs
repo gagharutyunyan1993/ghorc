@@ -326,16 +326,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         };
         let name = command.name();
         // The list is of the reads: a new command is refused until it is named here.
-        let reads = matches!(
-            command,
-            Command::Hello(_)
-                | Command::Get(_)
-                | Command::List(_)
-                | Command::Status(_)
-                | Command::Logs(_)
-                | Command::Events(_)
-                | Command::Limits(_)
-        );
+        let reads = Command::READS.contains(&name);
         let result = match self.tick(now_ms) {
             Ok(()) => match (!reads).then(may_control) {
                 Some(Err(who)) => Err(invalid(

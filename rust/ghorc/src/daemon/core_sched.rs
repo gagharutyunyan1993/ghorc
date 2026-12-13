@@ -122,13 +122,8 @@ impl<S: Store, E: Executor> Core<S, E> {
         }
         if self.min_free_mib > 0 {
             let free = self.host.free_memory_mib();
-            u.free_mib = free.map(|free| {
-                if past {
-                    0
-                } else {
-                    free.saturating_sub(reserved)
-                }
-            });
+            // Of a moment gone nothing is free.
+            u.free_mib = free.map(|free| free.saturating_sub(if past { free } else { reserved }));
         }
         Ok(u)
     }
@@ -154,7 +149,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         let floor = max - if self.crowded.get() { max / 20 } else { 0 };
         self.crowded.set(max > 0 && l.processes >= floor);
         l.pressure = self.crowded.get()
-            || (l.max_spawn_ms > 0 && l.spawn_ms.is_some_and(|ms| ms >= l.max_spawn_ms));
+            || (l.max_spawn_ms > 0 && l.spawn_ms.max(l.held_ms) >= Some(l.max_spawn_ms));
         Some(l)
     }
 

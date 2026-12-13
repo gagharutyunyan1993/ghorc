@@ -1487,6 +1487,31 @@ fn a_loaded_machine_holds_new_starts_and_leaves_the_running<S: Store>(make: Make
     assert_eq!(waits(&c, "d"), None);
 }
 
+/// A quick start right after a slow one: the wait goes on while the slow one still counts.
+fn a_slow_start_that_still_counts_holds<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    let held = |held_ms| {
+        *machine.load.lock().unwrap() = Some(Load {
+            spawn_ms: Some(12),
+            held_ms: Some(held_ms),
+            ..Load::default()
+        });
+    };
+    held(MAX_SPAWN_MS);
+    let mut c = boot(make(), &machine, opts(8), T0);
+    call(&mut c, 1, "submit", run_args("p", "a"));
+    let waits = state_of(&c, "p", "a").wait_reason;
+    assert_eq!(waits, Some(WaitReason::MachinePressure));
+    let load = call(&mut c, 2, "status", json!({}))["result"]["load"].clone();
+    assert_eq!(
+        (&load["pressure"], &load["spawn_ms"]),
+        (&json!(true), &json!(12))
+    );
+    held(MAX_SPAWN_MS - 1);
+    c.tick(T0 + 3000).unwrap();
+    assert_eq!(c.exec.started, ["a"]);
+}
+
 fn pressure_that_holds_rings_and_goes<S: Store>(make: Make<S>) {
     let machine = Machine::default();
     machine.loaded(1527, None);
@@ -1597,6 +1622,7 @@ both!(
     fewer_slots_stop_nothing_and_more_start_the_waiting,
     a_refused_write_changes_nothing,
     a_loaded_machine_holds_new_starts_and_leaves_the_running,
+    a_slow_start_that_still_counts_holds,
     pressure_that_holds_rings_and_goes,
     a_count_at_the_limit_holds_until_five_percent_below,
 );

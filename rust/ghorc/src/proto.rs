@@ -256,6 +256,9 @@ impl Command {
         "set_limits",
     ];
 
+    /// The commands that change nothing.
+    pub const READS: [&str; 7] = ["hello", "get", "list", "status", "logs", "events", "limits"];
+
     /// Wire name of the command.
     pub fn name(&self) -> &'static str {
         match self {
@@ -1018,6 +1021,9 @@ pub struct Load {
     /// The last process start measured, or how long one is awaited now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawn_ms: Option<u64>,
+    /// The slowest start not yet followed by enough quick ones: it still counts.
+    #[serde(skip)]
+    pub held_ms: Option<u64>,
     /// The limits in force; 0: not checked.
     pub max_processes: u64,
     pub max_spawn_ms: u64,

@@ -182,7 +182,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         if let Some(l) = self.load().filter(|l| l.pressure) {
             let spawn = l.spawn_ms.map_or("?".to_string(), |ms| ms.to_string());
             let message = format!(
-                "new attempts wait: {} processes (max {}), a process start takes {spawn} ms (max {})",
+                "new attempts wait: {} processes (max {}), a process start takes {spawn} ms (max {}; after a slow one, 3 in a row under 300 ms)",
                 l.processes, l.max_processes, l.max_spawn_ms
             );
             let w = want(MachinePressure, [None, None], message, now);
