@@ -59,6 +59,10 @@ fn start(home: &Path, pipe: &str) -> Svc {
         pipe,
         "--min-free-memory-mib",
         "0",
+        "--max-processes",
+        "0",
+        "--max-spawn-ms",
+        "0",
     ]);
     c.args(["--alarm-cmd", &noop()]);
     c.stdin(Stdio::null())
@@ -489,6 +493,10 @@ fn the_scheduler_starts_the_service_and_its_end_leaves_no_orphans() {
         "--pipe",
         &pipe,
         "--min-free-memory-mib",
+        "0",
+        "--max-processes",
+        "0",
+        "--max-spawn-ms",
         "0",
         "--alarm-cmd",
         &alarm.to_string(),

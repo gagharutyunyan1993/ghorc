@@ -47,8 +47,13 @@ ghorc 2.0 — только для Windows 11. Фоновая служба ста
 
 То же из терминала: `.\ghorc.exe config` (значения и откуда они взяты), `.\ghorc.exe config set slots 50`,
 `.\ghorc.exe config set slots 2 project_limit 2`. Имена: `slots` (1–256), `heavy_slots` и `project_limit` (от 1 до
-`slots`), `min_free_memory_mib` (МиБ, 0 — не ждать память); `--json` — для скриптов. Значение, заданное флагом запуска
-службы, здесь не меняется.
+`slots`), `min_free_memory_mib` (МиБ, 0 — не ждать память), `max_processes` (по умолчанию 1400) и `max_spawn_ms` (по
+умолчанию 1000 мс, не больше 10000); `--json` — для скриптов. Значение, заданное флагом запуска службы, здесь не
+меняется.
+
+Когда процессов на машине `max_processes` или больше, или запуск процесса занял `max_spawn_ms` или дольше, новые задачи
+ждут, а идущие доживают; окно и `.\ghorc.exe status` называют причину с числами. Если так держится около минуты,
+поднимается тревога. 0 — не проверять.
 
 ### Обновление
 
@@ -105,8 +110,13 @@ value new ones wait, after raising it waiting ones start. The values survive a r
 
 The same from a terminal: `.\ghorc.exe config` (the values and where each comes from), `.\ghorc.exe config set slots
 50`, `.\ghorc.exe config set slots 2 project_limit 2`. Names: `slots` (1–256), `heavy_slots` and `project_limit` (1 to
-`slots`), `min_free_memory_mib` (MiB, 0: no wait for memory); `--json` for scripts. A value set by a start flag of the
-service is not changed here.
+`slots`), `min_free_memory_mib` (MiB, 0: no wait for memory), `max_processes` (1400 by default) and `max_spawn_ms`
+(1000 ms by default, at most 10000); `--json` for scripts. A value set by a start flag of the service is not changed
+here.
+
+When the machine has `max_processes` processes or more, or a process start took `max_spawn_ms` or longer, new tasks wait
+and running ones go on; the window and `.\ghorc.exe status` say why, with the numbers. If that holds for about a
+minute, an alarm is raised. 0: no check.
 
 ### Updating
 

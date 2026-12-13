@@ -1,16 +1,102 @@
-//! `Host` of the real daemon: process times and free memory as Windows reports them.
+//! `Host` of the real daemon: process times, free memory and load as Windows reports them, and
+//! how long a process start takes: that of an attempt, or else of a probe of our own.
 
+use std::os::windows::io::AsRawHandle;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 use super::core::Host;
+use crate::proto::Load;
 use crate::run;
 
-/// FILETIME (100 ns from 1601-01-01) of 1970-01-01.
-const UNIX_EPOCH_FILETIME: u64 = 116_444_736_000_000_000;
+/// A probe starts no sooner than this after the last measurement.
+const PROBE_EVERY: Duration = Duration::from_secs(60);
+/// A probe not over in this time counts as one that took it; the largest `max_spawn_ms`.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// `pid_created_at` of the protocol: Unix milliseconds, the remainder dropped (section 4.6).
-pub fn filetime_to_unix_ms(filetime: u64) -> u64 {
-    filetime.saturating_sub(UNIX_EPOCH_FILETIME) / 10_000
+/// The measurements of process starts of this process.
+pub struct Spawns {
+    /// When the last one was taken, and how long the start took.
+    last: Option<(Instant, Duration)>,
+    /// A probe that is not over: its start may hang in the system.
+    probing: Option<Instant>,
+}
+
+static SPAWNS: Mutex<Spawns> = Mutex::new(Spawns {
+    last: None,
+    probing: None,
+});
+
+fn spawns() -> MutexGuard<'static, Spawns> {
+    SPAWNS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Spawns {
+    fn record(&mut self, took: Duration) {
+        self.last = Some((Instant::now(), took));
+    }
+
+    fn ms(&self) -> Option<u64> {
+        let last = self.last.map(|(_, took)| took);
+        let slowest = last.max(self.probing.map(|at| at.elapsed()));
+        slowest.map(|t| t.as_millis() as u64)
+    }
+}
+
+/// The process of an attempt took `took` to start.
+pub fn record_spawn(took: Duration) {
+    spawns().record(took);
+}
+
+/// Starts a process of our own if nothing was measured for `PROBE_EVERY`.
+pub fn probe_if_due() {
+    {
+        let mut s = spawns();
+        if s.last.is_some_and(|(at, _)| at.elapsed() < PROBE_EVERY) {
+            return;
+        }
+        s.probing = Some(Instant::now());
+    }
+    let exe = std::env::current_exe().unwrap_or_default();
+    let took = probe(&exe.with_file_name("ghorcd.exe"));
+    let mut s = spawns();
+    s.probing = None;
+    if let Some(took) = took {
+        s.record(took);
+    }
+}
+
+/// `ghorcd.exe --probe`, from the start to the exit. It is a program of the Windows subsystem:
+/// it takes no console, so no `conhost` is born with it. `None`: there is no such program,
+/// nothing is measured. Not started, not over in time or failed: `PROBE_TIMEOUT`.
+pub fn probe(program: &Path) -> Option<Duration> {
+    let from = Instant::now();
+    let child = Command::new(program)
+        .arg("--probe")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(PROBE_TIMEOUT),
+    };
+    let wait = PROBE_TIMEOUT.as_millis() as u32;
+    // SAFETY: the handle of our own child, open while `child` lives.
+    let over = unsafe { WaitForSingleObject(child.as_raw_handle(), wait) } == WAIT_OBJECT_0;
+    if over && child.try_wait().ok().flatten().is_some_and(|s| s.success()) {
+        return Some(from.elapsed());
+    }
+    let _ = child.kill();
+    Some(PROBE_TIMEOUT)
 }
 
 pub struct SystemHost;
@@ -39,6 +125,22 @@ impl Host for SystemHost {
 
     fn total_memory_mib(&self) -> Option<u64> {
         memory_status().map(|s| s.ullTotalPhys / (1024 * 1024))
+    }
+
+    fn load(&self) -> Option<Load> {
+        let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
+        let mut info = PERFORMANCE_INFORMATION::default();
+        // SAFETY: a valid out-pointer of the size passed.
+        if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 {
+            return None;
+        }
+        Some(Load {
+            processes: info.ProcessCount.into(),
+            handles: info.HandleCount.into(),
+            commit_percent: info.CommitTotal as u64 * 100 / (info.CommitLimit as u64).max(1),
+            spawn_ms: spawns().ms(),
+            ..Load::default()
+        })
     }
 }
 
@@ -73,6 +175,26 @@ mod tests {
             !host.is_alive(pid, created + 1),
             "another creation time: a reused PID"
         );
+    }
+
+    #[test]
+    fn the_load_of_this_machine_is_read() {
+        record_spawn(Duration::from_millis(5));
+        let load = SystemHost.load().expect("the load of this machine");
+        assert!(load.processes > 0 && load.handles > load.processes);
+        assert!(load.commit_percent <= 100 && load.spawn_ms.is_some());
+    }
+
+    #[test]
+    fn a_start_that_is_still_awaited_counts_as_that_slow() {
+        let ago = Instant::now().checked_sub(Duration::from_secs(3)).unwrap();
+        let mut s = Spawns {
+            last: Some((ago, Duration::from_millis(12))),
+            probing: None,
+        };
+        assert_eq!(s.ms(), Some(12));
+        s.probing = Some(ago);
+        assert!(s.ms().is_some_and(|ms| ms >= 3000));
     }
 
     #[test]

@@ -200,6 +200,7 @@ ghorc не знает предмета работы проекта. `project`, `
 - `daemon` — `{version, proto, pid, started_at, state, restarts_24h}`, `state` — `running` или `draining`;
   `restarts_24h` — сколько раз демон стартовал за последние 24 ч, включая этот старт.
 - `machine?` — `{cpu_percent, memory_used_mib, memory_total_mib}`: CPU и память всей машины.
+- `load?` — процессы и время запуска процесса против их пределов (раздел 4.8).
 - `slots` — `{total, used, cpu_budget_percent, heavy: {total, holders}}`. `used` считает попытки в `starting` и
   `running` и удерживаемые аренды. `holders` — массив (пустой — слот свободен), не длиннее `total`; элемент — попытка
   (`project`, `run_id`) или аренда `hold` (`label`, `key`), плюс `pid` и `since`.
@@ -207,7 +208,8 @@ ghorc не знает предмета работы проекта. `project`, `
 - `engines` — по каждой записи пульса (раздел 4.3): `{project, engine?, state, interval_s, last_heartbeat_at,
   ready, running}`, `state` — `alive`, `missed` или `stopping`; новыми вперёд по `last_heartbeat_at`.
 - `alerts` — активные тревоги `{id, kind, since, project?, run_id?, message, notified?}`; виды: `run_silent`,
-  `run_processes_high`, `queue_stuck`, `engine_heartbeat_missed`, `engine_idle`. `notified` —
+  `run_processes_high`, `queue_stuck`, `engine_heartbeat_missed`, `engine_idle`, `machine_pressure` (раздел 4.8).
+  `notified` —
   `{count, last_at, last_exit_code?}`: сколько раз и когда вызывалась команда тревоги и с каким кодом вышла.
   Пока условие держится, команда тревоги вызывается повторно каждые `alarm.repeat_min` минут (раздел 11).
   `queue_stuck` — очередь готова, слот свободен, ничего не стартует 60 с; во время `drain` не поднимается.
@@ -336,10 +338,13 @@ ghorc не знает предмета работы проекта. `project`, `
 | `heavy_slots` | 1 | 1–`slots` | Из них тяжёлых |
 | `project_limit` | 3 | 1–`slots` | Попытки одного проекта |
 | `min_free_memory_mib` | 24576 | 0 – память машины | Пока свободной памяти меньше, новое не стартует; 0 — не ждать |
+| `max_processes` | 1400 | 0–1000000 | Когда процессов на машине столько или больше, новое не стартует; 0 — не проверять |
+| `max_spawn_ms` | 1000 | 0–10000 | Если запуск процесса занял столько или дольше, новое не стартует; 0 — не проверять |
 
-- Обе команды отвечают `{limits, memory_total_mib?, warning?}`. `limits` — объект «имя → `{value, source}`» со всеми четырьмя
+- Обе команды отвечают `{limits, memory_total_mib?, warning?}`. `limits` — объект «имя → `{value, source}`» со всеми шестью
   именами; `value` — действующее значение, `source` — `default`, `saved` или `flag`.
-- Старшинство: флаг старта службы (`--slots`, `--min-free-memory-mib`) > сохранённое > по умолчанию.
+- Старшинство: флаг старта службы (`--slots`, `--min-free-memory-mib`, `--max-processes`, `--max-spawn-ms`) >
+  сохранённое > по умолчанию.
 - `set_limits` пишет всё или ничего. Отказ — `invalid_request`: неизвестное имя (`details.field` = `args`), предел,
   заданный флагом, или значение вне границ (`details` = `{field, min, max}`). Новый `slots` обязан вмещать и
   действующие `heavy_slots` и `project_limit`: если они больше, их меняют тем же запросом.
@@ -352,6 +357,20 @@ ghorc не знает предмета работы проекта. `project`, `
   значением по умолчанию, предупреждение пишется в журнал службы (`ghorc doctor`), `set_limits` это чинит.
 - Порог памяти по умолчанию или из флага больше половины памяти машины служба урезает до половины; сохранённый
   берётся как есть.
+
+**Давление машины.** Служба следит не только за памятью: при `процессов ≥ max_processes` или `запуск процесса ≥
+max_spawn_ms` новые попытки и аренды ждут с `wait_reason: "machine_pressure"`; идущие не трогаются.
+
+- Процессы, дескрипторы и доля commit читаются у Windows (`GetPerformanceInfo`) на каждом такте; дескрипторы и commit
+  только показываются, порога у них нет.
+- Время запуска — последний замер: запуск процесса попытки или проба `ghorcd.exe --probe` (программа без консоли, так
+  что `conhost` с ней не рождается). Проба идёт, только если 60 с не было замера; не запустилась или не кончилась за
+  10 с — замер 10000 мс. Незаконченная проба считается такой долгой, сколько уже идёт. Без `ghorcd.exe` рядом со
+  службой замеров пробой нет.
+- `status` отдаёт `load?` — `{processes, handles, commit_percent, spawn_ms?, max_processes, max_spawn_ms, pressure}`;
+  `list` отдаёт то же поле, только пока `pressure: true`.
+- Давление держится 62 с — тревога `machine_pressure` (чуть дольше паузы между пробами: один медленный запуск успевает
+  перемериться); ушло — тревога снимается.
 
 ## 5. Попытка
 
@@ -502,7 +521,7 @@ queued ──> starting ──> running ──exit/limit/deadline/cancel──> 
 
 - `queued` — ждёт старта; `wait_reason` говорит почему: `machine_slots` (заняты все слоты машины), `project_limit`
   (у проекта максимум идущих), `heavy_slot` (тяжёлый слот занят), `memory` (не хватает свободной памяти под предел
-  попытки), `draining` (демон останавливается).
+  попытки), `machine_pressure` (давление машины, раздел 4.8), `draining` (демон останавливается).
 - `starting` — демон **записал в базу намерение старта до создания процесса** и создаёт его. Слот уже занят.
 - `running` — процесс создан в Job Object; есть `started_at`, `deadline_at = started_at + timeout_s`, `pid`. Отметка
   времени не уходит дальше `9999-12-31T23:59:59.999Z`: срок за этой границей записывается ею.

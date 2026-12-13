@@ -297,3 +297,18 @@ test('the machine strip says how many tasks run and how many may at once', () =>
   assert.equal(value, fill(t['machine.running'], { used: 1, total: 4 }));
   assert.match(value, /1.*4/);
 });
+
+test('a loaded machine: the wait and the alarm say why, with the numbers', () => {
+  const load = { processes: 1427, max_processes: 1400, spawn_ms: 12, max_spawn_ms: 1000, pressure: true };
+  const state = poll({
+    runs: [run('a-2', 'queued', { wait_reason: 'machine_pressure' })],
+    alerts: [{ kind: 'machine_pressure', since: ago(180) }],
+  });
+  state.snapshot.load = load;
+  const shown = screen(state, NOW, t);
+  const text = JSON.stringify(shown);
+  for (const part of [t['wait.machine_pressure'].split('(')[0].replace(t['wait.prefix'], ''), '1427', '1400']) {
+    assert.ok(text.includes(part), part);
+  }
+  assert.ok(!shown.verdict.button);
+});

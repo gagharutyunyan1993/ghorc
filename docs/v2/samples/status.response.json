@@ -107,6 +107,15 @@
         "last_seen": "2026-12-10T19:05:00.000Z"
       }
     ],
+    "load": {
+      "processes": 1270,
+      "handles": 512000,
+      "commit_percent": 41,
+      "spawn_ms": 11,
+      "max_processes": 1400,
+      "max_spawn_ms": 1000,
+      "pressure": false
+    },
     "latest_seq": 1210,
     "epoch": "db-7f3a91c2"
   }

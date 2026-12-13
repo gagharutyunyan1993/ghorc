@@ -629,6 +629,8 @@ pub enum WaitReason {
     HeavySlot,
     /// Not enough free memory for the run's ceiling.
     Memory,
+    /// The machine has `max_processes` processes or more, or a process start is too slow.
+    MachinePressure,
     /// The daemon is draining; the run starts after the next daemon start.
     Draining,
 }
@@ -733,6 +735,9 @@ pub struct ListResult {
     pub truncated: bool,
     /// Database identity; `as_of_seq` belongs to it.
     pub epoch: String,
+    /// The figures behind `machine_pressure`; present only while the machine is under pressure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load: Option<Load>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -909,11 +914,13 @@ pub struct DrainResult {
 // ---------------------------------------------------------------- limits
 
 /// The limits of the service that can be changed while it runs.
-pub const LIMITS: [&str; 4] = [
+pub const LIMITS: [&str; 6] = [
     "slots",
     "heavy_slots",
     "project_limit",
     "min_free_memory_mib",
+    "max_processes",
+    "max_spawn_ms",
 ];
 /// Largest `slots`.
 pub const SLOTS_MAX: u32 = 256;
@@ -970,6 +977,8 @@ pub struct StatusResult {
     pub sessions: Vec<SessionInfo>,
     pub latest_seq: u64,
     pub epoch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load: Option<Load>,
     /// `true`: more sessions, alerts or heavy holders exist than are shown (the caps of
     /// section 4.4). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -992,6 +1001,22 @@ pub struct MachineInfo {
     pub cpu_percent: u32,
     pub memory_used_mib: u64,
     pub memory_total_mib: u64,
+}
+
+/// What the machine is loaded with, against the two limits of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Load {
+    pub processes: u64,
+    pub handles: u64,
+    pub commit_percent: u64,
+    /// The last process start measured, or how long one is awaited now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_ms: Option<u64>,
+    /// The limits in force; 0: not checked.
+    pub max_processes: u64,
+    pub max_spawn_ms: u64,
+    /// New attempts and leases wait.
+    pub pressure: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1090,6 +1115,8 @@ pub enum AlertKind {
     /// Heartbeat reports ready work, while neither the daemon (queued, starting, running)
     /// nor the heartbeat (`running`) shows work of the project, for 10 min; not while draining.
     EngineIdle,
+    /// The machine has been under pressure (`Load::pressure`) for about a minute.
+    MachinePressure,
 }
 
 // ---------------------------------------------------------------- session

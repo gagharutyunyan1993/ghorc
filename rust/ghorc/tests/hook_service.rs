@@ -4,6 +4,7 @@
 mod common;
 
 use std::io::Write;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -12,6 +13,10 @@ use common::*;
 use ghorc::proto::PROTO;
 use ghorc::transport::{self, Conns, Incoming};
 use serde_json::{Value, json};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JobObjectBasicAccountingInformation, QueryInformationJobObject,
+};
 
 const GHORC: &str = env!("CARGO_BIN_EXE_ghorc");
 
@@ -149,4 +154,73 @@ fn hello_and_doctor_name_both_versions_of_another_build() {
         said.contains("FAIL the ghorc service is version 0.0.1"),
         "{said}"
     );
+}
+
+/// Runs `program` in a Job Object of its own; returns how many processes were ever in it. The job
+/// is joined before the input is written, and a hook acts only after it has read its input.
+fn processes_of(program: &str, args: &[&str], input: &str, project: &Path) -> u32 {
+    // SAFETY: an unnamed job with default security.
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    assert!(!job.is_null());
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(project)
+        .env("GHORC_PIPE", pipe_of("job-none"))
+        .env("GHORC_TMP", project.join("tmp"))
+        .env_remove("GHORC_RUN_ID")
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn");
+    // SAFETY: the job and the handle of our own child.
+    let joined = unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) };
+    assert_ne!(joined, 0, "{}", std::io::Error::last_os_error());
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.as_bytes()).unwrap();
+    drop(stdin);
+    assert_eq!(child.wait().unwrap().code(), Some(0), "{args:?}");
+    let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    // SAFETY: an output buffer of the size and type of the class; the job is closed with the test.
+    let read = unsafe {
+        QueryInformationJobObject(
+            job,
+            JobObjectBasicAccountingInformation,
+            (&raw mut info).cast(),
+            size_of_val(&info) as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(read, 0, "{}", std::io::Error::last_os_error());
+    info.TotalProcesses
+}
+
+#[test]
+fn a_hook_starts_no_process() {
+    let project = dir("job-project");
+    std::fs::create_dir_all(project.join(".claude")).unwrap();
+    let config = json!({"heavyCommands": ["cargo test"]}).to_string();
+    std::fs::write(project.join(".claude").join("ghorc.json"), config).unwrap();
+    // The count sees a child: a shell that starts another is two.
+    let two = processes_of("cmd", &["/d", "/c", "cmd /d /c exit"], "", &project);
+    assert_eq!(two, 2);
+    let bash = |command: &str| json!({"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": command}});
+    let cases = [
+        ("PreToolUse", bash("git status")),
+        ("PreToolUse", bash("git push --force origin main")),
+        ("PreToolUse", bash("cargo test")),
+        (
+            "SessionStart",
+            json!({"session_id": "s1", "source": "startup"}),
+        ),
+        (
+            "Stop",
+            json!({"session_id": "s1", "stop_hook_active": false}),
+        ),
+    ];
+    for (event, input) in cases {
+        let n = processes_of(GHORC, &["hook", event], &input.to_string(), &project);
+        assert_eq!(n, 1, "{event} {input}");
+    }
 }

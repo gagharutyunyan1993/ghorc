@@ -75,13 +75,17 @@ function memory(run, t) {
 
 /** Why a queued run waits, with the numbers the snapshot has. */
 export function waitReason(run, runs, snapshot, t) {
-  const { slots } = snapshot;
+  const { slots, load } = snapshot;
   const holder = slots.heavy.holders[0];
   const values = {
     project: run.project,
     count: runs.filter((r) => r.project === run.project && (r.state === 'running' || r.state === 'starting')).length,
     used: slots.used,
     total: slots.total,
+    processes: load?.processes ?? '?',
+    max_processes: load?.max_processes ?? '?',
+    spawn_ms: load?.spawn_ms ?? '?',
+    max_spawn_ms: load?.max_spawn_ms ?? '?',
     holder: holder?.run_id ? `${holder.project} · ${holder.run_id}` : holder?.label,
   };
   if (run.wait_reason === 'heavy_slot' && !holder) return t['wait.heavy_free'];
@@ -398,8 +402,8 @@ function verdict(answer, stopped, attention, now, t) {
     const alarm = alarmLine(first.notified, t);
     if (alarm) card.lines.push(alarm);
     if (first.raised) card.right = fill(t['verdict.alarmSince'], { time: clock(first.raised) });
-    // The design has no advice for a service that keeps falling or a queue that is stuck.
-    if (first.kind !== 'restarts' && first.kind !== 'queue_stuck') {
+    // The design has no advice for a service that keeps falling, a queue that is stuck or a loaded machine.
+    if (!['restarts', 'queue_stuck', 'machine_pressure'].includes(first.kind)) {
       card.button = { action: 'help', label: t['verdict.help'] };
       card.help = fill(t[first.project ? 'verdict.helpProject' : 'verdict.helpService'], first);
     }

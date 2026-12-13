@@ -10,6 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use common::*;
+use ghorc::daemon::host::{PROBE_TIMEOUT, probe};
 use ghorc::daemon::store::Store;
 use ghorc::daemon::store_sqlite::SqliteStore;
 use ghorc::proto::RunState;
@@ -19,6 +20,8 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const GHORCD: &str = env!("CARGO_BIN_EXE_ghorcd");
 const GHORC: &str = env!("CARGO_BIN_EXE_ghorc");
+/// The tests do not wait for the machine they run on.
+const NO_LOAD_CHECK: [&str; 4] = ["--max-processes", "0", "--max-spawn-ms", "0"];
 const LONG: Duration = Duration::from_secs(30);
 
 struct Svc {
@@ -45,6 +48,7 @@ fn start_at(home: &Path, pipe: &str, extra: &[&str], env: &[(&str, String)]) -> 
     let mut cmd = Command::new(GHORCD);
     cmd.args(["--home", &home.to_string_lossy(), "--pipe", pipe]);
     cmd.args(["--min-free-memory-mib", "0", "--slots", "4"])
+        .args(NO_LOAD_CHECK)
         .args(extra);
     cmd.envs(env.iter().map(|(k, v)| (k, v)));
     cmd.stdin(Stdio::null())
@@ -552,6 +556,8 @@ fn the_stop_event_ends_the_accept_loop() {
         slots: Some(2),
         max_connections: 4,
         min_free_memory_mib: Some(0),
+        max_processes: Some(0),
+        max_spawn_ms: Some(0),
         ..ServerOptions::from_env()
     };
     let (stop, conns) = (Arc::new(Stop::new().unwrap()), Arc::new(Conns::default()));
@@ -929,4 +935,25 @@ fn a_record_seen_as_finished_has_its_log_and_peaks() {
     rpc(&pipe, "cancel", json!({"project": "p", "run_id": "c"}));
     let run = record_at_its_end(&pipe, "c");
     assert_eq!(run["outcome"]["kind"], "cancelled", "{run}");
+}
+
+/// The service times the start of a program of its own, and `status` says how long it took.
+#[test]
+fn the_service_measures_a_process_start() {
+    let took = probe(Path::new(GHORCD)).expect("ghorcd is there");
+    assert!(took < PROBE_TIMEOUT, "{took:?}");
+    assert_eq!(probe(Path::new("C:/no/such/ghorcd.exe")), None);
+    let (home, pipe) = (dir("probe-home"), pipe_of("probe"));
+    let _svc = start_at(&home, &pipe, &[], &[]);
+    let end = Instant::now() + LONG;
+    loop {
+        let load = rpc(&pipe, "status", json!({}))["result"]["load"].clone();
+        assert!(load["processes"].as_u64().is_some_and(|n| n > 0), "{load}");
+        if load["spawn_ms"].is_u64() {
+            assert_eq!(load["pressure"], false, "{load}");
+            break;
+        }
+        assert!(Instant::now() < end, "no probe: {load}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

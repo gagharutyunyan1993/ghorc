@@ -2,7 +2,7 @@
 // says. No DOM. The memory threshold travels in MiB and is shown in GB of 1024 MiB, as the rest of
 // the window counts memory.
 
-export const FIELDS = ['slots', 'heavy_slots', 'project_limit', 'min_free_memory_mib'];
+export const FIELDS = ['slots', 'heavy_slots', 'project_limit', 'min_free_memory_mib', 'max_processes', 'max_spawn_ms'];
 
 const unit = (name) => (name === 'min_free_memory_mib' ? 1024 : 1);
 // Rounded down: the largest value shown must still be accepted.
