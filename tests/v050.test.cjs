@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { runScript, isDeny, tmpProject, sid, TEST_TMP, killTree, binLacks } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, sid, TEST_TMP, binLacks } = require('./helpers.cjs');
 
 const ROOT = path.join(__dirname, '..');
 const read = (s, cwd, file, extra = {}) => ({
@@ -70,7 +70,7 @@ test('#2 watchdog.cjs --stop kills the project watchdog and removes the pid and 
     const again = runScript('watchdog.cjs', '', { args: ['--stop', '--project-root', proj], env: { GHORC_TMP: dir } });
     assert.match(again.out, /no watchdog running/);
   } finally {
-    killTree(child.pid);
+    child.kill(); // never by pid: the pid of an exited child is reused
     if (old === undefined) delete process.env.GHORC_TMP;
     else process.env.GHORC_TMP = old;
     fs.rmSync(dir, { recursive: true, force: true });

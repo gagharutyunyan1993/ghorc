@@ -138,13 +138,18 @@ function bareProject() {
   return dir;
 }
 
-function killTree(pid) {
+// A pid from a file may have been given to another process since (Windows reuses pids fast): killing it would end a hook of a
+// neighbour test file with exit code 1. Only the process created shortly before the file's startedAt is that watchdog.
+function isWatchdog(pid, startedAt) {
   try {
-    if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
-    else process.kill(pid);
+    process.kill(pid, 0);
   } catch {
-    /* gone */
+    return false;
   }
+  if (process.platform !== 'win32') return true;
+  const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `([DateTimeOffset](Get-Process -Id ${Number(pid)}).StartTime).ToUnixTimeMilliseconds()`], { encoding: 'utf8', windowsHide: true });
+  const created = Number(String(r.stdout).trim());
+  return created > startedAt - 60000 && created < startedAt + 2000;
 }
 
 // Every watchdog-<hash>.pid in a tmp dir: JSON { pid } or a bare number.
@@ -158,9 +163,10 @@ function stopWatchdogs(dir) {
   for (const f of names) {
     try {
       const raw = fs.readFileSync(path.join(dir, f), 'utf8');
-      let pid = Number(raw);
-      if (!pid) pid = Number(JSON.parse(raw).pid);
-      if (pid) killTree(pid);
+      const info = JSON.parse(raw);
+      const pid = Number(info.pid || info);
+      const startedAt = Number(info.startedAt) || fs.statSync(path.join(dir, f)).mtimeMs;
+      if (pid && isWatchdog(pid, startedAt)) process.kill(pid);
     } catch {
       /* gone */
     }
@@ -190,4 +196,4 @@ function sid() {
   return id;
 }
 
-module.exports = { HOOK_BIN, AGENT_ENV, binLacks, binSeam, binGarbage, killTree, stopWatchdogs, runScript, isDeny, tmpProject, bareProject, ctxPath, sid, TEST_TMP, TEST_ROOT };
+module.exports = { HOOK_BIN, AGENT_ENV, binLacks, binSeam, binGarbage, stopWatchdogs, runScript, isDeny, tmpProject, bareProject, ctxPath, sid, TEST_TMP, TEST_ROOT };
