@@ -96,7 +96,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             heavy: 0,
             by_project: BTreeMap::new(),
             free_mib: None,
-            pressed: self.pressed(),
+            pressed: self.load().is_some_and(|l| l.pressure),
         };
         let mut reserved = 0u64;
         let mut live = BTreeSet::new();
@@ -149,13 +149,13 @@ impl<S: Store, E: Executor> Core<S, E> {
         let mut l = self.host.load()?;
         l.max_processes = self.opts.max_processes;
         l.max_spawn_ms = self.opts.max_spawn_ms;
-        l.pressure = (l.max_processes > 0 && l.processes >= l.max_processes)
+        // Held from the limit on, let go only 5 % below it: the count jitters.
+        let max = l.max_processes;
+        let floor = max - if self.crowded.get() { max / 20 } else { 0 };
+        self.crowded.set(max > 0 && l.processes >= floor);
+        l.pressure = self.crowded.get()
             || (l.max_spawn_ms > 0 && l.spawn_ms.is_some_and(|ms| ms >= l.max_spawn_ms));
         Some(l)
-    }
-
-    fn pressed(&self) -> bool {
-        self.load().is_some_and(|l| l.pressure)
     }
 
     /// Why `item` cannot start now, in the order the reasons are reported: machine slots, the
@@ -220,7 +220,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 if started {
                     usage.take(&item);
                     // The start itself was measured: a slow one holds the rest back.
-                    usage.pressed = self.pressed();
+                    usage.pressed = self.load().is_some_and(|l| l.pressure);
                 }
                 continue;
             };

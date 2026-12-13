@@ -10,7 +10,7 @@ const answer = {
     heavy_slots: { value: 1, source: 'default' },
     project_limit: { value: 3, source: 'saved' },
     min_free_memory_mib: { value: 24576, source: 'default' },
-    max_processes: { value: 1400, source: 'default' },
+    max_processes: { value: 1500, source: 'default' },
     max_spawn_ms: { value: 1000, source: 'default' },
   },
   memory_total_mib: 65277,
@@ -20,7 +20,7 @@ const typed = () => Object.fromEntries(fields(answer, strings).map((f) => [f.nam
 test('the fields: GB for memory, the source in words, a start flag is read only', () => {
   const shown = fields(answer, strings);
   assert.deepEqual(shown.map((f) => f.name), FIELDS);
-  assert.deepEqual(shown.map((f) => f.value), ['16', '1', '3', '24', '1400', '1000']);
+  assert.deepEqual(shown.map((f) => f.value), ['16', '1', '3', '24', '1500', '1000']);
   assert.deepEqual(shown.map((f) => f.locked), [true, false, false, false, false, false]);
   assert.equal(shown[0].note, strings['settings.source.flag']);
   assert.equal(shown[2].note, strings['settings.source.saved']);

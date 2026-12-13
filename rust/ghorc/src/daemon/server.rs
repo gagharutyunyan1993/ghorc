@@ -16,9 +16,9 @@ use windows_sys::Win32::System::Threading::CreateMutexW;
 use super::alarm::Alarm;
 use super::awake::{KeepAwake, keep_awake, system_call};
 use super::check::now_ms;
-use super::core::{Core, CoreOptions, Host};
+use super::core::{Core, CoreOptions, Host, MAX_PROCESSES, MAX_SPAWN_MS};
 use super::exec;
-use super::host::{SystemHost, probe_if_due};
+use super::host::{PROBE_EVERY, SystemHost, probe_if_due};
 use super::real::{self, RealExec};
 use super::store_sqlite::SqliteStore;
 use super::svclog::ServiceLog;
@@ -336,12 +336,8 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         min_free_memory_mib: o
             .min_free_memory_mib
             .unwrap_or(CoreOptions::default().min_free_memory_mib),
-        max_processes: o
-            .max_processes
-            .unwrap_or(CoreOptions::default().max_processes),
-        max_spawn_ms: o
-            .max_spawn_ms
-            .unwrap_or(CoreOptions::default().max_spawn_ms),
+        max_processes: o.max_processes.unwrap_or(MAX_PROCESSES),
+        max_spawn_ms: o.max_spawn_ms.unwrap_or(MAX_SPAWN_MS),
         stuck_after_s: o.stuck_after_s,
         idle_after_s: o.idle_after_s,
         ..CoreOptions::default()
@@ -367,11 +363,11 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
     let drained = Arc::new(AtomicBool::new(false));
     let quit = Arc::new(AtomicBool::new(false));
     // On its own thread: a process start may hang, the clock of the service must not.
-    let done = quit.clone();
+    let (done, probe_log) = (quit.clone(), log.clone());
     std::thread::spawn(move || {
         while !done.load(Ordering::SeqCst) {
-            probe_if_due();
-            std::thread::sleep(CLOCK);
+            let failed = probe_if_due().map(|e| probe_log.line(&format!("no probe: {e}")));
+            std::thread::sleep(failed.map_or(CLOCK, |()| PROBE_EVERY));
         }
     });
     let clockwork = {

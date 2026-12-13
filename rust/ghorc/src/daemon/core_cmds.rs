@@ -594,6 +594,8 @@ impl<S: Store, E: Executor> Core<S, E> {
         for (name, value) in &asked {
             self.opts.put_limit(name, *value);
         }
+        // A new limit of processes is judged afresh, without the band of the old one.
+        (self.crowded).set(self.crowded.get() && !asked.contains_key("max_processes"));
         if let Some(&threshold) = asked.get("min_free_memory_mib") {
             self.min_free_mib = threshold;
         }

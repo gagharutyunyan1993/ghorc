@@ -112,7 +112,7 @@
       "handles": 512000,
       "commit_percent": 41,
       "spawn_ms": 11,
-      "max_processes": 1400,
+      "max_processes": 1500,
       "max_spawn_ms": 1000,
       "pressure": false
     },

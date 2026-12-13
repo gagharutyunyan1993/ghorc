@@ -17,7 +17,7 @@ use crate::proto::Load;
 use crate::run;
 
 /// A probe starts no sooner than this after the last measurement.
-const PROBE_EVERY: Duration = Duration::from_secs(60);
+pub const PROBE_EVERY: Duration = Duration::from_secs(60);
 /// A probe not over in this time counts as one that took it; the largest `max_spawn_ms`.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -39,12 +39,10 @@ fn spawns() -> MutexGuard<'static, Spawns> {
 }
 
 impl Spawns {
-    fn record(&mut self, took: Duration) {
-        self.last = Some((Instant::now(), took));
-    }
-
     fn ms(&self) -> Option<u64> {
-        let last = self.last.map(|(_, took)| took);
+        // A measurement two periods old says nothing: no probe replaced it.
+        let fresh = self.last.filter(|(at, _)| at.elapsed() < 2 * PROBE_EVERY);
+        let last = fresh.map(|(_, took)| took);
         let slowest = last.max(self.probing.map(|at| at.elapsed()));
         slowest.map(|t| t.as_millis() as u64)
     }
@@ -52,51 +50,49 @@ impl Spawns {
 
 /// The process of an attempt took `took` to start.
 pub fn record_spawn(took: Duration) {
-    spawns().record(took);
+    spawns().last = Some((Instant::now(), took));
 }
 
-/// Starts a process of our own if nothing was measured for `PROBE_EVERY`.
-pub fn probe_if_due() {
+/// Starts a process of our own if nothing was measured for `PROBE_EVERY`. The answer is why it
+/// could not be done: nothing is measured then.
+pub fn probe_if_due() -> Option<std::io::Error> {
     {
         let mut s = spawns();
         if s.last.is_some_and(|(at, _)| at.elapsed() < PROBE_EVERY) {
-            return;
+            return None;
         }
         s.probing = Some(Instant::now());
     }
     let exe = std::env::current_exe().unwrap_or_default();
     let took = probe(&exe.with_file_name("ghorcd.exe"));
-    let mut s = spawns();
-    s.probing = None;
-    if let Some(took) = took {
-        s.record(took);
-    }
+    spawns().probing = None;
+    took.map(record_spawn).err()
 }
 
 /// `ghorcd.exe --probe`, from the start to the exit. It is a program of the Windows subsystem:
-/// it takes no console, so no `conhost` is born with it. `None`: there is no such program,
-/// nothing is measured. Not started, not over in time or failed: `PROBE_TIMEOUT`.
-pub fn probe(program: &Path) -> Option<Duration> {
-    let from = Instant::now();
-    let child = Command::new(program)
-        .arg("--probe")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    let mut child = match child {
-        Ok(child) => child,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(_) => return Some(PROBE_TIMEOUT),
+/// it takes no console, so no `conhost` is born with it. Not over in time: `PROBE_TIMEOUT`.
+/// Not started or failed: an error, which says nothing about the machine.
+pub fn probe(program: &Path) -> std::io::Result<Duration> {
+    let (from, mut child) = {
+        // An attempt is created with its stdio inheritable under this lock: not caught by us.
+        let _spawning = run::SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut probe = Command::new(program);
+        probe.arg("--probe").stdin(Stdio::null());
+        probe.stdout(Stdio::null()).stderr(Stdio::null());
+        (Instant::now(), probe.spawn()?)
     };
     let wait = PROBE_TIMEOUT.as_millis() as u32;
     // SAFETY: the handle of our own child, open while `child` lives.
-    let over = unsafe { WaitForSingleObject(child.as_raw_handle(), wait) } == WAIT_OBJECT_0;
-    if over && child.try_wait().ok().flatten().is_some_and(|s| s.success()) {
-        return Some(from.elapsed());
+    if unsafe { WaitForSingleObject(child.as_raw_handle(), wait) } != WAIT_OBJECT_0 {
+        let _ = child.kill();
+        return Ok(PROBE_TIMEOUT);
     }
-    let _ = child.kill();
-    Some(PROBE_TIMEOUT)
+    let status = child.wait()?;
+    if !status.success() {
+        let why = format!("{}: {status}", program.display());
+        return Err(std::io::Error::other(why));
+    }
+    Ok(from.elapsed())
 }
 
 /// FILETIME (100 ns from 1601-01-01) of 1970-01-01.
@@ -203,6 +199,37 @@ mod tests {
         assert_eq!(s.ms(), Some(12));
         s.probing = Some(ago);
         assert!(s.ms().is_some_and(|ms| ms >= 3000));
+    }
+
+    /// Older than two periods: unknown, so a slow start long ago holds nothing back.
+    #[test]
+    fn an_old_measurement_is_unknown() {
+        let ago = |s: u64| Instant::now().checked_sub(Duration::from_secs(s));
+        // A machine that has not been up this long has no such moment.
+        let (Some(young), Some(old)) = (ago(100), ago(121)) else {
+            return;
+        };
+        let ms = |at| {
+            let s = Spawns {
+                last: Some((at, PROBE_TIMEOUT)),
+                probing: None,
+            };
+            s.ms()
+        };
+        assert_eq!((ms(young), ms(old)), (Some(10_000), None));
+    }
+
+    /// The probe starts under the lock of the attempts, so it cannot catch the stdio that one
+    /// of them holds inheritable (`run/win.rs`). The inheritance itself shows in no other way
+    /// without racing the two.
+    #[test]
+    fn a_probe_waits_while_an_attempt_is_being_created() {
+        let creating = run::SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        let probing = std::thread::spawn(|| probe(Path::new("C:/no/such/ghorcd.exe")));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!probing.is_finished());
+        drop(creating);
+        assert!(probing.join().unwrap().is_err());
     }
 
     #[test]

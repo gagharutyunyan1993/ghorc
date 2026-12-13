@@ -9,7 +9,7 @@
         "source": "default"
       },
       "max_processes": {
-        "value": 1400,
+        "value": 1500,
         "source": "default"
       },
       "max_spawn_ms": {

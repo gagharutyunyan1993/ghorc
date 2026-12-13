@@ -549,9 +549,9 @@ fn the_stop_event_ends_the_accept_loop() {
     use ghorc::pipe::Stop;
     use ghorc::transport::Conns;
     use std::sync::Arc;
-    let pipe = pipe_of("stop");
+    let (pipe, home) = (pipe_of("stop"), dir("svc-stop"));
     let o = ServerOptions {
-        home: dir("svc-stop"),
+        home: home.clone(),
         pipe: pipe.clone(),
         slots: Some(2),
         max_connections: 4,
@@ -570,6 +570,9 @@ fn the_stop_event_ends_the_accept_loop() {
         assert!(Instant::now() < end, "never answered");
         std::thread::sleep(Duration::from_millis(30));
     }
+    // No `ghorcd.exe` beside this test program: one line for the probe, not one per tick.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(log_of(&home).matches("no probe:").count(), 1);
     let t0 = Instant::now();
     stop.set();
     assert_eq!(serving.join().unwrap(), Ok(Exit::Stopped));
@@ -942,7 +945,9 @@ fn a_record_seen_as_finished_has_its_log_and_peaks() {
 fn the_service_measures_a_process_start() {
     let took = probe(Path::new(GHORCD)).expect("ghorcd is there");
     assert!(took < PROBE_TIMEOUT, "{took:?}");
-    assert_eq!(probe(Path::new("C:/no/such/ghorcd.exe")), None);
+    // No program or a failed one says nothing about the machine (`ping` refuses `--probe`).
+    assert!(probe(Path::new("C:/no/such/ghorcd.exe")).is_err());
+    assert!(probe(Path::new("C:/Windows/System32/PING.EXE")).is_err());
     let (home, pipe) = (dir("probe-home"), pipe_of("probe"));
     let _svc = start_at(&home, &pipe, &[], &[]);
     let end = Instant::now() + LONG;

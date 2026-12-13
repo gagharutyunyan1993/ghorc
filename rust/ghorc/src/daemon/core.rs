@@ -12,6 +12,7 @@
 //!
 //! The scheduler is in `core_sched.rs`, the commands in `core_cmds.rs`.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
@@ -30,7 +31,7 @@ pub const PROJECT_LIMIT: u32 = 3;
 /// Free memory below which no new attempt starts (plan, section 6.1): 24 GiB.
 pub const MIN_FREE_MEMORY_MIB: u64 = 24 * 1024;
 /// Processes of the machine from which no new attempt starts.
-pub const MAX_PROCESSES: u64 = 1400;
+pub const MAX_PROCESSES: u64 = 1500;
 /// A process start this slow holds new attempts back.
 pub const MAX_SPAWN_MS: u64 = 1000;
 /// `timeout_s` and `start_within_s` above this are `invalid_request` (plan, section 6.1).
@@ -53,7 +54,8 @@ pub struct CoreOptions {
     pub memory_ceiling_mib: u64,
     /// While free memory is below this, queued work waits with `memory`. 0: no such wait.
     pub min_free_memory_mib: u64,
-    /// With this many processes on the machine queued work waits with `machine_pressure`; 0: no check.
+    /// With this many processes on the machine queued work waits with `machine_pressure`, until
+    /// there are 5 % fewer than this; 0: no check.
     pub max_processes: u64,
     /// The same for a process start that took this long; 0: no check.
     pub max_spawn_ms: u64,
@@ -223,6 +225,8 @@ pub struct Core<S: Store, E: Executor> {
     pub(super) started: BTreeMap<(String, String), u64>,
     /// What the watchers (`core_watch.rs`) remember between ticks.
     pub(super) watch: WatchState,
+    /// The process count holds new work back (`Core::load`).
+    pub(super) crowded: Cell<bool>,
 }
 
 impl<S: Store, E: Executor> Core<S, E> {
@@ -283,6 +287,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             min_free_mib,
             started: BTreeMap::new(),
             watch: WatchState::default(),
+            crowded: Cell::new(false),
         };
         core.tick(now_ms)?;
         Ok(core)
