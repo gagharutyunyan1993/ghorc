@@ -70,7 +70,7 @@ const pre = (p, command, { tool = 'Bash', env = {} } = {}) =>
   runScript('tabs-guard.cjs', { hook_event_name: 'PreToolUse', tool_name: tool, session_id: p.sid, cwd: p.cwd, tool_input: { command } }, { cwd: p.cwd, env: penv(p, env) });
 const reasonOf = (r) => JSON.parse(r.out).hookSpecificOutput.permissionDecisionReason;
 const denied = (r) => {
-  assert.equal(r.code, 0);
+  assert.equal(r.code, 0, `hook exit ${r.code}, stdout: ${r.out}, stderr: ${r.err}`);
   return isDeny(r);
 };
 function allowed(r, msg) {

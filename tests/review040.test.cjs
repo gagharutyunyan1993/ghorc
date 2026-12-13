@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
-const { runScript, isDeny, tmpProject, sid, TEST_TMP, killTree, stopWatchdogs } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, sid, TEST_TMP, stopWatchdogs } = require('./helpers.cjs');
 
 process.env.CLAUDE_PROJECT_DIR = ''; // keep the developer's own project config out of validate.check
 const cmd = require('../scripts/lib/cmd.cjs');
@@ -78,7 +78,7 @@ test('R1: a running watchdog exits when the pid file names another pid', async (
     const ok = await Promise.race([exited, new Promise((r) => setTimeout(() => r(false), 8000))]);
     assert.equal(ok, true, 'the older watchdog stepped down');
   } finally {
-    killTree(child.pid);
+    child.kill(); // never by pid: the child may have exited and the pid been reused
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
@@ -104,7 +104,7 @@ test('R1: a running watchdog exits and removes its files when the project root i
     assert.equal(fs.existsSync(pidf), false, 'pid file removed');
     assert.equal(fs.existsSync(beat), false, 'heartbeat removed');
   } finally {
-    killTree(child.pid);
+    child.kill(); // never by pid: the child may have exited and the pid been reused
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
