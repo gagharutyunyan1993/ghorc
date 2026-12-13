@@ -73,14 +73,14 @@ dependencies. Exit 0 is success, 1 a refusal with a one-line reason on stderr, 2
 | `new <slug> [--size small\|light\|full]` | creates the ticket at stage `spec` (`small`: `implement`); refuses an existing slug |
 | `size <slug> full` | raises a small or light ticket: stage `spec`, gates and reviewed commit cleared |
 | `status [<slug>]` | stage, gates and task counts; without a slug, all tickets |
-| `stage <slug> <name> [--repo <dir>]` | moves the stage; refuses to skip a gate. `small`: `review` checks the size limit, untracked files included; `deliver` requires HEAD to be the reviewed commit |
+| `stage <slug> <name> [--repo <dir>]` | moves the stage; refuses to skip a gate. `small`: `review` checks the size limit, untracked files included; `deliver` requires the reviewed branch, checked out, at the reviewed commit |
 | `gate <slug> spec\|analyze` | records the owner's approval of that gate |
 | `check-plan <slug>` | checks the shape of `spec.md` and `tasks.md` (below) |
 | `profile [<slug>]` | prints `.claude/ghorc-profile.md` |
 | `branch <slug> [--id <x>]` | renders `project.branchPattern` and checks the name with git |
 | `authority record <slug> <text>` | stores the owner's approval wording for Deliver |
 | `docs-delta <slug>` | lists commits after `reviewedSha` that touch the docs the profile names |
-| `reviewed <slug> <sha> [--repo <dir>]` | sets `reviewedSha` (full 40 or 64 hex commit id) once Review accepts. `small`: needs `goal.md`, the review stage and the size limit; after Update run it again for the docs commit, whose `Docs` files do not count |
+| `reviewed <slug> <sha> [--repo <dir>]` | sets `reviewedSha` (full 40 or 64 hex commit id) once Review accepts. `small`: needs `goal.md`, the review stage and the size limit; after Update run it again for the docs commit, whose `Docs` documentation files do not count. It records the branch, so detached HEAD is refused |
 | `block <slug> <reason>`, `list` | marks a ticket blocked; lists tickets |
 
 `--repo` names the worktree where the ticket branch is checked out, when that is not the project directory. It must belong

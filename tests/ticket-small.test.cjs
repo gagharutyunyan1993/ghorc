@@ -117,7 +117,7 @@ test('small: the docs commit of Update is recorded even when it passes the file 
   assert.equal(review(p, head).code, 0);
   assert.equal(t(p, 'stage', 's1', 'update').code, 0);
   const next = commit(['docs/g.md']);
-  assert.match(t(p, 'stage', 's1', 'deliver').err, /HEAD is not reviewedSha/);
+  assert.match(t(p, 'stage', 's1', 'deliver').err, /reviewed branch is not at reviewedSha/);
   const r = t(p, 'reviewed', 's1', next);
   assert.equal(r.code, 0, r.err);
   assert.equal(t(p, 'stage', 's1', 'deliver').code, 0);
@@ -184,7 +184,7 @@ test('small: Deliver is refused when commits followed the review', () => {
   const { p, commit, head } = repo(['a']);
   assert.equal(review(p, head).code, 0);
   commit(['b', 'c', 'd', 'e', 'src/auth/x.js']);
-  assert.match(t(p, 'stage', 's1', 'deliver').err, /HEAD is not reviewedSha/);
+  assert.match(t(p, 'stage', 's1', 'deliver').err, /reviewed branch is not at reviewedSha/);
 });
 
 test('--repo: a worktree of the project repository is accepted, another repository and other commands are refused', () => {
@@ -221,4 +221,44 @@ test('small: at the second reviewed a Docs directory frees what is inside it, ot
   fs.writeFileSync(path.join(other.p, '.claude', 'ghorc-profile.md'), '## Docs\n- `docs`\n');
   assert.equal(review(other.p, other.head).code, 0);
   assert.match(t(other.p, 'reviewed', 's1', other.commit(['docsx/g.md'])).err, /4 files changed/);
+});
+
+test('small: Deliver wants the reviewed branch at reviewedSha, not any HEAD on that commit', () => {
+  const { p, git, commit, head } = repo(['a']);
+  assert.equal(review(p, head).code, 0);
+  assert.equal(status(p).reviewedBranch, 'ticket');
+  const wt = path.join(tmpProject(), 'wt');
+  git('worktree', 'add', '-q', '--detach', wt, head);
+  commit(['b', 'c', 'd', 'e', 'src/auth/x.js']);
+  assert.match(t(p, 'stage', 's1', 'deliver', '--repo', wt).err, /HEAD is detached/);
+  git('checkout', '-q', '--detach', head);
+  assert.match(t(p, 'stage', 's1', 'deliver').err, /HEAD is detached/);
+  assert.match(t(p, 'reviewed', 's1', head).err, /HEAD is detached/);
+  git('checkout', '-q', '-b', 'other');
+  assert.match(t(p, 'stage', 's1', 'deliver').err, /other is not the reviewed branch ticket/);
+  git('checkout', '-q', 'ticket');
+  assert.match(t(p, 'stage', 's1', 'deliver').err, /not at reviewedSha/);
+});
+
+test('small: a status.json without a reviewed branch wants reviewed again before Deliver', () => {
+  const { p, head } = repo(['a']);
+  assert.equal(review(p, head).code, 0);
+  const st = status(p);
+  delete st.reviewedBranch;
+  fs.writeFileSync(ticketFile(p, 'status.json'), JSON.stringify(st));
+  assert.match(t(p, 'stage', 's1', 'deliver').err, /no reviewed branch is recorded; run "reviewed s1 <sha>" again/);
+  assert.equal(t(p, 'reviewed', 's1', head).code, 0);
+  assert.equal(t(p, 'stage', 's1', 'deliver').code, 0);
+});
+
+test('small: a Docs entry frees documentation files only, never code', () => {
+  const six = (dir, ext) => [1, 2, 3, 4, 5, 6].map((n) => `${dir}/${n}.${ext}`);
+  for (const [dir, ext, code] of [['src', 'js', 1], ['docs', 'md', 0]]) {
+    const { p, commit, head } = repo(['a']);
+    fs.writeFileSync(path.join(p, '.claude', 'ghorc-profile.md'), `## Docs\n- ${dir}\n`);
+    assert.equal(review(p, head).code, 0);
+    const r = t(p, 'reviewed', 's1', commit(six(dir, ext)));
+    assert.equal(r.code, code, `${dir}: ${r.err}`);
+    if (code) assert.match(r.err, /7 files changed/);
+  }
 });
