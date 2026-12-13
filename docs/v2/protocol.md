@@ -198,7 +198,8 @@ ghorc не знает предмета работы проекта. `project`, `
 Снимок для табло (`docs/v2/samples/status.response.json`):
 
 - `daemon` — `{version, proto, pid, started_at, state, restarts_24h}`, `state` — `running` или `draining`;
-  `restarts_24h` — сколько раз демон стартовал за последние 24 ч, включая этот старт.
+  `restarts_24h` — сколько раз за последние 24 ч демон стартовал после падения; норма — 0. Плановый перезапуск
+  (прежний экземпляр принял `drain`) и перезагрузка машины падением не считаются, первый старт тоже.
 - `machine?` — `{cpu_percent, memory_used_mib, memory_total_mib}`: CPU и память всей машины.
 - `load?` — процессы и время запуска процесса против их пределов (раздел 4.8).
 - `slots` — `{total, used, cpu_budget_percent, heavy: {total, holders}}`. `used` считает попытки в `starting` и

@@ -94,6 +94,8 @@ impl SqliteStore {
         db(conn.pragma_update(None, "journal_size_limit", 0))?;
         crash_point();
         let epoch = Self::migrate(&conn, now_ms)?;
+        // Added after 2.0.2 to schema 1, which that build still reads: made at every open.
+        db(conn.execute_batch("CREATE TABLE IF NOT EXISTS crashes(id PRIMARY KEY, data)"))?;
         crash_point();
         Ok(SqliteStore {
             conn,
@@ -446,10 +448,10 @@ impl Store for SqliteStore {
         self.write(sql, [int(n), int(at_ms)]).map(|_| ())
     }
 
-    fn starts_since(&self, ms: u64) -> Result<u32> {
-        let sql = "SELECT COUNT(*) FROM starts WHERE at_ms >= ?1";
-        let n: i64 = db(self.conn.query_row(sql, [int(ms)], |r| r.get(0)))?;
-        Ok(n as u32)
+    fn last_start(&self) -> Result<Option<u64>> {
+        let sql = "SELECT MAX(at_ms) FROM starts";
+        let at: Option<i64> = db(self.conn.query_row(sql, [], |r| r.get(0)))?;
+        Ok(at.map(|at| at as u64))
     }
 
     fn saved_limits(&self) -> Result<BTreeMap<String, u64>> {

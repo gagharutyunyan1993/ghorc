@@ -25,7 +25,7 @@ function setup() {
 }
 
 const status = (over = {}) => ({
-  daemon: { state: 'running', restarts_24h: 1 },
+  daemon: { state: 'running', restarts_24h: 0 },
   runs: { queued: 0, starting: 0, running: 0 },
   alerts: [],
   latest_seq: 10,
@@ -164,7 +164,7 @@ test('finished runs do not count: the list asks for the active states only', asy
     { project: 'p', run_id: 'a', state: 'running', deadline_at: at(5) },
     { project: 'p', run_id: 'b', state: 'finished', deadline_at: at(240) },
   ];
-  const draining = { state: 'draining', restarts_24h: 1 };
+  const draining = { state: 'draining', restarts_24h: 0 };
   world.answers.status = () => ({ ok: true, result: status({ daemon: draining }) });
   world.answers.list = ({ states }) => ({
     ok: true,

@@ -490,7 +490,7 @@ fn killed_in(name: &str, phase: Option<&str>, min: usize, reason: &str) {
     );
     assert_eq!(
         rpc(&pipe, "status", json!({}))["result"]["daemon"]["restarts_24h"],
-        2
+        1
     );
     drop(again);
 }

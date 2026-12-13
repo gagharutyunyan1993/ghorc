@@ -272,8 +272,8 @@ impl Store for MemoryStore {
         Ok(())
     }
 
-    fn starts_since(&self, ms: u64) -> Result<u32> {
-        Ok(self.state.starts.iter().filter(|(_, at)| *at >= ms).count() as u32)
+    fn last_start(&self) -> Result<Option<u64>> {
+        Ok(self.state.starts.iter().map(|(_, at)| *at).max())
     }
 
     fn saved_limits(&self) -> Result<BTreeMap<String, u64>> {

@@ -26,7 +26,7 @@ use crate::proto::*;
 
 /// A full record stays this long after `finished_at`; so does the mark of a closed key.
 pub const KEEP_MS: u64 = 30 * 24 * 3600 * 1000;
-/// Daemon starts are remembered this long (`restarts_24h`).
+/// Daemon starts are remembered this long, and `restarts_24h` counts the crashes of this long.
 pub const START_KEEP_MS: u64 = 24 * 3600 * 1000;
 /// A queued run waits at most this long, whatever `start_within_s` says (plan, section 6.1):
 /// the store never keeps a deadline further off than seven days.
@@ -263,6 +263,8 @@ pub enum Doc {
     Engines,
     Sessions,
     Alerts,
+    /// Start number -> moment of a start that followed a crash.
+    Crashes,
 }
 
 impl Doc {
@@ -272,6 +274,7 @@ impl Doc {
             Doc::Engines => "engines",
             Doc::Sessions => "sessions",
             Doc::Alerts => "alerts",
+            Doc::Crashes => "crashes",
         }
     }
 }
@@ -412,10 +415,9 @@ pub trait Store: Sized {
     fn doc_put(&mut self, doc: Doc, id: &str, text: &str) -> Result<()>;
     fn doc_del(&mut self, doc: Doc, id: &str) -> Result<bool>;
 
-    /// Remembers a daemon start (number `n`) and forgets the ones older than a day. Use
-    /// `add_start`.
+    /// Remembers a daemon start (number `n`) and forgets the ones older than a day.
     fn write_start(&mut self, n: u64, at_ms: u64) -> Result<()>;
-    fn starts_since(&self, ms: u64) -> Result<u32>;
+    fn last_start(&self) -> Result<Option<u64>>;
 
     /// The limits `set_limits` saved (name of `LIMITS` -> value).
     fn saved_limits(&self) -> Result<BTreeMap<String, u64>>;
@@ -496,11 +498,6 @@ pub trait Store: Sized {
             }
             s.write_event(event)
         })
-    }
-
-    /// Remembers a daemon start, as one transaction.
-    fn add_start(&mut self, n: u64, at_ms: u64) -> Result<()> {
-        self.atomic(|s| s.write_start(n, at_ms))
     }
 
     /// Writes the next event and returns its `seq`. The counter and the event are one
@@ -730,10 +727,23 @@ pub trait Store: Sized {
     /// written before: `cancelled`, as `finish_run` does; else with an outcome decided before:
     /// that outcome), a queued run past
     /// `start_within_s` -> `expired`; `finished_at` is `now_ms`. Other queued runs stay.
-    fn start_daemon(&mut self, now_ms: u64) -> Result<DaemonStart> {
+    ///
+    /// The start follows a crash unless there was no instance before, that instance began a
+    /// `drain` (2.0.2 writes the same event), or it started before the machine did (`boot_ms`).
+    fn start_daemon(&mut self, now_ms: u64, boot_ms: u64) -> Result<DaemonStart> {
         self.atomic(|s| {
             let start_no = s.bump(Counter::Start)?;
-            s.add_start(start_no, now_ms)?;
+            if let Some(last) = s.last_start()?.filter(|at| *at >= boot_ms) {
+                // An event this build cannot read never keeps the service down.
+                let events = s.events_after(0, usize::MAX).unwrap_or_default();
+                let state = DaemonState::Draining;
+                let drain = EventBody::DaemonState { state };
+                let drained = |e: &Event| e.body == drain && parse_rfc3339(&e.at) >= Some(last);
+                if !events.iter().any(drained) {
+                    s.doc_put(Doc::Crashes, &start_no.to_string(), &now_ms.to_string())?;
+                }
+            }
+            s.write_start(start_no, now_ms)?;
             let mut out = DaemonStart {
                 start_no,
                 interrupted: 0,
@@ -777,9 +787,11 @@ pub trait Store: Sized {
         })
     }
 
-    /// Daemon starts in the last 24 hours, this one included.
+    /// Crashes of the daemon in the last 24 hours; a planned restart is none.
     fn restarts_24h(&self, now_ms: u64) -> Result<u32> {
-        self.starts_since(now_ms.saturating_sub(START_KEEP_MS))
+        let since = now_ms.saturating_sub(START_KEEP_MS);
+        let all = self.doc_all(Doc::Crashes)?;
+        Ok(all.iter().filter(|t| t.parse().ok() >= Some(since)).count() as u32)
     }
 
     /// Cleanup: a full record older than 30 days after `finished_at` goes, and so does the

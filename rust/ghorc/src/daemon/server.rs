@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 
 use super::alarm::Alarm;
@@ -340,6 +341,8 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         max_spawn_ms: o.max_spawn_ms.unwrap_or(MAX_SPAWN_MS),
         stuck_after_s: o.stuck_after_s,
         idle_after_s: o.idle_after_s,
+        // SAFETY: no arguments, no preconditions.
+        boot_ms: clock.now().saturating_sub(unsafe { GetTickCount64() }),
         ..CoreOptions::default()
     };
     let alarm_cmd = o.alarm_cmd.clone().unwrap_or_else(default_alarm_cmd);

@@ -10,7 +10,7 @@ const t = (key, values) => fill(s[key], values);
 const NOW = Date.parse('2026-12-11T15:20:00.000Z');
 const ago = (min) => new Date(NOW - min * 60_000).toISOString();
 
-function snapshot({ alerts = [], sessions = [], running = 0, queued = 0, state = 'running', restarts = 1, engines = [] } = {}) {
+function snapshot({ alerts = [], sessions = [], running = 0, queued = 0, state = 'running', restarts = 0, engines = [] } = {}) {
   return {
     daemon: { state, restarts_24h: restarts },
     runs: { queued, starting: 0, running, silent: 0 },
@@ -57,7 +57,7 @@ test('attention: a silent run', () => {
   const text = t('problem.run_silent', { project: 'vids', task: 'links', minutes: 12 });
   assert.equal(v.tooltip, `${s['head.attention']}. ${text} ${t('tip.waitingCount.one', { count: 1 })}`);
   assert.equal(v.now, t('menu.now', { word: s['word.attention'] }));
-  assert.equal(at(snapshot({ restarts: 2 })).v.icon, 'attention');
+  assert.equal(at(snapshot({ restarts: 1 })).v.icon, 'attention', 'one crash is yellow');
 });
 
 test('stall: idle engine with the alarm sent, stuck queue, lost engine, restarts', () => {
@@ -73,7 +73,7 @@ test('stall: idle engine with the alarm sent, stuck queue, lost engine, restarts
   const engine = (min) => [{ project: 'docs', last_heartbeat_at: ago(min) }];
   assert.equal(at(snapshot({ alerts: [missed], engines: engine(3) })).v.icon, 'attention');
   assert.equal(at(snapshot({ alerts: [missed], engines: engine(4) })).v.icon, 'stall');
-  assert.equal(at(snapshot({ restarts: 3 })).v.icon, 'stall');
+  assert.equal(at(snapshot({ restarts: 2 })).v.icon, 'stall', 'two crashes are red');
 });
 
 test('attention keeps "waits for you" when the alarm was sent; the count is declined', () => {

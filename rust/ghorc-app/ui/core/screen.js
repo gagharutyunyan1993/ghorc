@@ -284,7 +284,7 @@ function machine(snapshot, since, t) {
       ? fill(t['machine.closing'], { time: clock(since ?? started) })
       : fill(t['machine.serviceValue'], started),
     shortValue: closing ? null : fill(t['machine.serviceShort'], started),
-    warn: closing || daemon.restarts_24h > 1,
+    warn: closing || daemon.restarts_24h > 0,
   });
   return items;
 }

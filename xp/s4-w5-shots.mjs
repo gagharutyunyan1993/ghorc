@@ -69,7 +69,7 @@ function mock(scenario, strings) {
       sessions: [], alerts: [],
       engines: [engine('vids', 30, 0, 0), engine('docs', 10, 0, 0), engine('notes', 0, 0, 0, 'stopping')],
       slots: { total: 4, used: 0, heavy: { total: 1, holders: [] } },
-      machine: { cpu_percent: 3, memory_used_mib: 3072, memory_total_mib: 32768 }, started: at(17, 50), restarts: 1,
+      machine: { cpu_percent: 3, memory_used_mib: 3072, memory_total_mib: 32768 }, started: at(17, 50), restarts: 0,
     },
   }[scenario];
 

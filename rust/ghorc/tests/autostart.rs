@@ -49,6 +49,12 @@ impl Drop for Svc {
     }
 }
 
+/// Ends the service with no `drain`: the next start follows a crash.
+fn crash(mut svc: Svc) {
+    svc.0.kill().expect("kill the service");
+    svc.0.wait().expect("the service is gone");
+}
+
 fn start(home: &Path, pipe: &str) -> Svc {
     let mut c = Command::new(GHORCD);
     let home = home.to_string_lossy();
@@ -137,13 +143,18 @@ fn a_dead_or_crashing_service_is_told_once_an_hour_and_a_calm_one_is_not() {
     rig.check();
     assert_eq!(api.count(), 2);
 
-    // One start in 24 hours is calm: nothing is called.
+    // A start with no crash before it is calm: nothing is called.
     std::fs::remove_file(rig.stamp()).unwrap();
     let svc = start(home, &rig.pipe);
     rig.check();
     assert_eq!(api.count(), 2, "a calm service was told");
-    // A second start (a crash loop) is told.
+    // Nor is a planned restart: a `drain`, then a start.
     drop(svc);
+    let svc = start(home, &rig.pipe);
+    rig.check();
+    assert_eq!(api.count(), 2, "a planned restart was told");
+    // A start after a kill (a crash) is told.
+    crash(svc);
     let _svc = start(home, &rig.pipe);
     rig.check();
     assert_eq!(api.count(), 3);
@@ -155,18 +166,18 @@ fn a_dead_or_crashing_service_is_told_once_an_hour_and_a_calm_one_is_not() {
 }
 
 #[test]
-fn a_crash_loop_is_told_once_per_growth_of_the_starts() {
+fn a_crash_loop_is_told_once_per_growth_of_the_crashes() {
     let rig = Rig::new("loop");
-    drop(start(&rig.home, &rig.pipe));
+    crash(start(&rig.home, &rig.pipe));
     let _svc = start(&rig.home, &rig.pipe);
     rig.check();
     assert_eq!(rig.api.count(), 1);
-    // Two hours on, the same two starts: nothing new to tell.
+    // Two hours on, the same crash: nothing new to tell.
     rig.age_stamp();
     rig.check();
-    assert_eq!(rig.api.count(), 1, "the same starts were told again");
-    // A third start is told, once.
-    drop(_svc);
+    assert_eq!(rig.api.count(), 1, "the same crash was told again");
+    // A second crash is told, once.
+    crash(_svc);
     let _svc = start(&rig.home, &rig.pipe);
     rig.age_stamp();
     rig.check();

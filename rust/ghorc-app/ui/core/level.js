@@ -71,7 +71,7 @@ function read(state, now) {
   const sessions = (snapshot.sessions ?? []).filter((s) => s.status !== 'ended' && s.status !== 'lost');
   const problems = (snapshot.alerts ?? []).map((a) => problem(a, snapshot, tasks, now));
   const restarts = snapshot.daemon.restarts_24h;
-  if (restarts > 1) problems.push({ kind: 'restarts', red: restarts >= 3, count: restarts });
+  if (restarts > 0) problems.push({ kind: 'restarts', red: restarts >= 2, count: restarts });
   problems.sort((a, b) => Number(b.red) - Number(a.red));
   const runs = snapshot.runs;
   const draining = snapshot.daemon.state === 'draining';

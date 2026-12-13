@@ -64,6 +64,8 @@ pub struct CoreOptions {
     pub stuck_after_s: u64,
     /// An engine that reports ready work and has none for this long is `engine_idle`.
     pub idle_after_s: u64,
+    /// When the machine booted (Unix ms): a start before it did not end in a crash.
+    pub boot_ms: u64,
     /// Names of `LIMITS` given by a start flag: the saved value does not replace them.
     pub pinned: Vec<&'static str>,
 }
@@ -99,6 +101,7 @@ impl Default for CoreOptions {
             time_cap_s: TIME_CAP_S,
             stuck_after_s: 60,
             idle_after_s: 600,
+            boot_ms: 0,
             pinned: Vec::new(),
         }
     }
@@ -259,7 +262,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 }
             }
         }
-        let boot = store.start_daemon(now_ms)?;
+        let boot = store.start_daemon(now_ms, opts.boot_ms)?;
         let mut min_free_mib = opts.min_free_memory_mib;
         // A threshold over half of the memory would hold every attempt and lease back for good;
         // a saved one is the owner's word and stands as it is.
