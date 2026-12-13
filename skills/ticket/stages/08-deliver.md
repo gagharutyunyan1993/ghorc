@@ -7,7 +7,9 @@ Goal: push the reviewed commits and open the request, only after the owner has s
 - No project file or no recorded `reviewedSha`: go back to Review.
 
 ## Pre-check
-1. `ticket.cjs stage <slug> deliver`.
+1. `ticket.cjs stage <slug> deliver`. Small ticket: it refuses unless HEAD is `reviewedSha` (`--repo <dir>` when the
+   ticket branch is in another worktree); after a docs commit of Update run `ticket.cjs reviewed <slug> <HEAD>` first,
+   a product commit goes back to Review.
 2. Check that `git rev-parse HEAD` equals `reviewedSha`. If not, `git diff --stat <reviewedSha>..HEAD` shows what is
    unreviewed: a product file means back to Review on that diff; a document file is fine only if Update recorded it
    (then commit it and record the new HEAD with `ticket.cjs reviewed`).

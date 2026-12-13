@@ -43,7 +43,8 @@ Off by default. With `ticket.small: true` a change of at most 3 files, none unde
 `goal.md` (goal, criteria `A1`..., files, checks), then implement, review, update, deliver. Spec, Plan, Tasks, Analyze
 and both gates are left out, because for such changes they cost more than they find. Review and the approval before
 any push stay as they are. The script, not the lead's judgement, holds the boundary: `stage <slug> review` and
-`reviewed` diff the branch against its base and refuse a larger or critical change, and `size <slug> full` then returns
+`reviewed` diff the branch against its base and refuse a larger or critical change (paths are read from the project root,
+also when the project is a subdirectory of the repository), `stage <slug> deliver` requires HEAD to be the reviewed commit, and `size <slug> full` then returns
 the ticket to Spec. Turn the key off to get the old behaviour for new tickets; tickets already small stay small.
 
 ## Where the state lives
@@ -72,15 +73,18 @@ dependencies. Exit 0 is success, 1 a refusal with a one-line reason on stderr, 2
 | `new <slug> [--size small\|light\|full]` | creates the ticket at stage `spec` (`small`: `implement`); refuses an existing slug |
 | `size <slug> full` | raises a small or light ticket: stage `spec`, gates and reviewed commit cleared |
 | `status [<slug>]` | stage, gates and task counts; without a slug, all tickets |
-| `stage <slug> <name>` | moves the stage; refuses to skip a gate |
+| `stage <slug> <name> [--repo <dir>]` | moves the stage; refuses to skip a gate. `small`: `review` checks the size limit, untracked files included; `deliver` requires HEAD to be the reviewed commit |
 | `gate <slug> spec\|analyze` | records the owner's approval of that gate |
 | `check-plan <slug>` | checks the shape of `spec.md` and `tasks.md` (below) |
 | `profile [<slug>]` | prints `.claude/ghorc-profile.md` |
 | `branch <slug> [--id <x>]` | renders `project.branchPattern` and checks the name with git |
 | `authority record <slug> <text>` | stores the owner's approval wording for Deliver |
 | `docs-delta <slug>` | lists commits after `reviewedSha` that touch the docs the profile names |
-| `reviewed <slug> <sha>` | sets `reviewedSha` (full 40 or 64 hex commit id) once Review accepts |
+| `reviewed <slug> <sha> [--repo <dir>]` | sets `reviewedSha` (full 40 or 64 hex commit id) once Review accepts. `small`: needs `goal.md`, the review stage and the size limit; after Update run it again for the docs commit, whose `Docs` files do not count |
 | `block <slug> <reason>`, `list` | marks a ticket blocked; lists tickets |
+
+`--repo` names the worktree where the ticket branch is checked out, when that is not the project directory. It must belong
+to the same git repository; other subcommands do not take it.
 
 `check-plan` requires acceptance ids `A1`, `A2`, ... in `spec.md`; in `tasks.md` a `## Tn` block per task, each with
 `Files:`, `Acceptance:` and `Depends on:` lines, a `## Waves` section, an acceptance id cited by every task, and no

@@ -1,6 +1,6 @@
 ---
 name: ticket
-description: Take a non-trivial ticket (bug or feature) from spec to a delivered change request in eight stages, with owner gates after Spec and Analyze and an approval before any push. Use when work needs a written spec and several tasks, not for small edits.
+description: Take a ticket (bug or feature) from spec to a delivered change request in eight stages, with owner gates after Spec and Analyze and approval before any push. Use for work that needs a written spec; with ticket.small on, also for up to 3 non-critical files.
 argument-hint: "[<id or title>] [--small|--light|--full] [--resume <slug>]"
 ---
 # Ticket pipeline
@@ -57,8 +57,9 @@ starts at `implement`.
 - Code: `stages/05-implement.md`, "Small ticket". Review: `stages/06-review.md`, unchanged, the full engine, with
   `goal.md` wherever it names `spec.md`. Update and Deliver are unchanged, with the files of `goal.md` as the list.
 - `stage <slug> review` and `reviewed` measure the branch against its base and refuse more than 3 files or a critical
-  path. Then run `size <slug> full`, tell the owner why, and go on from Spec; the code already written stays on the
-  branch as material. Pass `--repo <dir>` when the ticket branch is checked out in another worktree.
+  path; `reviewed` also needs `goal.md` and the review stage, and `stage <slug> deliver` needs HEAD to be `reviewedSha`.
+  On a size or path refusal run `size <slug> full`, tell the owner why, and go on from Spec; the code already written
+  stays on the branch as material. Pass `--repo <dir>` when the ticket branch is checked out in another worktree.
 - Deliver still needs the owner's approval, recorded with `authority record`, and does not run under
   `unattended.enabled`.
 
