@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.1 - 2026-12-13
+
+### Added
+- A "Settings" screen in the window and `ghorc config`: tasks at once in total, heavy checks at once, tasks of one
+  project at once, and memory to keep free. The service saves them and applies them at once; running tasks are not
+  interrupted.
+
+### Fixed
+- A window restarted by `ghorc update` kept the output pipe of the calling command open.
+- Saved limits that are damaged or out of bounds no longer stop the service from starting.
+
 ## 2.0.0 - 2026-12-13
 
 First stable release of ghorc 2.0, for Windows 11 only. Since 2.0.0-rc.2 only texts of the window changed: an empty
