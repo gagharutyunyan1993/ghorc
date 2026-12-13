@@ -79,7 +79,7 @@ test('R1: a running watchdog exits when the pid file names another pid', async (
     assert.equal(ok, true, 'the older watchdog stepped down');
   } finally {
     child.kill(); // never by pid: the child may have exited and the pid been reused
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 });
 
@@ -105,7 +105,7 @@ test('R1: a running watchdog exits and removes its files when the project root i
     assert.equal(fs.existsSync(beat), false, 'heartbeat removed');
   } finally {
     child.kill(); // never by pid: the child may have exited and the pid been reused
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 });
 

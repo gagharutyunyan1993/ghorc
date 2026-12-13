@@ -473,7 +473,7 @@ test('F7: the watchdog writes a JSON pid file and a heartbeat per project, and r
       child.kill(); // never by pid: the pid of an exited child is reused
     }
   } finally {
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 });
 

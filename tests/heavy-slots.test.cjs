@@ -22,10 +22,17 @@ test('the exit code of the command passes through, and the slot is released on a
 
 test('the claim holds { session, pid, ts, heartbeat, minutes, label } and the heartbeat is refreshed while it runs', async () => {
   const w = world({ slots: 1 });
-  const a = w.wrapAsync(['run', '--label', 'full check', '--session', 'sess-A', ...sleepNode(4000)], { env: { GHORC_SLOT_HEARTBEAT_MS: '100' } });
+  // the command runs until the test creates the stop file (30 s at most), so a busy machine cannot end it before a beat
+  const stop = path.join(w.tmp, 'stop');
+  const prog = `setInterval(()=>{if(require('fs').existsSync(${JSON.stringify(stop)}))process.exit(0)},50);setTimeout(()=>process.exit(0),30000)`;
+  const a = w.wrapAsync(['run', '--label', 'full check', '--session', 'sess-A', '--', process.execPath, '-e', prog], { env: { GHORC_SLOT_HEARTBEAT_MS: '100' } });
   const first = await waitClaim(w.file(1));
-  await wait(500);
-  const second = JSON.parse(fs.readFileSync(w.file(1), 'utf8'));
+  let second = first;
+  for (const end = Date.now() + 20000; !(second.heartbeat > first.heartbeat) && Date.now() < end; ) {
+    await wait(50);
+    second = await waitClaim(w.file(1));
+  }
+  fs.writeFileSync(stop, '');
   for (const k of ['session', 'pid', 'ts', 'heartbeat', 'minutes', 'label']) assert.ok(k in first, k);
   assert.equal(first.session, 'sess-A');
   assert.equal(first.label, 'full check');

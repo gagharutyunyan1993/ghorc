@@ -59,10 +59,12 @@ test('session-start: autostart writes a JSON pid file per root; a live fresh wat
     runScript('session-start.cjs', { cwd: proj }, { env });
     assert.equal(JSON.parse(fs.readFileSync(pf, 'utf8')).pid, info.pid, 'kept');
   } finally {
-    stopWatchdogs(dir);
+    const left = stopWatchdogs(dir);
     if (old === undefined) delete process.env.GHORC_TMP;
     else process.env.GHORC_TMP = old;
-    fs.rmSync(dir, { recursive: true, force: true });
+    assert.deepEqual(left, [], 'the watchdog of this test is stopped');
+    // Windows frees the handles of an ended process with a delay
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 });
 

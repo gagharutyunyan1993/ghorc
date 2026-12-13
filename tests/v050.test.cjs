@@ -73,7 +73,7 @@ test('#2 watchdog.cjs --stop kills the project watchdog and removes the pid and 
     child.kill(); // never by pid: the pid of an exited child is reused
     if (old === undefined) delete process.env.GHORC_TMP;
     else process.env.GHORC_TMP = old;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 });
 

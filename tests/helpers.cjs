@@ -140,37 +140,67 @@ function bareProject() {
 
 // A pid from a file may have been given to another process since (Windows reuses pids fast): killing it would end a hook of a
 // neighbour test file with exit code 1. Only the process created shortly before the file's startedAt is that watchdog.
-function isWatchdog(pid, startedAt) {
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+function running(pid) {
   try {
     process.kill(pid, 0);
+    return true;
   } catch {
     return false;
   }
-  if (process.platform !== 'win32') return true;
-  const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `([DateTimeOffset](Get-Process -Id ${Number(pid)}).StartTime).ToUnixTimeMilliseconds()`], { encoding: 'utf8', windowsHide: true });
-  const created = Number(String(r.stdout).trim());
-  return created > startedAt - 60000 && created < startedAt + 2000;
 }
 
-// Every watchdog-<hash>.pid in a tmp dir: JSON { pid } or a bare number.
+// { ok, seen }: ok only for a verified watchdog; seen says what the check got back. A powershell run without a number
+// (slow or failed start) is repeated; a process that stays unverified is never killed.
+function isWatchdog(pid, startedAt) {
+  if (process.platform !== 'win32') return { ok: true };
+  let seen = '';
+  for (let i = 0; i < 3 && running(pid); i++) {
+    const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `([DateTimeOffset](Get-Process -Id ${Number(pid)}).StartTime).ToUnixTimeMilliseconds()`], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+    const out = String(r.stdout || '').trim();
+    seen = `status ${r.status}, stdout ${JSON.stringify(out)}, stderr ${JSON.stringify(String(r.stderr || '').trim().slice(0, 200))}${r.error ? `, ${r.error.message}` : ''}`;
+    const created = Number(out);
+    if (created > 0) return { ok: created > startedAt - 60000 && created < startedAt + 2000, seen };
+  }
+  return { ok: false, seen };
+}
+
+// Every watchdog-<hash>.pid in a tmp dir: JSON { pid } or a bare number. Waits for each killed watchdog to end and returns
+// one line per process that may still be running.
 function stopWatchdogs(dir) {
+  const left = [];
   let names = [];
   try {
     names = fs.readdirSync(dir).filter((f) => /^watchdog-.*\.pid$/.test(f));
   } catch {
-    return;
+    return left;
   }
   for (const f of names) {
+    let pid;
+    let startedAt;
     try {
       const raw = fs.readFileSync(path.join(dir, f), 'utf8');
       const info = JSON.parse(raw);
-      const pid = Number(info.pid || info);
-      const startedAt = Number(info.startedAt) || fs.statSync(path.join(dir, f)).mtimeMs;
-      if (pid && isWatchdog(pid, startedAt)) process.kill(pid);
+      pid = Number(info.pid || info);
+      startedAt = Number(info.startedAt) || fs.statSync(path.join(dir, f)).mtimeMs;
     } catch {
-      /* gone */
+      continue; // gone
     }
+    if (!pid || !running(pid)) continue;
+    const check = isWatchdog(pid, startedAt);
+    if (check.ok) {
+      try {
+        process.kill(pid);
+      } catch {
+        /* gone */
+      }
+      // kill only asks for the end: the process may still hold its log file for a moment
+      for (const end = Date.now() + 10000; running(pid) && Date.now() < end; ) pause(50);
+    }
+    if (running(pid)) left.push(`watchdog pid ${pid}, startedAt ${startedAt}: ${check.ok ? 'still running 10 s after kill' : `not verified, not killed (${check.seen})`}`);
   }
+  return left;
 }
 
 let n = 0;
