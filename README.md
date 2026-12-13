@@ -1,4 +1,4 @@
-# ghorc 2.0.3
+# ghorc 2.0.4
 
 [Русский](#русский) · [English](#english)
 
@@ -9,10 +9,10 @@ ghorc 2.0 — только для Windows 11. Фоновая служба ста
 
 ### Установка
 
-1. Запустите установщик этого же выпуска, `ghorc_2.0.3_x64-setup.exe`. Он не подписан: если SmartScreen
+1. Запустите установщик этого же выпуска, `ghorc_2.0.4_x64-setup.exe`. Он не подписан: если SmartScreen
    предупреждает, нажмите «Подробнее → Выполнить в любом случае».
 2. Из каталога `%LOCALAPPDATA%\Programs\ghorc-app` выполните `.\ghorc.exe install`, затем
-   `schtasks /run /tn ghorc-daemon` и проверьте `.\ghorc.exe hello`: `daemon_version` должна быть 2.0.3.
+   `schtasks /run /tn ghorc-daemon` и проверьте `.\ghorc.exe hello`: `daemon_version` должна быть 2.0.4.
 3. Добавьте маркетплейс `ghorc-v2`: `claude plugin marketplace add gagharutyunyan1993/ghorc#release/2.0`,
    затем `claude plugin install ghorc@ghorc-v2`.
 
@@ -53,7 +53,9 @@ ghorc 2.0 — только для Windows 11. Фоновая служба ста
 
 Когда процессов на машине `max_processes` или больше, или запуск процесса занял `max_spawn_ms` или дольше, новые задачи
 ждут, а идущие доживают; окно и `.\ghorc.exe status` называют причину с числами. По числу процессов ожидание кончается,
-когда их становится на 5 % меньше предела. Если так держится около минуты, поднимается тревога. 0 — не проверять.
+когда их становится на 5 % меньше предела, а после медленного запуска — когда три замера подряд быстрее 300 мс (это
+около трёх минут). Если около минуты подряд процессов слишком много или запуски медленные, поднимается тревога; само ожидание трёх
+быстрых запусков поднимает тревогу, только если всё ожидание длится 5 минут без перерыва. 0 — не проверять.
 
 ### Обновление
 
@@ -73,10 +75,10 @@ ghorc 2.0 is for Windows 11 only. A background service queues, starts and watche
 
 ### Install
 
-1. Run the installer of this same release, `ghorc_2.0.3_x64-setup.exe`. It is not signed: if SmartScreen warns
+1. Run the installer of this same release, `ghorc_2.0.4_x64-setup.exe`. It is not signed: if SmartScreen warns
    you, choose "More info → Run anyway".
 2. In `%LOCALAPPDATA%\Programs\ghorc-app` run `.\ghorc.exe install`, then `schtasks /run /tn ghorc-daemon`, and check
-   with `.\ghorc.exe hello` that `daemon_version` is 2.0.3.
+   with `.\ghorc.exe hello` that `daemon_version` is 2.0.4.
 3. Add the marketplace `ghorc-v2`: `claude plugin marketplace add gagharutyunyan1993/ghorc#release/2.0`,
    then `claude plugin install ghorc@ghorc-v2`.
 
@@ -118,7 +120,10 @@ here.
 
 When the machine has `max_processes` processes or more, or a process start took `max_spawn_ms` or longer, new tasks wait
 and running ones go on; the window and `.\ghorc.exe status` say why, with the numbers. The wait for the process count ends
-5 % below the limit. If that holds for about a minute, an alarm is raised. 0: no check.
+5 % below the limit; the wait after a slow start ends after three measurements in a row under 300 ms (about three
+minutes). An alarm is raised if for about a minute the process count
+is too high or starts are slow; the wait for the three quick starts alone raises one only if the whole wait lasts 5
+minutes without a break. 0: no check.
 
 ### Updating
 
