@@ -202,8 +202,9 @@ fn a_hook_starts_no_process() {
     std::fs::create_dir_all(project.join(".claude")).unwrap();
     let config = json!({"heavyCommands": ["cargo test"]}).to_string();
     std::fs::write(project.join(".claude").join("ghorc.json"), config).unwrap();
-    // The count sees a child: a shell that starts another is two.
-    let two = processes_of("cmd", &["/d", "/c", "cmd /d /c exit"], "", &project);
+    // The count sees a child: a shell that reads its input, then starts another, is two.
+    let script = "set /p x=& cmd /d /c exit 0";
+    let two = processes_of("cmd", &["/d", "/c", script], "go\n", &project);
     assert_eq!(two, 2);
     let bash = |command: &str| json!({"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": command}});
     let cases = [

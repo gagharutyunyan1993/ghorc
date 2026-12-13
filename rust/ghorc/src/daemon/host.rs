@@ -99,6 +99,14 @@ pub fn probe(program: &Path) -> Option<Duration> {
     Some(PROBE_TIMEOUT)
 }
 
+/// FILETIME (100 ns from 1601-01-01) of 1970-01-01.
+const UNIX_EPOCH_FILETIME: u64 = 116_444_736_000_000_000;
+
+/// `pid_created_at` of the protocol: Unix milliseconds, the remainder dropped (section 4.6).
+pub fn filetime_to_unix_ms(filetime: u64) -> u64 {
+    filetime.saturating_sub(UNIX_EPOCH_FILETIME) / 10_000
+}
+
 pub struct SystemHost;
 
 impl Host for SystemHost {
