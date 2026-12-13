@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.7 - 2026-12-13
+
+### Added
+- Each session carries its name: `session_title` (`-n`, `/rename`), else the herdr/hc pane id. It is in
+  `ghorc status` (`title`, protocol 4.5) and in the window row instead of "Claude session".
+
 ## 2.0.6 - 2026-12-13
 
 ### Fixed
