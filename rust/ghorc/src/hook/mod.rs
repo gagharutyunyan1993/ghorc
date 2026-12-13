@@ -2,6 +2,8 @@
 //! from the argument, the input JSON on stdin. A deny is `permissionDecision = "deny"` with exit
 //! code 0; an allow is empty output with exit code 0. Exactly one output per process: whoever
 //! takes the output flag first — the main thread or the 2 s deadline thread — prints it.
+//! `ghorc hook <Event> --status-only` sends the `session` report and nothing else: no guard runs,
+//! nothing is printed, nothing is denied.
 
 pub mod cmd;
 pub mod config;
@@ -98,6 +100,8 @@ pub struct State {
     /// `GHORC_HOOK_RULE_TAG=1`: reasons start with `[P<n>] ` (tests only, F5).
     tag: bool,
     tmp: PathBuf,
+    /// `--status-only`: every decision is an empty allow.
+    status_only: bool,
 }
 
 /// Prints `d` if this call wins the output flag; a printed deny goes to `denials.log` (F11).
@@ -148,12 +152,14 @@ pub fn watchdog<W: Write>(out: &Output<W>, state: &State, guard: bool, deadline:
 pub fn main(args: &[String]) -> i32 {
     let start = Instant::now();
     let event = args.first().cloned().unwrap_or_default();
-    let guard = event == "PreToolUse";
+    let status_only = args.iter().skip(1).any(|a| a == "--status-only");
+    let guard = event == "PreToolUse" && !status_only;
     std::panic::set_hook(Box::new(|_| {}));
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
     let state = Arc::new(State {
         tag: var("GHORC_HOOK_RULE_TAG").as_deref() == Some("1"),
         tmp: tmp_dir(var("GHORC_TMP")),
+        status_only,
         ..State::default()
     });
     let out = Arc::new(Output::new(std::io::stdout()));
@@ -175,6 +181,7 @@ pub fn main(args: &[String]) -> i32 {
         let mut d = decide(&event, &mut std::io::stdin().lock(), &state, &cwd, &var);
         // in a project with a config only: said once, at the start of the session
         if event == "SessionStart"
+            && !state.status_only
             && state.config.load(Ordering::Acquire) == 2
             && let Some(note) = session::service_note(&crate::transport::pipe_name())
         {
@@ -235,15 +242,15 @@ pub fn decide(
     // the early "no config" held for the process directory only: the input's cwd is looked up anew,
     // and until that lookup ends the deadline answer is a deny
     state.config.store(0, Ordering::Release);
-    let cwd = match input.as_ref().ok().and_then(|v| v.get("cwd")?.as_str()) {
-        Some(c) if !c.is_empty() => config::resolve(proc_cwd, Path::new(c)),
-        _ => config::resolve(proc_cwd, Path::new(".")),
-    };
+    let cwd = input.as_ref().ok().and_then(|v| v.get("cwd")?.as_str());
+    let cwd = cwd.filter(|c| !c.is_empty()).unwrap_or(".");
+    let cwd = config::resolve(proc_cwd, Path::new(cwd));
     let file = match config::find_config(&cwd, var("CLAUDE_PROJECT_DIR")) {
         Ok(Some(file)) => file,
         Ok(None) => {
             // F3: a subagent of a session that has seen confinement on stays confined when the file is gone
             if event == "PreToolUse"
+                && !state.status_only
                 && let Ok(v) = &input
                 && confine::has_record(v, &state.tmp)
             {
@@ -258,7 +265,7 @@ pub fn decide(
         }
         Err(e) => {
             state.config.store(2, Ordering::Release);
-            return if event == "PreToolUse" {
+            return if event == "PreToolUse" && !state.status_only {
                 cannot_decide(&format!("config lookup: {e}"))
             } else {
                 Decision::Allow
@@ -266,6 +273,16 @@ pub fn decide(
         }
     };
     state.config.store(2, Ordering::Release);
+    if state.status_only {
+        // the report alone: the config is not read and no guard runs
+        let root = file.parent().and_then(Path::parent);
+        if let (Ok(v), Some(root)) = (&input, root)
+            && let Some(r) = session::plan(event, v, root, &cwd.to_string_lossy(), var)
+        {
+            let _ = state.report.set(r);
+        }
+        return Decision::Allow;
+    }
     if let Some(sid) = input
         .as_ref()
         .ok()
@@ -347,17 +364,7 @@ pub fn tmp_dir(env: Option<String>) -> PathBuf {
 }
 
 fn safe_name(s: &str, max: usize, empty: &str) -> String {
-    let out: String = s
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(max)
-        .collect();
+    let out = read_guard::safe(s, max);
     if out.is_empty() { empty.into() } else { out }
 }
 
@@ -592,6 +599,37 @@ mod tests {
         std::fs::create_dir_all(d.join(".claude")).unwrap();
         std::fs::write(d.join(".claude").join("ghorc.json"), cfg).unwrap();
         d
+    }
+
+    #[test]
+    fn status_only_reports_and_never_denies() {
+        let none = |_: &str| None;
+        let only = |event: &str, stdin: &str, cwd: &Path| {
+            let state = State {
+                status_only: true,
+                ..State::default()
+            };
+            let d = decide(event, &mut stdin.as_bytes(), &state, cwd, &none);
+            assert_eq!(d, Decision::Allow, "{event} {stdin}");
+            state.report.get().map(|r| r.args.status)
+        };
+        // a config no guard could use
+        let d = project("status", "{ not json");
+        let env_write = json!({"session_id": "s1", "tool_name": "Write",
+                               "tool_input": {"file_path": ".env", "content": "K=1"}});
+        assert_eq!(
+            only("PreToolUse", &env_write.to_string(), &d),
+            Some(crate::proto::SessionStatus::Working)
+        );
+        assert_eq!(
+            only("SessionStart", "{\"session_id\":\"s1\"}", &d),
+            Some(crate::proto::SessionStatus::Started)
+        );
+        let sub = "{\"session_id\":\"s1\",\"agent_id\":\"a1\"}";
+        assert_eq!(only("PreToolUse", sub, &d), None, "a subagent");
+        assert_eq!(only("PreToolUse", "###", &d), None);
+        // a directory that cannot be probed: a deny for the guards
+        assert_eq!(only("PreToolUse", "{\"cwd\":\"a\\u0000b\"}", &d), None);
     }
 
     fn run(event: &str, stdin: &str, cwd: &Path, env: &[(&str, &str)]) -> Decision {

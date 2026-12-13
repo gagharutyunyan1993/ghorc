@@ -156,6 +156,86 @@ fn hello_and_doctor_name_both_versions_of_another_build() {
     );
 }
 
+#[test]
+fn status_only_prints_nothing_and_tells_the_service() {
+    let project = dir("status-project");
+    std::fs::create_dir_all(project.join(".claude")).unwrap();
+    std::fs::write(project.join(".claude").join("ghorc.json"), "{}").unwrap();
+    let pipe = pipe_of("status-only");
+    let listener = transport::bind(&pipe).expect("bind");
+    let (seen, got) = std::sync::mpsc::channel();
+    let answer = move |request: Incoming| {
+        if let Incoming::Frame(frame, _) = request {
+            let _ = seen.send(serde_json::from_slice::<Value>(frame).unwrap());
+        }
+        Some(
+            json!({"proto": PROTO, "id": "x", "ok": true})
+                .to_string()
+                .into_bytes(),
+        )
+    };
+    std::thread::spawn(move || {
+        let conns = Arc::new(Conns::default());
+        let stop = ghorc::pipe::Stop::new().expect("stop");
+        let _ = transport::serve_until(listener, Arc::new(answer), &stop, 4, &conns, &|_| {});
+    });
+    let run = |event: &str, input: &str, flag: &[&str], pipe: &str| {
+        let mut child = Command::new(GHORC)
+            .args(["hook", event])
+            .args(flag)
+            .current_dir(&project)
+            .env("GHORC_PIPE", pipe)
+            .env("GHORC_TMP", project.join("tmp"))
+            .env("GHORC_TEST_GUARD_THROW", "1")
+            .env_remove("GHORC_RUN_ID")
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn hook");
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
+    };
+    let write = json!({"session_id": "s1", "tool_name": "Write",
+                       "tool_input": {"file_path": ".env", "content": "K=1"}})
+    .to_string();
+    let only: &[&str] = &["--status-only"];
+    // The guards panic here: without the flag that is a deny.
+    let guarded = run("PreToolUse", &write, &[], &pipe_of("status-none"));
+    assert!(guarded.contains("\"deny\""), "{guarded}");
+    let _ = std::fs::remove_dir_all(project.join("tmp"));
+    let cases = [
+        ("SessionStart", r#"{"session_id":"s1"}"#, "started"),
+        ("PreToolUse", write.as_str(), "working"),
+    ];
+    for (event, input, status) in cases {
+        assert_eq!(run(event, input, only, &pipe), "", "{event}");
+        let request = got.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(request["cmd"], "session", "no `hello` first: {request}");
+        assert_eq!(request["args"]["status"], status, "{request}");
+    }
+    for name in ["denials.log", "config-valid-2.json"] {
+        assert!(!project.join("tmp").join(name).exists(), "{name}");
+    }
+    assert_eq!(run("PreToolUse", "###", only, &pipe), "");
+    // No service: the same silence, and how long one call takes.
+    let start = std::time::Instant::now();
+    let said = run(
+        "Stop",
+        r#"{"session_id":"s1"}"#,
+        only,
+        &pipe_of("status-none"),
+    );
+    println!("--status-only without a service: {:?}", start.elapsed());
+    assert_eq!(said, "");
+    assert!(got.try_recv().is_err(), "nothing else was sent");
+}
+
 /// Runs `program` in a Job Object of its own; returns how many processes were ever in it. The job
 /// is joined before the input is written, and a hook acts only after it has read its input.
 fn processes_of(program: &str, args: &[&str], input: &str, project: &Path) -> u32 {
@@ -221,7 +301,10 @@ fn a_hook_starts_no_process() {
         ),
     ];
     for (event, input) in cases {
-        let n = processes_of(GHORC, &["hook", event], &input.to_string(), &project);
-        assert_eq!(n, 1, "{event} {input}");
+        for flag in [&[][..], &["--status-only"]] {
+            let args = [&["hook", event], flag].concat();
+            let n = processes_of(GHORC, &args, &input.to_string(), &project);
+            assert_eq!(n, 1, "{args:?} {input}");
+        }
     }
 }
