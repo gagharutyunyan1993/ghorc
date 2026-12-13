@@ -115,7 +115,7 @@ export function sessionDetail(s, chip, now, t) {
   return {
     key: `session ${s.session_id}`,
     chip,
-    title: `${project} · ${t['session.task']}`,
+    title: `${project} · ${s.title || t['session.task']}`,
     subtitle: s.session_id.slice(0, 8),
     why: null,
     facts: list,

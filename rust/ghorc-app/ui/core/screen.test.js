@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { recheck } from './detail.js';
+import { recheck, sessionDetail } from './detail.js';
 import { level } from './level.js';
 import { plural, screen, select, span } from './screen.js';
 import { clock, fill, view } from './tray.js';
@@ -343,4 +343,20 @@ test('a machine that recovers after a slow start says so instead of the numbers'
   for (const load of [{ spawn_ms: 1000 }, { processes: 1425 }, { processes: 1600 }, { spawn_ms: undefined }]) {
     assert.ok(!wait(load).includes(recovering), JSON.stringify(load));
   }
+});
+
+test('a session with a title is named by it in the row and in the panel', () => {
+  const base = { cwd: 'D:/x/vids', updated_at: ago(60), last_seen: ago(60) };
+  const sessions = [
+    { ...base, session_id: 's-1', status: 'working', title: 'e984-implementer' },
+    { ...base, session_id: 's-2', status: 'waiting_permission', title: 'lead-$&' },
+    { ...base, session_id: 's-3', status: 'working' },
+  ];
+  const rows = screen(poll({ sessions }), NOW, t).groups.flatMap((g) => g.rows);
+  const task = (id) => rows.find((r) => r.key === `session ${id}`).task;
+  assert.equal(task('s-1'), 'e984-implementer');
+  assert.equal(task('s-2'), t['session.waitsTask'].replace(t['session.task'], () => 'lead-$&'));
+  assert.equal(task('s-3'), t['session.task']);
+  assert.equal(sessionDetail(sessions[0], null, NOW, t).title, 'vids · e984-implementer');
+  assert.equal(sessionDetail(sessions[2], null, NOW, t).title, `vids · ${t['session.task']}`);
 });
