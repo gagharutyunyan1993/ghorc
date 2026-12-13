@@ -98,7 +98,7 @@ export function waitReason(run, runs, snapshot, t) {
   };
   if (run.wait_reason === 'heavy_slot' && !holder) return t['wait.heavy_free'];
   if (run.wait_reason === 'machine_slots') return plural(t, 'wait.machine_slots', slots.used, values);
-  if (run.wait_reason === 'machine_pressure' && recovering(load)) return t['wait.machine_recovering'];
+  if (run.wait_reason === 'machine_pressure' && recovering(load)) return fill(t['wait.machine_recovering'], values);
   const template = t[`wait.${run.wait_reason}`];
   return template ? fill(template, values) : null;
 }

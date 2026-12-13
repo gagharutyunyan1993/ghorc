@@ -319,10 +319,11 @@ test('a machine that recovers after a slow start says so instead of the numbers'
     state.snapshot.load = { processes: 400, max_processes: 1500, spawn_ms: 12, max_spawn_ms: 1000, pressure: true, ...load };
     return JSON.stringify(screen(state, NOW, t));
   };
-  const recovering = t['wait.machine_recovering'].replace(t['wait.prefix'], '');
+  const recovering = t['wait.machine_recovering'].replace(t['wait.prefix'], '').replace('{spawn_ms}', 12);
   for (const load of [{}, { processes: 1424 }, { max_processes: 0 }]) {
     assert.ok(wait(load).includes(recovering), JSON.stringify(load));
   }
+  assert.match(wait({ spawn_ms: 412 }), /412 /);
   // Slow now, too many processes (also within the 5 % below the limit), or nothing measured.
   for (const load of [{ spawn_ms: 1000 }, { processes: 1425 }, { processes: 1600 }, { spawn_ms: undefined }]) {
     assert.ok(!wait(load).includes(recovering), JSON.stringify(load));
