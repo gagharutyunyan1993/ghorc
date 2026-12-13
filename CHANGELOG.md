@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.0.4 - 2026-12-13
+
+### Added
+- Once a minute the service writes a `load …` line to its log (`service.log`): the time a process start takes,
+  processes, threads, commit, paged and nonpaged pools, handles in all and of the System process. It starts no process
+  and uses no WMI.
+
+### Changed
+- Successful answers to read commands (`status`, `events`, `list` and others) are no longer logged, so the log holds
+  days, not hours. Refusals and commands that change something are still logged.
+- The wait after a slow process start now ends only after 3 starts in a row quicker than 300 ms.
+- The `machine_pressure` alarm rings while starts are slow (or processes are too many) for 62 s, or while the wait has
+  lasted 5 minutes.
+- While only the quick starts are missing, the window says that the machine is recovering and shows the last start.
+
+Why: the review of the failure of 13 December. The service log did not keep the night of the failure, and new tasks
+resumed on the first quick measurement.
+
+A rollback to 2.0.3 works.
+
 ## 2.0.3 - 2026-12-13
 
 ### Fixed
