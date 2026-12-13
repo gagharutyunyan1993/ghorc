@@ -51,6 +51,8 @@ the user gave no level word. If the text `${user_config.reviewLevel}` reaches th
 a warning and the depth falls through to the next layer, `high` at the end. It prints
 `key: value` lines: `project-file`, `enabled`, `host`, `repo`, `origin`, `slug-suffix`, `level`, `source`
 (`argument`, `project`, `user`, `userConfig` or `default`) and zero or more `warning:` lines, which you show once.
+A `verify: p0p1` line (from `review.verify` of the project file) selects the second mode of step 6; with
+`verify: each` or no such line, steps 6 and 7 run as `each`.
 - `enabled: false`: the project file switches the review off (`review.enabled` is `false`; an unset key means on).
   Say so, name the review box of `/ghorc:setup` and stop. Without a project file the review runs and writes nothing
   into the project.
@@ -111,14 +113,24 @@ nothing but read-only git (no tests, no builds, no code from the change), keeps 
 report folder, edits no project file, and nothing is posted by a finder or a verifier.
 
 ## 6. Verify
-When every finder is done, run `ghorc:finding-verifier` once per finder report (opus, max) on the findings of that
-report, with the check of that report (correctness, security, simplification or the lens focus); every report gets
+Mode `each` (the default): when every finder is done, run `ghorc:finding-verifier` once per finder report
+(opus, max) on the findings of that report, with the check of that report (correctness, security, simplification or
+the lens focus); every report gets
 one, `sr` included, also when it is empty. Run it in its own tab `mr<n>-<lens>-finding-verifier`
 (`mr<n>-<code>-finding-verifier` for a skill report) or as an Agent call, in batches of at most `tabs.maxWorkers`,
 and keep each answer as its own file (a tab writes only its report, an Agent call writes nothing and you save its
 text; the verifier's last line is `DONE <n>` or `DONE <tab name> <n>`, counting its VERIFY and MISSED lines; each
 VERIFY line is followed directly by one EVIDENCE line; it answers `VERIFY <id> NEW` for a wrong `[pre-existing]` tag).
-Findings of `ghorc:reviewer-critical` count as confirmed and have no verifier. Run both `git status --porcelain`
+Findings of `ghorc:reviewer-critical` count as confirmed and have no verifier.
+
+Mode `p0p1` (`verify: p0p1` of step 2): a verifier at every report costs much and adds little, so only what can
+change the verdict is checked. In place of the paragraph above, when every finder is done, collect the P0 and P1
+findings of all finder reports, without those of `ghorc:reviewer-critical` (already confirmed) and of the `simplify`
+runner (they count as P2). None: start no verifier. Otherwise run exactly one `ghorc:finding-verifier` (opus, effort
+high) with all of them in one brief, a VERIFY line for each; MISSED lines are optional. Its answer is one file with
+the same grammar, named `mr<n>-p0p1-finding-verifier`.
+
+In both modes, run both `git status --porcelain`
 commands of step 4 again: each path whose line differs goes to the map as `--changed checkout:<path>` or
 `--changed review-tree:<path>`, which makes the review BLOCKED with the paths listed. Revert nothing.
 
@@ -126,7 +138,9 @@ commands of step 4 again: each path whose line differs goes to the map as `--cha
 Re-read the head just before mapping (host file), then run `scripts/review-map.cjs` (command in `engine.md`) with
 `--head <pinned> --now <re-read>` (full 40 or 64 lower-case hex), `--expect-finders <n>` with n = the skill reports
 that ran plus the lens finders that ran (`sec` in place of `sr` gives 3 at `high`, not 4),
-`--expect-verifiers <the same n>` and `--expect-critical <1 when the critical reviewer ran (xhigh, max, or a
+`--expect-verifiers <the same n>` (mode `p0p1`: add `--verify p0p1` and give `--expect-verifiers` 1 when step 6 ran
+the verifier, else 0; the map counts this from the findings itself) and
+`--expect-critical <1 when the critical reviewer ran (xhigh, max, or a
 `criticalPaths` hit), else 0>`, each report with its own `--finder`, `--simplify` (the `simplify` runner's report
 only), `--critical` or `--verifier` (a count that differs from the expected one is BLOCKED), and the `--changed`
 paths of step 6. The report is its output plus your

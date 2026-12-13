@@ -61,10 +61,14 @@ function checkCommentTone(c, problems) {
 // review.level: "" (fall through to the next layer) or one of the five depth words; project.host: auto, gitlab or github.
 // Types are reported by the generic check; only a string with a wrong value is added here.
 const REVIEW_LEVELS = ['', 'low', 'medium', 'high', 'xhigh', 'max'];
+const REVIEW_VERIFY = ['each', 'p0p1'];
 const PROJECT_HOSTS = ['auto', 'gitlab', 'github'];
 function checkReview(c, problems) {
   if (typeof c.level === 'string' && !REVIEW_LEVELS.includes(c.level)) {
     problems.push(`review.level: must be "", "low", "medium", "high", "xhigh" or "max", got ${JSON.stringify(c.level)}`);
+  }
+  if (typeof c.verify === 'string' && !REVIEW_VERIFY.includes(c.verify)) {
+    problems.push(`review.verify: must be "each" or "p0p1", got ${JSON.stringify(c.verify)}`);
   }
 }
 // host.* and the new worker.* keys (0.21.0): wrong values are reported only; readers fall back to the contract defaults.
@@ -333,10 +337,10 @@ function checkUnattended(c, problems, data, tpl) {
 // (a bad element of tabs.devCommands is reported but does not make the config unusable: the guard drops that one pattern;
 // a problem under methods is reported but not fatal either: the key only switches the decision methods, no guard reads it;
 // a problem under commentTone, the section itself included, is reported but not fatal: a typo must not make a guard deny everything;
-// the same holds for review.enabled and review.level only: review.maxFixRounds and the type of the review section stay fatal;
+// the same holds for review.enabled, review.level and review.verify only: review.maxFixRounds and the type of the review section stay fatal;
 // project.host, project.repo and the type of the project section stay reported only (0.18.0 users must not lose their guards);
 // the other project keys and every ticket problem are fatal since 0.19.0: the ticket CLI builds paths and branch names from them)
-const isFatal = (p) => !p.startsWith('unknown key') && !/^tabs\.devCommands\[\d+\]:/.test(p) && !/^(?:methods|commentTone)[.:]/.test(p) &&!/^review\.(?:enabled|level)[.:]/.test(p) && !/^project(?:\.host|\.repo)?:/.test(p) && !/^host[.:]/.test(p) && !/^worker\.(?:fileModeEnd|startTimeoutS|window)[.:]/.test(p);
+const isFatal = (p) => !p.startsWith('unknown key') && !/^tabs\.devCommands\[\d+\]:/.test(p) && !/^(?:methods|commentTone)[.:]/.test(p) &&!/^review\.(?:enabled|level|verify)[.:]/.test(p) && !/^project(?:\.host|\.repo)?:/.test(p) && !/^host[.:]/.test(p) && !/^worker\.(?:fileModeEnd|startTimeoutS|window)[.:]/.test(p);
 function result(path, problems) {
   return { path, problems, fatal: problems.filter(isFatal) };
 }

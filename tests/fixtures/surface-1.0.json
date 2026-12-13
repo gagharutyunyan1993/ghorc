@@ -164,6 +164,7 @@
         "review.maxFixRounds": "number",
         "review.enabled": "boolean",
         "review.level": "string",
+        "review.verify": "string",
         "project.host": "string",
         "project.repo": "string",
         "project.baseBranch": "string",
