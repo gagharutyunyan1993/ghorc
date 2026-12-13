@@ -1,0 +1,26 @@
+{
+  "proto": 1,
+  "id": "c-0015",
+  "ok": true,
+  "result": {
+    "limits": {
+      "heavy_slots": {
+        "value": 1,
+        "source": "default"
+      },
+      "min_free_memory_mib": {
+        "value": 24576,
+        "source": "default"
+      },
+      "project_limit": {
+        "value": 3,
+        "source": "default"
+      },
+      "slots": {
+        "value": 50,
+        "source": "saved"
+      }
+    },
+    "memory_total_mib": 65277
+  }
+}

@@ -45,7 +45,8 @@ const USAGE: &str = "usage: ghorc daemon [--home DIR] [--pipe NAME] [--slots N] 
 pub struct ServerOptions {
     pub home: PathBuf,
     pub pipe: String,
-    pub slots: u32,
+    /// `--slots`; `None`: the saved value or the default of the core.
+    pub slots: Option<u32>,
     pub max_connections: usize,
     /// Free memory below which nothing starts; `None`: the default of the core.
     pub min_free_memory_mib: Option<u64>,
@@ -69,7 +70,7 @@ impl ServerOptions {
         ServerOptions {
             home,
             pipe: transport::pipe_name(),
-            slots: CoreOptions::default().slots,
+            slots: None,
             max_connections: MAX_CONNECTIONS,
             min_free_memory_mib: None,
             alarm_cmd: None,
@@ -97,7 +98,7 @@ impl ServerOptions {
             match flag.as_str() {
                 "--home" => o.home = PathBuf::from(value),
                 "--pipe" => o.pipe = value.clone(),
-                "--slots" => o.slots = number(false)? as u32,
+                "--slots" => o.slots = Some(number(false)? as u32),
                 "--max-connections" => o.max_connections = number(false)? as usize,
                 "--min-free-memory-mib" => o.min_free_memory_mib = Some(number(true)?),
                 "--alarm-cmd" => {
@@ -315,7 +316,14 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
     let opts = CoreOptions {
         pipe: o.pipe.clone(),
         home: o.home.to_string_lossy().into_owned(),
-        slots: o.slots,
+        slots: o.slots.unwrap_or(CoreOptions::default().slots),
+        pinned: [
+            o.slots.map(|_| "slots"),
+            o.min_free_memory_mib.map(|_| "min_free_memory_mib"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
         memory_ceiling_mib: host.total_memory_mib().unwrap_or(u64::MAX),
         min_free_memory_mib: o
             .min_free_memory_mib

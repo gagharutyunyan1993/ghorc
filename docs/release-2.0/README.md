@@ -39,6 +39,17 @@ ghorc 2.0 — только для Windows 11. Фоновая служба ста
 | «Служба закрывается» | Новых задач не берёт, идущие дорабатывают. |
 | «Служба обновляется», «Подключаюсь» | Подождите: это не сбой. |
 
+### Настройки
+
+В окне — «Настройки» внизу главного экрана: сколько задач, тяжёлых проверок и задач одного проекта идёт одновременно
+и сколько памяти оставлять свободной. «Сохранить» действует сразу: идущие задачи не прерываются, при уменьшении новые
+ждут, при увеличении ждущие стартуют. Значения переживают перезапуск и обновление.
+
+То же из терминала: `.\ghorc.exe config` (значения и откуда они взяты), `.\ghorc.exe config set slots 50`,
+`.\ghorc.exe config set slots 2 project_limit 2`. Имена: `slots` (1–256), `heavy_slots` и `project_limit` (от 1 до
+`slots`), `min_free_memory_mib` (МиБ, 0 — не ждать память); `--json` — для скриптов. Значение, заданное флагом запуска
+службы, здесь не меняется.
+
 ### Обновление
 
 Сначала обновите плагин: новая версия несёт свой установщик. Затем нажмите «Обновить» на полосе «Доступна версия X»
@@ -85,6 +96,17 @@ ghorc repository (in Russian).
 | "Service not responding" | Wait: the window reconnects by itself, and raises a red alarm after 5 minutes. |
 | "Service is shutting down" | It takes no new tasks; running ones finish. |
 | "Service is updating", "Connecting" | Wait: this is not a failure. |
+
+### Settings
+
+In the window, "Settings" at the bottom of the main screen: how many tasks, heavy checks and tasks of one project run
+at once, and how much memory to keep free. "Save" applies at once: running tasks are not interrupted, after lowering a
+value new ones wait, after raising it waiting ones start. The values survive a restart and an update.
+
+The same from a terminal: `.\ghorc.exe config` (the values and where each comes from), `.\ghorc.exe config set slots
+50`, `.\ghorc.exe config set slots 2 project_limit 2`. Names: `slots` (1–256), `heavy_slots` and `project_limit` (1 to
+`slots`), `min_free_memory_mib` (MiB, 0: no wait for memory); `--json` for scripts. A value set by a start flag of the
+service is not changed here.
 
 ### Updating
 

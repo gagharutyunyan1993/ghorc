@@ -13,8 +13,8 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
-use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CreateMutexW};
 
 use crate::VERSION;
@@ -337,16 +337,23 @@ fn step(p: &Plan, step: Step) -> Result<i32, String> {
             let started = command(Path::new("schtasks"), &["/run", "/tn", TASK]);
             registered.and_then(|code| if code == 0 { started } else { Ok(code) })
         }
-        Step::Window => {
-            let mut window = Command::new(p.dir.join("ghorc-app.exe"));
-            window
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            window.spawn().map_err(|e| format!("the window: {e}"))?;
-            Ok(0)
-        }
+        Step::Window => window(&mut Command::new(p.dir.join("ghorc-app.exe"))),
     }
+}
+
+/// Starts the window and leaves it. Windows gives a child every inheritable handle: with our
+/// output pipes among them, whoever reads them would wait until the window is closed.
+pub fn window(window: &mut Command) -> Result<i32, String> {
+    for own in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: a flag of a handle of our own; for no handle the call only fails.
+        unsafe { SetHandleInformation(GetStdHandle(own), HANDLE_FLAG_INHERIT, 0) };
+    }
+    window
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    window.spawn().map_err(|e| format!("the window: {e}"))?;
+    Ok(0)
 }
 
 pub extern "system" fn interrupted(event: u32) -> i32 {

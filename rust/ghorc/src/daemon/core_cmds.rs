@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 
 use super::check::*;
-use super::core::{Core, Executor};
+use super::core::{Core, Executor, limit_range};
 use super::core_watch::MISSED_PERIODS;
 use super::logs::LogState;
 use super::store::*;
@@ -517,5 +517,83 @@ impl<S: Store, E: Executor> Core<S, E> {
             epoch: self.store.epoch().to_string(),
             truncated,
         })
+    }
+
+    pub(super) fn limits(&self) -> Reply<Value> {
+        // Unreadable is as absent: the start has warned, and `set_limits` writes it anew.
+        let saved = self.store.saved_limits().unwrap_or_default();
+        let o = &self.opts;
+        let values = [
+            u64::from(o.slots),
+            u64::from(o.heavy_slots),
+            u64::from(o.project_limit),
+            self.min_free_mib,
+        ];
+        let limits = LIMITS.iter().zip(values).map(|(&name, value)| {
+            let source = if o.pinned.contains(&name) {
+                LimitSource::Flag
+            } else if saved.get(name) == Some(&value) {
+                LimitSource::Saved
+            } else {
+                LimitSource::Default
+            };
+            (name.to_string(), Limit { value, source })
+        });
+        let total = self.host.total_memory_mib();
+        let half = total.is_some_and(|total| self.min_free_mib > total / 2);
+        to_value(&LimitsResult {
+            limits: limits.collect(),
+            memory_total_mib: total,
+            warning: half.then(|| "over half of the memory is kept free: tasks may wait".into()),
+        })
+    }
+
+    /// All or nothing: every value is checked before one is written. Running attempts and held
+    /// leases stay; the queue is walked at once under the new values.
+    pub(super) fn set_limits(&mut self, now: u64, asked: SetLimitsArgs) -> Reply<Value> {
+        for name in asked.keys() {
+            if !LIMITS.contains(&name.as_str()) {
+                let why = format!("unknown limit {}; known: {}", clip(name), LIMITS.join(", "));
+                return Err(invalid(why, "args"));
+            }
+            if self.opts.pinned.contains(&name.as_str()) {
+                let why = format!("{name} is set by a start flag of the service");
+                return Err(invalid(why, name));
+            }
+        }
+        let slots = asked
+            .get("slots")
+            .copied()
+            .unwrap_or(u64::from(self.opts.slots));
+        let memory = self.host.total_memory_mib().unwrap_or(u64::MAX);
+        let current = [self.opts.heavy_slots, self.opts.project_limit].map(u64::from);
+        let kept_of = [None, Some(current[0]), Some(current[1]), None];
+        for (name, current) in LIMITS.into_iter().zip(kept_of) {
+            // New `slots` bound the two other counts, also the ones left as they are.
+            let kept = current.filter(|_| asked.contains_key("slots"));
+            let Some(value) = asked.get(name).copied().or(kept) else {
+                continue;
+            };
+            let (min, max) = limit_range(name, slots, memory);
+            if value < min || value > max {
+                let mut why = format!("{name} must be from {min} to {max}, not {value}");
+                if !asked.contains_key(name) {
+                    why += "; lower it in the same request";
+                }
+                return Err(ErrorBody::new(ErrorCode::InvalidRequest, why)
+                    .with_details(json!({ "field": name, "min": min, "max": max })));
+            }
+        }
+        let mut saved = self.store.saved_limits().unwrap_or_default();
+        saved.extend(asked.clone());
+        self.store.atomic(|s| s.save_limits(&saved))?;
+        for (name, value) in &asked {
+            self.opts.put_limit(name, *value);
+        }
+        if let Some(&threshold) = asked.get("min_free_memory_mib") {
+            self.min_free_mib = threshold;
+        }
+        self.schedule(now)?;
+        self.limits()
     }
 }

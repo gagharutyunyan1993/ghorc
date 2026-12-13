@@ -148,6 +148,9 @@ dialog button { padding: 6px var(--space); border-radius: var(--radius); font: i
 .setup h2 { margin: 0; font-size: 22px; }
 .setup h3 { margin: 0; font-size: var(--size-large); }
 .setup section { max-width: 720px; margin-bottom: var(--space); padding: var(--space); border: 1px solid var(--line); border-radius: var(--gap); background: var(--surface); }
+.link { flex: none; padding: 0; border: 0; background: none; color: var(--accent); font: inherit; text-decoration: underline; cursor: pointer; }
+.setup input { justify-content: flex-start; width: 8em; margin-left: var(--gap); }
+.setup input:read-only { opacity: .5; }
 .work { display: flex; flex: 1; position: relative; min-height: 0; }
 .center { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
 .grid tr.selected td { background: var(--selected); }

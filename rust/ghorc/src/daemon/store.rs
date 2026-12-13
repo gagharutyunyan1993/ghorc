@@ -16,6 +16,8 @@
 //! changes only when the database is created anew. What grows with every daemon start is the
 //! start number (`start_daemon`).
 
+use std::collections::BTreeMap;
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -397,6 +399,10 @@ pub trait Store: Sized {
     /// `add_start`.
     fn write_start(&mut self, n: u64, at_ms: u64) -> Result<()>;
     fn starts_since(&self, ms: u64) -> Result<u32>;
+
+    /// The limits `set_limits` saved (name of `LIMITS` -> value).
+    fn saved_limits(&self) -> Result<BTreeMap<String, u64>>;
+    fn save_limits(&mut self, limits: &BTreeMap<String, u64>) -> Result<()>;
 
     // ------------------------------------------------------------ typed documents
 

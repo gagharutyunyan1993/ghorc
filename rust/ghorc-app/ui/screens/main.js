@@ -11,6 +11,7 @@ import { menuItems } from '../core/detail.js';
 import { shortcut } from '../core/keys.js';
 import { screen, select } from '../core/screen.js';
 import { createEmpty } from './empty.js';
+import { createSettings } from './settings.js';
 import { createSetup } from './setup.js';
 import { createTask } from './task.js';
 
@@ -51,18 +52,34 @@ export function createMain(host, { poller, strings, rpc, copy, storage, language
   const projects = createProjects({ strings });
   const updated = el('span');
   const short = el('span', { class: 'narrow-only' });
+  const toSettings = el('button', { type: 'button', class: 'link' }, strings['settings.open']);
+  toSettings.addEventListener('click', () => showSettings(true));
   const footer = el('footer', {}, el('div', {}, updated, short),
-    el('span', { class: 'wide-only' }, strings['footer.close']), el('span', { class: 'narrow-only' }, strings['footer.closeShort']));
+    el('span', { class: 'wide-only' }, strings['footer.close']), el('span', { class: 'narrow-only' }, strings['footer.closeShort']),
+    toSettings);
   const setup = createSetup({ strings, language, done: () => showSetup(false) });
+  const settings = createSettings({ strings, rpc, done: () => showSettings(false) });
   const work = el('div', { class: 'work' },
     el('div', { class: 'center' }, table.node, truncated, empty.node), task.node);
-  host.replaceChildren(verdict.node, ...verdict.spoken, machine.node, filters.node, work, projects.node, footer, setup.node);
+  host.replaceChildren(verdict.node, ...verdict.spoken, machine.node, filters.node, work, projects.node, footer,
+    setup.node, settings.node);
+
+  /** A screen over the main one: the rest takes no clicks and no focus. */
+  function cover(top, shown) {
+    top.show(shown);
+    for (const node of host.children) node.inert = shown && node !== top.node;
+  }
 
   /** The first run screen covers the rest until it is closed. */
   function showSetup(shown) {
-    setup.show(shown);
-    for (const node of host.children) if (node !== setup.node) node.inert = shown;
+    settings.show(false);
+    cover(setup, shown);
     if (!shown) storage.setItem('setup.done', 'done');
+  }
+
+  function showSettings(shown) {
+    cover(settings, shown);
+    if (!shown) toSettings.focus();
   }
   if (storage.getItem('setup.done') === null) showSetup(true);
 
@@ -76,16 +93,18 @@ export function createMain(host, { poller, strings, rpc, copy, storage, language
     search: () => filters.search(),
     filter: (i) => filters.choose(i),
     // The panel only: the question and the menu close themselves.
-    escape: () => task.close(),
+    escape: () => (settings.isShown() ? showSettings(false) : task.close()),
   };
   document.addEventListener('keydown', (event) => {
     const [name, argument] = shortcut(event) ?? [];
     if (!keys[name]) return;
     // Escape closes the top question itself (the quit one of app.js too), and only it; F5 must never
     // reload the page, question or not.
-    const covered = Boolean(document.querySelector('dialog[open]')) || task.isAsking() || menu.isOpen() || setup.isShown();
+    const covered = Boolean(document.querySelector('dialog[open]')) || task.isAsking() || menu.isOpen() || setup.isShown() || settings.isShown();
     if (name !== 'escape' || !covered) event.preventDefault();
-    if (!covered) keys[name](argument);
+    // Escape leaves the settings screen; the other keys are for the main one.
+    const closesSettings = name === 'escape' && settings.isShown() && !document.querySelector('dialog[open]');
+    if (!covered || closesSettings) keys[name](argument);
   });
 
   function attention() {

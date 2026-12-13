@@ -549,7 +549,7 @@ fn the_stop_event_ends_the_accept_loop() {
     let o = ServerOptions {
         home: dir("svc-stop"),
         pipe: pipe.clone(),
-        slots: 2,
+        slots: Some(2),
         max_connections: 4,
         min_free_memory_mib: Some(0),
         ..ServerOptions::from_env()
@@ -723,14 +723,15 @@ fn a_silent_engine_is_told_to_the_alarm_command_and_the_token_stays_out() {
     }
 }
 
-const READS: [&str; 6] = ["hello", "get", "list", "status", "logs", "events"];
-const CONTROLS: [&str; 7] = [
+const READS: [&str; 7] = ["hello", "get", "list", "status", "logs", "events", "limits"];
+const CONTROLS: [&str; 8] = [
     "heartbeat",
     "session",
     "hold",
     "unhold",
     "submit",
     "cancel",
+    "set_limits",
     "drain",
 ];
 

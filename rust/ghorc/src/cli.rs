@@ -4,9 +4,12 @@
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::proto::{Command, ErrorBody, ErrorCode, MAX_FRAME_BYTES, PROTO, exit};
+use crate::proto::{
+    Command, ErrorBody, ErrorCode, LIMITS, LimitSource, LimitsResult, MAX_FRAME_BYTES, PROTO, exit,
+};
 use crate::transport;
 
 /// Flags that fill one field of `args`: (flag, field, is a number).
@@ -22,8 +25,8 @@ const FIELD_FLAGS: [(&str, &str, bool); 7] = [
 
 const USAGE: &str = "usage: ghorc <cmd> [--json] [--args FILE|-] [--project P] [--run-id R] \
 [--after N] [--limit N] [--stream S] [--offset N] [--tail N]\n\
-cmd: hello submit get list cancel logs events heartbeat drain status session hold unhold\n\
-also: install uninstall doctor update";
+cmd: hello submit get list cancel logs events heartbeat drain status session hold unhold limits set_limits\n\
+also: config [set NAME NUMBER ...] | install uninstall doctor update";
 
 struct Invocation {
     cmd: String,
@@ -123,6 +126,11 @@ fn print(
         let _ = writeln!(stdout, "{raw}");
     } else if ok {
         let result = v.get("result").unwrap_or(&Value::Null);
+        let ours = inv.cmd.ends_with("limits");
+        if let (true, Ok(limits)) = (ours, LimitsResult::deserialize(result)) {
+            print_limits(&limits, stdout);
+            return exit::OK;
+        }
         let _ = writeln!(
             stdout,
             "{}",
@@ -148,8 +156,61 @@ fn print(
     }
 }
 
+/// `ghorc config`: one line per limit, with where its value comes from.
+fn print_limits(r: &LimitsResult, stdout: &mut dyn Write) {
+    for name in LIMITS {
+        let Some(limit) = r.limits.get(name) else {
+            continue;
+        };
+        let source = match limit.source {
+            LimitSource::Default => "default",
+            LimitSource::Saved => "saved",
+            LimitSource::Flag => "start flag of the service",
+        };
+        let _ = writeln!(stdout, "{name} = {} ({source})", limit.value);
+    }
+    if let Some(total) = r.memory_total_mib {
+        let _ = writeln!(stdout, "machine memory: {total} MiB");
+    }
+    let _ = (r.warning.iter()).try_for_each(|w| writeln!(stdout, "warning: {w}"));
+}
+
+/// `config [--json]` is `limits`, `config set NAME NUMBER ... [--json]` is `set_limits`.
+fn parse_config(rest: &[String]) -> Result<Invocation, String> {
+    let json = rest.iter().any(|a| a == "--json");
+    let words: Vec<&str> = (rest.iter())
+        .map(String::as_str)
+        .filter(|a| *a != "--json")
+        .collect();
+    let mut args = Map::new();
+    let cmd = match words.split_first() {
+        None => "limits",
+        Some((&"set", pairs)) if !pairs.is_empty() && pairs.len() % 2 == 0 => {
+            for pair in pairs.chunks(2) {
+                let (name, text) = (pair[0], pair[1]);
+                let n: u64 = text
+                    .parse()
+                    .map_err(|_| format!("{name}: not a non-negative integer: {text}"))?;
+                if args.insert(name.to_string(), json!(n)).is_some() {
+                    return Err(format!("{name} given twice"));
+                }
+            }
+            "set_limits"
+        }
+        _ => return Err("use `config` or `config set NAME NUMBER [NAME NUMBER ...]`".into()),
+    };
+    Ok(Invocation {
+        cmd: cmd.to_string(),
+        json,
+        args,
+    })
+}
+
 fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
     let (cmd, rest) = argv.split_first().ok_or("no command")?;
+    if cmd == "config" {
+        return parse_config(rest);
+    }
     if !Command::NAMES.contains(&cmd.as_str()) {
         return Err(format!("unknown command {cmd:?}"));
     }
@@ -256,6 +317,23 @@ mod tests {
         // One name for the arguments file, as in the protocol: no alias.
         assert!(parse_err(&["get", "--request", "x.json"]).contains("unknown argument"));
         assert!(parse_ok(&["hold"]).args.is_empty());
+    }
+
+    #[test]
+    fn config_is_limits_and_set_limits() {
+        let inv = parse_ok(&["config", "--json"]);
+        assert_eq!((inv.cmd.as_str(), inv.json), ("limits", true));
+        let inv = parse_ok(&["config", "set", "slots", "50", "heavy_slots", "2"]);
+        assert_eq!(inv.cmd, "set_limits");
+        assert_eq!(
+            Value::Object(inv.args),
+            json!({"slots": 50, "heavy_slots": 2})
+        );
+        assert!(parse_err(&["config", "set"]).contains("config set"));
+        assert!(parse_err(&["config", "set", "slots"]).contains("config set"));
+        assert!(parse_err(&["config", "set", "slots", "-1"]).contains("not a non-negative"));
+        assert!(parse_err(&["config", "set", "slots", "1", "slots", "2"]).contains("twice"));
+        assert!(parse_err(&["config", "get"]).contains("config set"));
     }
 
     #[test]
