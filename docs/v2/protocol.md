@@ -235,8 +235,11 @@ ghorc не знает предмета работы проекта. `project`, `
 |---|---|
 | `SessionStart` | `started` |
 | `UserPromptSubmit` | `working` («снова идёт») |
-| `Notification`, `PermissionRequest` | `waiting_permission` |
+| `PreToolUse` | `working`; шлётся, только если статус сменился |
+| `PermissionRequest`; `Notification` типов `permission_prompt`, `elicitation_dialog`, `elicitation_request` | `waiting_permission` |
+| `Notification` типа `idle_prompt` | `idle` |
 | `Stop` | `idle` |
+| `StopFailure` | `error`; `message` — вид ошибки |
 | `SessionEnd` | `ended` |
 
 `error` — хук сообщил о сбое сессии. Сессия с `ended` уходит с табло. Сессия, от которой нет ни одного `session`

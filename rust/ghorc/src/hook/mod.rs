@@ -627,6 +627,11 @@ mod tests {
         );
         let sub = "{\"session_id\":\"s1\",\"agent_id\":\"a1\"}";
         assert_eq!(only("PreToolUse", sub, &d), None, "a subagent");
+        assert_eq!(
+            only("UserPromptSubmit", "{\"session_id\":\"s1\"}", &d),
+            Some(crate::proto::SessionStatus::Working)
+        );
+        assert_eq!(only("UserPromptSubmit", sub, &d), None, "a subagent");
         assert_eq!(only("PreToolUse", "###", &d), None);
         // a directory that cannot be probed: a deny for the guards
         assert_eq!(only("PreToolUse", "{\"cwd\":\"a\\u0000b\"}", &d), None);

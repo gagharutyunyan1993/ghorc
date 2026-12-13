@@ -60,7 +60,7 @@ pub fn plan(
     let mut message = None;
     let status = match (event, text("notification_type")) {
         ("SessionStart", _) => SessionStatus::Started,
-        ("PreToolUse", _) => SessionStatus::Working,
+        ("PreToolUse" | "UserPromptSubmit", _) => SessionStatus::Working,
         ("PermissionRequest", _) => SessionStatus::WaitingPermission,
         ("Notification", Some("idle_prompt")) | ("Stop", _) => SessionStatus::Idle,
         (
@@ -222,6 +222,10 @@ mod tests {
         let st = |e: &str, i: Value| plan_of(e, i, &[]).map(|r| status_name(r.args.status));
         assert_eq!(st("SessionStart", sid.clone()).as_deref(), Some("started"));
         assert_eq!(st("Stop", sid.clone()).as_deref(), Some("idle"));
+        assert_eq!(
+            st("UserPromptSubmit", sid.clone()).as_deref(),
+            Some("working")
+        );
         assert_eq!(st("SessionEnd", sid.clone()).as_deref(), Some("ended"));
         assert_eq!(
             st("PermissionRequest", sid.clone()).as_deref(),
@@ -239,7 +243,9 @@ mod tests {
         assert!(st("Notification", note("auth_success")).is_none());
         assert!(st("SubagentStop", sid.clone()).is_none());
         let sub = json!({"session_id": "s1", "agent_id": "a1"});
-        assert!(st("Stop", sub).is_none(), "a subagent does not report");
+        for e in ["Stop", "UserPromptSubmit"] {
+            assert!(st(e, sub.clone()).is_none(), "a subagent does not report");
+        }
         assert!(
             plan_of("Stop", sid, &[("GHORC_RUN_ID", "r1")]).is_none(),
             "a daemon attempt does not report"
