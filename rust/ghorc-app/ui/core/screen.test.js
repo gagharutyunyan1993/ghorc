@@ -112,6 +112,21 @@ test('the stall counts from the start of the condition; the alarm from when it w
   assert.equal(stuck.verdict.right, fill(t['verdict.alarmSince'], { time: clock(NOW - 30_000) }));
 });
 
+test('the alarm of a loaded machine: raised after 62 s of slow starts, or after 5 min of waiting', () => {
+  const alarmAt = (message) => {
+    const alerts = [{ kind: 'machine_pressure', since: ago(600), message }];
+    return screen(poll({ alerts }), NOW, t).verdict.right;
+  };
+  const after = (s) => fill(t['verdict.alarmSince'], { time: clock(NOW - (600 - s) * 1000) });
+  const said = (min) => `new attempts have waited ${min} min: 400 processes (max 1500), a process start takes 400 ms`;
+  assert.equal(alarmAt(said(5)), after(300));
+  assert.equal(alarmAt(said(12)), after(300));
+  // Slow starts: at once, or after a while of quicker waiting; and the words of 2.0.2.
+  for (const message of [said(1), said(4), 'new attempts wait: 1527 processes (max 1500)', undefined]) {
+    assert.equal(alarmAt(message), after(62), message);
+  }
+});
+
 test('a dead service: the headline once, with the time of the last answer', () => {
   const state = { ...poll(), okAt: NOW - 420_000 };
   const card = screen(state, NOW, t).verdict;
