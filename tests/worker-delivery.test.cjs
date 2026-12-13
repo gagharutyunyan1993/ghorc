@@ -133,7 +133,7 @@ test('fix D: after ACTIVATE the new lead dispatches the first open step without 
 test('fix F: the reading rule says a range of up to 100 lines is fine and why a long file goes to a scout', () => {
   assert.match(lead, /does not read a transcript, a log, a diff or a long file as a whole, because that fills its context: a transcript or a long file goes to `ghorc:scout`, a log or test output \(including the lead's own background `full`\) to `ghorc:log-reader`, and a diff is read only as `--stat` and by file \(a whole diff goes to a scout\)/);
   assert.match(lead, /A range of up to 100 lines is fine when the lead needs that text itself \(for example an instruction file it has to follow\)/);
-  assert.match(lead, /reads a transcript, a log, a diff or a long file as a whole \(a range of up to 100 lines it needs itself is fine\)/);
+  assert.match(lead, /read a transcript, a log, a diff or a long file as a whole \(a range of up to 100 lines it needs itself is fine\)/);
   assert.doesNotMatch(lead, /files over 100 lines whole/);
 });
 
