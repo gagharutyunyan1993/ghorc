@@ -1,4 +1,4 @@
-# ghorc 2.0.5
+# ghorc 2.0.6
 
 [Русский](#русский) · [English](#english)
 
@@ -9,10 +9,10 @@ ghorc 2.0 — только для Windows 11. Фоновая служба ста
 
 ### Установка
 
-1. Запустите установщик этого же выпуска, `ghorc_2.0.5_x64-setup.exe`. Он не подписан: если SmartScreen
+1. Запустите установщик этого же выпуска, `ghorc_2.0.6_x64-setup.exe`. Он не подписан: если SmartScreen
    предупреждает, нажмите «Подробнее → Выполнить в любом случае».
 2. Из каталога `%LOCALAPPDATA%\Programs\ghorc-app` выполните `.\ghorc.exe install`, затем
-   `schtasks /run /tn ghorc-daemon` и проверьте `.\ghorc.exe hello`: `daemon_version` должна быть 2.0.5.
+   `schtasks /run /tn ghorc-daemon` и проверьте `.\ghorc.exe hello`: `daemon_version` должна быть 2.0.6.
 3. Добавьте маркетплейс `ghorc-v2`: `claude plugin marketplace add gagharutyunyan1993/ghorc#release/2.0`,
    затем `claude plugin install ghorc@ghorc-v2`.
 
@@ -70,6 +70,11 @@ ghorc 2.0 — только для Windows 11. Фоновая служба ста
 '{}' | & "$env:LOCALAPPDATA\Programs\ghorc-app\ghorc.exe" hook PreToolUse --status-only
 ```
 
+Блоку ниже нужна сборка ≥ 2.0.6: более ранняя не шлёт статус на `UserPromptSubmit`. Этот хук вместо
+`PreToolUse` запускает ghorc один раз на запрос, а не на каждый вызов инструмента. Цена: после одобренного разрешения
+статус «ждёт разрешения» держится до `Stop`.
+Имя проекта в окне берётся по корню git: у worktree это имя основного репозитория.
+
 Блок для `.claude/settings.local.json` проекта — путь личный, в общий `.claude/settings.json` в git его не кладите (`<user>` — имя пользователя Windows):
 
 ```json
@@ -78,9 +83,9 @@ ghorc 2.0 — только для Windows 11. Фоновая служба ста
     "SessionStart": [{ "hooks": [{ "type": "command", "timeout": 5,
       "command": "C:\\Users\\<user>\\AppData\\Local\\Programs\\ghorc-app\\ghorc.exe",
       "args": ["hook", "SessionStart", "--status-only"] }] }],
-    "PreToolUse": [{ "hooks": [{ "type": "command", "timeout": 5,
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "timeout": 5,
       "command": "C:\\Users\\<user>\\AppData\\Local\\Programs\\ghorc-app\\ghorc.exe",
-      "args": ["hook", "PreToolUse", "--status-only"] }] }],
+      "args": ["hook", "UserPromptSubmit", "--status-only"] }] }],
     "PermissionRequest": [{ "hooks": [{ "type": "command", "timeout": 5,
       "command": "C:\\Users\\<user>\\AppData\\Local\\Programs\\ghorc-app\\ghorc.exe",
       "args": ["hook", "PermissionRequest", "--status-only"] }] }],
@@ -118,10 +123,10 @@ ghorc 2.0 is for Windows 11 only. A background service queues, starts and watche
 
 ### Install
 
-1. Run the installer of this same release, `ghorc_2.0.5_x64-setup.exe`. It is not signed: if SmartScreen warns
+1. Run the installer of this same release, `ghorc_2.0.6_x64-setup.exe`. It is not signed: if SmartScreen warns
    you, choose "More info → Run anyway".
 2. In `%LOCALAPPDATA%\Programs\ghorc-app` run `.\ghorc.exe install`, then `schtasks /run /tn ghorc-daemon`, and check
-   with `.\ghorc.exe hello` that `daemon_version` is 2.0.5.
+   with `.\ghorc.exe hello` that `daemon_version` is 2.0.6.
 3. Add the marketplace `ghorc-v2`: `claude plugin marketplace add gagharutyunyan1993/ghorc#release/2.0`,
    then `claude plugin install ghorc@ghorc-v2`.
 
@@ -185,6 +190,10 @@ guards and denies. Check only from a project directory that holds `.claude/ghorc
 
 The `hooks` block for `.claude/settings.local.json` of the project (the path is personal: keep it out of the shared
 `.claude/settings.json`) is in the Russian part, under «Только статус сессии».
+The block needs a build ≥ 2.0.6: an earlier one sends no status on `UserPromptSubmit`. That hook in place of
+`PreToolUse` starts ghorc once per prompt, not once per tool call. The price: after a permission is granted, the status
+"waiting for permission" stays until `Stop`.
+The project name in the window follows the git root: a worktree shows the name of its main repository.
 
 ### Updating
 
