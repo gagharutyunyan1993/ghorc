@@ -118,7 +118,8 @@ BLOCKED and lists the paths in the report. The lead reverts nothing: the user de
   a tab worker under the worker profile does not have. The skills' own subagents run inside them; the agent guard
   checks only the lead's calls.
 - Lens finders and verifiers run as Agent calls (`model` and `effort` from the routing table of `ghorc:lead`:
-  `ghorc:reviewer` sonnet/medium, `ghorc:reviewer-critical` opus/high, `ghorc:finding-verifier` opus/max) when any of
+  `ghorc:reviewer` sonnet/medium, `ghorc:reviewer-critical` opus/high, `ghorc:finding-verifier` opus/max in mode `each`,
+  opus/high in mode `p0p1`) when any of
   these holds: there is no project file (the project is not opted in, so no tab policy applies to it), no terminal
   backend, or `isolation.clone` is on (a clone role needs a prepared clone made from a checkout, and this review
   checks nothing out; Agent calls read the pinned SHA straight from the repository). Otherwise each runs as a tab
@@ -126,7 +127,7 @@ BLOCKED and lists the paths in the report. The lead reverts nothing: the user de
 - Tab names are `mr<n>-<lens>-reviewer`, `mr<n>-reviewer-critical`, and for verifiers `mr<n>-<lens>-finding-verifier`
   (the critical reviewer's findings have no verifier). A skill report is named `mr<n>-<code>-skill-reviewer` and its
   verifier `mr<n>-<code>-finding-verifier`, `<code>` being `cr`, `sr` or `sim`. `<n>` is the number of the request on
-  either host; the whole name is at most 32 characters (the longest, `mr123456-sim-finding-verifier`, is 29). In the
+  either host; the whole name is at most 32 characters (the longest, `mr123456-p0p1-finding-verifier`, is 30). In the
   ticket Review stage `<n>` is the ticket's package id (`t07`), so the names read `t07-cr-skill-reviewer`.
 - At most `tabs.maxWorkers` finders live at once, and the same for verifiers. Start the next batch when a tab has
   reported, and close each tab as soon as its report is read. The verifiers start only after every finder has finished.
