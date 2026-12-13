@@ -815,3 +815,68 @@ test('1.1.0: a sim id in any report but --simplify is BLOCKED, so a finder canno
   // a plain id that only starts with sim but has no digit is an ordinary finding
   assert.equal(map({ finders: [finder(F('simple1', 'P1'))], verifier: verifier('VERIFY simple1 CONFIRMED') }).verdict, 'CHANGES_REQUIRED');
 });
+
+// review.verify: p0p1 - one verifier for the P0/P1 findings of all finder reports, or none
+const p = (o) => map({ verify: 'p0p1', ...o });
+
+test('p0p1: without a P0 or P1 no verifier file is expected; P2/P3 give ACCEPT_WITH_NOTES with a reason that names the mode', () => {
+  assert.equal(p({ finders: [finder()], expectVerifiers: 0 }).verdict, 'ACCEPT');
+  const r = p({ finders: [finder(F('a1', 'P2'), F('a2', 'P3'))], expectVerifiers: 0 });
+  assert.equal(r.verdict, 'ACCEPT_WITH_NOTES', reasons(r));
+  assert.match(reasons(r), /verify p0p1: 2 P2\/P3 finding\(s\) not sent/);
+  const extra = p({ finders: [finder(F('a1', 'P2'))], verifier: verifier('VERIFY a1 CONFIRMED') });
+  assert.equal(extra.verdict, 'BLOCKED');
+  assert.match(reasons(extra), /1 verifier file\(s\) given, 0 expected/);
+});
+
+test('p0p1: a confirmed P1 is CHANGES_REQUIRED; without its row, or without the file, it is BLOCKED', () => {
+  const fs1 = [finder(F('a1', 'P1'), F('a2', 'P3'))];
+  assert.equal(p({ finders: fs1, verifier: verifier('VERIFY a1 CONFIRMED'), expectVerifiers: 1 }).verdict, 'CHANGES_REQUIRED');
+  const noRow = p({ finders: [finder(F('a1', 'P1'), F('a2', 'P1'))], verifier: verifier('VERIFY a1 CONFIRMED') });
+  assert.equal(noRow.verdict, 'BLOCKED');
+  assert.match(reasons(noRow), /no VERIFY row for a2/);
+  const noFile = p({ finders: fs1 });
+  assert.equal(noFile.verdict, 'BLOCKED');
+  assert.match(reasons(noFile), /0 verifier file\(s\) given, 1 expected/);
+  const wrongCount = p({ finders: fs1, verifier: verifier('VERIFY a1 CONFIRMED'), expectVerifiers: 2 });
+  assert.equal(wrongCount.verdict, 'BLOCKED');
+  assert.match(reasons(wrongCount), /--expect-verifiers is 2, 1 expected/);
+});
+
+test('p0p1: a [pre-existing] P0 or P1 needs a row like any other; NEW puts it back into the verdict', () => {
+  const fs1 = () => [finder(F('a1', 'P1', '[pre-existing] '), F('a2', 'P0', '[pre-existing] '))];
+  const noRow = p({ finders: fs1() });
+  assert.equal(noRow.verdict, 'BLOCKED');
+  assert.match(reasons(noRow), /0 verifier file\(s\) given, 1 expected/);
+  const fresh = p({ finders: fs1(), verifier: verifier('VERIFY a1 NEW', 'VERIFY a2 NEW') });
+  assert.equal(fresh.verdict, 'CHANGES_REQUIRED', reasons(fresh));
+});
+
+test('p0p1: a simplify P1 counts as P2 and a critical finding needs no row', () => {
+  const sim = p({ finders: [finder()], simplify: [finder(F('sim1', 'P1'))] });
+  assert.equal(sim.verdict, 'ACCEPT_WITH_NOTES', reasons(sim));
+  const crit = p({ critical: [critic('CHANGES_REQUIRED', F('c1', 'P1'))] });
+  assert.equal(crit.verdict, 'CHANGES_REQUIRED', reasons(crit));
+});
+
+test('p0p1: one file holds ids of two reports, which each refuses; a missed P1 is BLOCKED', () => {
+  const two = () => [finder(F('a1', 'P1')), finder(F('b1', 'P0'))];
+  const one = () => verifier('VERIFY a1 CONFIRMED', 'VERIFY b1 REFUTED src/b.js:7');
+  const r = p({ finders: two(), verifier: one() });
+  assert.equal(r.verdict, 'CHANGES_REQUIRED', reasons(r));
+  assert.equal(map({ finders: two(), verifier: one() }).verdict, 'BLOCKED');
+  const missed = p({ finders: two(), verifier: verifier('VERIFY a1 CONFIRMED', 'VERIFY b1 CONFIRMED', 'MISSED P1 src/c.js:3 a lost write') });
+  assert.equal(missed.verdict, 'BLOCKED');
+  assert.match(reasons(missed), /missed P0\/P1/);
+});
+
+test('--verify on the command line: each by default, another word is BLOCKED', () => {
+  const args = ['--head', HEAD, '--now', HEAD, ...EXP, '--finder', finder(F('a1', 'P3'))];
+  const run = (extra) => runScript('review-map.cjs', '', { args: [...args, ...extra] }).out.trimEnd().split('\n').pop();
+  assert.equal(run(['--verify', 'p0p1']), 'VERDICT ACCEPT_WITH_NOTES');
+  assert.equal(run([]), 'VERDICT BLOCKED');
+  assert.equal(run(['--verify', 'each']), 'VERDICT BLOCKED');
+  const bad = runScript('review-map.cjs', '', { args: [...args, '--verify', 'none'] }).out;
+  assert.match(bad, /--verify must be /);
+  assert.match(bad, /VERDICT BLOCKED\s*$/);
+});

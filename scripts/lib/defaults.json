@@ -53,7 +53,8 @@
   "review": {
     "maxFixRounds": 2,
     "enabled": true,
-    "level": ""
+    "level": "",
+    "verify": "each"
   },
   "project": {
     "host": "auto",
@@ -65,7 +66,8 @@
   },
   "ticket": {
     "enabled": false,
-    "dir": ".claude/ghorc-tickets"
+    "dir": ".claude/ghorc-tickets",
+    "small": false
   },
   "backend": {
     "prefer": "hc"

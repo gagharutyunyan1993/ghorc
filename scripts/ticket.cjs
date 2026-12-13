@@ -3,7 +3,8 @@
 // ticket under <ticket.dir>/<slug>/ and checks the artifacts the stages produce. Exit 0 ok, 1 refused (one line on stderr),
 // 2 usage. Output is one line, or JSON with --json. Config comes from lib/config.cjs (project file over defaults.json); a key the
 // defaults do not carry yet falls back to the values below.
-//   new <slug> [--size light|full]     status [<slug>]     list     stage <slug> <name>     gate <slug> spec|analyze [--by <who>]
+//   new <slug> [--size small|light|full]     status [<slug>]     list     stage <slug> <name>     gate <slug> spec|analyze [--by <who>]
+//   size <slug> full (a ticket only grows)     stage and reviewed take [--repo <dir>]: a worktree of this repository
 //   check-plan <slug>     profile [<slug>]     branch <slug> [--id <x>] [--author <a>]     authority record <slug> <text>
 //   docs-delta <slug>     reviewed <slug> <sha>     block <slug> <reason>
 const fs = require('node:fs');
@@ -11,11 +12,17 @@ const path = require('node:path');
 const cp = require('node:child_process');
 const { load, findConfig } = require('./lib/config.cjs');
 const { atomicWrite } = require('./lib/tmp.cjs');
+const { gitEnv } = require('./lib/clone.cjs');
+const { critForm, critMatch } = require('./lib/merge-gate.cjs');
+const { originDefaultBranch } = require('./lib/unpushed.cjs');
 
 const SCHEMA = 'ghorc-ticket/1';
 const STAGES = ['spec', 'plan', 'tasks', 'analyze', 'implement', 'review', 'update', 'deliver'];
 const GATES = ['spec', 'analyze'];
-const SIZES = ['light', 'full'];
+const SIZES = ['small', 'light', 'full'];
+// ticket.small: the short path, no spec, plan, tasks, analyze or gates; the script holds its boundary.
+const SMALL_STAGES = ['implement', 'review', 'update', 'deliver'];
+const SMALL_MAX_FILES = 3;
 const DEFAULT_DIR = '.claude/ghorc-tickets';
 const DEFAULT_PATTERN = '{author}/{id}-{slug}';
 const PROFILE = path.join('.claude', 'ghorc-profile.md');
@@ -24,7 +31,8 @@ const MAX_TEXT = 2000;
 const RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/;
 // words after this many positionals are free text, also when they start with `--`
 const TEXT_AFTER = { block: 2, authority: 3 };
-const VALUE_FLAGS = new Set(['--size', '--id', '--author', '--by', '--cwd']);
+const VALUE_FLAGS = new Set(['--size', '--id', '--author', '--by', '--cwd', '--repo']);
+const REPO_COMMANDS = ['stage', 'reviewed'];
 
 class Refused extends Error {}
 class Usage extends Error {}
@@ -67,7 +75,10 @@ function context(cwd) {
   const p = cfg.project && typeof cfg.project === 'object' ? cfg.project : {};
   const dir = typeof t.dir === 'string' && t.dir ? t.dir : DEFAULT_DIR;
   const pattern = typeof p.branchPattern === 'string' && p.branchPattern ? p.branchPattern : DEFAULT_PATTERN;
-  return { root, dir, pattern, enabled: t.enabled === true, unattended: Boolean(cfg.unattended && cfg.unattended.enabled) };
+  return {
+    root, dir, pattern, enabled: t.enabled === true, small: t.small === true, critical: cfg.criticalPaths,
+    base: typeof p.baseBranch === 'string' ? p.baseBranch : '', unattended: Boolean(cfg.unattended && cfg.unattended.enabled),
+  };
 }
 
 // ticket.dir: relative, no `..` segment, not under .claude/ghorc-out.
@@ -366,6 +377,145 @@ function profileDocs(text) {
   return docs;
 }
 
+// ---- the boundary of a small ticket -------------------------------------------------------------------------------------------
+
+function gitOut(cwd, args) {
+  const r = cp.spawnSync('git', args, { cwd, env: gitEnv(), encoding: 'utf8', windowsHide: true, timeout: 30000, maxBuffer: 1 << 26 });
+  return r.status === 0 ? r.stdout : null;
+}
+
+// The commit the ticket branch started from: the merge base of `head` with origin/<base>, else with the local <base>.
+function baseOf(ctx, repo, head) {
+  const names = ctx.base ? [ctx.base] : [originDefaultBranch(repo), 'main', 'master'].filter(Boolean);
+  for (const n of names) {
+    for (const ref of [`refs/remotes/origin/${n}`, `refs/heads/${n}`]) {
+      const sha = gitOut(repo, ['merge-base', ref, head]);
+      if (sha) return sha.trim();
+    }
+  }
+  throw refuse('cannot find the base branch of this ticket; set project.baseBranch');
+}
+
+// Where the project sits inside its repository: '' or 'pkg/'. git names files from the repository root, criticalPaths and the
+// profile name them from the project root.
+function prefixOf(ctx) {
+  const out = gitOut(ctx.root, ['rev-parse', '--show-prefix']);
+  if (out === null) throw refuse('the project is not in a git repository, so a small ticket cannot be checked');
+  return out.replace(/\r?\n$/, '');
+}
+
+// The project-relative form of a repository path; null: the file is outside the project (letter case never hides a match).
+const inProject = (f, prefix) => (f.toLowerCase().startsWith(prefix.toLowerCase()) ? f.slice(prefix.length) : null);
+
+// Untracked, not ignored files of the project in the worktree `repo`, as repository paths. The files ghorc itself keeps there
+// are not part of the change.
+function untracked(ctx, repo, prefix) {
+  const top = gitOut(repo, ['rev-parse', '--show-toplevel']);
+  if (top === null) throw refuse('git rev-parse failed, so the untracked files of this ticket are unknown');
+  const dir = path.join(top.replace(/\r?\n$/, ''), prefix);
+  if (!fs.existsSync(dir)) return [];
+  const out = gitOut(dir, ['ls-files', '--others', '--exclude-standard', '-z']);
+  if (out === null) throw refuse('git ls-files failed, so the untracked files of this ticket are unknown');
+  const own = [`${dirParts(ctx).join('/')}/`, '.claude/ghorc-out/', '.claude/worktrees/'];
+  const ownFiles = ['.claude/ghorc.json', PROFILE.replace(/\\/g, '/')];
+  return out
+    .split('\0')
+    .filter((f) => f && !ownFiles.includes(f) && !own.some((d) => f.startsWith(d)))
+    .map((f) => prefix + f);
+}
+
+// A Docs entry of the profile frees the file it names, or everything inside the directory it names. Only documentation files
+// are freed: the profile is a local file anyone can edit, so an entry like "src" must not take code out of the count.
+const DOC_FILE_RE = /\.(?:md|mdx|txt|rst|adoc)$/i;
+
+function isDoc(rel, docs) {
+  return DOC_FILE_RE.test(rel) && docs.some((d) => {
+    const e = d.replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
+    return e !== '' && e !== '.' && (rel === e || rel.startsWith(`${e}/`));
+  });
+}
+
+// Refuses a small ticket whose change left the boundary. sha null: the worktree (committed or not, untracked too) is measured.
+// docs: the profile's entries whose files do not count towards the file limit; criticalPaths holds for them too.
+function checkSmall(ctx, slug, repo, sha, docs = []) {
+  const grow = `run "size ${slug} full"`;
+  const crit = ctx.critical === undefined ? [] : ctx.critical;
+  if (!Array.isArray(crit) || !crit.every((x) => typeof x === 'string' && critForm(x))) {
+    throw refuse(`criticalPaths holds an entry that can match no path, so a small ticket cannot be checked; fix it or ${grow}`);
+  }
+  const prefix = prefixOf(ctx);
+  const base = baseOf(ctx, repo, sha || 'HEAD');
+  // --no-relative: with diff.relative set, git would leave out the files outside the directory it runs in
+  const out = gitOut(repo, ['diff', '--name-only', '-z', '--no-renames', '--no-relative', '--end-of-options', base, ...(sha ? [sha] : []), '--']);
+  if (out === null) throw refuse('git diff failed, so the files of this ticket are unknown');
+  const files = [...new Set([...out.split('\0').filter(Boolean), ...(sha ? [] : untracked(ctx, repo, prefix))])];
+  if (!files.length) throw refuse('no changed file against the base branch (is the ticket branch checked out here? else pass --repo <dir>)');
+  let counted = 0;
+  for (const f of files) {
+    const rel = inProject(f, prefix);
+    const hit = rel === null ? undefined : crit.find((x) => critMatch(rel, x));
+    if (hit !== undefined) throw refuse(`${clean(f).slice(0, 200)} is under criticalPaths (${clean(hit).slice(0, 100)}); ${grow}`);
+    if (rel === null || !isDoc(rel, docs)) counted++;
+  }
+  if (counted > SMALL_MAX_FILES) throw refuse(`${counted} files changed, a small ticket holds at most ${SMALL_MAX_FILES}; ${grow}`);
+}
+
+function commonDir(dir) {
+  const out = gitOut(dir, ['rev-parse', '--git-common-dir']);
+  if (out === null) return null;
+  try {
+    const real = fs.realpathSync.native(path.resolve(dir, out.replace(/\r?\n$/, '')));
+    return process.platform === 'win32' || process.platform === 'darwin' ? real.toLowerCase() : real;
+  } catch {
+    return null;
+  }
+}
+
+// --repo names another worktree of the project's repository; any other directory would let a different change pass the checks.
+function repoDir(ctx, flags) {
+  if (!flags.repo) return ctx.root;
+  const dir = path.resolve(flags.repo);
+  const own = commonDir(ctx.root);
+  if (own === null || commonDir(dir) !== own) throw refuse('--repo must be a directory of the same git repository as the project');
+  return dir;
+}
+
+// The branch checked out in `repo`; null when HEAD is detached.
+function branchOf(repo) {
+  const ref = gitOut(repo, ['symbolic-ref', '--quiet', 'HEAD']);
+  return ref === null ? null : ref.trim().replace(/^refs\/heads\//, '');
+}
+
+// No gate stands behind a small ticket, so what is delivered is exactly what was recorded as reviewed: the recorded branch,
+// checked out, with its tip at reviewedSha. A HEAD alone proves nothing, another worktree can sit detached on that commit.
+function checkDelivery(st, slug, repo) {
+  const again = `run "reviewed ${slug} <sha>" again`;
+  const hint = '(ticket branch in another worktree: --repo <dir>)';
+  if (typeof st.reviewedBranch !== 'string' || !st.reviewedBranch) throw refuse(`no reviewed branch is recorded; ${again} ${hint}`);
+  const branch = branchOf(repo);
+  if (branch === null) throw refuse(`HEAD is detached; check out the reviewed branch ${hint}`);
+  if (branch !== st.reviewedBranch) {
+    throw refuse(`the branch ${clean(branch).slice(0, 80)} is not the reviewed branch ${clean(st.reviewedBranch).slice(0, 80)} ${hint}`);
+  }
+  const tip = gitOut(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
+  if (tip === null || tip.trim() !== st.reviewedSha) {
+    throw refuse(`the reviewed branch is not at reviewedSha: review the new commits and ${again}`);
+  }
+}
+
+function requireGoal(ctx, slug, what) {
+  const goal = readArtifact(ctx, slug, 'goal.md');
+  if (goal === null || specIds(goal).size === 0) throw refuse(`goal.md with at least one acceptance id (A1, ...) is needed before ${what}`);
+}
+
+function docsOfProfile(ctx) {
+  try {
+    return profileDocs(fs.readFileSync(path.join(ctx.root, PROFILE), 'utf8'));
+  } catch {
+    return [];
+  }
+}
+
 // ---- subcommands --------------------------------------------------------------------------------------------------------------
 
 const now = () => new Date().toISOString();
@@ -412,7 +562,10 @@ const commands = {
   new(ctx, pos, flags) {
     const slug = slugOf(pos[0]);
     const size = flags.size || 'full';
-    if (!SIZES.includes(size)) throw new Usage('--size is light or full');
+    if (!SIZES.includes(size)) throw new Usage('--size is small, light or full');
+    if (size === 'small' && !ctx.small) {
+      throw refuse('--size small needs ticket.small: true in .claude/ghorc.json (the short path for up to 3 non-critical files)');
+    }
     const root = ticketsRoot(ctx);
     fs.mkdirSync(root, { recursive: true });
     guardChain(ctx, dirParts(ctx));
@@ -423,7 +576,7 @@ const commands = {
       if (e && e.code === 'EEXIST') throw refuse(`ticket "${slug}" already exists`);
       throw e;
     }
-    const st = { schema: SCHEMA, slug, stage: 'spec', size, gates: {}, tasks: [], reviewedSha: null, createdAt: now() };
+    const st = { schema: SCHEMA, slug, stage: size === 'small' ? 'implement' : 'spec', size, gates: {}, tasks: [], reviewedSha: null, createdAt: now() };
     writeStatus(ctx, slug, st);
     return { data: summary(st), text: `created ${slug} (${size})` };
   },
@@ -441,13 +594,25 @@ const commands = {
     return { data: all, text: all.length ? all.map(line).join('\n') : 'no tickets' };
   },
 
-  stage(ctx, pos) {
+  stage(ctx, pos, flags) {
     const slug = pos[0];
     const name = pos[1];
     if (!slug || !name) throw new Usage('stage <slug> <name>');
     if (!STAGES.includes(name)) throw new Usage(`stage is one of ${STAGES.join(' ')}`);
     const st = readStatus(ctx, slug);
     const to = STAGES.indexOf(name);
+    if (st.size === 'small') {
+      if (!SMALL_STAGES.includes(name)) throw refuse(`a small ticket has no ${name} stage; run "size ${slug} full" for the full path`);
+      if (name === 'implement' || name === 'review') {
+        requireGoal(ctx, slug, name);
+        if (name === 'review') checkSmall(ctx, slug, repoDir(ctx, flags), null);
+      } else if (!st.reviewedSha) throw refuse(`reviewedSha is not set, cannot enter ${name}`);
+      else if (name === 'deliver') checkDelivery(st, slug, repoDir(ctx, flags));
+      st.stage = name;
+      delete st.blocked;
+      writeStatus(ctx, slug, st);
+      return { data: summary(st), text: `${slug} stage ${name}` };
+    }
     if (to > STAGES.indexOf('spec') && !st.gates.spec) throw refuse(`gate spec is not recorded, cannot enter ${name}`);
     if (to > STAGES.indexOf('analyze') && !st.gates.analyze) throw refuse(`gate analyze is not recorded, cannot enter ${name}`);
     st.stage = name;
@@ -461,6 +626,7 @@ const commands = {
     const g = pos[1];
     if (!slug || !GATES.includes(g)) throw new Usage('gate <slug> spec|analyze');
     const st = readStatus(ctx, slug);
+    if (st.size === 'small') throw refuse(`a small ticket has no gates; run "size ${slug} full" for the full path`);
     if (g === 'spec') {
       const spec = readArtifact(ctx, slug, 'spec.md');
       if (spec === null || !spec.trim()) throw refuse('spec.md is missing or empty');
@@ -476,6 +642,19 @@ const commands = {
     st.gates[g] = { at: now(), by: clean(flags.by || '') || 'owner' };
     writeStatus(ctx, slug, st);
     return { data: summary(st), text: `${slug} gate ${g} recorded` };
+  },
+
+  size(ctx, pos) {
+    const [slug, size] = pos;
+    if (!slug || size !== 'full') throw new Usage('size <slug> full');
+    const st = readStatus(ctx, slug);
+    if (st.size === 'full') throw refuse(`"${slug}" is already full`);
+    // the owner has approved nothing for the larger ticket: gates, tasks and the reviewed commit start again
+    Object.assign(st, { size: 'full', stage: 'spec', gates: {}, tasks: [], reviewedSha: null });
+    delete st.reviewedBranch;
+    delete st.blocked;
+    writeStatus(ctx, slug, st);
+    return { data: summary(st), text: `${slug} is full now, stage spec` };
   },
 
   'check-plan'(ctx, pos) {
@@ -557,11 +736,23 @@ const commands = {
     return { data: { docs, commits: touched }, text: text2 };
   },
 
-  reviewed(ctx, pos) {
+  reviewed(ctx, pos, flags) {
     const [slug, sha] = pos;
     if (!slug || !sha) throw new Usage('reviewed <slug> <sha>');
     if (!SHA_RE.test(sha)) throw refuse('the sha must be a full lower-case commit id');
     const st = readStatus(ctx, slug);
+    if (st.size === 'small') {
+      requireGoal(ctx, slug, 'reviewed');
+      // the first record follows Review; a second one (the docs commit of Update) may come from the later stages
+      const stages = st.reviewedSha ? ['review', 'update', 'deliver'] : ['review'];
+      if (!stages.includes(st.stage)) throw refuse(`a small ticket records reviewed from the review stage; run "stage ${slug} review" first`);
+      // only that second record leaves the documents the profile names out of the file count
+      const repo = repoDir(ctx, flags);
+      const branch = branchOf(repo);
+      if (branch === null) throw refuse('HEAD is detached; check out the ticket branch before "reviewed" (other worktree: --repo <dir>)');
+      checkSmall(ctx, slug, repo, sha, st.reviewedSha ? docsOfProfile(ctx) : []);
+      st.reviewedBranch = branch;
+    }
     st.reviewedSha = sha;
     writeStatus(ctx, slug, st);
     return { data: summary(st), text: `${slug} reviewedSha set` };
@@ -585,10 +776,11 @@ function run(argv, io = {}) {
     const { pos, flags } = parseArgs(argv);
     const name = pos.shift();
     if (!name || flags.help || name === '-h' || name === 'help') {
-      out('ticket.cjs <new|status|list|stage|gate|check-plan|profile|branch|authority|docs-delta|reviewed|block> ... [--json] [--cwd <dir>]\n');
+      out('ticket.cjs <new|status|list|stage|gate|size|check-plan|profile|branch|authority|docs-delta|reviewed|block> ... [--json] [--cwd <dir>]\n');
       return name || flags.help ? 0 : 2;
     }
     if (!Object.hasOwn(commands, name)) throw new Usage(`unknown subcommand ${clean(name).slice(0, 30)}`);
+    if (flags.repo !== undefined && !REPO_COMMANDS.includes(name)) throw new Usage('unknown option --repo');
     const ctx = context(path.resolve(flags.cwd || process.cwd()));
     if (name !== 'list' && !ctx.enabled) throw refuse('ticket.enabled is not true in the project file (the ticket box of /ghorc:setup)');
     if (name === 'stage' && pos[1] === 'deliver' && ctx.unattended) throw refuse('Deliver does not run while unattended.enabled is true');

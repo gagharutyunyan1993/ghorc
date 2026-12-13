@@ -32,6 +32,9 @@
 //        [--expect-verifiers <n>] [--changed <path>]... [--simplify <file>]   (1.1.0: a short verifier count, or a file the
 //        review changed, is BLOCKED; a finding of the --simplify report counts at P2 at most, and a sim<n> id in any other
 //        report is BLOCKED)
+//        [--verify each|p0p1]  each (default): one verifier file per finder report, as C7 says. p0p1: one verifier checks only the
+//        P0/P1 findings of all finder reports (critical and simplify ones excluded), so the map expects 1 file when there is such a
+//        finding and 0 when there is none; a P0/P1 without a row is BLOCKED, a P2/P3 without a row is a note.
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -206,10 +209,11 @@ function realOf(file) {
   }
 }
 
-// opts: { head, now, mode, finders: [file], simplify: [file], critical: [file], verifier: file or [file] }
+// opts: { head, now, mode, verify, finders: [file], simplify: [file], critical: [file], verifier: file or [file] }
 // -> { verdict, reasons: [string], rows: [{ id, sev, final, loc, state, title }], missed, counts }
 function mapReview(opts = {}) {
   const mode = opts.mode === 'ticket' ? 'ticket' : 'mr';
+  const p0p1 = opts.verify === 'p0p1';
   // 1.1.0: the report of the simplify runner is a finder report given with --simplify; its findings are capped at P2
   const simplifyFiles = opts.simplify || [];
   const finderFiles = [...(opts.finders || []), ...simplifyFiles];
@@ -237,7 +241,7 @@ function mapReview(opts = {}) {
   }
   // 1.1.0: every finder report gets a verifier file, also an empty one; when the lead names the count, a short count is BLOCKED
   const eV = opts.expectVerifiers;
-  if (eV !== undefined && verifierFiles.length !== eV) reasons.push(`${verifierFiles.length} verifier file(s) given, ${eV} expected`);
+  if (!p0p1 && eV !== undefined && verifierFiles.length !== eV) reasons.push(`${verifierFiles.length} verifier file(s) given, ${eV} expected`);
   // 1.1.0: report-only is checked, not trusted: a file the review changed (git status before and after) is BLOCKED
   for (const c of opts.changed || []) reasons.push(`the review changed ${clip(clean(c), 120)}: report-only was broken`);
   const finders = finderFiles.map((f) => parseReport(f, 'finder', opts.head, false));
@@ -275,7 +279,7 @@ function mapReview(opts = {}) {
     for (const { id, line } of v.rows) {
       const o = owner.get(id);
       if (o === undefined || o < 0) continue;
-      if (!reps.has(o) && reps.size) {
+      if (!p0p1 && !reps.has(o) && reps.size) {
         v.ok = false;
         reasons.push(`${v.name}: line ${line}: VERIFY ids from more than one finder report`);
         break;
@@ -284,7 +288,19 @@ function mapReview(opts = {}) {
     }
     if (v.ok) for (const o of reps) covers[o].push(v);
   }
-  finders.forEach((rep, i) => {
+  if (p0p1) {
+    // the findings the lead had to send: P0/P1 of a finder report; a simplify finding is P2 at most, a critical one is confirmed
+    const due = finders.flatMap((rep, i) => (fromSimplify(i) ? [] : rep.findings.filter((f) => f.sev === 'P0' || f.sev === 'P1')));
+    const want = due.length ? 1 : 0;
+    if (finders.every((rep) => rep.ok)) {
+      if (verifierFiles.length !== want) reasons.push(`${verifierFiles.length} verifier file(s) given, ${want} expected (verify p0p1)`);
+      if (eV !== undefined && eV !== want) reasons.push(`--expect-verifiers is ${eV}, ${want} expected (verify p0p1)`);
+    }
+    if (verifiers.length === 1 && verifiers[0].ok) {
+      const have = new Set(verifiers[0].rows.map((x) => x.id));
+      for (const f of due) if (!have.has(f.id)) reasons.push(`${verifiers[0].name} has no VERIFY row for ${f.id}`);
+    }
+  } else finders.forEach((rep, i) => {
     if (!rep.ok || !rep.findings.length) return;
     if (covers[i].length !== 1) {
       reasons.push(`${rep.name} holds findings and needs exactly one usable verifier file, found ${covers[i].length}`);
@@ -306,6 +322,7 @@ function mapReview(opts = {}) {
   const rows = [];
   let unverifiedBig = false;
   let unverifiedSmall = 0;
+  let notSent = 0; // verify p0p1: counted P2/P3 findings without a row
   let confirmedBig = false;
   let confirmedAny = false;
   let preNote = false;
@@ -319,7 +336,8 @@ function mapReview(opts = {}) {
     if (f.critical) row.state = 'confirmed (critical reviewer)';
     else {
       const v = vrows.get(f.id);
-      if (v.v === 'CONFIRMED') row.state = 'confirmed';
+      if (!v) row.state = 'UNVERIFIED (not sent: verify p0p1)'; // only p0p1 gets here without a row
+      else if (v.v === 'CONFIRMED') row.state = 'confirmed';
       else if (v.v === 'NEW') {
         row.state = f.pre ? 'confirmed (tag refuted: new)' : 'confirmed';
         asPre = false;
@@ -349,6 +367,7 @@ function mapReview(opts = {}) {
     if (counted) {
       if (!isConfirmed && !isRefuted) {
         if (big(f.sev)) unverifiedBig = true; // judged by the severity the finder gave
+        else if (!vrows.has(f.id)) notSent++;
         else unverifiedSmall++;
       }
       if (isConfirmed) {
@@ -376,6 +395,10 @@ function mapReview(opts = {}) {
   else verdict = 'ACCEPT';
   if (unverifiedSmall) {
     reasons.push(`${unverifiedSmall} P2/P3 finding(s) left unverified`);
+    if (verdict === 'ACCEPT') verdict = 'ACCEPT_WITH_NOTES';
+  }
+  if (notSent) {
+    reasons.push(`verify p0p1: ${notSent} P2/P3 finding(s) not sent to the verifier`);
     if (verdict === 'ACCEPT') verdict = 'ACCEPT_WITH_NOTES';
   }
   if (preNote && verdict === 'ACCEPT') verdict = 'ACCEPT_WITH_NOTES';
@@ -406,7 +429,7 @@ function render(res, head) {
 
 const HELP =
   'review-map.cjs --head <sha> --now <sha> --expect-finders <n> --expect-critical <0|1> [--mode mr|ticket] --finder <file>... ' +
-  '[--simplify <file>] [--critical <file>] [--verifier <file>]...: ' +
+  '[--simplify <file>] [--critical <file>] [--verifier <file>]... [--verify each|p0p1]: ' +
   'maps finder, critical and verifier report files to the review verdict (ACCEPT, ACCEPT_WITH_NOTES, CHANGES_REQUIRED, BLOCKED) and prints ' +
   'the verdict, a compact table and, as the last line, VERDICT <word>. Exit 0 always; an unusable or missing report gives BLOCKED with a ' +
   'reason that names the file and the first offending line number. --head is the pinned head SHA, --now the head SHA read again just before ' +
@@ -418,6 +441,9 @@ const HELP =
   'report counted in --expect-finders; its findings count at P2 at most, with a reason line, so they never give CHANGES_REQUIRED. ' +
   'An id that starts with sim and a digit in any other report = BLOCKED. ' +
   '-h and --help are accepted only as the single argument. ' +
+  '--verify each (default): the verifier rules below. --verify p0p1: one verifier file checks only the P0 and P1 findings of all finder reports ' +
+  '(not the critical or simplify ones): 1 file is expected when there is such a finding and 0 when there is none, else BLOCKED; its ids may come ' +
+  'from several reports; a P0 or P1 without a VERIFY row is BLOCKED; a P2 or P3 without one is left unverified (ACCEPT_WITH_NOTES, reason line). ' +
   'A report is a machine-read file with a strict line grammar. After a BOM and the line ending (LF or CRLF), every line is empty or starts in ' +
   'column 1 with an upper-case keyword and one space (a line of only spaces or tabs is empty; trailing spaces and tabs are trimmed): finder and critical reports use HEAD, FINDING, VERDICT, DONE; verifier reports use HEAD, ' +
   'VERIFY, EVIDENCE, MISSED, DONE. Any other line (prose, heading, table, fence, bullet, decoration, lower case) makes the report unusable, ' +
@@ -451,6 +477,7 @@ function parseArgs(argv) {
     if (a === '--head') opts.head = val();
     else if (a === '--now') opts.now = val();
     else if (a === '--mode') opts.mode = val();
+    else if (a === '--verify') opts.verify = val();
     else if (a === '--expect-finders') {
       const v = val();
       if (!/^[0-9]{1,6}$/.test(v) || Number(v) < 1) throw new Error('--expect-finders must be a whole number of at least 1');
@@ -472,6 +499,7 @@ function parseArgs(argv) {
     else throw new Error(`unknown argument ${clip(clean(a), 40)}`);
   }
   if (opts.mode !== undefined && !['mr', 'ticket'].includes(opts.mode)) throw new Error('--mode must be mr or ticket');
+  if (opts.verify !== undefined && !['each', 'p0p1'].includes(opts.verify)) throw new Error('--verify must be each or p0p1');
   if (opts.expectFinders === undefined || opts.expectCritical === undefined) throw new Error('--expect-finders and --expect-critical are required');
   return { opts };
 }

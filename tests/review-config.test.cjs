@@ -329,3 +329,14 @@ test('R10: the review trim never follows or removes a link (POSIX only)', { skip
     rm(tmp, root, away);
   }
 });
+
+test('review.verify: each by default; another word or type is reported and not fatal', () => {
+  assert.equal(defaults.review.verify, 'each');
+  for (const verify of ['each', 'p0p1']) assert.deepEqual(check({ review: { verify } }).problems, [], verify);
+  for (const verify of ['P0P1', '', 2]) {
+    const r = check({ review: { verify } });
+    assert.equal(r.problems.length, 1, String(verify));
+    assert.match(r.problems[0], /^review\.verify: /);
+    assert.deepEqual(r.fatal, []);
+  }
+});

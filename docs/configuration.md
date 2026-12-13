@@ -40,7 +40,7 @@ Since 1.0.0 every key below is part of the stable surface ([stability.md](stabil
     "statePath": "STATE.md",
     "handoffPath": "HANDOFF.md"
   },
-  "review": { "maxFixRounds": 2, "enabled": true, "level": "" },
+  "review": { "maxFixRounds": 2, "enabled": true, "level": "", "verify": "each" },
   "project": {
     "host": "auto",
     "repo": "",
@@ -49,7 +49,7 @@ Since 1.0.0 every key below is part of the stable surface ([stability.md](stabil
     "branchPattern": "{author}/{id}-{slug}",
     "commitLanguage": "en"
   },
-  "ticket": { "enabled": false, "dir": ".claude/ghorc-tickets" },
+  "ticket": { "enabled": false, "dir": ".claude/ghorc-tickets", "small": false },
   "backend": { "prefer": "hc" },
   "host": { "prefer": "auto", "disabled": [], "warpChannel": "auto" },
   "worker": {
@@ -400,7 +400,9 @@ depth, one of `low`, `medium`, `high`, `xhigh`, `max`; empty falls through to th
 argument to the finders and never a tab's `--effort`. Precedence, first match wins: the `[level]` argument of the
 command; `review.level`; the user key `repos.<origin>`; the plugin option `reviewLevel`; then `high`. The review skill
 reads all of them with one call of `scripts/review-settings.cjs`. An unknown word at any layer is ignored with one
-warning. A wrong `enabled` or `level` is reported by `check-config.cjs` but is not
+warning. `verify` (`each`): how `/ghorc:mr-review` checks findings; `each` runs one verifier per finder report,
+`p0p1` runs one verifier for all P0 and P1 findings together, or none without such findings, which costs less
+([review.md](review.md)). Any other value is a warning and works as `each`. A wrong `enabled`, `level` or `verify` is reported by `check-config.cjs` but is not
 fatal; a wrong `maxFixRounds` still is. `/ghorc:status` shows `review: <enabled|disabled> (level <word|none>, <source>)`
 with the source `project`, `user` or `default`. Status cannot read plugin options, so its line leaves out the
 `userConfig` layer (a depth set only there shows as `default`); it never shows `argument`. The review skill reads it.
@@ -432,7 +434,9 @@ The ticket pipeline `/ghorc:ticket` ([ticket.md](ticket.md)). `enabled` (false):
 work in this project only when it is true; the features screen of `/ghorc:setup` offers the box, unchecked. `dir`
 (`.claude/ghorc-tickets`): where each ticket keeps `spec.md`, `plan.md`, `tasks.md`, `analysis.md`, `review.md` and
 `status.json`. It must be relative, contain no `..` and not lie under `.claude/ghorc-out`. A wrong `enabled` or `dir`
-is fatal. Setup adds `dir` and `.claude/ghorc-profile.md` to `.git/info/exclude`.
+is fatal. `small` (false): allows `--size small`, the short path without written spec and gates for up to 3 changed
+files outside `criticalPaths` ([ticket.md](ticket.md#small-tickets)); the script checks that boundary before Review.
+Setup adds `dir` and `.claude/ghorc-profile.md` to `.git/info/exclude`.
 
 ### criticalPaths
 Critical areas of the project (money, contracts, policy, hooks). Edits there go to `ghorc:reviewer-critical`.

@@ -7,7 +7,8 @@
 //   host: auto|gitlab|github  repo: <project.repo or empty>
 //   origin: <host/path | none | refused>   (the remote normalised by normRemote; one that holds a secret prints `refused`, nothing of it)
 //   slug-suffix: <first 8 hex of sha256 of the normalised origin, 00000000 without one>
-//   level: <word>  source: argument|project|user|userConfig|default   then zero or more `warning: <text>`
+//   level: <word>  source: argument|project|user|userConfig|default
+//   verify: each|p0p1  (only when the project file sets review.verify; no line means each)   then zero or more `warning: <text>`
 // The depth comes from review-level.cjs resolveLevel (argument, project, user file for this origin, plugin setting, 'high').
 // `/ghorc:status` calls the same function (setup.cjs reviewLines), so the status line and the skill agree.
 const crypto = require('node:crypto');
@@ -40,7 +41,7 @@ function originOf(cwd) {
 // The settings of the repository at cwd.
 //   opts.arg, opts.userConfig: the level argument and the raw reviewLevel setting text (empty or undefined = not given)
 //   opts.file, opts.project, opts.up: already read values (the status block passes its own so that nothing is read twice)
-// -> { projectFile, enabled, host, repo, origin, refused, slugSuffix, level, source, warnings }
+// -> { projectFile, enabled, host, repo, origin, refused, slugSuffix, level, source, verify (null = unset), warnings }
 function settings(cwd, opts = {}) {
   const dir = cwd || process.cwd();
   const warnings = [];
@@ -60,6 +61,11 @@ function settings(cwd, opts = {}) {
   const user = origin && up && up.state === 'ok' ? userPrefs.repoDepth(up.data, origin) : null;
   const r = resolveLevel({ arg: opts.arg, project: rev.level, user, userConfig: opts.userConfig, fallback: 'high' });
   warnings.push(...r.warnings);
+  let verify = null; // unset: no line, the output stays as it was before the key existed
+  if (rev.verify !== undefined) {
+    verify = rev.verify === 'p0p1' ? 'p0p1' : 'each';
+    if (rev.verify !== verify) warnings.push('review.verify in the project file is not each or p0p1: each is used');
+  }
   return {
     projectFile: Boolean(file),
     enabled: rev.enabled !== false, // only an explicit false stops it (1.1.0: an unset key means on)
@@ -70,6 +76,7 @@ function settings(cwd, opts = {}) {
     slugSuffix: origin ? crypto.createHash('sha256').update(origin).digest('hex').slice(0, 8) : NO_SUFFIX,
     level: r.level,
     source: r.source,
+    verify,
     warnings,
   };
 }
@@ -98,6 +105,7 @@ function render(s) {
     `level: ${s.level === null ? 'none' : s.level}`,
     `source: ${s.source}`,
   ];
+  if (s.verify) out.push(`verify: ${s.verify}`);
   for (const w of s.warnings) out.push(`warning: ${clean(w)}`);
   return out;
 }
@@ -107,7 +115,7 @@ const HELP =
   'in the current directory (or in --repo <dir>) as key: value lines, in this order: project-file (yes or no), enabled (false only when the project file sets review.enabled to false), ' +
   'host (auto, gitlab or github), repo (project.repo or empty), origin (the origin remote as host/path, none, or refused when it holds a secret; ' +
   'the raw URL is never printed), slug-suffix (the first 8 hex characters of the sha256 of the normalised origin, 00000000 without one), ' +
-  'level (low, medium, high, xhigh or max) and source (argument, project, user, userConfig or default), then warning lines. ' +
+  'level (low, medium, high, xhigh or max) and source (argument, project, user, userConfig or default), then verify (each or p0p1, printed only when the project file sets review.verify; no line means each), then warning lines. ' +
   '--arg is the level argument of the command; --userconfig is the raw reviewLevel setting text (a placeholder that was never replaced is a warning ' +
   'and the next layer answers). The order of the layers: argument, project file (review.level), the user file entry repos.<origin>, the setting, high. ' +
   '--remember <word> stores that depth for this origin in the user file and prints remembered: <word>, or a warning line when it cannot. ' +

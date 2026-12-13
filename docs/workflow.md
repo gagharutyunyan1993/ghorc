@@ -163,7 +163,8 @@ drafts only, after your explicit go. See [review.md](review.md).
 ## When a package is a ticket
 
 Triage ends with `Route: trivial | standard | ticket - <reason>`. Route `ticket` (skill `ghorc:ticket`, on when
-`ticket.enabled` is true) runs eight stages with two owner gates and records its state in
+`ticket.enabled` is true) runs eight stages with two owner gates (with `ticket.small`, a small ticket runs four of
+them and no gate, see [ticket.md](ticket.md#small-tickets)) and records its state in
 `<ticket.dir>/<slug>/status.json`; only the lead writes it, through `scripts/ticket.cjs`. The package id of a ticket
 is short (`t07`) because tab names are capped at 32 characters; the slug stays a directory name.
 
