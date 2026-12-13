@@ -235,8 +235,11 @@ ghorc не знает предмета работы проекта. `project`, `
 |---|---|
 | `SessionStart` | `started` |
 | `UserPromptSubmit` | `working` («снова идёт») |
-| `Notification`, `PermissionRequest` | `waiting_permission` |
+| `PreToolUse` | `working`; шлётся, только если статус сменился |
+| `PermissionRequest`; `Notification` типов `permission_prompt`, `elicitation_dialog`, `elicitation_request` | `waiting_permission` |
+| `Notification` типа `idle_prompt` | `idle` |
 | `Stop` | `idle` |
+| `StopFailure` | `error`; `message` — вид ошибки |
 | `SessionEnd` | `ended` |
 
 `error` — хук сообщил о сбое сессии. Сессия с `ended` уходит с табло. Сессия, от которой нет ни одного `session`
@@ -245,6 +248,7 @@ ghorc не знает предмета работы проекта. `project`, `
 Сессия, пробывшая `lost` 24 ч (нет `session` дольше `session_ttl` + 24 ч), удаляется без события; следующий
 `session` с тем же `session_id` заводит её заново.
 Событие `session_status` выходит при смене `status`; повтор того же статуса обновляет только `last_seen`.
+`project` — по корню git; у worktree — имя основного репозитория.
 Пределы полей (раздел 4.7): `session_id` — до 128 байт, `cwd` — до 1 024 байт, `project` — до 128 байт,
 `hook_event` — до 128 байт, `message` — до 2 048 байт; больше — `invalid_request` с именем поля, сессия не
 меняется.

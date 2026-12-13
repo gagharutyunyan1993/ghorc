@@ -233,6 +233,9 @@ fn status_only_prints_nothing_and_tells_the_service() {
     );
     println!("--status-only without a service: {:?}", start.elapsed());
     assert_eq!(said, "");
+    let prompt = r#"{"session_id":"s1","prompt":"hi"}"#;
+    let said = run("UserPromptSubmit", prompt, only, &pipe_of("status-none"));
+    assert_eq!(said, "");
     assert!(got.try_recv().is_err(), "nothing else was sent");
 }
 

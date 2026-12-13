@@ -58,11 +58,9 @@ pub fn count_pages(spec: &str) -> u64 {
     for part in spec.split(',') {
         let range = part.split_once('-').and_then(|(a, b)| {
             let (a, b) = (a.trim(), b.trim());
-            let num = |s: &str| {
-                (!s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
-                    .then(|| s.parse::<u64>().ok())
-                    .flatten()
-            };
+            // digits only: `parse` alone takes a leading `+`
+            let digits = |s: &str| s.bytes().all(|c| c.is_ascii_digit());
+            let num = |s: &str| s.parse::<u64>().ok().filter(|_| digits(s));
             Some((num(a)?, num(b)?))
         });
         n += match range {
@@ -83,10 +81,7 @@ fn ext_of(p: &str) -> String {
 }
 
 fn num(cfg: &Value, k: &str, def: f64) -> f64 {
-    cfg.get(k)
-        .and_then(Value::as_f64)
-        .filter(|f| f.is_finite())
-        .unwrap_or(def)
+    cfg.get(k).and_then(Value::as_f64).unwrap_or(def)
 }
 
 fn state_file(tmp: &Path, sid: &str, agent: &str) -> PathBuf {
@@ -107,9 +102,7 @@ fn write_state(file: &Path, st: Map<String, Value>) {
 
 /// `Number(x) || 0` of a state field.
 fn n(v: Option<&Value>) -> f64 {
-    v.and_then(Value::as_f64)
-        .filter(|f| f.is_finite())
-        .unwrap_or(0.0)
+    v.and_then(Value::as_f64).unwrap_or(0.0)
 }
 
 fn show(f: f64) -> String {

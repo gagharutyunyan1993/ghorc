@@ -310,18 +310,37 @@ pub fn ancestors(cwd: &Path) -> Vec<PathBuf> {
 /// `gitdir: <path>` → `<gitdir>/commondir` → the parent of the common dir when it is named `.git`
 /// (what `git rev-parse --git-common-dir` gives, `root.cjs:46-58`).
 pub fn common_root(dot_git: &Path) -> Option<PathBuf> {
+    let gitdir = git_dir(dot_git)?;
+    let common = fs::read_to_string(gitdir.join("commondir"));
+    let common = common.map_or(gitdir.clone(), |c| resolve(&gitdir, Path::new(c.trim())));
+    let named = common.file_name()?.eq_ignore_ascii_case(".git");
+    common.parent().filter(|_| named).map(Path::to_path_buf)
+}
+
+/// Where the `.git` file `dot_git` points: its first line, `gitdir: <path>`.
+fn git_dir(dot_git: &Path) -> Option<PathBuf> {
     let text = fs::read_to_string(dot_git).ok()?;
     let rel = text.lines().next()?.strip_prefix("gitdir:")?.trim();
-    let gitdir = resolve(dot_git.parent()?, Path::new(rel));
-    let common = match fs::read_to_string(gitdir.join("commondir")) {
-        Ok(c) => resolve(&gitdir, Path::new(c.trim())),
-        Err(_) => gitdir,
-    };
-    if common.file_name()?.eq_ignore_ascii_case(".git") {
-        common.parent().map(Path::to_path_buf)
-    } else {
-        None
-    }
+    Some(resolve(dot_git.parent()?, Path::new(rel)))
+}
+
+/// The project of the window: the folder `root`; a linked worktree (its `gitdir` is
+/// `<repo>/.git/worktrees/<name>`) is named after `<repo>`.
+pub fn project_name(root: &Path) -> Option<String> {
+    let main = git_dir(&root.join(".git")).and_then(|dir| {
+        let mut up = dir.ancestors().skip(1);
+        let mut is = |s| {
+            up.next()?
+                .file_name()?
+                .eq_ignore_ascii_case(s)
+                .then_some(())
+        };
+        is("worktrees")?;
+        is(".git")?;
+        Some(up.next()?.file_name()?.to_os_string())
+    });
+    let name = main.as_deref().or_else(|| root.file_name());
+    name.map(|n| n.to_string_lossy().into_owned())
 }
 
 /// `findConfig` (`lib/config.cjs:31-59`) without git: `CLAUDE_PROJECT_DIR`, then `cwd` and its
@@ -970,6 +989,42 @@ mod tests {
         fs::create_dir_all(&rel).unwrap();
         fs::write(rel.join(".git"), "gitdir: ../.git/worktrees/linked\n").unwrap();
         assert_eq!(common_root(&rel.join(".git")), Some(main.clone()));
+    }
+
+    #[test]
+    fn a_worktree_is_named_after_its_repository() {
+        let base = tmp("name");
+        let at = |dir: &str, dot_git: Option<&str>| {
+            let d = base.join(dir);
+            fs::create_dir_all(&d).unwrap();
+            if let Some(text) = dot_git {
+                fs::write(d.join(".git"), text).unwrap();
+            }
+            project_name(&d)
+        };
+        fs::create_dir_all(base.join("repo/.git/worktrees/wt")).unwrap();
+        let full = format!(
+            "gitdir: {}\n",
+            base.join("repo/.git/worktrees/wt").display()
+        );
+        let inside = "repo/.claude/worktrees/in";
+        for (dir, dot_git, name) in [
+            ("wt", Some(full.as_str()), "repo"),
+            ("rel", Some("gitdir: ../repo/.git/worktrees/wt\n"), "repo"),
+            (inside, Some("gitdir: ../../../.git/worktrees/in\n"), "repo"),
+            (
+                "case",
+                Some("gitdir: ..\\repo\\.GIT\\Worktrees\\wt"),
+                "repo",
+            ),
+            ("repo", None, "repo"),
+            ("sm", Some("gitdir: ../repo/.git/modules/x\n"), "sm"),
+            ("bare", Some("gitdir: ../x.git/worktrees/bare\n"), "bare"),
+            ("junk", Some("not a gitdir line"), "junk"),
+            ("plain", None, "plain"),
+        ] {
+            assert_eq!(at(dir, dot_git).as_deref(), Some(name), "{dir}");
+        }
     }
 
     #[test]
