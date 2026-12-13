@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.0.2 - 2026-12-13
+
+### Added
+- The service watches the number of processes of the machine and how long a process start takes (a probe once in 60 s,
+  without a console). With `max_processes` processes or more (1500; the wait ends 5 % below it) or a start of
+  `max_spawn_ms` (1000) or longer, new tasks wait with the reason `machine_pressure` and running ones go on. An alarm is
+  raised after about a minute.
+- Both limits are on the "Settings" screen and in `ghorc config`; `ghorc status` has a `load` field.
+
+### Changed
+- The database stays readable by 2.0.1 after a rollback.
+- Values in the database that the service does not know are read as `unknown`.
+
+Why: on 13 December the machine stopped starting processes at 40 % CPU with 30 GB of free memory.
+
 ## 2.0.1 - 2026-12-13
 
 ### Added
