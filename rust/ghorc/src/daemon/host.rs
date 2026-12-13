@@ -23,7 +23,7 @@ use windows_sys::Win32::System::SystemInformation::{
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 
-use super::core::Host;
+use super::core::{CALM_MS, CALM_RUN, Host};
 use crate::proto::Load;
 use crate::run;
 
@@ -31,10 +31,6 @@ use crate::run;
 pub const PROBE_EVERY: Duration = Duration::from_secs(60);
 /// A probe not over in this time counts as one that took it; the largest `max_spawn_ms`.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// After a slow start, this many in a row quicker than `CALM` end the wait.
-const CALM_RUN: u32 = 3;
-const CALM: Duration = Duration::from_millis(300);
 
 /// The measurements of process starts of this process.
 pub struct Spawns {
@@ -66,8 +62,11 @@ impl Spawns {
     }
 
     fn record(&mut self, took: Duration) {
-        self.calm = if took < CALM { self.calm + 1 } else { 0 };
-        let held = (self.calm < CALM_RUN).then(|| self.held.max(took));
+        // After a gap the count begins anew: the wait ended when the measurement grew old.
+        let kept = u32::from(self.fresh().is_some());
+        let calm = took < Duration::from_millis(CALM_MS);
+        self.calm = if calm { self.calm * kept + 1 } else { 0 };
+        let held = (self.calm < CALM_RUN).then(|| (self.held * kept).max(took));
         self.held = held.unwrap_or_default();
         self.last = Some((Instant::now(), took));
     }
@@ -210,16 +209,18 @@ fn performance() -> Option<PERFORMANCE_INFORMATION> {
 /// administrator: from the list of all processes, as the Task Manager reads it.
 fn system_handles() -> Option<u64> {
     let class = SystemProcessInformation;
-    let mut need = 0u32;
-    // SAFETY: an empty buffer: only the length needed is written.
-    unsafe { NtQuerySystemInformation(class, null_mut(), 0, &mut need) };
-    // Room for what starts between the two calls; `u64` for the alignment of the entries.
-    let mut list = vec![0u64; need as usize / 8 + 8192];
-    let size = (list.len() * 8) as u32;
-    // SAFETY: `list` is writable for `size` bytes.
-    if unsafe { NtQuerySystemInformation(class, list.as_mut_ptr().cast(), size, &mut need) } < 0 {
-        return None;
-    }
+    // `u64` for the alignment of the entries.
+    let (mut need, mut list) = (0u32, Vec::<u64>::new());
+    // Too short (`STATUS_INFO_LENGTH_MISMATCH`: the first time, and later if processes started
+    // in between): grow and ask again, a few times.
+    let read = (0..4).any(|_| {
+        // Room for what starts before the call.
+        list.resize(need as usize / 8 + 8192, 0);
+        let (at, size) = (list.as_mut_ptr().cast(), (list.len() * 8) as u32);
+        // SAFETY: `at` is writable for `size` bytes.
+        unsafe { NtQuerySystemInformation(class, at, size, &mut need) >= 0 }
+    });
+    read.then_some(())?;
     let mut at = list.as_ptr().cast::<u8>();
     loop {
         // SAFETY: an entry of the list that Windows wrote into `list`.
@@ -384,6 +385,26 @@ mod tests {
             assert_eq!(held(ms), 1500, "{ms}");
         }
         assert_eq!(held(299), 0);
+    }
+
+    /// The pause ended with the last measurement: neither the slow start nor the quick ones
+    /// before the gap count after it.
+    #[test]
+    fn after_a_gap_in_the_measurements_the_count_begins_anew() {
+        let Some(old) = Instant::now().checked_sub(2 * PROBE_EVERY) else {
+            return;
+        };
+        let after = |ms| {
+            let mut s = Spawns {
+                last: Some((old, Duration::from_millis(12))),
+                probing: None,
+                held: PROBE_TIMEOUT,
+                calm: 2,
+            };
+            s.record(Duration::from_millis(ms));
+            (s.held_ms().unwrap(), s.calm)
+        };
+        assert_eq!((after(12), after(400)), ((12, 1), (400, 0)));
     }
 
     #[test]

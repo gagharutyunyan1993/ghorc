@@ -55,7 +55,7 @@ ghorc 2.0 — только для Windows 11. Фоновая служба ста
 ждут, а идущие доживают; окно и `.\ghorc.exe status` называют причину с числами. По числу процессов ожидание кончается,
 когда их становится на 5 % меньше предела, а после медленного запуска — когда три замера подряд быстрее 300 мс (это
 около трёх минут). Если около минуты подряд процессов слишком много или запуски медленные, поднимается тревога; само ожидание трёх
-быстрых запусков тревогу не поднимает. 0 — не проверять.
+быстрых запусков поднимает тревогу, только если всё ожидание длится 5 минут без перерыва. 0 — не проверять.
 
 ### Обновление
 
@@ -122,7 +122,8 @@ When the machine has `max_processes` processes or more, or a process start took 
 and running ones go on; the window and `.\ghorc.exe status` say why, with the numbers. The wait for the process count ends
 5 % below the limit; the wait after a slow start ends after three measurements in a row under 300 ms (about three
 minutes). An alarm is raised if for about a minute the process count
-is too high or starts are slow; the wait for the three quick starts alone raises none. 0: no check.
+is too high or starts are slow; the wait for the three quick starts alone raises one only if the whole wait lasts 5
+minutes without a break. 0: no check.
 
 ### Updating
 

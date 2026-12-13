@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::check::rfc3339;
-use super::core::{Core, Executor};
+use super::core::{CALM_MS, CALM_RUN, Core, Executor};
 use super::store::*;
 use crate::proto::*;
 
@@ -19,11 +19,15 @@ pub const MISSED_PERIODS: u64 = 3;
 /// Pressure that holds this long rings. Over the 60 s between probes: one slow start is measured
 /// again before the alarm.
 pub const PRESSURE_ALARM_S: u64 = 62;
+/// A wait this long without a break rings too, however quick the last starts are.
+pub const RECOVER_ALARM_S: u64 = 300;
 
 #[derive(Default)]
 pub(super) struct WatchState {
     /// First tick that saw a timed condition, by alert id.
     seen: BTreeMap<String, u64>,
+    /// First tick of the wait for the machine (`Load::pressure`) that has not ended.
+    paused: Option<u64>,
     /// Runs at `processes_warn`, with the count the executor saw (`real::settle`).
     pub(super) high: BTreeMap<(String, String), u32>,
 }
@@ -138,12 +142,8 @@ impl<S: Store, E: Executor> Core<S, E> {
                 out.push(want(RunSilent, key, message, at.unwrap_or(now)));
             }
             if let Some(n) = self.watch.high.get(&(p.to_string(), r.to_string())) {
-                out.push(want(
-                    RunProcessesHigh,
-                    key,
-                    format!("run {p}/{r} has {n} processes"),
-                    now,
-                ));
+                let message = format!("run {p}/{r} has {n} processes");
+                out.push(want(RunProcessesHigh, key, message, now));
             }
         }
         for e in self.store.engines()?.into_iter().filter(|e| !e.stopping) {
@@ -173,32 +173,31 @@ impl<S: Store, E: Executor> Core<S, E> {
                 && self.store.query_runs(&q)?.is_empty()
             {
                 let message = format!("{p} reports {} ready and nothing runs", e.ready);
-                out.extend(timed(
-                    want(EngineIdle, key, message, now),
-                    self.opts.idle_after_s,
-                ));
+                let w = want(EngineIdle, key, message, now);
+                out.extend(timed(w, self.opts.idle_after_s));
             }
         }
-        // Only a machine that is slow now rings, not the wait after a slow start.
+        // A machine that is slow now rings soon; the wait after a slow start only if it lasts.
         let slow = |l: &Load| self.crowded.get() || l.spawn_ms >= Some(l.max_spawn_ms);
-        if let Some(l) = self.load().filter(|l| l.pressure && slow(l)) {
+        let load = self.load().filter(|l| l.pressure);
+        self.watch.paused = load.and(self.watch.paused.or(Some(now)));
+        let since = self.watch.paused.unwrap_or(now);
+        let long = now.saturating_sub(since) >= RECOVER_ALARM_S * 1000;
+        if let Some(l) = load.filter(|l| long || slow(l)) {
+            let min = now.saturating_sub(since) / 60_000;
             let spawn = l.spawn_ms.map_or("?".to_string(), |ms| ms.to_string());
             let message = format!(
-                "new attempts wait: {} processes (max {}), a process start takes {spawn} ms (max {}; after a slow one, 3 in a row under 300 ms)",
+                "new attempts have waited {min} min: {} processes (max {}), a process start takes {spawn} ms (max {}; after a slow one, {CALM_RUN} in a row under {CALM_MS} ms)",
                 l.processes, l.max_processes, l.max_spawn_ms
             );
-            let w = want(MachinePressure, [None, None], message, now);
-            out.extend(timed(w, PRESSURE_ALARM_S));
+            let w = want(MachinePressure, [None, None], message, since);
+            out.extend(timed(w.clone(), PRESSURE_ALARM_S).or(long.then_some(w)));
         }
         if !self.draining {
             let busy = self.store.count_runs(RunState::Starting)? + running.len() as u32 > 0;
             if queue_ready(&self.store.queued_runs()?, now, busy) {
-                let w = want(
-                    QueueStuck,
-                    [None, None],
-                    "queued work is ready and nothing starts".into(),
-                    now,
-                );
+                let message = "queued work is ready and nothing starts".into();
+                let w = want(QueueStuck, [None, None], message, now);
                 out.extend(timed(w, self.opts.stuck_after_s));
             }
         }
