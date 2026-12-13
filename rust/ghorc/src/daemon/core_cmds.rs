@@ -326,6 +326,10 @@ impl<S: Store, E: Executor> Core<S, E> {
                         session_id: a.session_id.clone(),
                         cwd: a.cwd.clone(),
                         project: a.project.clone(),
+                        title: a
+                            .title
+                            .clone()
+                            .or_else(|| known.as_ref()?.info.title.clone()),
                         status: a.status,
                         hook_event: a.hook_event.clone(),
                         message: a.message.clone(),

@@ -855,6 +855,26 @@ fn sessions_keep_message_and_last_seen_and_get_lost() {
 }
 
 #[test]
+fn a_report_without_a_title_keeps_the_known_one() {
+    let mut m = mock(1);
+    let mut s = json!({"session_id": "s1", "cwd": "C:/w", "status": "idle"});
+    let mut report = |m: &mut _, at, title: Option<&str>| {
+        s["title"] = json!(title);
+        call(m, at, "session", s.clone());
+        call(m, at, "status", json!({}))["result"]["sessions"][0]["title"].clone()
+    };
+    assert_eq!(report(&mut m, 0, Some("lead-n28")), "lead-n28");
+    assert_eq!(report(&mut m, 1, None), "lead-n28");
+    assert_eq!(report(&mut m, 2, Some("e984")), "e984");
+    // A new title alone is no status change.
+    assert_eq!(kinds(&mut m, 3).len(), 1);
+    let long = "t".repeat(defaults::PROJECT_MAX_BYTES + 1);
+    let bad = json!({"session_id": "s1", "cwd": "C:/w", "status": "idle", "title": long});
+    let r = call(&mut m, 4, "session", bad);
+    assert_eq!(r["error"]["details"]["field"], "title");
+}
+
+#[test]
 fn stopping_engine_is_not_missed() {
     let mut m = mock(1);
     let hb =
@@ -995,6 +1015,7 @@ fn status_at_the_caps_fits_the_frame_and_says_truncated() {
             "session_id": worst(defaults::SESSION_ID_MAX_BYTES, n),
             "cwd": worst(defaults::SESSION_CWD_MAX_BYTES, n),
             "project": worst(defaults::PROJECT_MAX_BYTES, n),
+            "title": worst(defaults::PROJECT_MAX_BYTES, n),
             "status": "waiting_permission",
             "hook_event": worst(defaults::HOOK_EVENT_MAX_BYTES, n),
             "message": worst(defaults::SESSION_MESSAGE_MAX_BYTES, n),
@@ -1041,7 +1062,7 @@ fn status_at_the_caps_fits_the_frame_and_says_truncated() {
     );
     // Item bounds of protocol.md section 4.7 (without the array comma).
     let size = |v: &Value| serde_json::to_vec(v).unwrap().len();
-    assert!(shown.iter().all(|s| size(s) <= 20_913), "session");
+    assert!(shown.iter().all(|s| size(s) <= 21_692), "session");
     let engines_shown = res["engines"].as_array().unwrap();
     assert!(engines_shown.iter().all(|e| size(e) <= 1_686), "engine");
     assert!(

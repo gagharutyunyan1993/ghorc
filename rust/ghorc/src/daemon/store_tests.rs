@@ -528,6 +528,7 @@ fn documents<S: Store>(make: Make<S>) {
         session_id: "s1".into(),
         cwd: "C:\\w".into(),
         project: None,
+        title: None,
         status: SessionStatus::Working,
         hook_event: None,
         message: None,

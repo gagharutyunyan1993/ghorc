@@ -122,19 +122,9 @@ pub fn check_sizes(req: &RunRequest) -> Result<(), ErrorBody> {
     let over = |field: &str, size: usize, max: usize, unit: &str| {
         invalid(format!("{field} is {size} {unit}, at most {max}"), field)
     };
-    if req.project.len() > defaults::PROJECT_MAX_BYTES {
-        let n = req.project.len();
-        return Err(over("project", n, defaults::PROJECT_MAX_BYTES, "bytes"));
-    }
-    if req.run_id.len() > defaults::RUN_ID_MAX_BYTES {
-        let n = req.run_id.len();
-        return Err(over("run_id", n, defaults::RUN_ID_MAX_BYTES, "bytes"));
-    }
-    if let Some(task) = &req.task
-        && task.len() > defaults::TASK_MAX_BYTES
-    {
-        return Err(over("task", task.len(), defaults::TASK_MAX_BYTES, "bytes"));
-    }
+    check_key(&req.project, &req.run_id)?;
+    let task = req.task.as_deref().unwrap_or("");
+    check_bytes("task", task, defaults::TASK_MAX_BYTES)?;
     // The terminating null counts, as for CreateProcess.
     let line = command_line(&req.cmd).encode_utf16().count() + 1;
     if line > defaults::CMD_LINE_MAX_UNITS {
@@ -183,14 +173,13 @@ pub fn check_interval(interval_s: u64) -> Result<(), ErrorBody> {
 pub fn check_session(a: &SessionArgs) -> Result<(), ErrorBody> {
     check_bytes("session_id", &a.session_id, defaults::SESSION_ID_MAX_BYTES)?;
     check_bytes("cwd", &a.cwd, defaults::SESSION_CWD_MAX_BYTES)?;
-    if let Some(project) = &a.project {
-        check_bytes("project", project, defaults::PROJECT_MAX_BYTES)?;
-    }
-    if let Some(hook_event) = &a.hook_event {
-        check_bytes("hook_event", hook_event, defaults::HOOK_EVENT_MAX_BYTES)?;
-    }
-    if let Some(message) = &a.message {
-        check_bytes("message", message, defaults::SESSION_MESSAGE_MAX_BYTES)?;
+    for (field, value, max) in [
+        ("project", &a.project, defaults::PROJECT_MAX_BYTES),
+        ("title", &a.title, defaults::PROJECT_MAX_BYTES),
+        ("hook_event", &a.hook_event, defaults::HOOK_EVENT_MAX_BYTES),
+        ("message", &a.message, defaults::SESSION_MESSAGE_MAX_BYTES),
+    ] {
+        check_bytes(field, value.as_deref().unwrap_or(""), max)?;
     }
     Ok(())
 }

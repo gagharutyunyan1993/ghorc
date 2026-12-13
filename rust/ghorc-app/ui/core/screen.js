@@ -140,10 +140,12 @@ function runRow(run, now, t, why) {
 function sessionRow(s, now, t) {
   const waiting = s.status === 'waiting_permission';
   const since = now - time(s.updated_at);
+  const task = waiting ? t['session.waitsTask'] : t['session.task'];
   const row = {
     key: `session ${s.session_id}`,
     project: sessionProject(s),
-    task: waiting ? t['session.waitsTask'] : t['session.task'],
+    // The name of the session stands where «Claude session» would.
+    task: s.title ? task.replace(t['session.task'], () => s.title) : task,
     number: s.session_id.slice(0, 8),
     duration: waiting ? fill(t['time.waits'], { time: span(since, t) }) : t['cell.none'],
     cpu: t['cell.none'],

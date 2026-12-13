@@ -68,24 +68,30 @@ pub fn plan(
             Some("permission_prompt" | "elicitation_dialog" | "elicitation_request"),
         ) => SessionStatus::WaitingPermission,
         ("StopFailure", _) => {
-            let kind = text("error").or_else(|| text("error_type")).unwrap_or("");
-            message = Some(clip(
-                if kind.is_empty() { "unknown" } else { kind },
-                MESSAGE_MAX,
-            ));
+            let kind = text("error")
+                .or_else(|| text("error_type"))
+                .filter(|k| !k.is_empty());
+            message = Some(clip(kind.unwrap_or("unknown"), MESSAGE_MAX));
             SessionStatus::Error
         }
         ("SessionEnd", _) => SessionStatus::Ended,
         _ => return None,
     };
-    let name = super::config::project_name(root);
+    // The name of the session, else the id of its terminal pane; only where Claude Code sends it.
+    let own = text("session_title").map(str::to_string);
+    let title = [own, var("HERDR_PANE_ID"), var("HC_TERMINAL_ID")]
+        .into_iter()
+        .flatten()
+        .find(|t| !t.is_empty())
+        .filter(|_| matches!(event, "SessionStart" | "UserPromptSubmit"));
     Some(Report {
         event: event.to_string(),
         session_id: session_id.to_string(),
         args: SessionArgs {
             session_id: session_id.to_string(),
             cwd: clip(cwd, CWD_MAX).to_string(),
-            project: name.map(|n| clip(&n, PROJECT_MAX).to_string()),
+            project: super::config::project_name(root).map(|n| clip(&n, PROJECT_MAX).to_string()),
+            title: title.map(|t| clip(&t, PROJECT_MAX).to_string()),
             status,
             hook_event: Some(event.to_string()),
             message: message.map(str::to_string),
@@ -168,8 +174,7 @@ pub fn send(r: &Report, tmp: &Path) {
     if hot && super::read_private(&file).is_ok_and(|b| b == name.as_bytes()) {
         return;
     }
-    let marked = super::write_private(&file, name.as_bytes()).is_ok();
-    if marked || !hot {
+    if super::write_private(&file, name.as_bytes()).is_ok() || !hot {
         transmit(&r.args, if hot { TOTAL_HOT } else { TOTAL });
     }
     // only the file of this module: the other records of the session (`confine-on.json`, read counters)
@@ -264,6 +269,28 @@ mod tests {
             m.len()
         );
         assert_eq!(r.args.project.as_deref(), Some("demo"));
+    }
+
+    #[test]
+    fn the_title_of_a_session() {
+        let title = |event: &str, input: Value, env: &[(&str, &str)]| {
+            plan_of(event, input, env).unwrap().args.title
+        };
+        let own = json!({"session_id": "s1", "session_title": "lead-n28"});
+        let bare = json!({"session_id": "s1", "session_title": ""});
+        let both = [("HERDR_PANE_ID", "w9:p1"), ("HC_TERMINAL_ID", "t7")];
+        for e in ["SessionStart", "UserPromptSubmit"] {
+            assert_eq!(title(e, own.clone(), &both).as_deref(), Some("lead-n28"));
+            assert_eq!(title(e, bare.clone(), &both).as_deref(), Some("w9:p1"));
+            assert_eq!(title(e, bare.clone(), &both[1..]).as_deref(), Some("t7"));
+            let empty = [("HERDR_PANE_ID", ""), ("HC_TERMINAL_ID", "")];
+            assert_eq!(title(e, bare.clone(), &empty), None);
+            assert_eq!(title(e, bare.clone(), &[]), None);
+        }
+        assert_eq!(title("Stop", own, &both), None);
+        let long = json!({"session_id": "s1", "session_title": "é".repeat(100) + "x"});
+        let cut = title("SessionStart", long, &[]).unwrap();
+        assert_eq!(cut, "é".repeat(PROJECT_MAX / 2));
     }
 
     #[test]

@@ -1142,6 +1142,8 @@ pub struct SessionArgs {
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub status: SessionStatus,
     /// Hook event that produced the report, e.g. `PermissionRequest`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1172,6 +1174,8 @@ pub struct SessionInfo {
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub status: SessionStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_event: Option<String>,
