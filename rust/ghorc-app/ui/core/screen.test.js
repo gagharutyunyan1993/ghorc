@@ -140,7 +140,7 @@ test('a falling service stands in attention with its own words and no advice to 
 });
 
 test('no "open" button when the attention group is empty', () => {
-  const card = screen(restarted(2), NOW, t).verdict;
+  const card = screen(restarted(1), NOW, t).verdict;
   assert.equal(card.level, 'attention');
   assert.equal(card.button, null);
 });

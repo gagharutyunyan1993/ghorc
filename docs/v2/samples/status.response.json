@@ -9,7 +9,7 @@
       "pid": 9120,
       "started_at": "2026-12-11T08:02:11.004Z",
       "state": "running",
-      "restarts_24h": 1
+      "restarts_24h": 0
     },
     "machine": {
       "cpu_percent": 46,

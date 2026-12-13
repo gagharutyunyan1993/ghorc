@@ -336,7 +336,7 @@ fn restart_pass<S: Store>(make: Make<S>) {
     s.mark_running("p", "e", 10, 1, "D").unwrap();
     s.mark_running("p", "f", 10, 2, "D").unwrap();
     s.finish_run("p", "f", 20, Outcome::Succeeded).unwrap();
-    let start = s.start_daemon(6000).unwrap();
+    let start = s.start_daemon(6000, 0).unwrap();
     assert_eq!(
         start,
         DaemonStart {
@@ -373,21 +373,49 @@ fn restart_pass<S: Store>(make: Make<S>) {
         !s.begin_start("p", "d").unwrap(),
         "no second start of an interrupted run"
     );
-    assert_eq!(s.restarts_24h(6000).unwrap(), 1);
+    assert_eq!(s.restarts_24h(6000).unwrap(), 0, "the first start");
     assert_eq!(
-        s.start_daemon(7000).unwrap(),
+        s.start_daemon(7000, 0).unwrap(),
         DaemonStart {
             start_no: 2,
             interrupted: 0,
             expired: 0
         }
     );
-    assert_eq!(s.restarts_24h(7000).unwrap(), 2);
+    assert_eq!(s.restarts_24h(7000).unwrap(), 1, "no drain before it");
+}
+
+fn drain<S: Store>(s: &mut S, at_ms: u64) {
+    let state = DaemonState::Draining;
+    s.emit(at_ms, EventBody::DaemonState { state }).unwrap();
+}
+
+fn a_start_before_the_logon_is_no_crash<S: Store>(make: Make<S>) {
+    let mut s = make(100);
+    s.start_daemon(1000, 0).unwrap();
+    s.start_daemon(9000, 5000).unwrap();
+    assert_eq!(s.restarts_24h(9000).unwrap(), 0);
+}
+
+fn only_crashes_are_counted<S: Store>(make: Make<S>) {
+    let mut s = make(100);
+    // (moment of the start, moment of the logon) -> crashes afterwards.
+    let start = |s: &mut S, at, boot| {
+        s.start_daemon(at, boot).unwrap();
+        s.restarts_24h(at).unwrap()
+    };
+    assert_eq!(start(&mut s, 1000, 0), 0, "the first start");
+    drain(&mut s, 1500);
+    assert_eq!(start(&mut s, 2000, 0), 0, "after a drain");
     assert_eq!(
-        s.restarts_24h(6001 + START_KEEP_MS).unwrap(),
+        start(&mut s, 3000, 0),
         1,
-        "old starts fall out"
+        "the drain of an older instance does not count"
     );
+    assert_eq!(start(&mut s, 9000, 5000), 1, "started before the logon");
+    assert_eq!(start(&mut s, 10_000, 5000), 2, "no drain since the logon");
+    assert_eq!(s.restarts_24h(3001 + START_KEEP_MS).unwrap(), 1);
+    assert_eq!(s.restarts_24h(10_001 + START_KEEP_MS).unwrap(), 0);
 }
 
 fn prune_keeps_keys<S: Store>(make: Make<S>) {
@@ -572,7 +600,7 @@ fn queue_expiry_is_computed<S: Store>(make: Make<S>) {
     );
     assert_eq!(put("e", Some(START_WITHIN_CAP_S), 5), Some(5 + cap));
     // The case of the review: a deadline of one second is honoured after a restart.
-    let start = s.start_daemon(2000).unwrap();
+    let start = s.start_daemon(2000, 0).unwrap();
     assert_eq!(start.expired, 2, "a and c");
     assert_eq!(
         row(&s, "a").rec.outcome,
@@ -635,7 +663,7 @@ fn restart_keeps_a_written_cancel<S: Store>(make: Make<S>) {
             .unwrap()
     );
     assert!(s.request_cancel("p", "start", 11, None).unwrap());
-    let boot = s.start_daemon(100).unwrap();
+    let boot = s.start_daemon(100, 0).unwrap();
     assert_eq!((boot.interrupted, boot.expired), (2, 0));
     let why = Outcome::Cancelled {
         reason: Some("why".into()),
@@ -719,6 +747,8 @@ macro_rules! both {
 }
 
 both!(
+    a_start_before_the_logon_is_no_crash,
+    only_crashes_are_counted,
     keys_stay_taken,
     start_order,
     cancel_is_first,
@@ -759,7 +789,7 @@ fn a_cancel_written_before_the_file_was_closed_wins() {
     let dir = TempDir::new();
     let path = dir.0.join("s.db");
     let mut s = SqliteStore::open(&path, 100, 1000).unwrap();
-    s.start_daemon(1000).unwrap();
+    s.start_daemon(1000, 0).unwrap();
     for id in ["run", "start"] {
         submit(&mut s, id);
         s.begin_start("p", id).unwrap();
@@ -772,7 +802,7 @@ fn a_cancel_written_before_the_file_was_closed_wins() {
     assert!(s.request_cancel("p", "start", 1002, None).unwrap());
     drop(s);
     let mut s = SqliteStore::open(&path, 100, 5000).unwrap();
-    let boot = s.start_daemon(5000).unwrap();
+    let boot = s.start_daemon(5000, 0).unwrap();
     assert_eq!(boot.interrupted, 0);
     let why = Outcome::Cancelled {
         reason: Some("why".into()),
@@ -794,7 +824,7 @@ fn epoch_seq_and_order_survive_a_restart() {
     let mut s = SqliteStore::open(&path, 100, 1000).unwrap();
     let epoch = s.epoch().to_string();
     assert!(epoch.len() <= 64);
-    assert_eq!(s.start_daemon(1000).unwrap().start_no, 1);
+    assert_eq!(s.start_daemon(1000, 0).unwrap().start_no, 1);
     submit(&mut s, "a");
     s.set_wait_reason("p", "a", WaitReason::MachineSlots, 1001)
         .unwrap();
@@ -807,7 +837,7 @@ fn epoch_seq_and_order_survive_a_restart() {
         "the epoch is the database's, not the start's"
     );
     assert_eq!(s.latest_seq().unwrap(), 1);
-    assert_eq!(s.start_daemon(2000).unwrap().start_no, 2);
+    assert_eq!(s.start_daemon(2000, 0).unwrap().start_no, 2);
     submit(&mut s, "b");
     assert!(row(&s, "b").order > order);
     let seq = s
@@ -819,8 +849,45 @@ fn epoch_seq_and_order_survive_a_restart() {
         )
         .unwrap();
     assert_eq!(seq, 2, "no gap and no reuse across the restart");
-    assert_eq!(s.restarts_24h(2000).unwrap(), 2);
+    assert_eq!(s.restarts_24h(2000).unwrap(), 1);
     assert_eq!(row(&s, "a").rec.wait_reason, Some(WaitReason::MachineSlots));
+}
+
+/// The database of 2.0.2 after an install and three updates: no `crashes` table, four starts.
+#[test]
+fn old_starts_of_a_2_0_2_database_are_not_crashes() {
+    let dir = TempDir::new();
+    let path = dir.0.join("s.db");
+    let mut s = SqliteStore::open(&path, 100, 1000).unwrap();
+    for n in 1..=4 {
+        s.atomic(|s| s.write_start(n, n * 1000)).unwrap();
+        drain(&mut s, n * 1000 + 500);
+    }
+    drop(s);
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch("DROP TABLE crashes").unwrap();
+    drop(old);
+    let mut s = SqliteStore::open(&path, 100, 5000).unwrap();
+    assert_eq!(s.restarts_24h(5000).unwrap(), 0, "before the new start");
+    s.start_daemon(5000, 0).unwrap();
+    assert_eq!(s.restarts_24h(5000).unwrap(), 0, "after it");
+}
+
+#[test]
+fn a_start_removes_starts_and_crashes_older_than_a_day() {
+    let dir = TempDir::new();
+    let path = dir.0.join("s.db");
+    let mut s = SqliteStore::open(&path, 100, 1000).unwrap();
+    for at in [1000, 2000, 3000 + START_KEEP_MS] {
+        s.start_daemon(at, 0).unwrap();
+    }
+    drop(s);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for table in ["starts", "crashes"] {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        let rows: i64 = db.query_row(&sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1, "{table}");
+    }
 }
 
 #[test]
@@ -946,7 +1013,7 @@ const STEPS: usize = 16;
 fn snapshot<S: Store>(s: &S) -> String {
     let keys: Vec<_> = KEYS.iter().map(|k| s.key("p", k).unwrap()).collect();
     format!(
-        "{:?}|{keys:?}|{:?}|{:?}|{}|{}|{}|{}|{}",
+        "{:?}|{keys:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}",
         s.query_runs(&RunQuery::ALL).unwrap(),
         s.events_after(0, usize::MAX).unwrap(),
         s.alerts().unwrap(),
@@ -954,7 +1021,7 @@ fn snapshot<S: Store>(s: &S) -> String {
         s.latest_seq().unwrap(),
         s.counter(Counter::Order).unwrap(),
         s.counter(Counter::Start).unwrap(),
-        s.starts_since(0).unwrap(),
+        s.last_start().unwrap(),
     )
 }
 
@@ -973,7 +1040,7 @@ fn script<S: Store>(s: &mut S, mark: &mut dyn FnMut(&S)) {
         inherit: vec!["PATH".into()],
         ..Default::default()
     };
-    step!(s.start_daemon(1000));
+    step!(s.start_daemon(1000, 0));
     step!(s.submit_run(rec("p", "a"), Some(env), None));
     step!(s.set_wait_reason("p", "a", WaitReason::MachineSlots, 1100));
     step!(s.submit_run(rec("p", "b"), None, None));
@@ -982,10 +1049,10 @@ fn script<S: Store>(s: &mut S, mark: &mut dyn FnMut(&S)) {
     step!(s.request_cancel("p", "a", 1300, Some("r".into())));
     step!(s.finish_run("p", "a", 1400, Outcome::Succeeded));
     step!(s.begin_start("p", "b"));
-    step!(s.start_daemon(2000));
+    step!(s.start_daemon(2000, 0));
     step!(s.close_key("p", "gone", 2100));
     step!(s.submit_run(expiring, None, None));
-    step!(s.start_daemon(3000));
+    step!(s.start_daemon(3000, 0));
     step!(s.raise_alert(&alert("alert-1"), 3100));
     step!(s.clear_alert("alert-1", 3200));
     step!(s.prune(10_000 + KEEP_MS));
@@ -1103,7 +1170,7 @@ fn killed_at_every_write_point_the_store_is_whole() {
             "point {at}: not the state of step {acked} or the next"
         );
         check_whole(&s);
-        s.start_daemon(20_000).unwrap();
+        s.start_daemon(20_000, 0).unwrap();
         check_whole(&s);
         let states = [RunState::Starting, RunState::Running];
         let q = RunQuery {

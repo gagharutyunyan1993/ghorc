@@ -863,7 +863,7 @@ fn stopping_engine_is_not_missed() {
     let st = call(&mut m, 100, "status", json!({}));
     assert_eq!(st["result"]["engines"][0]["state"], "stopping");
     assert_eq!(st["result"]["runs"]["starting"], 0);
-    assert_eq!(st["result"]["daemon"]["restarts_24h"], 1);
+    assert_eq!(st["result"]["daemon"]["restarts_24h"], 0);
 }
 
 #[test]

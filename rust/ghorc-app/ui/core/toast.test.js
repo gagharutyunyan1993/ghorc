@@ -9,7 +9,7 @@ const t = JSON.parse(readFileSync(new URL('../strings.ru.json', import.meta.url)
 const NOW = Date.parse('2026-01-10T12:00:00Z');
 const ago = (s) => new Date(NOW - s * 1000).toISOString();
 
-const snapshot = ({ alerts = [], sessions = [], state = 'running', restarts = 1, engines = [] } = {}) => ({
+const snapshot = ({ alerts = [], sessions = [], state = 'running', restarts = 0, engines = [] } = {}) => ({
   daemon: { state, restarts_24h: restarts },
   runs: { queued: 0, starting: 0, running: 0 },
   engines,

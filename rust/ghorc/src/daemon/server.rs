@@ -18,7 +18,7 @@ use super::awake::{KeepAwake, keep_awake, system_call};
 use super::check::now_ms;
 use super::core::{Core, CoreOptions, Host, MAX_PROCESSES, MAX_SPAWN_MS};
 use super::exec;
-use super::host::{PROBE_EVERY, SystemHost, probe_if_due};
+use super::host::{PROBE_EVERY, SystemHost, probe_if_due, session_start_ms};
 use super::real::{self, RealExec};
 use super::store_sqlite::SqliteStore;
 use super::svclog::ServiceLog;
@@ -340,6 +340,7 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         max_spawn_ms: o.max_spawn_ms.unwrap_or(MAX_SPAWN_MS),
         stuck_after_s: o.stuck_after_s,
         idle_after_s: o.idle_after_s,
+        session_ms: session_start_ms(clock.now()),
         ..CoreOptions::default()
     };
     let alarm_cmd = o.alarm_cmd.clone().unwrap_or_else(default_alarm_cmd);

@@ -4,12 +4,19 @@
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::ptr::null_mut;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
-use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::RemoteDesktop::{
+    WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSFreeMemory, WTSINFOW,
+    WTSQuerySessionInformationW, WTSSessionInfo,
+};
+use windows_sys::Win32::System::SystemInformation::{
+    GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 use super::core::Host;
@@ -101,6 +108,26 @@ const UNIX_EPOCH_FILETIME: u64 = 116_444_736_000_000_000;
 /// `pid_created_at` of the protocol: Unix milliseconds, the remainder dropped (section 4.6).
 pub fn filetime_to_unix_ms(filetime: u64) -> u64 {
     filetime.saturating_sub(UNIX_EPOCH_FILETIME) / 10_000
+}
+
+/// When this logon session began (Unix ms; `now_ms` is the present): a service that started
+/// before it did not die in it. The logon is later than the boot, and it is new also after a
+/// "shut down" with Fast Startup, which does not restart the tick count. When Windows does not
+/// say: the boot.
+pub fn session_start_ms(now_ms: u64) -> u64 {
+    // SAFETY: no arguments, no preconditions.
+    let boot = now_ms.saturating_sub(unsafe { GetTickCount64() });
+    let (server, id) = (WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION);
+    let (mut data, mut len) = (null_mut(), 0);
+    // SAFETY: valid out-pointers; the buffer is freed below.
+    if unsafe { WTSQuerySessionInformationW(server, id, WTSSessionInfo, &mut data, &mut len) } == 0
+    {
+        return boot;
+    }
+    // SAFETY: this class answers one `WTSINFOW`; the buffer is freed once, after the read.
+    let logon = unsafe { data.cast::<WTSINFOW>().read_unaligned().LogonTime };
+    unsafe { WTSFreeMemory(data.cast()) };
+    boot.max(filetime_to_unix_ms(logon as u64))
 }
 
 pub struct SystemHost;
@@ -230,6 +257,15 @@ mod tests {
         assert!(!probing.is_finished());
         drop(creating);
         assert!(probing.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn the_session_began_between_the_boot_and_now() {
+        let now = crate::daemon::check::now_ms();
+        // SAFETY: no arguments, no preconditions.
+        let boot = now - unsafe { GetTickCount64() };
+        let since = session_start_ms(now);
+        assert!((boot..=now).contains(&since), "{boot} {since} {now}");
     }
 
     #[test]

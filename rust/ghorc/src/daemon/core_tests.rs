@@ -292,7 +292,7 @@ fn restart_pass<S: Store>(make: Make<S>) {
     );
     let mut restarted = restarted;
     let status = call(&mut restarted, 2, "status", json!({}));
-    assert_eq!(status["result"]["daemon"]["restarts_24h"], 2);
+    assert_eq!(status["result"]["daemon"]["restarts_24h"], 1);
 }
 
 // ---------------------------------------------------------------- queue
