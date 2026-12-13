@@ -57,6 +57,49 @@ ghorc 2.0 — только для Windows 11. Фоновая служба ста
 около трёх минут). Если около минуты подряд процессов слишком много или запуски медленные, поднимается тревога; само ожидание трёх
 быстрых запусков поднимает тревогу, только если всё ожидание длится 5 минут без перерыва. 0 — не проверять.
 
+### Только статус сессии
+
+Для проекта, где остаются защиты ghorc 1.1.x, а сессии нужны в окне: `ghorc hook <Event> --status-only` шлёт службе
+статус сессии и больше ничего не делает — не проверяет, не отказывает, не печатает. Проект в окне — каталог с
+`.claude/ghorc.json`; без этого файла статус не шлётся. Без службы вызов молча кончается.
+
+**Сначала поставьте сборку ghorc с этим режимом.** Более старая не знает флага и работает как обычный хук — с
+защитами и отказами. Проверка из каталога проекта (PowerShell): пустой вывод — режим есть, `deny` — сборка старая.
+
+```powershell
+'{}' | & "$env:LOCALAPPDATA\Programs\ghorc-app\ghorc.exe" hook PreToolUse --status-only
+```
+
+Блок для `.claude/settings.json` проекта (`<user>` — имя пользователя Windows):
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "timeout": 5,
+      "command": "C:\\Users\\<user>\\AppData\\Local\\Programs\\ghorc-app\\ghorc.exe",
+      "args": ["hook", "SessionStart", "--status-only"] }] }],
+    "PreToolUse": [{ "hooks": [{ "type": "command", "timeout": 5,
+      "command": "C:\\Users\\<user>\\AppData\\Local\\Programs\\ghorc-app\\ghorc.exe",
+      "args": ["hook", "PreToolUse", "--status-only"] }] }],
+    "PermissionRequest": [{ "hooks": [{ "type": "command", "timeout": 5,
+      "command": "C:\\Users\\<user>\\AppData\\Local\\Programs\\ghorc-app\\ghorc.exe",
+      "args": ["hook", "PermissionRequest", "--status-only"] }] }],
+    "Notification": [{ "hooks": [{ "type": "command", "timeout": 5,
+      "command": "C:\\Users\\<user>\\AppData\\Local\\Programs\\ghorc-app\\ghorc.exe",
+      "args": ["hook", "Notification", "--status-only"] }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "timeout": 5,
+      "command": "C:\\Users\\<user>\\AppData\\Local\\Programs\\ghorc-app\\ghorc.exe",
+      "args": ["hook", "Stop", "--status-only"] }] }],
+    "StopFailure": [{ "hooks": [{ "type": "command", "timeout": 5,
+      "command": "C:\\Users\\<user>\\AppData\\Local\\Programs\\ghorc-app\\ghorc.exe",
+      "args": ["hook", "StopFailure", "--status-only"] }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "timeout": 5,
+      "command": "C:\\Users\\<user>\\AppData\\Local\\Programs\\ghorc-app\\ghorc.exe",
+      "args": ["hook", "SessionEnd", "--status-only"] }] }]
+  }
+}
+```
+
 ### Обновление
 
 Сначала обновите плагин: новая версия несёт свой установщик. Затем нажмите «Обновить» на полосе «Доступна версия X»
@@ -124,6 +167,23 @@ and running ones go on; the window and `.\ghorc.exe status` say why, with the nu
 minutes). An alarm is raised if for about a minute the process count
 is too high or starts are slow; the wait for the three quick starts alone raises one only if the whole wait lasts 5
 minutes without a break. 0: no check.
+
+### Session status only
+
+For a project that keeps the ghorc 1.1.x guards and still wants its sessions in the window: `ghorc hook <Event>
+--status-only` tells the service the status of the session and does nothing else — no check, no deny, no output. The
+project in the window is the directory with `.claude/ghorc.json`; without that file nothing is sent. Without the
+service the call ends silently.
+
+**Install a ghorc build with this mode first.** An older one does not know the flag and runs as the ordinary hook, with
+guards and denies. Check from the project directory (PowerShell): empty output means the mode is there, a `deny` means
+the build is old.
+
+```powershell
+'{}' | & "$env:LOCALAPPDATA\Programs\ghorc-app\ghorc.exe" hook PreToolUse --status-only
+```
+
+The `hooks` block for `.claude/settings.json` of the project is in the Russian part, under «Только статус сессии».
 
 ### Updating
 
