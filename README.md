@@ -1,4 +1,4 @@
-# ghorc 2.0.1
+# ghorc 2.0.2
 
 [Русский](#русский) · [English](#english)
 
@@ -9,10 +9,10 @@ ghorc 2.0 — только для Windows 11. Фоновая служба ста
 
 ### Установка
 
-1. Запустите установщик этого же выпуска, `ghorc_2.0.1_x64-setup.exe`. Он не подписан: если SmartScreen
+1. Запустите установщик этого же выпуска, `ghorc_2.0.2_x64-setup.exe`. Он не подписан: если SmartScreen
    предупреждает, нажмите «Подробнее → Выполнить в любом случае».
 2. Из каталога `%LOCALAPPDATA%\Programs\ghorc-app` выполните `.\ghorc.exe install`, затем
-   `schtasks /run /tn ghorc-daemon` и проверьте `.\ghorc.exe hello`: `daemon_version` должна быть 2.0.1.
+   `schtasks /run /tn ghorc-daemon` и проверьте `.\ghorc.exe hello`: `daemon_version` должна быть 2.0.2.
 3. Добавьте маркетплейс `ghorc-v2`: `claude plugin marketplace add gagharutyunyan1993/ghorc#release/2.0`,
    затем `claude plugin install ghorc@ghorc-v2`.
 
@@ -47,8 +47,13 @@ ghorc 2.0 — только для Windows 11. Фоновая служба ста
 
 То же из терминала: `.\ghorc.exe config` (значения и откуда они взяты), `.\ghorc.exe config set slots 50`,
 `.\ghorc.exe config set slots 2 project_limit 2`. Имена: `slots` (1–256), `heavy_slots` и `project_limit` (от 1 до
-`slots`), `min_free_memory_mib` (МиБ, 0 — не ждать память); `--json` — для скриптов. Значение, заданное флагом запуска
-службы, здесь не меняется.
+`slots`), `min_free_memory_mib` (МиБ, 0 — не ждать память), `max_processes` (по умолчанию 1500) и `max_spawn_ms` (по
+умолчанию 1000 мс, не больше 10000); `--json` — для скриптов. Значение, заданное флагом запуска службы, здесь не
+меняется.
+
+Когда процессов на машине `max_processes` или больше, или запуск процесса занял `max_spawn_ms` или дольше, новые задачи
+ждут, а идущие доживают; окно и `.\ghorc.exe status` называют причину с числами. По числу процессов ожидание кончается,
+когда их становится на 5 % меньше предела. Если так держится около минуты, поднимается тревога. 0 — не проверять.
 
 ### Обновление
 
@@ -59,6 +64,8 @@ ghorc 2.0 — только для Windows 11. Фоновая служба ста
 `update` поднимает старую службу. Если она не поднялась, запустите установщик снова; причину покажет `ghorc update`.
 После обновления командой откройте окно из меню «Пуск».
 
+Откат с 2.0.2 на 2.0.1 работает: служба 2.0.1 запускается на той же базе.
+
 ## English
 
 ghorc 2.0 is for Windows 11 only. A background service queues, starts and watches the tasks of your projects. The
@@ -66,10 +73,10 @@ ghorc 2.0 is for Windows 11 only. A background service queues, starts and watche
 
 ### Install
 
-1. Run the installer of this same release, `ghorc_2.0.1_x64-setup.exe`. It is not signed: if SmartScreen warns
+1. Run the installer of this same release, `ghorc_2.0.2_x64-setup.exe`. It is not signed: if SmartScreen warns
    you, choose "More info → Run anyway".
 2. In `%LOCALAPPDATA%\Programs\ghorc-app` run `.\ghorc.exe install`, then `schtasks /run /tn ghorc-daemon`, and check
-   with `.\ghorc.exe hello` that `daemon_version` is 2.0.1.
+   with `.\ghorc.exe hello` that `daemon_version` is 2.0.2.
 3. Add the marketplace `ghorc-v2`: `claude plugin marketplace add gagharutyunyan1993/ghorc#release/2.0`,
    then `claude plugin install ghorc@ghorc-v2`.
 
@@ -105,8 +112,13 @@ value new ones wait, after raising it waiting ones start. The values survive a r
 
 The same from a terminal: `.\ghorc.exe config` (the values and where each comes from), `.\ghorc.exe config set slots
 50`, `.\ghorc.exe config set slots 2 project_limit 2`. Names: `slots` (1–256), `heavy_slots` and `project_limit` (1 to
-`slots`), `min_free_memory_mib` (MiB, 0: no wait for memory); `--json` for scripts. A value set by a start flag of the
-service is not changed here.
+`slots`), `min_free_memory_mib` (MiB, 0: no wait for memory), `max_processes` (1500 by default) and `max_spawn_ms`
+(1000 ms by default, at most 10000); `--json` for scripts. A value set by a start flag of the service is not changed
+here.
+
+When the machine has `max_processes` processes or more, or a process start took `max_spawn_ms` or longer, new tasks wait
+and running ones go on; the window and `.\ghorc.exe status` say why, with the numbers. The wait for the process count ends
+5 % below the limit. If that holds for about a minute, an alarm is raised. 0: no check.
 
 ### Updating
 
@@ -116,3 +128,5 @@ banner in the window, or run `<plugin directory>\bin\ghorc.exe update`.
 Running tasks are never killed: the service stops taking new ones and waits for the rest to finish. If the installer
 fails, `update` brings the old service back. If it does not come back, run the installer again; `ghorc update` in a
 terminal shows the reason. After updating from a terminal, open the window from the Start menu.
+
+Going back from 2.0.2 to 2.0.1 works: the 2.0.1 service starts on the same database.
