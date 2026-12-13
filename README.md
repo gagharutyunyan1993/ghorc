@@ -1,4 +1,4 @@
-# ghorc 2.0.4
+# ghorc 2.0.5
 
 [Русский](#русский) · [English](#english)
 
@@ -9,10 +9,10 @@ ghorc 2.0 — только для Windows 11. Фоновая служба ста
 
 ### Установка
 
-1. Запустите установщик этого же выпуска, `ghorc_2.0.4_x64-setup.exe`. Он не подписан: если SmartScreen
+1. Запустите установщик этого же выпуска, `ghorc_2.0.5_x64-setup.exe`. Он не подписан: если SmartScreen
    предупреждает, нажмите «Подробнее → Выполнить в любом случае».
 2. Из каталога `%LOCALAPPDATA%\Programs\ghorc-app` выполните `.\ghorc.exe install`, затем
-   `schtasks /run /tn ghorc-daemon` и проверьте `.\ghorc.exe hello`: `daemon_version` должна быть 2.0.4.
+   `schtasks /run /tn ghorc-daemon` и проверьте `.\ghorc.exe hello`: `daemon_version` должна быть 2.0.5.
 3. Добавьте маркетплейс `ghorc-v2`: `claude plugin marketplace add gagharutyunyan1993/ghorc#release/2.0`,
    затем `claude plugin install ghorc@ghorc-v2`.
 
@@ -57,6 +57,49 @@ ghorc 2.0 — только для Windows 11. Фоновая служба ста
 около трёх минут). Если около минуты подряд процессов слишком много или запуски медленные, поднимается тревога; само ожидание трёх
 быстрых запусков поднимает тревогу, только если всё ожидание длится 5 минут без перерыва. 0 — не проверять.
 
+### Только статус сессии
+
+Для проекта, где остаются защиты ghorc 1.1.x, а сессии нужны в окне: `ghorc hook <Event> --status-only` шлёт службе
+статус сессии и больше ничего не делает — не проверяет, не отказывает, не печатает. Проект в окне — каталог с
+`.claude/ghorc.json`; без этого файла статус не шлётся. Без службы вызов молча кончается.
+
+**Сначала поставьте сборку ghorc с этим режимом.** Более старая не знает флага и работает как обычный хук — с
+защитами и отказами. Проверка — только из каталога проекта с `.claude/ghorc.json` (PowerShell): пустой вывод — режим есть, `deny` — сборка старая. Вне такого каталога обе сборки молчат, и проверка ничего не говорит.
+
+```powershell
+'{}' | & "$env:LOCALAPPDATA\Programs\ghorc-app\ghorc.exe" hook PreToolUse --status-only
+```
+
+Блок для `.claude/settings.local.json` проекта — путь личный, в общий `.claude/settings.json` в git его не кладите (`<user>` — имя пользователя Windows):
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "timeout": 5,
+      "command": "C:\\Users\\<user>\\AppData\\Local\\Programs\\ghorc-app\\ghorc.exe",
+      "args": ["hook", "SessionStart", "--status-only"] }] }],
+    "PreToolUse": [{ "hooks": [{ "type": "command", "timeout": 5,
+      "command": "C:\\Users\\<user>\\AppData\\Local\\Programs\\ghorc-app\\ghorc.exe",
+      "args": ["hook", "PreToolUse", "--status-only"] }] }],
+    "PermissionRequest": [{ "hooks": [{ "type": "command", "timeout": 5,
+      "command": "C:\\Users\\<user>\\AppData\\Local\\Programs\\ghorc-app\\ghorc.exe",
+      "args": ["hook", "PermissionRequest", "--status-only"] }] }],
+    "Notification": [{ "hooks": [{ "type": "command", "timeout": 5,
+      "command": "C:\\Users\\<user>\\AppData\\Local\\Programs\\ghorc-app\\ghorc.exe",
+      "args": ["hook", "Notification", "--status-only"] }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "timeout": 5,
+      "command": "C:\\Users\\<user>\\AppData\\Local\\Programs\\ghorc-app\\ghorc.exe",
+      "args": ["hook", "Stop", "--status-only"] }] }],
+    "StopFailure": [{ "hooks": [{ "type": "command", "timeout": 5,
+      "command": "C:\\Users\\<user>\\AppData\\Local\\Programs\\ghorc-app\\ghorc.exe",
+      "args": ["hook", "StopFailure", "--status-only"] }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "timeout": 5,
+      "command": "C:\\Users\\<user>\\AppData\\Local\\Programs\\ghorc-app\\ghorc.exe",
+      "args": ["hook", "SessionEnd", "--status-only"] }] }]
+  }
+}
+```
+
 ### Обновление
 
 Сначала обновите плагин: новая версия несёт свой установщик. Затем нажмите «Обновить» на полосе «Доступна версия X»
@@ -75,10 +118,10 @@ ghorc 2.0 is for Windows 11 only. A background service queues, starts and watche
 
 ### Install
 
-1. Run the installer of this same release, `ghorc_2.0.4_x64-setup.exe`. It is not signed: if SmartScreen warns
+1. Run the installer of this same release, `ghorc_2.0.5_x64-setup.exe`. It is not signed: if SmartScreen warns
    you, choose "More info → Run anyway".
 2. In `%LOCALAPPDATA%\Programs\ghorc-app` run `.\ghorc.exe install`, then `schtasks /run /tn ghorc-daemon`, and check
-   with `.\ghorc.exe hello` that `daemon_version` is 2.0.4.
+   with `.\ghorc.exe hello` that `daemon_version` is 2.0.5.
 3. Add the marketplace `ghorc-v2`: `claude plugin marketplace add gagharutyunyan1993/ghorc#release/2.0`,
    then `claude plugin install ghorc@ghorc-v2`.
 
@@ -124,6 +167,24 @@ and running ones go on; the window and `.\ghorc.exe status` say why, with the nu
 minutes). An alarm is raised if for about a minute the process count
 is too high or starts are slow; the wait for the three quick starts alone raises one only if the whole wait lasts 5
 minutes without a break. 0: no check.
+
+### Session status only
+
+For a project that keeps the ghorc 1.1.x guards and still wants its sessions in the window: `ghorc hook <Event>
+--status-only` tells the service the status of the session and does nothing else — no check, no deny, no output. The
+project in the window is the directory with `.claude/ghorc.json`; without that file nothing is sent. Without the
+service the call ends silently.
+
+**Install a ghorc build with this mode first.** An older one does not know the flag and runs as the ordinary hook, with
+guards and denies. Check only from a project directory that holds `.claude/ghorc.json` (PowerShell): empty output means the mode is there, a
+`deny` means the build is old. Outside such a directory both builds print nothing and the check tells nothing.
+
+```powershell
+'{}' | & "$env:LOCALAPPDATA\Programs\ghorc-app\ghorc.exe" hook PreToolUse --status-only
+```
+
+The `hooks` block for `.claude/settings.local.json` of the project (the path is personal: keep it out of the shared
+`.claude/settings.json`) is in the Russian part, under «Только статус сессии».
 
 ### Updating
 
