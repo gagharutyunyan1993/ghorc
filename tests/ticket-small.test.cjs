@@ -13,14 +13,20 @@ const ticketFile = (p, name) => path.join(p, '.claude', 'ghorc-tickets', 's1', n
 const status = (p) => JSON.parse(fs.readFileSync(ticketFile(p, 'status.json'), 'utf8'));
 const goal = (p, text = '# Goal\n\nA1: the list shows the field.\n') => fs.writeFileSync(ticketFile(p, 'goal.md'), text);
 
-// A repository with main, a ticket branch holding one commit of `files`, and a small ticket with its goal.
-function repo(files, config = ON) {
-  const p = tmpProject(config);
-  const git = (...a) => cp.execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...a], { cwd: p, encoding: 'utf8' }).trim();
+// A repository with main, a ticket branch holding one commit of `files`, and a small ticket with its goal. opts.sub: the project
+// is that subdirectory of the repository; opts.base: files main already holds. Paths are from the repository root.
+function repo(files, config = ON, opts = {}) {
+  const top = tmpProject(opts.sub ? undefined : config);
+  const p = opts.sub ? path.join(top, opts.sub) : top;
+  if (opts.sub) {
+    fs.mkdirSync(path.join(p, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(p, '.claude', 'ghorc.json'), JSON.stringify(config));
+  }
+  const git = (...a) => cp.execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...a], { cwd: top, encoding: 'utf8' }).trim();
   const commit = (names) => {
     for (const f of names) {
-      fs.mkdirSync(path.join(p, path.dirname(f)), { recursive: true });
-      fs.appendFileSync(path.join(p, f), 'x\n');
+      fs.mkdirSync(path.join(top, path.dirname(f)), { recursive: true });
+      fs.appendFileSync(path.join(top, f), 'x\n');
     }
     git('add', '--', ...names);
     git('commit', '-q', '-m', 'change');
@@ -28,12 +34,18 @@ function repo(files, config = ON) {
   };
   git('init', '-q');
   git('symbolic-ref', 'HEAD', 'refs/heads/main');
-  commit(['base.txt']);
+  commit(['base.txt', ...(opts.base || [])]);
   git('checkout', '-q', '-b', 'ticket');
   assert.equal(t(p, 'new', 's1', '--size', 'small').code, 0);
   goal(p);
   const head = files.length ? commit(files) : git('rev-parse', 'HEAD');
-  return { p, git, commit, head };
+  return { p, top, git, commit, head };
+}
+
+// stage review, then reviewed: the order the script asks for.
+function review(p, sha, ...more) {
+  const r = t(p, 'stage', 's1', 'review', ...more);
+  return r.code === 0 ? t(p, 'reviewed', 's1', sha, ...more) : r;
 }
 
 test('ticket.small off: new --size small is refused in one line naming the key', () => {
@@ -61,9 +73,7 @@ test('small: starts at implement without gates, and implement and review need go
 test('small: two plain files pass review, reviewed, update and deliver', () => {
   const { p, head } = repo(['src/a.js', 'src/b.js']);
   for (const name of ['update', 'deliver']) assert.match(t(p, 'stage', 's1', name).err, /reviewedSha/, name);
-  let r = t(p, 'stage', 's1', 'review');
-  assert.equal(r.code, 0, r.err);
-  r = t(p, 'reviewed', 's1', head);
+  const r = review(p, head);
   assert.equal(r.code, 0, r.err);
   assert.equal(t(p, 'stage', 's1', 'update').code, 0);
   assert.equal(t(p, 'stage', 's1', 'deliver').code, 0);
@@ -71,10 +81,13 @@ test('small: two plain files pass review, reviewed, update and deliver', () => {
 
 test('small: four files are refused before review and at reviewed', () => {
   const { p, head } = repo(['a', 'b', 'c', 'd']);
-  for (const r of [t(p, 'stage', 's1', 'review'), t(p, 'reviewed', 's1', head)]) {
-    assert.equal(r.code, 1);
-    assert.match(r.err, /4 files changed.*size s1 full/);
-  }
+  const atStage = t(p, 'stage', 's1', 'review');
+  assert.match(atStage.err, /4 files changed.*size s1 full/);
+  // the stage as a lead that passed review on a smaller change would have it
+  fs.writeFileSync(ticketFile(p, 'status.json'), JSON.stringify({ ...status(p), stage: 'review' }));
+  const atRecord = t(p, 'reviewed', 's1', head);
+  assert.equal(atRecord.code, 1);
+  assert.match(atRecord.err, /4 files changed/);
   assert.equal(status(p).reviewedSha, null);
 });
 
@@ -101,15 +114,18 @@ test('small: an empty change is refused (the base branch checked out)', () => {
 test('small: the docs commit of Update is recorded even when it passes the file limit', () => {
   const { p, commit, head } = repo(['a', 'b', 'c']);
   fs.writeFileSync(path.join(p, '.claude', 'ghorc-profile.md'), '## Docs\n- `docs/g.md`\n');
-  assert.equal(t(p, 'reviewed', 's1', head).code, 0);
+  assert.equal(review(p, head).code, 0);
+  assert.equal(t(p, 'stage', 's1', 'update').code, 0);
   const next = commit(['docs/g.md']);
+  assert.match(t(p, 'stage', 's1', 'deliver').err, /HEAD is not reviewedSha/);
   const r = t(p, 'reviewed', 's1', next);
   assert.equal(r.code, 0, r.err);
+  assert.equal(t(p, 'stage', 's1', 'deliver').code, 0);
 });
 
 test('size <slug> full returns to spec, wants the gates, and a ticket never shrinks', () => {
   const { p, head } = repo(['a']);
-  assert.equal(t(p, 'reviewed', 's1', head).code, 0);
+  assert.equal(review(p, head).code, 0);
   assert.equal(t(p, 'size', 's1', 'small').code, 2);
   assert.equal(t(p, 'size', 's1', 'full').code, 0);
   const st = status(p);
@@ -120,6 +136,89 @@ test('size <slug> full returns to spec, wants the gates, and a ticket never shri
 
 test('small: Deliver stays refused under unattended.enabled', () => {
   const { p, head } = repo(['a'], { ...ON, isolation: { workerProfile: true, clone: true }, unattended: { enabled: true } });
-  assert.equal(t(p, 'reviewed', 's1', head).code, 0);
+  assert.equal(review(p, head).code, 0);
   assert.match(t(p, 'stage', 's1', 'deliver').err, /unattended/);
+});
+
+test('small in a monorepo: criticalPaths are read from the project root, files outside the project count', () => {
+  const crit = repo(['pkg/src/auth/x.js'], ON, { sub: 'pkg' });
+  assert.match(t(crit.p, 'stage', 's1', 'review').err, /pkg\/src\/auth\/x\.js is under criticalPaths \(src\/auth\)/);
+  const wide = repo(['pkg/a', 'b', 'c', 'd'], ON, { sub: 'pkg' });
+  assert.match(t(wide.p, 'stage', 's1', 'review').err, /4 files changed/);
+});
+
+test('small in a monorepo: diff.relative does not hide files outside the directory of --repo', () => {
+  const { p, top, git } = repo(['src/auth/x.js', 'sub/a'], ON);
+  git('config', 'diff.relative', 'true');
+  assert.match(t(p, 'stage', 's1', 'review', '--repo', path.join(top, 'sub')).err, /under criticalPaths/);
+});
+
+test('small: a rename out of a critical directory is refused', () => {
+  const { p, git } = repo([], ON, { base: ['src/auth/k.js'] });
+  git('mv', 'src/auth/k.js', 'k.js');
+  git('commit', '-q', '-m', 'move');
+  assert.match(t(p, 'stage', 's1', 'review').err, /src\/auth\/k\.js is under criticalPaths/);
+});
+
+test('small: a critical file committed after the review stage is refused at reviewed', () => {
+  const { p, commit } = repo(['a']);
+  assert.equal(t(p, 'stage', 's1', 'review').code, 0);
+  const r = t(p, 'reviewed', 's1', commit(['src/auth/x.js']));
+  assert.match(r.err, /under criticalPaths/);
+  assert.equal(status(p).reviewedSha, null);
+});
+
+test('small: untracked files count before review, ignored and ghorc files do not', () => {
+  const { p } = repo(['a', 'b']);
+  fs.writeFileSync(path.join(p, '.gitignore'), 'log\n');
+  fs.writeFileSync(path.join(p, 'log'), 'x\n');
+  assert.equal(t(p, 'stage', 's1', 'review').code, 0);
+  fs.writeFileSync(path.join(p, 'new'), 'x\n');
+  assert.match(t(p, 'stage', 's1', 'review').err, /4 files changed/);
+  fs.mkdirSync(path.join(p, 'src', 'auth'), { recursive: true });
+  fs.writeFileSync(path.join(p, 'src', 'auth', 'u.js'), 'x\n');
+  assert.match(t(p, 'stage', 's1', 'review').err, /src\/auth\/u\.js is under criticalPaths/);
+});
+
+test('small: Deliver is refused when commits followed the review', () => {
+  const { p, commit, head } = repo(['a']);
+  assert.equal(review(p, head).code, 0);
+  commit(['b', 'c', 'd', 'e', 'src/auth/x.js']);
+  assert.match(t(p, 'stage', 's1', 'deliver').err, /HEAD is not reviewedSha/);
+});
+
+test('--repo: a worktree of the project repository is accepted, another repository and other commands are refused', () => {
+  const { p, git, head } = repo(['a']);
+  git('checkout', '-q', 'main');
+  const wt = path.join(tmpProject(), 'wt');
+  git('worktree', 'add', '-q', wt, 'ticket');
+  const other = repo(['z']);
+  assert.match(t(p, 'stage', 's1', 'review', '--repo', other.p).err, /same git repository/);
+  assert.equal(review(p, head, '--repo', wt).code, 0);
+  for (const args of [['reviewed', 's1', other.head], ['stage', 's1', 'deliver']]) {
+    assert.match(t(p, ...args, '--repo', other.p).err, /same git repository/, args[0]);
+  }
+  assert.equal(t(p, 'stage', 's1', 'deliver', '--repo', wt).code, 0);
+  const r = t(p, 'status', 's1', '--repo', wt);
+  assert.equal(r.code, 2);
+  assert.match(r.err, /unknown option --repo/);
+});
+
+test('small: reviewed needs goal.md and the review stage', () => {
+  const { p, head } = repo(['a']);
+  assert.match(t(p, 'reviewed', 's1', head).err, /stage s1 review/);
+  fs.rmSync(ticketFile(p, 'goal.md'));
+  assert.match(t(p, 'reviewed', 's1', head).err, /goal\.md/);
+});
+
+test('small: at the second reviewed a Docs directory frees what is inside it, other files and critical paths stay', () => {
+  const { p, commit, head } = repo(['a', 'b', 'c']);
+  fs.writeFileSync(path.join(p, '.claude', 'ghorc-profile.md'), '## Docs\n- `docs/`\n- `src/auth/README.md`\n');
+  assert.equal(review(p, head).code, 0);
+  assert.equal(t(p, 'reviewed', 's1', commit(['docs/x/g.md'])).code, 0);
+  assert.match(t(p, 'reviewed', 's1', commit(['src/auth/README.md'])).err, /under criticalPaths/);
+  const other = repo(['a', 'b', 'c']);
+  fs.writeFileSync(path.join(other.p, '.claude', 'ghorc-profile.md'), '## Docs\n- `docs`\n');
+  assert.equal(review(other.p, other.head).code, 0);
+  assert.match(t(other.p, 'reviewed', 's1', other.commit(['docsx/g.md'])).err, /4 files changed/);
 });

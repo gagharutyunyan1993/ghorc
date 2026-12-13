@@ -30,8 +30,12 @@ for Deliver, appended by `authority record`, newest last).
 ## Small tickets
 `small` needs `ticket.small: true`. It starts at `implement`, uses `implement review update deliver` only, keeps `gates`
 and `tasks` empty, and needs `goal.md` (with `A1`...) for implement and review. Review and `reviewed` refuse an empty
-change, more than 3 changed files or one under `criticalPaths`; update and deliver need `reviewedSha`. A second
-`reviewed` does not count the documents the profile names. `size <slug> full` sets the stage to `spec` and clears
+change, more than 3 changed files or one under `criticalPaths` (before review, untracked files count too). The
+first `reviewed`
+needs `goal.md` and the review stage. update and deliver need `reviewedSha`, and deliver needs HEAD to equal it. A
+second
+`reviewed` does not count the files the profile's `Docs` names, or those inside a directory it names; critical paths
+are never free. `size <slug> full` sets the stage to `spec` and clears
 `gates`, `tasks` and `reviewedSha`; no command lowers a size.
 
 ## Artifacts beside it

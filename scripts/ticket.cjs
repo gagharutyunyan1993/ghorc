@@ -4,7 +4,7 @@
 // 2 usage. Output is one line, or JSON with --json. Config comes from lib/config.cjs (project file over defaults.json); a key the
 // defaults do not carry yet falls back to the values below.
 //   new <slug> [--size small|light|full]     status [<slug>]     list     stage <slug> <name>     gate <slug> spec|analyze [--by <who>]
-//   size <slug> full (a ticket only grows)     stage and reviewed take [--repo <dir>]: the worktree of the ticket branch
+//   size <slug> full (a ticket only grows)     stage and reviewed take [--repo <dir>]: a worktree of this repository
 //   check-plan <slug>     profile [<slug>]     branch <slug> [--id <x>] [--author <a>]     authority record <slug> <text>
 //   docs-delta <slug>     reviewed <slug> <sha>     block <slug> <reason>
 const fs = require('node:fs');
@@ -32,6 +32,7 @@ const RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/;
 // words after this many positionals are free text, also when they start with `--`
 const TEXT_AFTER = { block: 2, authority: 3 };
 const VALUE_FLAGS = new Set(['--size', '--id', '--author', '--by', '--cwd', '--repo']);
+const REPO_COMMANDS = ['stage', 'reviewed'];
 
 class Refused extends Error {}
 class Usage extends Error {}
@@ -395,29 +396,90 @@ function baseOf(ctx, repo, head) {
   throw refuse('cannot find the base branch of this ticket; set project.baseBranch');
 }
 
-// Refuses a small ticket whose change left the boundary. sha null: the worktree (tracked files, committed or not) is measured.
-// free: paths that do not count towards the file limit; criticalPaths holds for them too.
-function checkSmall(ctx, slug, repo, sha, free = []) {
+// Where the project sits inside its repository: '' or 'pkg/'. git names files from the repository root, criticalPaths and the
+// profile name them from the project root.
+function prefixOf(ctx) {
+  const out = gitOut(ctx.root, ['rev-parse', '--show-prefix']);
+  if (out === null) throw refuse('the project is not in a git repository, so a small ticket cannot be checked');
+  return out.replace(/\r?\n$/, '');
+}
+
+// The project-relative form of a repository path; null: the file is outside the project (letter case never hides a match).
+const inProject = (f, prefix) => (f.toLowerCase().startsWith(prefix.toLowerCase()) ? f.slice(prefix.length) : null);
+
+// Untracked, not ignored files of the project in the worktree `repo`, as repository paths. The files ghorc itself keeps there
+// are not part of the change.
+function untracked(ctx, repo, prefix) {
+  const top = gitOut(repo, ['rev-parse', '--show-toplevel']);
+  if (top === null) throw refuse('git rev-parse failed, so the untracked files of this ticket are unknown');
+  const dir = path.join(top.replace(/\r?\n$/, ''), prefix);
+  if (!fs.existsSync(dir)) return [];
+  const out = gitOut(dir, ['ls-files', '--others', '--exclude-standard', '-z']);
+  if (out === null) throw refuse('git ls-files failed, so the untracked files of this ticket are unknown');
+  const own = [`${dirParts(ctx).join('/')}/`, '.claude/ghorc-out/', '.claude/worktrees/'];
+  const ownFiles = ['.claude/ghorc.json', PROFILE.replace(/\\/g, '/')];
+  return out
+    .split('\0')
+    .filter((f) => f && !ownFiles.includes(f) && !own.some((d) => f.startsWith(d)))
+    .map((f) => prefix + f);
+}
+
+// A Docs entry of the profile frees the file it names, or everything inside the directory it names.
+function isDoc(rel, docs) {
+  return docs.some((d) => {
+    const e = d.replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
+    return e !== '' && e !== '.' && (rel === e || rel.startsWith(`${e}/`));
+  });
+}
+
+// Refuses a small ticket whose change left the boundary. sha null: the worktree (committed or not, untracked too) is measured.
+// docs: the profile's entries whose files do not count towards the file limit; criticalPaths holds for them too.
+function checkSmall(ctx, slug, repo, sha, docs = []) {
   const grow = `run "size ${slug} full"`;
   const crit = ctx.critical === undefined ? [] : ctx.critical;
   if (!Array.isArray(crit) || !crit.every((x) => typeof x === 'string' && critForm(x))) {
     throw refuse(`criticalPaths holds an entry that can match no path, so a small ticket cannot be checked; fix it or ${grow}`);
   }
+  const prefix = prefixOf(ctx);
   const base = baseOf(ctx, repo, sha || 'HEAD');
-  const out = gitOut(repo, ['diff', '--name-only', '-z', '--no-renames', '--end-of-options', base, ...(sha ? [sha] : []), '--']);
+  // --no-relative: with diff.relative set, git would leave out the files outside the directory it runs in
+  const out = gitOut(repo, ['diff', '--name-only', '-z', '--no-renames', '--no-relative', '--end-of-options', base, ...(sha ? [sha] : []), '--']);
   if (out === null) throw refuse('git diff failed, so the files of this ticket are unknown');
-  const files = out.split('\0').filter(Boolean);
+  const files = [...new Set([...out.split('\0').filter(Boolean), ...(sha ? [] : untracked(ctx, repo, prefix))])];
   if (!files.length) throw refuse('no changed file against the base branch (is the ticket branch checked out here? else pass --repo <dir>)');
+  let counted = 0;
   for (const f of files) {
-    const hit = crit.find((x) => critMatch(f, x));
+    const rel = inProject(f, prefix);
+    const hit = rel === null ? undefined : crit.find((x) => critMatch(rel, x));
     if (hit !== undefined) throw refuse(`${clean(f).slice(0, 200)} is under criticalPaths (${clean(hit).slice(0, 100)}); ${grow}`);
+    if (rel === null || !isDoc(rel, docs)) counted++;
   }
-  const counted = files.filter((f) => !free.includes(f)).length;
   if (counted > SMALL_MAX_FILES) throw refuse(`${counted} files changed, a small ticket holds at most ${SMALL_MAX_FILES}; ${grow}`);
 }
 
+function commonDir(dir) {
+  const out = gitOut(dir, ['rev-parse', '--git-common-dir']);
+  if (out === null) return null;
+  try {
+    const real = fs.realpathSync.native(path.resolve(dir, out.replace(/\r?\n$/, '')));
+    return process.platform === 'win32' || process.platform === 'darwin' ? real.toLowerCase() : real;
+  } catch {
+    return null;
+  }
+}
+
+// --repo names another worktree of the project's repository; any other directory would let a different change pass the checks.
 function repoDir(ctx, flags) {
-  return flags.repo ? path.resolve(flags.repo) : ctx.root;
+  if (!flags.repo) return ctx.root;
+  const dir = path.resolve(flags.repo);
+  const own = commonDir(ctx.root);
+  if (own === null || commonDir(dir) !== own) throw refuse('--repo must be a directory of the same git repository as the project');
+  return dir;
+}
+
+function requireGoal(ctx, slug, what) {
+  const goal = readArtifact(ctx, slug, 'goal.md');
+  if (goal === null || specIds(goal).size === 0) throw refuse(`goal.md with at least one acceptance id (A1, ...) is needed before ${what}`);
 }
 
 function docsOfProfile(ctx) {
@@ -516,10 +578,16 @@ const commands = {
     if (st.size === 'small') {
       if (!SMALL_STAGES.includes(name)) throw refuse(`a small ticket has no ${name} stage; run "size ${slug} full" for the full path`);
       if (name === 'implement' || name === 'review') {
-        const goal = readArtifact(ctx, slug, 'goal.md');
-        if (goal === null || specIds(goal).size === 0) throw refuse(`goal.md with at least one acceptance id (A1, ...) is needed before ${name}`);
+        requireGoal(ctx, slug, name);
         if (name === 'review') checkSmall(ctx, slug, repoDir(ctx, flags), null);
       } else if (!st.reviewedSha) throw refuse(`reviewedSha is not set, cannot enter ${name}`);
+      else if (name === 'deliver') {
+        // no gate stands behind a small ticket, so what is delivered is exactly what was recorded as reviewed
+        const head = gitOut(repoDir(ctx, flags), ['rev-parse', 'HEAD']);
+        if (head === null || head.trim() !== st.reviewedSha) {
+          throw refuse(`HEAD is not reviewedSha: review the new commits and run "reviewed ${slug} <sha>" (ticket branch in another worktree: --repo <dir>)`);
+        }
+      }
       st.stage = name;
       delete st.blocked;
       writeStatus(ctx, slug, st);
@@ -652,8 +720,14 @@ const commands = {
     if (!slug || !sha) throw new Usage('reviewed <slug> <sha>');
     if (!SHA_RE.test(sha)) throw refuse('the sha must be a full lower-case commit id');
     const st = readStatus(ctx, slug);
-    // a second record (the docs commit of Update) does not count the documents the profile names
-    if (st.size === 'small') checkSmall(ctx, slug, repoDir(ctx, flags), sha, st.reviewedSha ? docsOfProfile(ctx) : []);
+    if (st.size === 'small') {
+      requireGoal(ctx, slug, 'reviewed');
+      // the first record follows Review; a second one (the docs commit of Update) may come from the later stages
+      const stages = st.reviewedSha ? ['review', 'update', 'deliver'] : ['review'];
+      if (!stages.includes(st.stage)) throw refuse(`a small ticket records reviewed from the review stage; run "stage ${slug} review" first`);
+      // only that second record leaves the documents the profile names out of the file count
+      checkSmall(ctx, slug, repoDir(ctx, flags), sha, st.reviewedSha ? docsOfProfile(ctx) : []);
+    }
     st.reviewedSha = sha;
     writeStatus(ctx, slug, st);
     return { data: summary(st), text: `${slug} reviewedSha set` };
@@ -681,6 +755,7 @@ function run(argv, io = {}) {
       return name || flags.help ? 0 : 2;
     }
     if (!Object.hasOwn(commands, name)) throw new Usage(`unknown subcommand ${clean(name).slice(0, 30)}`);
+    if (flags.repo !== undefined && !REPO_COMMANDS.includes(name)) throw new Usage('unknown option --repo');
     const ctx = context(path.resolve(flags.cwd || process.cwd()));
     if (name !== 'list' && !ctx.enabled) throw refuse('ticket.enabled is not true in the project file (the ticket box of /ghorc:setup)');
     if (name === 'stage' && pos[1] === 'deliver' && ctx.unattended) throw refuse('Deliver does not run while unattended.enabled is true');

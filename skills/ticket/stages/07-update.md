@@ -17,5 +17,7 @@ Goal: the documents, rule files and comments next to the change say what the cod
    `review.md`: file, what changed, why. Product files are not touched here; if the scout shows a code comment that is
    now wrong, make it a fix task and send it back through Review.
 6. Commits that change only documents do not move `reviewedSha`. Anything else does and needs Review again.
+   Small ticket: Deliver requires HEAD to be `reviewedSha`, so after committing the documents run
+   `ticket.cjs reviewed <slug> <new HEAD>` (add `--repo <dir>` when the ticket branch is in another worktree).
 
 Do not write a new document unless the profile asks for one. Do not describe the pipeline in the project's docs.
