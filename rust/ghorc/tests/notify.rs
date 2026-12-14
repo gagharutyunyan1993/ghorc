@@ -56,11 +56,14 @@ fn command_lines() -> String {
 #[test]
 fn the_message_arrives_and_the_token_is_in_no_command_line() {
     let home = profile("notify-ok", TOKEN, "-100777");
-    let api = Receiver::start(200, Duration::from_secs(4));
+    // The answer is held until the snapshot is taken, however long that takes on a slow runner;
+    // the cap only keeps a broken test from hanging.
+    let api = Receiver::start_until_released(200, Duration::from_secs(60));
     let child = notify(&home, &api.url);
     // curl is connected and waiting for the answer: look at every process of the machine now.
     assert!(api.wait_for(1, 20), "no request reached the receiver");
     let lines = command_lines();
+    api.release();
     assert!(
         lines.contains("curl") && lines.contains("-K"),
         "curl was not alive to be seen"
