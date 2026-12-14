@@ -426,7 +426,8 @@ function untracked(ctx, repo, prefix) {
 
 // A Docs entry of the profile frees the file it names, or everything inside the directory it names. Only documentation files
 // are freed: the profile is a local file anyone can edit, so an entry like "src" must not take code out of the count.
-const DOC_FILE_RE = /\.(?:md|mdx|txt|rst|adoc)$/i;
+// No .txt: CMakeLists.txt, requirements.txt and the like are build manifests, they count as code.
+const DOC_FILE_RE = /\.(?:md|mdx|rst|adoc)$/i;
 
 function isDoc(rel, docs) {
   return DOC_FILE_RE.test(rel) && docs.some((d) => {
