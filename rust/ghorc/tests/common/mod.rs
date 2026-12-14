@@ -171,15 +171,35 @@ pub fn stdout(spec: &Spec) -> String {
 pub struct Receiver {
     pub url: String,
     pub got: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    released: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Receiver {
     pub fn start(status: u16, hold: Duration) -> Receiver {
+        Self::spawn(status, hold, false)
+    }
+
+    /// Like `start`, but the answer is held until `release()` is called, not for a fixed time;
+    /// `cap` only keeps a test that never releases from hanging for ever.
+    pub fn start_until_released(status: u16, cap: Duration) -> Receiver {
+        Self::spawn(status, cap, true)
+    }
+
+    /// Lets the held answers go out now.
+    pub fn release(&self) {
+        self.released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn spawn(status: u16, hold: Duration, until_released: bool) -> Receiver {
         use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let url = format!("http://{}", listener.local_addr().unwrap());
         let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let keep = got.clone();
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = released.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut s) = stream else { continue };
@@ -201,14 +221,21 @@ impl Receiver {
                 keep.lock()
                     .unwrap()
                     .push(String::from_utf8_lossy(&buf).to_string());
-                std::thread::sleep(hold);
+                if until_released {
+                    let end = Instant::now() + hold;
+                    while !gate.load(Ordering::SeqCst) && Instant::now() < end {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                } else {
+                    std::thread::sleep(hold);
+                }
                 let reply = format!(
                     "HTTP/1.1 {status} X\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{{\"ok\":true}}"
                 );
                 let _ = s.write_all(reply.as_bytes());
             }
         });
-        Receiver { url, got }
+        Receiver { url, got, released }
     }
 
     pub fn count(&self) -> usize {
