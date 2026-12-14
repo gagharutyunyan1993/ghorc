@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.4 - 2026-12-14
+
+### Fixed
+- A `Docs` entry of a small ticket no longer frees `.txt` files; build manifests such as `CMakeLists.txt` and
+  `requirements.txt` count toward the limit.
+
 ## 1.1.3 - 2026-12-13
 
 ### Added
