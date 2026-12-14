@@ -115,15 +115,26 @@ test('confine on: subagent Read inside allowed, outside denied', () => {
   denied(sub(p, 'Read', { file_path: '../x.txt' }), /is outside the project/);
 });
 
+// The hook gives up 3 s after its own process started (T-B9, WATCHDOG_MS in confine.cjs), and every `sub` call starts a node
+// process: on a slow runner (the first, cold start above all) that can pass before the judging begins, and the call is refused
+// for lack of time, not for a reason about the path. Only that refusal is repeated, once; the repeat is asserted in full, so an
+// allow that is really a deny, or a deny for another reason, still fails the test.
+const NOT_IN_TIME = /could not be judged in time/;
+function retryIfNotInTime(call) {
+  const r = call();
+  return isDeny(r) && NOT_IN_TIME.test(reasonOf(r)) ? call() : r;
+}
+
 test('confine on: report and memory writes', () => {
   const p = withConfig({});
   const base = bareProject();
   const transcript = path.join(base, 'projects', 'slug', 'sess.jsonl');
   const t = { transcript_path: transcript };
-  allowed(sub(p, 'Write', { file_path: path.join(p, '.claude', 'ghorc-out', 'x.md'), content: 'r' }, t));
-  allowed(sub(p, 'Write', { file_path: path.join(path.dirname(transcript), 'memory', 'm.md'), content: 'r' }, t));
-  denied(sub(p, 'Write', { file_path: path.join(path.dirname(transcript), 'other.md'), content: 'r' }, t), /is outside the project/);
-  denied(sub(p, 'Write', { file_path: path.join(base, 'elsewhere.md'), content: 'r' }, t), /is outside the project/);
+  const write = (file) => retryIfNotInTime(() => sub(p, 'Write', { file_path: file, content: 'r' }, t));
+  allowed(write(path.join(p, '.claude', 'ghorc-out', 'x.md')));
+  allowed(write(path.join(path.dirname(transcript), 'memory', 'm.md')));
+  denied(write(path.join(path.dirname(transcript), 'other.md')), /is outside the project/);
+  denied(write(path.join(base, 'elsewhere.md')), /is outside the project/);
 });
 
 test('confine on: plugin root readable, not writable', () => {
