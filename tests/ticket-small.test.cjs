@@ -262,3 +262,12 @@ test('small: a Docs entry frees documentation files only, never code', () => {
     if (code) assert.match(r.err, /7 files changed/);
   }
 });
+
+test('small: a Docs entry never frees .txt files, build manifests count toward the limit', () => {
+  const { p, commit, head } = repo(['a']);
+  fs.writeFileSync(path.join(p, '.claude', 'ghorc-profile.md'), '## Docs\n- build\n');
+  assert.equal(review(p, head).code, 0);
+  const r = t(p, 'reviewed', 's1', commit(['build/CMakeLists.txt', 'build/requirements.txt', 'build/requirements-dev.txt', 'build/notes.txt']));
+  assert.equal(r.code, 1, r.err);
+  assert.match(r.err, /5 files changed/);
+});

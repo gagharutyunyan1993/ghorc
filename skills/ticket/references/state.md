@@ -35,7 +35,7 @@ change, more than 3 changed files or one under `criticalPaths` (before review, u
 `reviewed` needs `goal.md` and the review stage. `reviewed` records the branch and refuses a detached HEAD. update and
 deliver need `reviewedSha`; deliver also needs that branch checked out, its tip equal to `reviewedSha` (a status file
 without `reviewedBranch`: run `reviewed` again). A second `reviewed` does not count the documentation files
-(`.md .mdx .txt .rst .adoc`) the profile's `Docs` names, or those inside a directory it names; other files count, and
+(`.md .mdx .rst .adoc`) the profile's `Docs` names, or those inside a directory it names; other files count, and
 critical paths are never free. `size <slug> full` sets the stage to `spec` and clears
 `gates`, `tasks`, `reviewedSha` and `reviewedBranch`; no command lowers a size.
 
