@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.8 - 2026-12-14
+
+### Added
+- `/ghorc:mr-review` mode `review.verify: "p0p1"`: one verifier checks the confirmed P0 and P1 findings of all
+  reports at once, instead of one `finding-verifier` per report. The default `each` keeps the old behaviour.
+- `/ghorc:ticket` small size (`ticket.small: true`, `--size small`): goal and criteria, code, checks, review and
+  delivery, without Spec, Plan, Tasks, Analyze and the two owner gates. `ticket.cjs` checks the boundary: at most 3
+  files, none under `criticalPaths`. Delivery only from the reviewed branch. Both modes are off by default.
+
+### Changed
+- The `lead`, `setup` and `brief` skills are written in a plain tone, with the reason next to a rule.
+
 ## 2.0.7 - 2026-12-13
 
 ### Added
