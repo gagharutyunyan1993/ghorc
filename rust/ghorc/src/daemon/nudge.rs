@@ -35,6 +35,8 @@ const HEADER_BYTES: u64 = 8192;
 const NEXT: &str = "прочитай STATE.md и HANDOFF.md и продолжай";
 /// Passes that try a second line which did not go at once.
 const LINE_TRIES: u32 = 10;
+/// Why a waiting line was not tried: not a failure.
+const OLD_SESSION: &str = "the pane still shows the old session";
 /// Second lines the core remembers, and those `status` shows (protocol 4.7).
 const LINES_KEPT: usize = 16;
 const LINES_SHOWN: usize = 4;
@@ -230,29 +232,35 @@ fn run(mut command: Command, limit: Duration) -> std::result::Result<String, Str
     ))
 }
 
-/// What `herdr pane get` shows of a pane that may be typed into.
+/// What `herdr pane get` shows of a pane with Claude.
 struct Seen {
     session: Option<String>,
     terminal: Option<String>,
+    status: Option<String>,
 }
 
-/// `Ok` only for a pane where herdr shows Claude `idle` or `done`: nothing is typed into any
-/// other.
-fn ready(herdr: &dyn Herdr, pane: &str) -> std::result::Result<Seen, String> {
+impl Seen {
+    /// `Ok` only for `idle` or `done`: nothing is typed into any other pane.
+    fn idle(&self) -> std::result::Result<(), String> {
+        match self.status.as_deref() {
+            Some("idle" | "done") => Ok(()),
+            other => Err(format!("the pane is {}", other.unwrap_or("not known"))),
+        }
+    }
+}
+
+fn look(herdr: &dyn Herdr, pane: &str) -> std::result::Result<Seen, String> {
     let text = herdr.call(&["pane", "get", pane])?;
     let answer: Value = serde_json::from_str(&text).map_err(|e| format!("pane get: {e}"))?;
     let shown = &answer["result"]["pane"];
     if shown["agent"].as_str() != Some("claude") {
         return Err("the pane does not run claude".to_string());
     }
-    match shown["agent_status"].as_str() {
-        Some("idle" | "done") => {}
-        other => return Err(format!("the pane is {}", other.unwrap_or("not known"))),
-    }
     let text_of = |v: &Value| v.as_str().map(str::to_string);
     Ok(Seen {
         session: text_of(&shown["agent_session"]["value"]),
         terminal: text_of(&shown["terminal_id"]),
+        status: text_of(&shown["agent_status"]),
     })
 }
 
@@ -272,42 +280,112 @@ fn type_line(
 pub struct Follow {
     pub pane: String,
     terminal: String,
+    /// The session that got `/clear`.
+    old: String,
+    /// The first other session seen in the pane: the line goes into no other.
+    new: Option<String>,
+    /// When `/clear` was typed.
+    cleared_ms: u64,
     /// The text is in the pane and only Enter is missing.
     typed: bool,
 }
 
-/// One try of the second line. The session of the pane is a new one by now; its terminal is not.
-pub fn follow_up(herdr: &dyn Herdr, f: &mut Follow) -> std::result::Result<(), String> {
-    if ready(herdr, &f.pane)?.terminal.as_deref() != Some(f.terminal.as_str()) {
-        return Err("the pane has another terminal".to_string());
-    }
-    if f.typed {
-        return herdr
-            .call(&["pane", "send-keys", &f.pane, "enter"])
-            .map(drop);
-    }
-    type_line(herdr, &f.pane, NEXT, &mut || f.typed = true)
+/// What a try of the second line came to, when nothing failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Sent,
+    /// The pane still shows the old session: not a try.
+    Waits,
+    /// The line is not to be typed any more.
+    Dropped(&'static str),
 }
 
-/// `typed` is called as soon as text has reached the pane. `Ok(Some(..))`: `/clear` went and the
-/// second line did not, with the reason.
+/// When the service got the last `UserPromptSubmit` of a session; `None`: it knows of none.
+pub type Prompted<'a> = dyn Fn(&str) -> std::result::Result<Option<u64>, String> + 'a;
+
+/// The input line of Claude Code: the last `❯` line of the screen.
+fn input_line(screen: &str) -> Option<&str> {
+    let lines = screen.lines().rev();
+    lines
+        .filter_map(|l| l.trim().strip_prefix('❯'))
+        .map(str::trim)
+        .next()
+}
+
+/// One try of the second line. The terminal of the pane is the one that got `/clear`; its
+/// session is a new one.
+pub fn follow_up(
+    herdr: &dyn Herdr,
+    f: &mut Follow,
+    prompted: &Prompted,
+) -> std::result::Result<Step, String> {
+    let seen = look(herdr, &f.pane)?;
+    if seen.terminal.as_deref() != Some(f.terminal.as_str()) {
+        return Err("the pane has another terminal".to_string());
+    }
+    let Some(session) = seen.session.as_deref() else {
+        return Err("the pane shows no session".to_string());
+    };
+    match &f.new {
+        Some(new) if new != session => {
+            return Ok(Step::Dropped("the pane shows yet another session"));
+        }
+        Some(_) => {}
+        None if session == f.old => return Ok(Step::Waits),
+        None => f.new = Some(session.to_string()),
+    }
+    if prompted(session)?.is_some_and(|p| p > f.cleared_ms) {
+        return Ok(Step::Dropped("the new session got a prompt after /clear"));
+    }
+    seen.idle()?;
+    if !f.typed {
+        type_line(herdr, &f.pane, NEXT, &mut || f.typed = true)?;
+        return Ok(Step::Sent);
+    }
+    // Minutes may have passed: Enter would submit whatever is in the input by now.
+    let screen = herdr.call(&[
+        "pane", "read", &f.pane, "--source", "recent", "--lines", "15",
+    ])?;
+    if input_line(&screen) != Some(NEXT) {
+        return Ok(Step::Dropped(
+            "the input of the pane does not hold the line",
+        ));
+    }
+    herdr.call(&["pane", "send-keys", &f.pane, "enter"])?;
+    Ok(Step::Sent)
+}
+
+/// What became of a nudge whose first line went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum After {
+    /// Nothing more to type.
+    Done,
+    /// `/clear` went and the second line did not yet, with the reason.
+    Waits(Follow, String),
+    /// `/clear` went and the second line is not to be typed.
+    Dropped(&'static str),
+}
+
+/// `typed` is called as soon as text has reached the pane.
 pub fn send(
     herdr: &dyn Herdr,
     n: &Nudge,
+    prompted: &Prompted,
     pause: &dyn Fn(),
     typed: &mut dyn FnMut(),
-) -> std::result::Result<Option<(Follow, String)>, String> {
+) -> std::result::Result<After, String> {
     let pane = n.pane.as_str();
     // The pane id is an argument of herdr: it must not read as a flag.
     if pane.starts_with('-') {
         return Err("not a pane id".to_string());
     }
-    let seen = ready(herdr, pane)?;
+    let seen = look(herdr, pane)?;
+    seen.idle()?;
     if seen.session.as_deref() != Some(n.session_id.as_str()) {
         return Err("the pane shows another session".to_string());
     }
     if n.what == What::Limit {
-        return type_line(herdr, pane, "продолжай", typed).map(|()| None);
+        return type_line(herdr, pane, "продолжай", typed).map(|()| After::Done);
     }
     // Without it the second line could not be checked: then `/clear` is not typed either.
     let Some(terminal) = seen.terminal else {
@@ -317,13 +395,18 @@ pub fn send(
     let mut line = Follow {
         pane: pane.to_string(),
         terminal,
+        old: n.session_id.clone(),
+        new: None,
+        cleared_ms: now_ms(),
         typed: false,
     };
     let mut why = String::new();
     for _ in 0..5 {
         pause();
-        match follow_up(herdr, &mut line) {
-            Ok(()) => return Ok(None),
+        match follow_up(herdr, &mut line, prompted) {
+            Ok(Step::Sent) => return Ok(After::Done),
+            Ok(Step::Dropped(why)) => return Ok(After::Dropped(why)),
+            Ok(Step::Waits) => why = OLD_SESSION.to_string(),
             Err(e) => why = e,
         }
         // Text in the pane: the later passes only press Enter.
@@ -331,7 +414,7 @@ pub fn send(
             break;
         }
     }
-    Ok(Some((line, why)))
+    Ok(After::Waits(line, why))
 }
 
 /// A second line the core remembers: what is still to type, and what `status` shows of it.
@@ -393,15 +476,29 @@ impl<S: Store, E: Executor> Core<S, E> {
         self.followups.insert(pane, Followup { line, shown });
     }
 
-    /// Records a try of a waiting line.
-    fn tried(&mut self, now: u64, mut f: Followup, done: std::result::Result<(), String>) {
+    /// Records what a waiting line came to.
+    fn tried(&mut self, now: u64, mut f: Followup, done: std::result::Result<Step, String>) {
+        let failed = match done {
+            Ok(Step::Sent) => None,
+            Ok(Step::Waits) => {
+                f.shown.error = Some(OLD_SESSION.to_string());
+                self.followups.insert(f.line.pane.clone(), f);
+                return;
+            }
+            Ok(Step::Dropped(_)) => {
+                self.followups.remove(&f.line.pane);
+                return;
+            }
+            Err(e) => Some(short(e)),
+        };
         f.shown.tries += 1;
         f.shown.at = rfc3339(now);
-        (f.shown.state, f.shown.error) = match done {
-            Ok(()) => (NudgeLineState::Sent, None),
-            Err(e) if f.shown.tries >= LINE_TRIES => (NudgeLineState::GaveUp, Some(short(e))),
-            Err(e) => (NudgeLineState::Waiting, Some(short(e))),
+        f.shown.state = match &failed {
+            None => NudgeLineState::Sent,
+            Some(_) if f.shown.tries >= LINE_TRIES => NudgeLineState::GaveUp,
+            Some(_) => NudgeLineState::Waiting,
         };
+        f.shown.error = failed;
         self.followups.insert(f.line.pane.clone(), f);
     }
 
@@ -430,12 +527,18 @@ pub fn pass<S: Store, E: Executor>(
     log: &dyn Fn(&str),
 ) {
     let lock = || core.lock().unwrap_or_else(|e| e.into_inner());
+    let prompted = |id: &str| -> std::result::Result<Option<u64>, String> {
+        let row = lock().store.session(id).map_err(|e| e.to_string())?;
+        Ok(row.and_then(|s| s.prompt_ms))
+    };
     let waiting = lock().waiting_lines();
     for mut f in waiting {
-        let done = follow_up(herdr, &mut f.line);
+        let done = follow_up(herdr, &mut f.line, &prompted);
         let who = format!("nudge pane {}: second line", f.line.pane);
         match &done {
-            Ok(()) => log(&format!("{who} sent")),
+            Ok(Step::Sent) => log(&format!("{who} sent")),
+            Ok(Step::Waits) => {}
+            Ok(Step::Dropped(why)) => log(&format!("{who} dropped: {why}")),
             Err(e) => log(&format!(
                 "{who} failed, try {} of {LINE_TRIES}: {e}",
                 f.shown.tries + 1
@@ -461,7 +564,7 @@ pub fn pass<S: Store, E: Executor>(
             continue;
         }
         let mut sent = false;
-        let done = send(herdr, &n, pause, &mut || {
+        let done = send(herdr, &n, &prompted, pause, &mut || {
             sent = true;
             if let Err(e) = lock().nudged(now_ms(), &n.session_id, n.count) {
                 log(&format!("nudge: {e}"));
@@ -472,11 +575,16 @@ pub fn pass<S: Store, E: Executor>(
             log(&format!("{who} #{}", n.count));
         }
         match done {
-            Ok(None) => {
+            Ok(After::Done) => {
                 said.remove(&n.session_id);
                 lock().followups.remove(&n.pane);
             }
-            Ok(Some((line, why))) => {
+            Ok(After::Dropped(why)) => {
+                said.remove(&n.session_id);
+                log(&format!("{who}: second line dropped: {why}"));
+                lock().followups.remove(&n.pane);
+            }
+            Ok(After::Waits(line, why)) => {
                 said.remove(&n.session_id);
                 log(&format!("{who} failed after /clear: {why}"));
                 lock().keep_line(now_ms(), line, why);
@@ -649,11 +757,24 @@ mod tests {
         })
     }
 
+    /// The pane after `/clear`: another session.
+    fn fresh(state: &str) -> Value {
+        in_session("s2", state)
+    }
+
+    fn in_session(id: &str, state: &str) -> Value {
+        let mut pane = shown(state);
+        pane["agent_session"]["value"] = id.into();
+        pane
+    }
+
     /// Answers `pane get` from a list (the last one stays) and records every call.
     #[derive(Default)]
     struct Fake {
         states: RefCell<Vec<Value>>,
         calls: RefCell<Vec<String>>,
+        /// What `pane read` shows.
+        screen: RefCell<String>,
         /// A call starting with this fails.
         broken: RefCell<Option<&'static str>>,
     }
@@ -672,7 +793,7 @@ mod tests {
 
         fn typed(&self) -> Vec<String> {
             let calls = self.calls.borrow();
-            let typed = calls.iter().filter(|c| !c.starts_with("pane get"));
+            let typed = calls.iter().filter(|c| c.starts_with("pane send"));
             typed.cloned().collect()
         }
     }
@@ -684,6 +805,9 @@ mod tests {
                 return Err("herdr failed: broken".into());
             }
             self.calls.borrow_mut().push(call);
+            if args[1] == "read" {
+                return Ok(self.screen.borrow().clone());
+            }
             if args[1] != "get" {
                 return Ok(String::new());
             }
@@ -709,8 +833,8 @@ mod tests {
     /// Whether everything went, and what was typed.
     fn sent(what: What, states: Vec<Value>) -> (bool, Vec<String>) {
         let fake = Fake::of(states);
-        let done = send(&fake, &nudge(what), &|| {}, &mut || {});
-        (matches!(done, Ok(None)), fake.typed())
+        let done = send(&fake, &nudge(what), &|_| Ok(None), &|| {}, &mut || {});
+        (matches!(done, Ok(After::Done)), fake.typed())
     }
 
     const LIMIT: [&str; 2] = ["pane send-text p продолжай", "pane send-keys p enter"];
@@ -734,7 +858,7 @@ mod tests {
             sent(What::Limit, vec![shown("done")]),
             (true, LIMIT.map(String::from).to_vec())
         );
-        let states = vec![shown("idle"), shown("working"), shown("idle")];
+        let states = vec![shown("idle"), fresh("working"), fresh("idle")];
         let both = [CLEAR.map(String::from), second()].concat();
         assert_eq!(sent(What::Handoff, states), (true, both));
     }
@@ -794,7 +918,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ghorc-nudge-{}", std::process::id()));
         for comes_back in [true, false] {
             let core = handed_over(&dir);
-            let fake = Fake::of(vec![shown("idle"), shown("working")]);
+            let fake = Fake::of(vec![shown("idle"), fresh("working")]);
             let logged = RefCell::new(Vec::<String>::new());
             let mut said = BTreeMap::new();
             let mut round = || {
@@ -818,7 +942,8 @@ mod tests {
             assert_eq!(line().error.as_deref(), Some("the pane is working"));
             if comes_back {
                 // Enter fails once: the text is not typed a second time.
-                fake.show(shown("idle"));
+                fake.show(fresh("idle"));
+                *fake.screen.borrow_mut() = format!("❯ {NEXT}\n");
                 *fake.broken.borrow_mut() = Some("pane send-keys");
                 round();
                 *fake.broken.borrow_mut() = None;
@@ -839,6 +964,158 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One pass over a handoff of its own folder, with the log kept.
+    struct Passes {
+        dir: std::path::PathBuf,
+        core: Mutex<Core<MemoryStore, Idle>>,
+        fake: Fake,
+        logged: RefCell<Vec<String>>,
+    }
+
+    impl Passes {
+        fn new(name: &str, states: Vec<Value>) -> Passes {
+            let dir = format!("ghorc-nudge-{name}-{}", std::process::id());
+            let dir = std::env::temp_dir().join(dir);
+            Passes {
+                core: handed_over(&dir),
+                dir,
+                fake: Fake::of(states),
+                logged: RefCell::default(),
+            }
+        }
+
+        fn round(&self) {
+            pass(&self.core, &self.fake, &|| {}, &mut BTreeMap::new(), &|m| {
+                self.logged.borrow_mut().push(m.into())
+            });
+        }
+
+        /// The state and the tries of the line; `None`: there is none.
+        fn line(&self) -> Option<(NudgeLineState, u32)> {
+            let lines = self.core.lock().unwrap().nudge_lines().0;
+            lines.first().map(|l| (l.state, l.tries))
+        }
+
+        fn dropped(&self, why: &str) -> bool {
+            let logged = self.logged.borrow();
+            let said = format!("second line dropped: {why}");
+            logged.iter().any(|m| m.contains(&said))
+        }
+
+        fn prompt(&self, id: &str, prompt_ms: u64) {
+            let mut new = row(id, SessionStatus::Working, 0);
+            new.info.pane = None;
+            new.prompt_ms = Some(prompt_ms);
+            let mut core = self.core.lock().unwrap();
+            core.store.atomic(|s| s.put_session(&new)).unwrap();
+        }
+    }
+
+    impl Drop for Passes {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const WAITING: (NudgeLineState, u32) = (NudgeLineState::Waiting, 0);
+    const SENT: (NudgeLineState, u32) = (NudgeLineState::Sent, 1);
+
+    #[test]
+    fn the_old_session_is_waited_for_and_costs_no_try() {
+        let p = Passes::new("old", vec![shown("idle")]);
+        for _ in 0..LINE_TRIES + 2 {
+            p.round();
+        }
+        assert_eq!(p.line(), Some(WAITING));
+        assert_eq!(p.fake.typed(), CLEAR);
+        let error = p.core.lock().unwrap().nudge_lines().0.remove(0).error;
+        assert_eq!(error.as_deref(), Some(OLD_SESSION));
+        p.fake.show(fresh("idle"));
+        p.round();
+        assert_eq!(p.line(), Some(SENT));
+        assert_eq!(p.fake.typed(), [CLEAR.map(String::from), second()].concat());
+    }
+
+    #[test]
+    fn the_second_line_goes_into_one_session_only() {
+        // A third session, or the old one again, after the first new one.
+        for later in ["s3", "s1"] {
+            let p = Passes::new(later, vec![shown("idle"), fresh("working")]);
+            p.round();
+            assert_eq!(p.line(), Some(WAITING));
+            p.fake.show(in_session(later, "idle"));
+            p.round();
+            assert_eq!(p.line(), None);
+            assert!(p.dropped("the pane shows yet another session"));
+            assert_eq!(p.fake.typed(), CLEAR);
+        }
+        // The same within the pass that typed `/clear`.
+        let states = vec![shown("idle"), fresh("working"), in_session("s3", "idle")];
+        let p = Passes::new("at-once", states);
+        p.round();
+        assert_eq!(p.line(), None);
+        assert!(p.dropped("the pane shows yet another session"));
+        assert_eq!(p.fake.typed(), CLEAR);
+    }
+
+    #[test]
+    fn the_second_line_is_dropped_when_the_owner_writes() {
+        for owner in [true, false] {
+            let name = format!("owner-{owner}");
+            let p = Passes::new(&name, vec![shown("idle"), fresh("working")]);
+            p.round();
+            let prompt = if owner {
+                now_ms() + MIN
+            } else {
+                now_ms() - MIN
+            };
+            p.prompt("s2", prompt);
+            p.fake.show(fresh("idle"));
+            p.round();
+            if owner {
+                assert_eq!(p.line(), None);
+                assert!(p.dropped("the new session got a prompt after /clear"));
+                assert_eq!(p.fake.typed(), CLEAR);
+            } else {
+                assert_eq!(p.line(), Some(SENT));
+            }
+        }
+    }
+
+    #[test]
+    fn enter_alone_only_while_the_input_holds_the_line() {
+        let screens = [
+            (format!("───\n ❯\u{a0}{NEXT}  \n───\n  ? for help\n"), true),
+            (format!("❯ {NEXT} и ещё черновик\n"), false),
+            // Submitted already: the input below it is empty.
+            (format!("❯ {NEXT}\n● читаю\n❯\u{a0}\n"), false),
+            (String::new(), false),
+        ];
+        for (i, (screen, goes)) in screens.into_iter().enumerate() {
+            let name = format!("enter-{i}");
+            let p = Passes::new(&name, vec![shown("idle"), fresh("working")]);
+            p.round();
+            p.fake.show(fresh("idle"));
+            *p.fake.broken.borrow_mut() = Some("pane send-keys p");
+            p.round();
+            *p.fake.broken.borrow_mut() = None;
+            *p.fake.screen.borrow_mut() = screen.clone();
+            p.round();
+            let calls = p.fake.calls.borrow().clone();
+            let read = "pane read p --source recent --lines 15".to_string();
+            assert!(calls.contains(&read), "{calls:?}");
+            let both = [CLEAR.map(String::from), second()].concat();
+            if goes {
+                assert_eq!(p.line(), Some((NudgeLineState::Sent, 2)), "{screen}");
+                assert_eq!(p.fake.typed(), both);
+            } else {
+                assert_eq!(p.line(), None, "{screen}");
+                assert!(p.dropped("the input of the pane does not hold the line"));
+                assert_eq!(p.fake.typed(), both[..3]);
+            }
+        }
     }
 
     #[test]
