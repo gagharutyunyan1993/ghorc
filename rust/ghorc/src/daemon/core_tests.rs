@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use super::alarm::Alarm;
 use super::check::rfc3339;
 use super::core::*;
+use super::core_sched::{MAX_CPU_PERCENT, MAX_POOL_MIB};
 use super::core_watch::{PRESSURE_ALARM_S, RECOVER_ALARM_S};
 use super::store::*;
 use super::store_memory::MemoryStore;
@@ -1487,6 +1488,47 @@ fn a_loaded_machine_holds_new_starts_and_leaves_the_running<S: Store>(make: Make
     assert_eq!(waits(&c, "d"), None);
 }
 
+/// The processor and the pools hold like the count of processes: from the limit, let go 5 % below
+/// it, and ring if it lasts.
+fn a_busy_processor_or_full_pools_hold<S: Store>(make: Make<S>) {
+    for (max, cpu, part) in [
+        (MAX_CPU_PERCENT, true, "CPU 70% (max 70)"),
+        (MAX_POOL_MIB, false, "kernel pools 14336 MiB (max 14336)"),
+    ] {
+        let machine = Machine::default();
+        let measured = |value: u64| {
+            *machine.load.lock().unwrap() = Some(Load {
+                cpu_percent: cpu.then_some(value),
+                pool_mib: if cpu { 0 } else { value },
+                ..Load::default()
+            });
+        };
+        measured(max - 1);
+        let mut c = boot(make(), &machine, opts(8), T0);
+        call(&mut c, 1, "submit", run_args("p", "a"));
+        assert_eq!(c.exec.started, ["a"]);
+        measured(max);
+        call(&mut c, 2, "submit", run_args("p", "b"));
+        let waits = state_of(&c, "p", "b").wait_reason;
+        assert_eq!(waits, Some(WaitReason::MachinePressure));
+        assert_eq!((running(&c), c.exec.cancelled.len()), (1, 0));
+        let load = call(&mut c, 3, "status", json!({}))["result"]["load"].clone();
+        assert_eq!(load["pressure"], true, "{load}");
+        let field = if cpu { "cpu_percent" } else { "pool_mib" };
+        assert_eq!(load[field], max, "{load}");
+        c.tick(T0 + (3 + PRESSURE_ALARM_S) * 1000).unwrap();
+        let message = c.store.alerts().unwrap().remove(0).message;
+        assert!(message.contains(part), "{message}");
+        measured(max - max / 20);
+        c.tick(T0 + 70_000).unwrap();
+        assert_eq!(c.exec.started, ["a"]);
+        measured(max - max / 20 - 1);
+        c.tick(T0 + 71_000).unwrap();
+        assert_eq!(c.exec.started, ["a", "b"]);
+        assert!(c.store.alerts().unwrap().is_empty());
+    }
+}
+
 /// A quick start right after a slow one: the wait goes on while the slow one still counts.
 fn a_slow_start_that_still_counts_holds<S: Store>(make: Make<S>) {
     let machine = Machine::default();
@@ -1710,6 +1752,7 @@ both!(
     a_refused_write_changes_nothing,
     a_loaded_machine_holds_new_starts_and_leaves_the_running,
     a_slow_start_that_still_counts_holds,
+    a_busy_processor_or_full_pools_hold,
     only_a_machine_that_is_slow_now_rings,
     a_wait_that_does_not_end_rings,
     a_wait_that_ends_in_time_is_quiet,

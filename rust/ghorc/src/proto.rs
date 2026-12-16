@@ -1024,6 +1024,16 @@ pub struct Load {
     /// The slowest start not yet followed by enough quick ones: it still counts.
     #[serde(skip)]
     pub held_ms: Option<u64>,
+    /// Busy share of the processors, a mean over a minute; absent in the first minute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<u64>,
+    /// The paged and nonpaged pools of the kernel together.
+    #[serde(default)]
+    pub pool_mib: u64,
+    #[serde(default)]
+    pub max_cpu_percent: u64,
+    #[serde(default)]
+    pub max_pool_mib: u64,
     /// The limits in force; 0: not checked.
     pub max_processes: u64,
     pub max_spawn_ms: u64,

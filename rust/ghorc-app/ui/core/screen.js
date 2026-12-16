@@ -73,12 +73,15 @@ function memory(run, t) {
   return fill(t['cell.memory'], { used: gb(used, t), limit: gb(limit, t) });
 }
 
-/** The wait is only for the quick starts that end it: the last one is quick and the count is low. */
+/** Down to 5 % below a limit the figure may still be what holds (the service lets go only there). */
+const below = (value, max) => !max || (value ?? 0) < max - Math.floor(max / 20);
+
+/** The wait is only for the quick starts that end it: the last one is quick and the rest is low. */
 function recovering(load) {
   if (!load?.pressure || !(load.spawn_ms < load.max_spawn_ms)) return false;
-  // Down to 5 % below the limit the count may still be what holds (the service lets go only there).
-  const max = load.max_processes;
-  return max === 0 || load.processes < max - Math.floor(max / 20);
+  return below(load.processes, load.max_processes)
+    && below(load.cpu_percent, load.max_cpu_percent)
+    && below(load.pool_mib, load.max_pool_mib);
 }
 
 /** Why a queued run waits, with the numbers the snapshot has. */
@@ -90,6 +93,10 @@ export function waitReason(run, runs, snapshot, t) {
     count: runs.filter((r) => r.project === run.project && (r.state === 'running' || r.state === 'starting')).length,
     used: slots.used,
     total: slots.total,
+    cpu: load?.cpu_percent ?? '?',
+    max_cpu: load?.max_cpu_percent ?? '?',
+    pool: load?.pool_mib === undefined ? '?' : gb(load.pool_mib, t),
+    max_pool: load?.max_pool_mib === undefined ? '?' : gb(load.max_pool_mib, t),
     processes: load?.processes ?? '?',
     max_processes: load?.max_processes ?? '?',
     spawn_ms: load?.spawn_ms ?? '?',
