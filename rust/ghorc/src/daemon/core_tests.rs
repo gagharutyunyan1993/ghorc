@@ -1574,6 +1574,51 @@ fn a_busy_processor_or_full_pools_hold<S: Store>(make: Make<S>) {
     }
 }
 
+/// The processor and the pools are of the whole machine: with nothing of its own going, the
+/// service still starts one run or lease. Memory and the count of processes hold even then.
+fn a_busy_machine_lets_one_of_its_own_start<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    *machine.load.lock().unwrap() = Some(Load {
+        cpu_percent: Some(100),
+        pool_mib: MAX_POOL_MIB,
+        ..Load::default()
+    });
+    // The wrappers of the two leases live.
+    machine
+        .alive
+        .lock()
+        .unwrap()
+        .extend([(4242, 5000), (4343, 5000)]);
+    let mut c = boot(make(), &machine, opts(8), T0);
+    call(&mut c, 1, "submit", run_args("p", "a"));
+    call(&mut c, 2, "submit", run_args("p", "b"));
+    assert_eq!(c.exec.started, ["a"]);
+    let waits = state_of(&c, "p", "b").wait_reason;
+    assert_eq!(waits, Some(WaitReason::MachinePressure));
+    let lease = call(&mut c, 3, "hold", hold_args("w1", 4242, 5000));
+    assert_eq!(
+        lease["result"]["lease"]["wait_reason"], "machine_pressure",
+        "{lease}"
+    );
+    let cancel = json!({"project": "p", "run_id": "b"});
+    call(&mut c, 4, "cancel", cancel);
+    call(&mut c, 5, "unhold", json!({"key": "w1"}));
+    c.finish("p", "a", T0 + 7000, Outcome::Succeeded).unwrap();
+    // Nothing is going: a lease is given, and it holds the next run.
+    let lease = call(&mut c, 8, "hold", hold_args("w2", 4343, 5000));
+    assert_eq!(lease["result"]["lease"]["state"], "held", "{lease}");
+    call(&mut c, 9, "submit", run_args("p", "d"));
+    assert_eq!(c.exec.started, ["a"]);
+    call(&mut c, 10, "unhold", json!({"key": "w2"}));
+    assert_eq!(c.exec.started, ["a", "d"]);
+
+    let machine = Machine::default();
+    machine.loaded(MAX_PROCESSES, None);
+    let mut c = boot(make(), &machine, opts(8), T0);
+    call(&mut c, 1, "submit", run_args("p", "a"));
+    assert!(c.exec.started.is_empty());
+}
+
 /// A quick start right after a slow one: the wait goes on while the slow one still counts.
 fn a_slow_start_that_still_counts_holds<S: Store>(make: Make<S>) {
     let machine = Machine::default();
@@ -1798,6 +1843,7 @@ both!(
     a_loaded_machine_holds_new_starts_and_leaves_the_running,
     a_slow_start_that_still_counts_holds,
     a_busy_processor_or_full_pools_hold,
+    a_busy_machine_lets_one_of_its_own_start,
     only_a_machine_that_is_slow_now_rings,
     a_wait_that_does_not_end_rings,
     a_wait_that_ends_in_time_is_quiet,

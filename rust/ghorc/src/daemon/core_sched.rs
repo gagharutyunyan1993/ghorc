@@ -60,6 +60,10 @@ const RESERVE_MS: u64 = 60_000;
 pub const MAX_CPU_PERCENT: u64 = 70;
 pub const MAX_POOL_MIB: u64 = 14 * 1024;
 
+fn slow_start(l: &Load) -> bool {
+    l.max_spawn_ms > 0 && l.spawn_ms.max(l.held_ms) >= Some(l.max_spawn_ms)
+}
+
 /// Held from the limit on, let go only 5 % below it: the figure jitters. 0: not checked.
 fn over(held: &Cell<bool>, value: u64, max: u64) -> bool {
     let floor = max - if held.get() { max / 20 } else { 0 };
@@ -75,8 +79,11 @@ struct Usage {
     by_project: BTreeMap<String, u32>,
     /// Free memory as read now, less `reserved_mib`; `None`: unknown, nothing waits for it.
     free_mib: Option<u64>,
-    /// The machine is under pressure (`Core::load`).
+    /// Too many processes or slow starts (`Core::load`).
     pressed: bool,
+    /// The processor or the pools of the whole machine are full. This holds work only while
+    /// some of the service's own is going, so that one run or lease can always start.
+    busy: bool,
 }
 
 impl Usage {
@@ -102,12 +109,14 @@ impl<S: Store, E: Executor> Core<S, E> {
             states: Some(&states),
             ..RunQuery::ALL
         };
+        let load = self.load();
         let mut u = Usage {
             used: 0,
             heavy: 0,
             by_project: BTreeMap::new(),
             free_mib: None,
-            pressed: self.load().is_some_and(|l| l.pressure),
+            pressed: load.is_some_and(|l| self.crowded.get() || slow_start(&l)),
+            busy: load.is_some() && (self.busy.get() || self.swollen.get()),
         };
         let mut reserved = 0u64;
         let mut live = BTreeSet::new();
@@ -160,10 +169,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         let cpu = l.cpu_percent.unwrap_or(0);
         let busy = over(&self.busy, cpu, l.max_cpu_percent);
         let swollen = over(&self.swollen, l.pool_mib, l.max_pool_mib);
-        l.pressure = crowded
-            || busy
-            || swollen
-            || (l.max_spawn_ms > 0 && l.spawn_ms.max(l.held_ms) >= Some(l.max_spawn_ms));
+        l.pressure = crowded || busy || swollen || slow_start(&l);
         Some(l)
     }
 
@@ -187,7 +193,8 @@ impl<S: Store, E: Executor> Core<S, E> {
         if usage.free_mib.is_some_and(|free| free < need) {
             return Some(WaitReason::Memory);
         }
-        usage.pressed.then_some(WaitReason::MachinePressure)
+        let pressed = usage.pressed || (usage.busy && usage.used > 0);
+        pressed.then_some(WaitReason::MachinePressure)
     }
 
     /// Starts queued work while slots allow, then records why the rest waits. The queue is read
