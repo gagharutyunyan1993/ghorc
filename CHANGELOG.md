@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.10 - 2026-12-16
+
+### Fixed
+- The lead nudge looks for `HANDOFF.md` from the session folder up to the root of the repository or worktree, so a
+  lead that did `cd app` is found too.
+- Only a `lead-*` session in a folder related to the folder of `HANDOFF.md` counts as the new lead that cancels the
+  nudge. Unnamed workers no longer cancel it.
+
 ## 2.0.9 - 2026-12-16
 
 ### Added
