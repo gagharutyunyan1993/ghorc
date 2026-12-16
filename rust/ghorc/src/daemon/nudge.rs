@@ -83,8 +83,17 @@ fn related_dirs(a: &str, b: &str) -> bool {
     a.starts_with(&b) || b.starts_with(&a)
 }
 
-/// `handoffs`: by session id, when the `HANDOFF.md` that this session has sent was written.
-pub fn decide(rows: &[SessionRow], handoffs: &BTreeMap<String, u64>, now: u64) -> Vec<Nudge> {
+/// A `HANDOFF.md` that its session has sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Handoff {
+    /// When the file was written.
+    pub written: u64,
+    /// The folder that holds it.
+    pub dir: String,
+}
+
+/// `handoffs`: by session id, the `HANDOFF.md` that this session has sent.
+pub fn decide(rows: &[SessionRow], handoffs: &BTreeMap<String, Handoff>, now: u64) -> Vec<Nudge> {
     let due = |s: &SessionRow| {
         let i = &s.info;
         // A later session of the same pane owns it: typing would reach that one.
@@ -97,19 +106,20 @@ pub fn decide(rows: &[SessionRow], handoffs: &BTreeMap<String, u64>, now: u64) -
             && s.nudges < MAX_NUDGES
             && nudged.is_some_and(|n| now.saturating_sub(n) >= AGAIN_MS);
         // The file counts only if the last turn of this session wrote it, and no other lead, of
-        // the folder or of one inside or around it, has reported since.
-        let written = handoffs.get(&i.session_id).filter(|&&w| {
-            let in_last_turn = s.prompt_ms.is_some_and(|p| w > p);
+        // the folder of the file or of one inside or around it, has reported since.
+        let handoff = handoffs.get(&i.session_id).filter(|h| {
+            let in_last_turn = s.prompt_ms.is_some_and(|p| h.written > p);
             let succeeded = rows.iter().any(|o| {
                 o.info.session_id != i.session_id
                     && is_lead(&o.info)
-                    && related_dirs(&o.info.cwd, &i.cwd)
-                    && o.last_ms > w
+                    && related_dirs(&o.info.cwd, &h.dir)
+                    && o.last_ms > h.written
             });
             in_last_turn && !succeeded
         });
+        let written = handoff.map(|h| h.written);
         let limit = i.status == SessionStatus::Error && i.message.as_deref() == Some("rate_limit");
-        let (what, count) = if written.is_some_and(|&w| nudged.is_none_or(|n| w > n)) {
+        let (what, count) = if written.is_some_and(|w| nudged.is_none_or(|n| w > n)) {
             (What::Handoff, 1)
         } else if limit && (s.nudges == 0 || again) {
             (What::Limit, s.nudges + 1)
@@ -170,13 +180,18 @@ fn handoff_file(cwd: &Path) -> Option<PathBuf> {
         .find(|f| f.exists())
 }
 
-fn handoff_written(cwd: &str, session_id: &str) -> Option<u64> {
-    let file = std::fs::File::open(handoff_file(Path::new(cwd))?).ok()?;
+fn handoff_written(cwd: &str, session_id: &str) -> Option<Handoff> {
+    let path = handoff_file(Path::new(cwd))?;
+    let file = std::fs::File::open(&path).ok()?;
     let written = file.metadata().ok()?.modified().ok()?;
     let mut header = Vec::new();
     file.take(HEADER_BYTES).read_to_end(&mut header).ok()?;
     let ms = written.duration_since(SystemTime::UNIX_EPOCH).ok()?;
-    handoff_sent(&String::from_utf8_lossy(&header), session_id).then_some(ms.as_millis() as u64)
+    let sent = handoff_sent(&String::from_utf8_lossy(&header), session_id);
+    sent.then_some(Handoff {
+        written: ms.as_millis() as u64,
+        dir: path.parent()?.display().to_string(),
+    })
 }
 
 pub trait Herdr {
@@ -585,11 +600,11 @@ pub fn pass<S: Store, E: Executor>(
     };
     let now = now_ms();
     // The files are read without the lock: a slow disk must not stop the service.
-    let handoffs: BTreeMap<String, u64> = (rows.iter())
+    let handoffs: BTreeMap<String, Handoff> = (rows.iter())
         .filter(|s| candidate(s, now))
         .filter_map(|s| {
-            let written = handoff_written(&s.info.cwd, &s.info.session_id)?;
-            Some((s.info.session_id.clone(), written))
+            let handoff = handoff_written(&s.info.cwd, &s.info.session_id)?;
+            Some((s.info.session_id.clone(), handoff))
         })
         .collect();
     for n in decide(&rows, &handoffs, now) {
@@ -677,7 +692,13 @@ mod tests {
     }
 
     fn got(rows: &[SessionRow], written_ago_min: Option<u64>) -> Vec<(What, u32)> {
-        let files = written_ago_min.map(|m| ("s1".to_string(), NOW - m * MIN));
+        let files = written_ago_min.map(|m| {
+            let file = Handoff {
+                written: NOW - m * MIN,
+                dir: "C:\\w".into(),
+            };
+            ("s1".to_string(), file)
+        });
         let nudges = decide(rows, &files.into_iter().collect(), NOW);
         nudges.into_iter().map(|n| (n.what, n.count)).collect()
     }
@@ -1218,6 +1239,35 @@ mod tests {
         // `.git` may be a folder.
         std::fs::create_dir(wt.join(".git")).unwrap();
         assert!(found());
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    #[test]
+    fn the_successor_is_matched_with_the_folder_of_the_file() {
+        let top = std::env::temp_dir().join(format!("ghorc-heir-{}", std::process::id()));
+        let wt = top.join("wt");
+        std::fs::create_dir_all(wt.join("app")).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: elsewhere").unwrap();
+        let file = "status: SENT\nold_session_id: s1\n";
+        std::fs::write(wt.join("HANDOFF.md"), file).unwrap();
+        let mut old = row("s1", SessionStatus::Idle, 0);
+        old.info.cwd = wt.join("app").display().to_string();
+        let handoff = handoff_written(&old.info.cwd, "s1").unwrap();
+        let now = handoff.written + QUIET_MS;
+        old.last_ms = handoff.written;
+        old.prompt_ms = Some(handoff.written - MIN);
+        let handoffs = BTreeMap::from([("s1".to_string(), handoff)]);
+        let nudged_beside = |cwd: PathBuf| {
+            let mut new = row("s2", SessionStatus::Working, 0);
+            new.info.cwd = cwd.display().to_string();
+            new.last_ms = now;
+            !decide(&[old.clone(), new], &handoffs, now).is_empty()
+        };
+        assert!(!nudged_beside(wt.join("web")), "a sibling of the old cwd");
+        assert!(
+            nudged_beside(top.join("else")),
+            "beside the folder of the file"
+        );
         let _ = std::fs::remove_dir_all(&top);
     }
 
