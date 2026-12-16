@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.9 - 2026-12-16
+
+### Added
+- Lead nudge. A `lead-*` session that stays idle in a herdr pane for 10+ minutes after its `HANDOFF.md`
+  (`status: SENT`, its own `old_session_id`), with no new lead in that folder, is sent `/clear` and then a line
+  asking to read STATE.md and HANDOFF.md and continue. A lead stopped on a rate limit is sent "continue", repeated
+  every 30 minutes. Sessions report their herdr pane (`pane`).
+- Load gates. New tasks wait while the CPU is at 70 % or more (one-minute average) or the kernel pools hold 14 GiB or
+  more. This does not apply when the service runs nothing of its own. Tasks and their children run at below-normal
+  priority.
+
 ## 2.0.8 - 2026-12-14
 
 ### Added
