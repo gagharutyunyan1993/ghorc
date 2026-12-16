@@ -35,6 +35,8 @@ const HEADER_BYTES: u64 = 8192;
 const NEXT: &str = "прочитай STATE.md и HANDOFF.md и продолжай";
 /// Passes that try a second line which did not go at once.
 const LINE_TRIES: u32 = 10;
+/// Passes a line waits while the pane shows the old session: then `/clear` has not worked.
+const OLD_PASSES: u32 = 10;
 /// Why a waiting line was not tried: not a failure.
 const OLD_SESSION: &str = "the pane still shows the old session";
 /// Second lines the core remembers, and those `status` shows (protocol 4.7).
@@ -76,6 +78,12 @@ fn related_dirs(a: &str, b: &str) -> bool {
     a.starts_with(&b) || b.starts_with(&a)
 }
 
+/// Whether the session may be the lead that took over: named as a lead, or not named at all.
+/// The hook sends the pane id as the title of a session with no name of its own.
+fn may_lead(i: &SessionInfo) -> bool {
+    (i.title.as_deref()).is_none_or(|t| t.starts_with("lead-") || i.pane.as_deref() == Some(t))
+}
+
 /// `handoffs`: by session id, when the `HANDOFF.md` that this session has sent was written.
 pub fn decide(rows: &[SessionRow], handoffs: &BTreeMap<String, u64>, now: u64) -> Vec<Nudge> {
     let due = |s: &SessionRow| {
@@ -89,13 +97,13 @@ pub fn decide(rows: &[SessionRow], handoffs: &BTreeMap<String, u64>, now: u64) -
         let again = s.nudges > 0
             && s.nudges < MAX_NUDGES
             && nudged.is_some_and(|n| now.saturating_sub(n) >= AGAIN_MS);
-        // The file counts only if the last turn of this session wrote it, and no other session
-        // of the folder, or of one inside or around it, has reported since: that one is the new
-        // lead.
+        // The file counts only if the last turn of this session wrote it, and no session that
+        // may be the new lead, of the folder or of one inside or around it, has reported since.
         let written = handoffs.get(&i.session_id).filter(|&&w| {
             let in_last_turn = s.prompt_ms.is_some_and(|p| w > p);
             let succeeded = rows.iter().any(|o| {
                 o.info.session_id != i.session_id
+                    && may_lead(&o.info)
                     && related_dirs(&o.info.cwd, &i.cwd)
                     && o.last_ms > w
             });
@@ -422,6 +430,8 @@ pub fn send(
 pub(super) struct Followup {
     line: Follow,
     shown: NudgeLine,
+    /// Passes that found the old session in the pane.
+    waits: u32,
 }
 
 fn short(mut error: String) -> String {
@@ -473,7 +483,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             oldest.and_then(|pane| self.followups.remove(&pane));
         }
         let pane = line.pane.clone();
-        self.followups.insert(pane, Followup { line, shown });
+        let waits = 0;
+        (self.followups).insert(pane, Followup { line, shown, waits });
     }
 
     /// Records what a waiting line came to.
@@ -533,7 +544,13 @@ pub fn pass<S: Store, E: Executor>(
     };
     let waiting = lock().waiting_lines();
     for mut f in waiting {
-        let done = follow_up(herdr, &mut f.line, &prompted);
+        let mut done = follow_up(herdr, &mut f.line, &prompted);
+        if done == Ok(Step::Waits) {
+            f.waits += 1;
+            if f.waits >= OLD_PASSES {
+                done = Ok(Step::Dropped(OLD_SESSION));
+            }
+        }
         let who = format!("nudge pane {}: second line", f.line.pane);
         match &done {
             Ok(Step::Sent) => log(&format!("{who} sent")),
@@ -1023,19 +1040,31 @@ mod tests {
     const SENT: (NudgeLineState, u32) = (NudgeLineState::Sent, 1);
 
     #[test]
-    fn the_old_session_is_waited_for_and_costs_no_try() {
-        let p = Passes::new("old", vec![shown("idle")]);
-        for _ in 0..LINE_TRIES + 2 {
-            p.round();
+    fn the_old_session_is_waited_for_ten_passes_at_no_cost_of_a_try() {
+        for comes in [true, false] {
+            let p = Passes::new(&format!("old-{comes}"), vec![shown("idle")]);
+            // The pass that types `/clear`, then all but the last of the waiting ones.
+            for _ in 0..OLD_PASSES {
+                p.round();
+            }
+            assert_eq!(p.line(), Some(WAITING));
+            assert_eq!(p.fake.typed(), CLEAR);
+            let error = p.core.lock().unwrap().nudge_lines().0.remove(0).error;
+            assert_eq!(error.as_deref(), Some(OLD_SESSION));
+            if comes {
+                p.fake.show(fresh("idle"));
+                p.round();
+                assert_eq!(p.line(), Some(SENT));
+                assert_eq!(p.fake.typed(), [CLEAR.map(String::from), second()].concat());
+            } else {
+                p.round();
+                assert_eq!(p.line(), None);
+                assert!(p.dropped(OLD_SESSION));
+                // `/clear` is not repeated at once.
+                p.round();
+                assert_eq!(p.fake.typed(), CLEAR);
+            }
         }
-        assert_eq!(p.line(), Some(WAITING));
-        assert_eq!(p.fake.typed(), CLEAR);
-        let error = p.core.lock().unwrap().nudge_lines().0.remove(0).error;
-        assert_eq!(error.as_deref(), Some(OLD_SESSION));
-        p.fake.show(fresh("idle"));
-        p.round();
-        assert_eq!(p.line(), Some(SENT));
-        assert_eq!(p.fake.typed(), [CLEAR.map(String::from), second()].concat());
     }
 
     #[test]
@@ -1161,6 +1190,16 @@ mod tests {
         for cwd in ["c:/W/", "C:\\w\\rust", "c:/w/.claude/worktrees/a", "C:\\"] {
             assert!(other(1, cwd).is_empty(), "{cwd}");
         }
+        // A worker has a name of its own; a lead has one that starts so, or none.
+        let named = |title: Option<&str>| {
+            let mut o = row("s2", SessionStatus::Working, 1);
+            o.info.title = title.map(str::to_string);
+            got(&[old.clone(), o], Some(15))
+        };
+        assert!(named(Some("lead-n2")).is_empty());
+        assert!(named(None).is_empty());
+        assert!(named(Some("w1:s2")).is_empty(), "the pane id: no name");
+        assert_eq!(named(Some("a1-implementer")), [(What::Handoff, 1)]);
         // It reported before the file was written, or it is of another folder.
         assert_eq!(other(20, "C:\\w"), [(What::Handoff, 1)]);
         assert_eq!(other(1, "C:\\else"), [(What::Handoff, 1)]);
