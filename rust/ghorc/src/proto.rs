@@ -1144,6 +1144,9 @@ pub struct SessionArgs {
     pub project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The herdr pane of the session (`HERDR_PANE_ID`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<String>,
     pub status: SessionStatus,
     /// Hook event that produced the report, e.g. `PermissionRequest`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1176,6 +1179,8 @@ pub struct SessionInfo {
     pub project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<String>,
     pub status: SessionStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_event: Option<String>,
@@ -1185,6 +1190,9 @@ pub struct SessionInfo {
     pub updated_at: String,
     /// When the last report of any kind arrived.
     pub last_seen: String,
+    /// When the service last typed into the pane of this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nudged_at: Option<String>,
 }
 
 // ---------------------------------------------------------------- hold, unhold

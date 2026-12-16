@@ -19,6 +19,7 @@ use super::check::now_ms;
 use super::core::{Core, CoreOptions, Host, MAX_PROCESSES, MAX_SPAWN_MS};
 use super::exec;
 use super::host::{PROBE_EVERY, SystemHost, metrics, probe_if_due, session_start_ms};
+use super::nudge;
 use super::real::{self, RealExec};
 use super::store_sqlite::SqliteStore;
 use super::svclog::ServiceLog;
@@ -38,6 +39,8 @@ pub const MAX_CONNECTIONS: usize = 32;
 pub(super) const DRAIN_TREES_WAIT: Duration = Duration::from_secs(60);
 /// The write-ahead log is folded into the database and emptied this often.
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(300);
+/// How often the stopped leads are looked for.
+const NUDGE_EVERY: Duration = Duration::from_secs(60);
 const LOG_MAX_BYTES: u64 = 1 << 20;
 const USAGE: &str = "usage: ghorc daemon [--home DIR] [--pipe NAME] [--slots N] [--max-connections N] [--min-free-memory-mib N]\n  [--max-processes N] [--max-spawn-ms N]  [--alarm-cmd JSON_ARRAY] [--alarm-repeat-s N] [--stuck-after-s N] [--idle-after-s N]\n  --alarm-cmd defaults to `ghorc notify telegram` only without --home and GHORC_HOME; else there is none";
 
@@ -430,6 +433,21 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
             }
         })
     };
+    // On its own thread: it waits for herdr and between the lines it types.
+    let nudger = {
+        let (core, log, quit) = (core.clone(), log.clone(), quit.clone());
+        std::thread::spawn(move || {
+            let (mut last, mut said) = (Instant::now(), Default::default());
+            while !quit.load(Ordering::SeqCst) {
+                std::thread::sleep(CLOCK);
+                if last.elapsed() >= NUDGE_EVERY {
+                    last = Instant::now();
+                    let pause = || std::thread::sleep(nudge::PAUSE);
+                    nudge::pass(&core, &nudge::Cli, &pause, &mut said, &|m| log.line(m));
+                }
+            }
+        })
+    };
     let handler: Arc<Handler> = {
         let (core, log, clock) = (core.clone(), log.clone(), clock.clone());
         Arc::new(move |incoming| {
@@ -455,6 +473,7 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         std::thread::sleep(Duration::from_millis(10));
     }
     let _ = clockwork.join();
+    let _ = nudger.join();
     let how = if drained.load(Ordering::SeqCst) {
         Exit::Drained
     } else {
