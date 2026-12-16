@@ -8,6 +8,7 @@ use super::check::*;
 use super::core::{Core, Executor, limit_range};
 use super::core_watch::MISSED_PERIODS;
 use super::logs::LogState;
+use super::nudge;
 use super::store::*;
 use crate::proto::*;
 
@@ -306,12 +307,23 @@ impl<S: Store, E: Executor> Core<S, E> {
         })
     }
 
-    pub(super) fn session(&mut self, now: u64, a: SessionArgs) -> Reply<Value> {
+    pub(super) fn session(&mut self, now: u64, mut a: SessionArgs) -> Reply<Value> {
         if a.status == SessionStatus::Lost {
             return Err(invalid("status lost is set by the daemon", "status"));
         }
         check_session(&a)?;
         let known = self.store.session(&a.session_id)?;
+        // `idle_prompt` after a failed turn is not the end of a turn: the error stays.
+        if let Some(k) = &known
+            && k.info.status == SessionStatus::Error
+            && a.status == SessionStatus::Idle
+            && a.hook_event.as_deref() == Some("Notification")
+        {
+            a.status = SessionStatus::Error;
+            a.hook_event = k.info.hook_event.clone();
+            a.message = k.info.message.clone();
+        }
+        let nudges = nudge::count_after(&a, known.as_ref(), now);
         let changed = known.as_ref().is_none_or(|s| s.info.status != a.status);
         self.store.atomic(|s| {
             if a.status == SessionStatus::Ended {
@@ -330,13 +342,18 @@ impl<S: Store, E: Executor> Core<S, E> {
                             .title
                             .clone()
                             .or_else(|| known.as_ref()?.info.title.clone()),
+                        pane: (a.pane.clone())
+                            .filter(|p| !p.is_empty())
+                            .or_else(|| known.as_ref()?.info.pane.clone()),
                         status: a.status,
                         hook_event: a.hook_event.clone(),
                         message: a.message.clone(),
                         updated_at,
                         last_seen: rfc3339(now),
+                        nudged_at: known.as_ref().and_then(|k| k.info.nudged_at.clone()),
                     },
                     last_ms: now,
+                    nudges,
                 })?;
             }
             if changed {

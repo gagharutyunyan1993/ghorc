@@ -152,6 +152,51 @@ fn kinds<S: Store>(c: &Core<S, Quiet>) -> Vec<String> {
         .collect()
 }
 
+// ---------------------------------------------------------------- sessions
+
+fn a_session_keeps_its_pane_and_its_nudges<S: Store>(make: Make<S>) {
+    let mut c = boot(make(), &Machine::default(), opts(4), T0);
+    let report = |status: &str, event: &str, more: Value| {
+        let mut a = json!({"session_id": "s1", "cwd": "C:/w", "status": status,
+                           "hook_event": event});
+        a.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        a
+    };
+    let first = json!({"pane": "w1:p1", "message": "rate_limit", "title": "lead-n1"});
+    call(&mut c, 0, "session", report("error", "StopFailure", first));
+    c.nudged(T0 + 1000, "s1", 2).unwrap();
+    // The idle notification after a failed turn leaves the error; an empty pane changes nothing.
+    let empty = json!({"pane": ""});
+    call(&mut c, 2, "session", report("idle", "Notification", empty));
+    let SessionRow {
+        info: i, nudges, ..
+    } = c.store.session("s1").unwrap().unwrap();
+    assert_eq!(i.pane.as_deref(), Some("w1:p1"));
+    assert_eq!(
+        (i.status, i.message.as_deref()),
+        (SessionStatus::Error, Some("rate_limit"))
+    );
+    assert_eq!((i.nudged_at.clone(), nudges), (Some(rfc3339(T0 + 1000)), 2));
+    let shown = call(&mut c, 3, "status", json!({}));
+    let shown = &shown["result"]["sessions"][0];
+    assert_eq!(
+        (&shown["pane"], &shown["nudged_at"]),
+        (&json!("w1:p1"), &json!(rfc3339(T0 + 1000)))
+    );
+    call(
+        &mut c,
+        70,
+        "session",
+        report("working", "UserPromptSubmit", json!({})),
+    );
+    assert_eq!(c.store.session("s1").unwrap().unwrap().nudges, 0);
+    // A session that is gone takes no note.
+    c.nudged(T0, "s2", 1).unwrap();
+    assert!(c.store.session("s2").unwrap().is_none());
+}
+
 // ---------------------------------------------------------------- idempotence
 
 fn repeats_start_once<S: Store>(make: Make<S>) {
@@ -1758,4 +1803,5 @@ both!(
     a_wait_that_ends_in_time_is_quiet,
     pressure_that_holds_rings_and_goes,
     a_count_at_the_limit_holds_until_five_percent_below,
+    a_session_keeps_its_pane_and_its_nudges,
 );
