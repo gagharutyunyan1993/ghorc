@@ -325,6 +325,11 @@ impl<S: Store, E: Executor> Core<S, E> {
         }
         let nudges = nudge::count_after(&a, known.as_ref(), now);
         let changed = known.as_ref().is_none_or(|s| s.info.status != a.status);
+        let prompt_ms = if a.hook_event.as_deref() == Some("UserPromptSubmit") {
+            Some(now)
+        } else {
+            known.as_ref().and_then(|k| k.prompt_ms)
+        };
         self.store.atomic(|s| {
             if a.status == SessionStatus::Ended {
                 s.remove_session(&a.session_id)?;
@@ -342,9 +347,8 @@ impl<S: Store, E: Executor> Core<S, E> {
                             .title
                             .clone()
                             .or_else(|| known.as_ref()?.info.title.clone()),
-                        pane: (a.pane.clone())
-                            .filter(|p| !p.is_empty())
-                            .or_else(|| known.as_ref()?.info.pane.clone()),
+                        // Not inherited: a session resumed elsewhere has left its pane.
+                        pane: a.pane.clone().filter(|p| !p.is_empty()),
                         status: a.status,
                         hook_event: a.hook_event.clone(),
                         message: a.message.clone(),
@@ -354,6 +358,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                     },
                     last_ms: now,
                     nudges,
+                    prompt_ms,
                 })?;
             }
             if changed {
@@ -472,7 +477,8 @@ impl<S: Store, E: Executor> Core<S, E> {
         let mut sessions = self.store.sessions()?;
         sessions.sort_by_key(|s| (std::cmp::Reverse(s.last_ms), s.info.session_id.clone()));
         let (sessions, cut_sessions) = capped(sessions, defaults::STATUS_SESSIONS_MAX);
-        let truncated = (cut_holders || cut_sessions).then_some(true);
+        let (nudge_lines, cut_lines) = self.nudge_lines();
+        let truncated = (cut_holders || cut_sessions || cut_lines).then_some(true);
         to_value(&StatusResult {
             daemon: DaemonInfo {
                 version: crate::VERSION.to_string(),
@@ -534,6 +540,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             latest_seq: self.store.latest_seq()?,
             epoch: self.store.epoch().to_string(),
             load: self.load(),
+            nudge_lines,
             truncated,
         })
     }

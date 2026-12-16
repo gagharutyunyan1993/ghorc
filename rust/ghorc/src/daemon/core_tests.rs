@@ -167,9 +167,9 @@ fn a_session_keeps_its_pane_and_its_nudges<S: Store>(make: Make<S>) {
     let first = json!({"pane": "w1:p1", "message": "rate_limit", "title": "lead-n1"});
     call(&mut c, 0, "session", report("error", "StopFailure", first));
     c.nudged(T0 + 1000, "s1", 2).unwrap();
-    // The idle notification after a failed turn leaves the error; an empty pane changes nothing.
-    let empty = json!({"pane": ""});
-    call(&mut c, 2, "session", report("idle", "Notification", empty));
+    // The idle notification after a failed turn leaves the error.
+    let same = json!({"pane": "w1:p1"});
+    call(&mut c, 2, "session", report("idle", "Notification", same));
     let SessionRow {
         info: i, nudges, ..
     } = c.store.session("s1").unwrap().unwrap();
@@ -191,7 +191,13 @@ fn a_session_keeps_its_pane_and_its_nudges<S: Store>(make: Make<S>) {
         "session",
         report("working", "UserPromptSubmit", json!({})),
     );
-    assert_eq!(c.store.session("s1").unwrap().unwrap().nudges, 0);
+    let row = c.store.session("s1").unwrap().unwrap();
+    assert_eq!((row.nudges, row.prompt_ms), (0, Some(T0 + 70_000)));
+    // A report without a pane forgets it; the start of the turn stays.
+    let empty = json!({"pane": ""});
+    call(&mut c, 80, "session", report("idle", "Stop", empty));
+    let row = c.store.session("s1").unwrap().unwrap();
+    assert_eq!((row.info.pane, row.prompt_ms), (None, Some(T0 + 70_000)));
     // A session that is gone takes no note.
     c.nudged(T0, "s2", 1).unwrap();
     assert!(c.store.session("s2").unwrap().is_none());

@@ -1,13 +1,13 @@
 //! The service wakes a lead that stopped (protocol 4.5): a handoff written and nobody typed
 //! `/clear`, or a turn ended by a usage limit. `decide` is pure; `send` types into the herdr
-//! pane of the session, and only while herdr shows that pane idle.
+//! pane of the session, and only while herdr shows that session idle in it.
 
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
@@ -31,6 +31,14 @@ const CALL: Duration = Duration::from_secs(5);
 /// Between `/clear` and the next line, and between the looks at the pane after it.
 pub const PAUSE: Duration = Duration::from_secs(3);
 const HEADER_BYTES: u64 = 8192;
+/// The line after `/clear`.
+const NEXT: &str = "прочитай STATE.md и HANDOFF.md и продолжай";
+/// Passes that try a second line which did not go at once.
+const LINE_TRIES: u32 = 10;
+/// Second lines the core remembers, and those `status` shows (protocol 4.7).
+const LINES_KEPT: usize = 16;
+const LINES_SHOWN: usize = 4;
+const ERROR_BYTES: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum What {
@@ -56,6 +64,12 @@ fn candidate(s: &SessionRow, now: u64) -> bool {
         && now.saturating_sub(s.last_ms) >= QUIET_MS
 }
 
+/// One folder, however its path is written.
+fn same_dir(a: &str, b: &str) -> bool {
+    let plain = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_lowercase();
+    plain(a) == plain(b)
+}
+
 /// `handoffs`: by session id, when the `HANDOFF.md` that this session has sent was written.
 pub fn decide(rows: &[SessionRow], handoffs: &BTreeMap<String, u64>, now: u64) -> Vec<Nudge> {
     let due = |s: &SessionRow| {
@@ -69,7 +83,15 @@ pub fn decide(rows: &[SessionRow], handoffs: &BTreeMap<String, u64>, now: u64) -
         let again = s.nudges > 0
             && s.nudges < MAX_NUDGES
             && nudged.is_some_and(|n| now.saturating_sub(n) >= AGAIN_MS);
-        let written = handoffs.get(&i.session_id);
+        // The file counts only if the last turn of this session wrote it, and no other session
+        // of the folder has reported since: that one is the new lead.
+        let written = handoffs.get(&i.session_id).filter(|&&w| {
+            let in_last_turn = s.prompt_ms.is_some_and(|p| w > p);
+            let succeeded = rows.iter().any(|o| {
+                o.info.session_id != i.session_id && same_dir(&o.info.cwd, &i.cwd) && o.last_ms > w
+            });
+            in_last_turn && !succeeded
+        });
         let limit = i.status == SessionStatus::Error && i.message.as_deref() == Some("rate_limit");
         let (what, count) = if written.is_some_and(|&w| nudged.is_none_or(|n| w > n)) {
             (What::Handoff, 1)
@@ -142,45 +164,89 @@ pub struct Cli;
 
 impl Herdr for Cli {
     fn call(&self, args: &[&str]) -> std::result::Result<String, String> {
-        let mut child = Command::new("herdr")
-            .args(args)
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("cannot start herdr: {e}"))?;
-        let end = Instant::now() + CALL;
-        while !matches!(child.try_wait(), Ok(Some(_))) {
-            if Instant::now() >= end {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("herdr did not answer in 5 s".to_string());
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let out = child.wait_with_output().map_err(|e| e.to_string())?;
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        if out.status.success() {
-            return Ok(text);
-        }
-        let said = String::from_utf8_lossy(&out.stderr);
-        Err(format!("herdr failed: {}", said.trim()))
+        let mut herdr = Command::new("herdr");
+        herdr.args(args);
+        run(herdr, CALL)
     }
 }
 
-/// `Ok` only for a pane that herdr shows `idle` or `done`: nothing is typed into any other.
-fn ready(herdr: &dyn Herdr, pane: &str) -> std::result::Result<(), String> {
+/// Reads a pipe of a child to its end on a thread: a child that fills the pipe must not wait
+/// for its own exit to be read.
+fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        let _ = tx.send(bytes);
+    });
+    rx
+}
+
+/// The standard output of `command`, which is killed after `limit`.
+fn run(mut command: Command, limit: Duration) -> std::result::Result<String, String> {
+    let mut child = command
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start herdr: {e}"))?;
+    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let late = || format!("herdr did not answer in {} s", limit.as_secs());
+    let end = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        if Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(late());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // A grandchild may hold the pipes after the exit: no endless wait for their end.
+    let read = |rx: mpsc::Receiver<Vec<u8>>| {
+        let left = end.saturating_duration_since(Instant::now());
+        rx.recv_timeout(left.max(Duration::from_secs(1)))
+            .map_err(|_| late())
+    };
+    if status.success() {
+        return Ok(String::from_utf8_lossy(&read(out)?).into_owned());
+    }
+    let said = read(err)?;
+    Err(format!(
+        "herdr failed: {}",
+        String::from_utf8_lossy(&said).trim()
+    ))
+}
+
+/// What `herdr pane get` shows of a pane that may be typed into.
+struct Seen {
+    session: Option<String>,
+    terminal: Option<String>,
+}
+
+/// `Ok` only for a pane where herdr shows Claude `idle` or `done`: nothing is typed into any
+/// other.
+fn ready(herdr: &dyn Herdr, pane: &str) -> std::result::Result<Seen, String> {
     let text = herdr.call(&["pane", "get", pane])?;
     let answer: Value = serde_json::from_str(&text).map_err(|e| format!("pane get: {e}"))?;
-    let result = &answer["result"];
-    let state = result["pane"]["agent_status"]
-        .as_str()
-        .or_else(|| result["agent_status"].as_str());
-    match state {
-        Some("idle" | "done") => Ok(()),
-        other => Err(format!("the pane is {}", other.unwrap_or("not known"))),
+    let shown = &answer["result"]["pane"];
+    if shown["agent"].as_str() != Some("claude") {
+        return Err("the pane does not run claude".to_string());
     }
+    match shown["agent_status"].as_str() {
+        Some("idle" | "done") => {}
+        other => return Err(format!("the pane is {}", other.unwrap_or("not known"))),
+    }
+    let text_of = |v: &Value| v.as_str().map(str::to_string);
+    Ok(Seen {
+        session: text_of(&shown["agent_session"]["value"]),
+        terminal: text_of(&shown["terminal_id"]),
+    })
 }
 
 fn type_line(
@@ -194,33 +260,90 @@ fn type_line(
     herdr.call(&["pane", "send-keys", pane, "enter"]).map(drop)
 }
 
-/// `typed` is called as soon as text has reached the pane.
+/// The second line of a handoff, on its way to the terminal that got `/clear`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Follow {
+    pub pane: String,
+    terminal: String,
+    /// The text is in the pane and only Enter is missing.
+    typed: bool,
+}
+
+/// One try of the second line. The session of the pane is a new one by now; its terminal is not.
+pub fn follow_up(herdr: &dyn Herdr, f: &mut Follow) -> std::result::Result<(), String> {
+    if ready(herdr, &f.pane)?.terminal.as_deref() != Some(f.terminal.as_str()) {
+        return Err("the pane has another terminal".to_string());
+    }
+    if f.typed {
+        return herdr
+            .call(&["pane", "send-keys", &f.pane, "enter"])
+            .map(drop);
+    }
+    type_line(herdr, &f.pane, NEXT, &mut || f.typed = true)
+}
+
+/// `typed` is called as soon as text has reached the pane. `Ok(Some(..))`: `/clear` went and the
+/// second line did not, with the reason.
 pub fn send(
     herdr: &dyn Herdr,
     n: &Nudge,
     pause: &dyn Fn(),
     typed: &mut dyn FnMut(),
-) -> std::result::Result<(), String> {
+) -> std::result::Result<Option<(Follow, String)>, String> {
     let pane = n.pane.as_str();
     // The pane id is an argument of herdr: it must not read as a flag.
     if pane.starts_with('-') {
         return Err("not a pane id".to_string());
     }
-    ready(herdr, pane)?;
-    if n.what == What::Limit {
-        return type_line(herdr, pane, "продолжай", typed);
+    let seen = ready(herdr, pane)?;
+    if seen.session.as_deref() != Some(n.session_id.as_str()) {
+        return Err("the pane shows another session".to_string());
     }
+    if n.what == What::Limit {
+        return type_line(herdr, pane, "продолжай", typed).map(|()| None);
+    }
+    // Without it the second line could not be checked: then `/clear` is not typed either.
+    let Some(terminal) = seen.terminal else {
+        return Err("pane get: no terminal_id".to_string());
+    };
     type_line(herdr, pane, "/clear", typed)?;
-    let mut look = Err(String::new());
+    let mut line = Follow {
+        pane: pane.to_string(),
+        terminal,
+        typed: false,
+    };
+    let mut why = String::new();
     for _ in 0..5 {
         pause();
-        look = ready(herdr, pane);
-        if look.is_ok() {
-            let next = "прочитай STATE.md и HANDOFF.md и продолжай";
-            return type_line(herdr, pane, next, typed);
+        match follow_up(herdr, &mut line) {
+            Ok(()) => return Ok(None),
+            Err(e) => why = e,
+        }
+        // Text in the pane: the later passes only press Enter.
+        if line.typed {
+            break;
         }
     }
-    look.map_err(|e| format!("after /clear: {e}"))
+    Ok(Some((line, why)))
+}
+
+/// A second line the core remembers: what is still to type, and what `status` shows of it.
+#[derive(Debug, Clone)]
+pub(super) struct Followup {
+    line: Follow,
+    shown: NudgeLine,
+}
+
+fn short(mut error: String) -> String {
+    if error.len() > ERROR_BYTES {
+        let mut end = ERROR_BYTES - '…'.len_utf8();
+        while !error.is_char_boundary(end) {
+            end -= 1;
+        }
+        error.truncate(end);
+        error.push('…');
+    }
+    error
 }
 
 impl<S: Store, E: Executor> Core<S, E> {
@@ -233,10 +356,65 @@ impl<S: Store, E: Executor> Core<S, E> {
         row.nudges = count;
         self.store.atomic(|s| s.put_session(&row))
     }
+
+    fn waiting_lines(&self) -> Vec<Followup> {
+        (self.followups.values())
+            .filter(|f| f.shown.state == NudgeLineState::Waiting)
+            .cloned()
+            .collect()
+    }
+
+    fn line_waits(&self, pane: &str) -> bool {
+        (self.followups.get(pane)).is_some_and(|f| f.shown.state == NudgeLineState::Waiting)
+    }
+
+    fn keep_line(&mut self, now: u64, line: Follow, why: String) {
+        let shown = NudgeLine {
+            pane: line.pane.clone(),
+            state: NudgeLineState::Waiting,
+            tries: 0,
+            error: Some(short(why)),
+            at: rfc3339(now),
+        };
+        if self.followups.len() >= LINES_KEPT {
+            let oldest = (self.followups.iter())
+                .min_by_key(|(_, f)| f.shown.at.clone())
+                .map(|(pane, _)| pane.clone());
+            oldest.and_then(|pane| self.followups.remove(&pane));
+        }
+        let pane = line.pane.clone();
+        self.followups.insert(pane, Followup { line, shown });
+    }
+
+    /// Records a try of a waiting line.
+    fn tried(&mut self, now: u64, mut f: Followup, done: std::result::Result<(), String>) {
+        f.shown.tries += 1;
+        f.shown.at = rfc3339(now);
+        (f.shown.state, f.shown.error) = match done {
+            Ok(()) => (NudgeLineState::Sent, None),
+            Err(e) if f.shown.tries >= LINE_TRIES => (NudgeLineState::GaveUp, Some(short(e))),
+            Err(e) => (NudgeLineState::Waiting, Some(short(e))),
+        };
+        self.followups.insert(f.line.pane.clone(), f);
+    }
+
+    /// The second lines for `status`: the waiting ones first, then the newest; `true`: more
+    /// than are shown.
+    pub(super) fn nudge_lines(&self) -> (Vec<NudgeLine>, bool) {
+        let mut all: Vec<NudgeLine> = self.followups.values().map(|f| f.shown.clone()).collect();
+        all.sort_by(|a, b| {
+            let waits = |l: &NudgeLine| l.state == NudgeLineState::Waiting;
+            (waits(b), &b.at).cmp(&(waits(a), &a.at))
+        });
+        let more = all.len() > LINES_SHOWN;
+        all.truncate(LINES_SHOWN);
+        (all, more)
+    }
 }
 
-/// One round: decides over the sessions, then types with the core unlocked. `said` keeps the
-/// last failure of each session, so that one that lasts is logged once.
+/// One round: tries the waiting second lines, then decides over the sessions and types, all
+/// with the core unlocked. `said` keeps the last failure of each session, so that one that lasts
+/// is logged once.
 pub fn pass<S: Store, E: Executor>(
     core: &Mutex<Core<S, E>>,
     herdr: &dyn Herdr,
@@ -245,6 +423,19 @@ pub fn pass<S: Store, E: Executor>(
     log: &dyn Fn(&str),
 ) {
     let lock = || core.lock().unwrap_or_else(|e| e.into_inner());
+    let waiting = lock().waiting_lines();
+    for mut f in waiting {
+        let done = follow_up(herdr, &mut f.line);
+        let who = format!("nudge pane {}: second line", f.line.pane);
+        match &done {
+            Ok(()) => log(&format!("{who} sent")),
+            Err(e) => log(&format!(
+                "{who} failed, try {} of {LINE_TRIES}: {e}",
+                f.shown.tries + 1
+            )),
+        }
+        lock().tried(now_ms(), f, done);
+    }
     let rows = match lock().store.sessions() {
         Ok(rows) => rows,
         Err(e) => return log(&format!("nudge: {e}")),
@@ -259,6 +450,9 @@ pub fn pass<S: Store, E: Executor>(
         })
         .collect();
     for n in decide(&rows, &handoffs, now) {
+        if lock().line_waits(&n.pane) {
+            continue;
+        }
         let mut sent = false;
         let done = send(herdr, &n, pause, &mut || {
             sent = true;
@@ -271,8 +465,14 @@ pub fn pass<S: Store, E: Executor>(
             log(&format!("{who} #{}", n.count));
         }
         match done {
-            Ok(()) => {
+            Ok(None) => {
                 said.remove(&n.session_id);
+                lock().followups.remove(&n.pane);
+            }
+            Ok(Some((line, why))) => {
+                said.remove(&n.session_id);
+                log(&format!("{who} failed after /clear: {why}"));
+                lock().keep_line(now_ms(), line, why);
             }
             Err(e) => {
                 if said.insert(n.session_id.clone(), e.clone()).as_ref() != Some(&e) {
@@ -288,6 +488,8 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+    use crate::daemon::core::{CoreOptions, Launched, NoHost, StartError};
+    use crate::daemon::store_memory::MemoryStore;
 
     const NOW: u64 = 1_000_000_000_000;
     const MIN: u64 = 60_000;
@@ -309,6 +511,7 @@ mod tests {
             },
             last_ms: NOW - quiet_min * MIN,
             nudges: 0,
+            prompt_ms: Some(NOW - 10_000 * MIN),
         }
     }
 
@@ -420,15 +623,60 @@ mod tests {
         ));
     }
 
+    /// The test starts no work.
+    struct Idle;
+
+    impl Executor for Idle {
+        fn start(&mut self, _: &RunRow, _: u64) -> std::result::Result<Launched, StartError> {
+            unreachable!()
+        }
+        fn cancel(&mut self, _: &str, _: &str, _: u64) {}
+    }
+
+    fn shown(state: &str) -> Value {
+        serde_json::json!({
+            "agent": "claude",
+            "agent_status": state,
+            "agent_session": {"value": "s1"},
+            "terminal_id": "t1",
+        })
+    }
+
     /// Answers `pane get` from a list (the last one stays) and records every call.
+    #[derive(Default)]
     struct Fake {
-        states: RefCell<Vec<&'static str>>,
+        states: RefCell<Vec<Value>>,
         calls: RefCell<Vec<String>>,
+        /// A call starting with this fails.
+        broken: RefCell<Option<&'static str>>,
+    }
+
+    impl Fake {
+        fn of(states: Vec<Value>) -> Fake {
+            Fake {
+                states: RefCell::new(states),
+                ..Fake::default()
+            }
+        }
+
+        fn show(&self, state: Value) {
+            *self.states.borrow_mut() = vec![state];
+        }
+
+        fn typed(&self) -> Vec<String> {
+            let calls = self.calls.borrow();
+            let typed = calls.iter().filter(|c| !c.starts_with("pane get"));
+            typed.cloned().collect()
+        }
     }
 
     impl Herdr for Fake {
         fn call(&self, args: &[&str]) -> std::result::Result<String, String> {
-            self.calls.borrow_mut().push(args.join(" "));
+            let call = args.join(" ");
+            if self.broken.borrow().is_some_and(|b| call.starts_with(b)) {
+                return Err("herdr failed: broken".into());
+            }
+            self.calls.borrow_mut().push(call);
             if args[1] != "get" {
                 return Ok(String::new());
             }
@@ -436,56 +684,198 @@ mod tests {
             let state = if states.len() > 1 {
                 states.remove(0)
             } else {
-                states[0]
+                states[0].clone()
             };
-            Ok(format!(
-                r#"{{"result":{{"pane":{{"agent_status":"{state}"}}}}}}"#
-            ))
+            Ok(serde_json::json!({"result": {"pane": state}}).to_string())
         }
     }
 
-    fn sent(what: What, states: &[&'static str]) -> (bool, Vec<String>) {
-        let fake = Fake {
-            states: RefCell::new(states.to_vec()),
-            calls: RefCell::default(),
-        };
-        let n = Nudge {
+    fn nudge(what: What) -> Nudge {
+        Nudge {
             session_id: "s1".into(),
             pane: "p".into(),
             what,
             count: 1,
-        };
-        let done = send(&fake, &n, &|| {}, &mut || {});
-        let mut calls = fake.calls.into_inner();
-        calls.retain(|c| !c.starts_with("pane get"));
-        (done.is_ok(), calls)
+        }
+    }
+
+    /// Whether everything went, and what was typed.
+    fn sent(what: What, states: Vec<Value>) -> (bool, Vec<String>) {
+        let fake = Fake::of(states);
+        let done = send(&fake, &nudge(what), &|| {}, &mut || {});
+        (matches!(done, Ok(None)), fake.typed())
+    }
+
+    const LIMIT: [&str; 2] = ["pane send-text p продолжай", "pane send-keys p enter"];
+    const CLEAR: [&str; 2] = ["pane send-text p /clear", "pane send-keys p enter"];
+
+    fn second() -> [String; 2] {
+        [
+            format!("pane send-text p {NEXT}"),
+            "pane send-keys p enter".into(),
+        ]
     }
 
     #[test]
     fn typed_only_into_an_idle_pane() {
         for state in ["working", "blocked", "unknown"] {
-            assert_eq!(sent(What::Limit, &[state]), (false, vec![]), "{state}");
-            assert_eq!(sent(What::Handoff, &[state]), (false, vec![]), "{state}");
+            for what in [What::Limit, What::Handoff] {
+                assert_eq!(sent(what, vec![shown(state)]), (false, vec![]), "{state}");
+            }
         }
-        let limit = ["pane send-text p продолжай", "pane send-keys p enter"];
         assert_eq!(
-            sent(What::Limit, &["done"]),
-            (true, limit.map(String::from).to_vec())
+            sent(What::Limit, vec![shown("done")]),
+            (true, LIMIT.map(String::from).to_vec())
         );
-        let (ok, calls) = sent(What::Handoff, &["idle", "working", "idle"]);
-        assert!(ok);
+        let states = vec![shown("idle"), shown("working"), shown("idle")];
+        let both = [CLEAR.map(String::from), second()].concat();
+        assert_eq!(sent(What::Handoff, states), (true, both));
+    }
+
+    #[test]
+    fn typed_only_where_herdr_shows_that_session() {
+        for (field, value) in [
+            ("agent", Value::Null),
+            ("agent", "codex".into()),
+            ("agent_session", serde_json::json!({"value": "s2"})),
+            ("agent_session", Value::Null),
+        ] {
+            let mut other = shown("idle");
+            other[field] = value;
+            for what in [What::Limit, What::Handoff] {
+                assert_eq!(sent(what, vec![other.clone()]), (false, vec![]), "{other}");
+            }
+        }
+        // No terminal to know the pane by after `/clear`: not even `/clear`.
+        let mut bare = shown("idle");
+        bare["terminal_id"] = Value::Null;
+        assert_eq!(sent(What::Handoff, vec![bare]), (false, vec![]));
+        // After `/clear` the session is new; the terminal and the agent are not.
+        let mut cleared = shown("idle");
+        cleared["agent_session"]["value"] = "s2".into();
+        let both = [CLEAR.map(String::from), second()].concat();
         assert_eq!(
-            calls,
-            [
-                "pane send-text p /clear",
-                "pane send-keys p enter",
-                "pane send-text p прочитай STATE.md и HANDOFF.md и продолжай",
-                "pane send-keys p enter",
-            ]
+            sent(What::Handoff, vec![shown("idle"), cleared.clone()]),
+            (true, both)
         );
-        // The pane stays busy after `/clear`: the second line is never typed.
-        let (ok, calls) = sent(What::Handoff, &["idle", "working"]);
-        assert!(!ok);
-        assert_eq!(calls.len(), 2, "{calls:?}");
+        for (field, value) in [("terminal_id", "t2"), ("agent", "codex")] {
+            let mut other = cleared.clone();
+            other[field] = value.into();
+            let (ok, calls) = sent(What::Handoff, vec![shown("idle"), other]);
+            assert_eq!((ok, calls), (false, CLEAR.map(String::from).to_vec()));
+        }
+    }
+
+    /// A core with one quiet lead `s1` of pane `p` that has sent a handoff from `dir`.
+    fn handed_over(dir: &Path) -> Mutex<Core<MemoryStore, Idle>> {
+        std::fs::create_dir_all(dir).unwrap();
+        let file = "status: SENT\nold_session_id: s1\n";
+        std::fs::write(dir.join("HANDOFF.md"), file).unwrap();
+        let host = Box::new(NoHost);
+        let opts = CoreOptions::default();
+        let mut core = Core::new(MemoryStore::new("e", 64), Idle, host, opts, now_ms()).unwrap();
+        let mut lead = row("s1", SessionStatus::Idle, 0);
+        lead.info.cwd = dir.display().to_string();
+        lead.info.pane = Some("p".into());
+        lead.last_ms = now_ms() - QUIET_MS;
+        core.store.atomic(|s| s.put_session(&lead)).unwrap();
+        Mutex::new(core)
+    }
+
+    #[test]
+    fn a_second_line_waits_for_later_passes() {
+        let dir = std::env::temp_dir().join(format!("ghorc-nudge-{}", std::process::id()));
+        for comes_back in [true, false] {
+            let core = handed_over(&dir);
+            let fake = Fake::of(vec![shown("idle"), shown("working")]);
+            let logged = RefCell::new(Vec::<String>::new());
+            let mut said = BTreeMap::new();
+            let mut round = || {
+                pass(&core, &fake, &|| {}, &mut said, &|m| {
+                    logged.borrow_mut().push(m.into())
+                })
+            };
+            let line = || core.lock().unwrap().nudge_lines().0.remove(0);
+            round();
+            assert_eq!(fake.typed(), CLEAR);
+            assert_eq!(
+                (line().state, line().tries, line().pane.as_str()),
+                (NudgeLineState::Waiting, 0, "p")
+            );
+            // The old session is gone with `/clear`.
+            (core.lock().unwrap().store)
+                .atomic(|s| s.remove_session("s1"))
+                .unwrap();
+            round();
+            assert_eq!((line().state, line().tries), (NudgeLineState::Waiting, 1));
+            assert_eq!(line().error.as_deref(), Some("the pane is working"));
+            if comes_back {
+                // Enter fails once: the text is not typed a second time.
+                fake.show(shown("idle"));
+                *fake.broken.borrow_mut() = Some("pane send-keys");
+                round();
+                *fake.broken.borrow_mut() = None;
+                round();
+                assert_eq!((line().state, line().tries), (NudgeLineState::Sent, 3));
+                assert_eq!(fake.typed(), [CLEAR.map(String::from), second()].concat());
+            } else {
+                for _ in 0..12 {
+                    round();
+                }
+                let line = line();
+                assert_eq!((line.state, line.tries), (NudgeLineState::GaveUp, 10));
+                assert_eq!(fake.typed(), CLEAR);
+                let failed = (logged.borrow().iter())
+                    .filter(|m| m.contains("second line failed"))
+                    .count();
+                assert_eq!(failed, 10, "{:?}", logged.borrow());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_long_error_is_cut() {
+        let cut = short("ж".repeat(200));
+        assert!(cut.len() <= ERROR_BYTES && cut.ends_with('…'), "{cut}");
+    }
+
+    #[test]
+    fn a_big_answer_is_read_while_the_call_runs() {
+        let file = std::env::temp_dir().join(format!("ghorc-big-{}.txt", std::process::id()));
+        std::fs::write(&file, "x".repeat(300_000)).unwrap();
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/d", "/c", "type"]).arg(&file);
+        let out = run(cmd, CALL);
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(out.map(|o| o.len()), Ok(300_000));
+    }
+
+    #[test]
+    fn a_handoff_of_an_earlier_turn_is_left_alone() {
+        let idle = row("s1", SessionStatus::Idle, 11);
+        let after = |prompt: Option<u64>| {
+            let mut r = idle.clone();
+            r.prompt_ms = prompt.map(|m| NOW - m * MIN);
+            got(&[r], Some(15))
+        };
+        assert_eq!(after(Some(16)), [(What::Handoff, 1)]);
+        // The session was given a turn after the file, or none is known.
+        assert!(after(Some(12)).is_empty());
+        assert!(after(None).is_empty());
+    }
+
+    #[test]
+    fn a_later_session_of_the_folder_is_the_new_lead() {
+        let old = row("s1", SessionStatus::Idle, 11);
+        let other = |quiet_min, cwd: &str| {
+            let mut o = row("s2", SessionStatus::Working, quiet_min);
+            o.info.cwd = cwd.into();
+            got(&[old.clone(), o], Some(15))
+        };
+        assert!(other(1, "c:/W/").is_empty());
+        // It reported before the file was written, or it is of another folder.
+        assert_eq!(other(20, "C:\\w"), [(What::Handoff, 1)]);
+        assert_eq!(other(1, "C:\\else"), [(What::Handoff, 1)]);
     }
 }

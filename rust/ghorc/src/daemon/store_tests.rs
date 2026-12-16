@@ -541,6 +541,7 @@ fn documents<S: Store>(make: Make<S>) {
         info,
         last_ms: 2,
         nudges: 0,
+        prompt_ms: None,
     };
     s.atomic(|s| s.put_session(&row)).unwrap();
     assert_eq!(s.session("s1").unwrap().unwrap().last_ms, 2);

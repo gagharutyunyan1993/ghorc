@@ -988,8 +988,11 @@ pub struct StatusResult {
     pub epoch: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load: Option<Load>,
-    /// `true`: more sessions, alerts or heavy holders exist than are shown (the caps of
-    /// section 4.4). Absent otherwise.
+    /// The second lines of handoff nudges that did not go at once (section 4.5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nudge_lines: Vec<NudgeLine>,
+    /// `true`: more sessions, alerts, heavy holders or nudge lines exist than are shown (the
+    /// caps of section 4.4). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
 }
@@ -1010,6 +1013,29 @@ pub struct MachineInfo {
     pub cpu_percent: u32,
     pub memory_used_mib: u64,
     pub memory_total_mib: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NudgeLineState {
+    /// Tried again at every pass.
+    Waiting,
+    Sent,
+    GaveUp,
+}
+
+/// The line after `/clear` of one pane.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NudgeLine {
+    pub pane: String,
+    pub state: NudgeLineState,
+    /// Passes that have tried it.
+    pub tries: u32,
+    /// Why the last try failed, at most 128 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// When the last try was.
+    pub at: String,
 }
 
 /// What the machine is loaded with, against the two limits of it.
