@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
@@ -59,10 +59,15 @@ pub struct Nudge {
     pub count: u32,
 }
 
+/// Named as a lead. A worker may have no name at all: the hook then sends its pane id.
+fn is_lead(i: &SessionInfo) -> bool {
+    i.title.as_deref().is_some_and(|t| t.starts_with("lead-"))
+}
+
 /// A session the service may type into, whatever its files say.
 fn candidate(s: &SessionRow, now: u64) -> bool {
     let i = &s.info;
-    i.title.as_deref().is_some_and(|t| t.starts_with("lead-"))
+    is_lead(i)
         && i.pane.is_some()
         && matches!(i.status, SessionStatus::Idle | SessionStatus::Error)
         && now.saturating_sub(s.last_ms) >= QUIET_MS
@@ -78,14 +83,17 @@ fn related_dirs(a: &str, b: &str) -> bool {
     a.starts_with(&b) || b.starts_with(&a)
 }
 
-/// Whether the session may be the lead that took over: named as a lead, or not named at all.
-/// The hook sends the pane id as the title of a session with no name of its own.
-fn may_lead(i: &SessionInfo) -> bool {
-    (i.title.as_deref()).is_none_or(|t| t.starts_with("lead-") || i.pane.as_deref() == Some(t))
+/// A `HANDOFF.md` that its session has sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Handoff {
+    /// When the file was written.
+    pub written: u64,
+    /// The folder that holds it.
+    pub dir: String,
 }
 
-/// `handoffs`: by session id, when the `HANDOFF.md` that this session has sent was written.
-pub fn decide(rows: &[SessionRow], handoffs: &BTreeMap<String, u64>, now: u64) -> Vec<Nudge> {
+/// `handoffs`: by session id, the `HANDOFF.md` that this session has sent.
+pub fn decide(rows: &[SessionRow], handoffs: &BTreeMap<String, Handoff>, now: u64) -> Vec<Nudge> {
     let due = |s: &SessionRow| {
         let i = &s.info;
         // A later session of the same pane owns it: typing would reach that one.
@@ -97,20 +105,21 @@ pub fn decide(rows: &[SessionRow], handoffs: &BTreeMap<String, u64>, now: u64) -
         let again = s.nudges > 0
             && s.nudges < MAX_NUDGES
             && nudged.is_some_and(|n| now.saturating_sub(n) >= AGAIN_MS);
-        // The file counts only if the last turn of this session wrote it, and no session that
-        // may be the new lead, of the folder or of one inside or around it, has reported since.
-        let written = handoffs.get(&i.session_id).filter(|&&w| {
-            let in_last_turn = s.prompt_ms.is_some_and(|p| w > p);
+        // The file counts only if the last turn of this session wrote it, and no other lead, of
+        // the folder of the file or of one inside or around it, has reported since.
+        let handoff = handoffs.get(&i.session_id).filter(|h| {
+            let in_last_turn = s.prompt_ms.is_some_and(|p| h.written > p);
             let succeeded = rows.iter().any(|o| {
                 o.info.session_id != i.session_id
-                    && may_lead(&o.info)
-                    && related_dirs(&o.info.cwd, &i.cwd)
-                    && o.last_ms > w
+                    && is_lead(&o.info)
+                    && related_dirs(&o.info.cwd, &h.dir)
+                    && o.last_ms > h.written
             });
             in_last_turn && !succeeded
         });
+        let written = handoff.map(|h| h.written);
         let limit = i.status == SessionStatus::Error && i.message.as_deref() == Some("rate_limit");
-        let (what, count) = if written.is_some_and(|&w| nudged.is_none_or(|n| w > n)) {
+        let (what, count) = if written.is_some_and(|w| nudged.is_none_or(|n| w > n)) {
             (What::Handoff, 1)
         } else if limit && (s.nudges == 0 || again) {
             (What::Limit, s.nudges + 1)
@@ -162,13 +171,27 @@ pub fn handoff_sent(text: &str, session_id: &str) -> bool {
         && field(&text, "old_session_id:") == Some(session_id)
 }
 
-fn handoff_written(cwd: &str, session_id: &str) -> Option<u64> {
-    let file = std::fs::File::open(Path::new(cwd).join("HANDOFF.md")).ok()?;
+/// The nearest `HANDOFF.md` from `cwd` up to the first folder with `.git` (a file or a folder),
+/// that one included; with no `.git` above, only the one of `cwd` itself.
+fn handoff_file(cwd: &Path) -> Option<PathBuf> {
+    let root = cwd.ancestors().position(|d| d.join(".git").exists());
+    (cwd.ancestors().take(root.map_or(1, |up| up + 1)))
+        .map(|d| d.join("HANDOFF.md"))
+        .find(|f| f.exists())
+}
+
+fn handoff_written(cwd: &str, session_id: &str) -> Option<Handoff> {
+    let path = handoff_file(Path::new(cwd))?;
+    let file = std::fs::File::open(&path).ok()?;
     let written = file.metadata().ok()?.modified().ok()?;
     let mut header = Vec::new();
     file.take(HEADER_BYTES).read_to_end(&mut header).ok()?;
     let ms = written.duration_since(SystemTime::UNIX_EPOCH).ok()?;
-    handoff_sent(&String::from_utf8_lossy(&header), session_id).then_some(ms.as_millis() as u64)
+    let sent = handoff_sent(&String::from_utf8_lossy(&header), session_id);
+    sent.then_some(Handoff {
+        written: ms.as_millis() as u64,
+        dir: path.parent()?.display().to_string(),
+    })
 }
 
 pub trait Herdr {
@@ -577,11 +600,11 @@ pub fn pass<S: Store, E: Executor>(
     };
     let now = now_ms();
     // The files are read without the lock: a slow disk must not stop the service.
-    let handoffs: BTreeMap<String, u64> = (rows.iter())
+    let handoffs: BTreeMap<String, Handoff> = (rows.iter())
         .filter(|s| candidate(s, now))
         .filter_map(|s| {
-            let written = handoff_written(&s.info.cwd, &s.info.session_id)?;
-            Some((s.info.session_id.clone(), written))
+            let handoff = handoff_written(&s.info.cwd, &s.info.session_id)?;
+            Some((s.info.session_id.clone(), handoff))
         })
         .collect();
     for n in decide(&rows, &handoffs, now) {
@@ -669,7 +692,13 @@ mod tests {
     }
 
     fn got(rows: &[SessionRow], written_ago_min: Option<u64>) -> Vec<(What, u32)> {
-        let files = written_ago_min.map(|m| ("s1".to_string(), NOW - m * MIN));
+        let files = written_ago_min.map(|m| {
+            let file = Handoff {
+                written: NOW - m * MIN,
+                dir: "C:\\w".into(),
+            };
+            ("s1".to_string(), file)
+        });
         let nudges = decide(rows, &files.into_iter().collect(), NOW);
         nudges.into_iter().map(|n| (n.what, n.count)).collect()
     }
@@ -1189,6 +1218,60 @@ mod tests {
     }
 
     #[test]
+    fn a_handoff_is_looked_for_up_to_the_folder_with_git() {
+        let top = std::env::temp_dir().join(format!("ghorc-up-{}", std::process::id()));
+        let (wt, app) = (top.join("wt"), top.join("wt").join("app"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: elsewhere").unwrap();
+        let file = "status: SENT\nold_session_id: s1\n";
+        let found = || handoff_written(&app.display().to_string(), "s1").is_some();
+        std::fs::write(top.join("HANDOFF.md"), file).unwrap();
+        assert!(!found(), "above the folder with .git");
+        std::fs::write(wt.join("HANDOFF.md"), file).unwrap();
+        assert!(found());
+        // The nearest file is the one, whatever it says.
+        std::fs::write(app.join("HANDOFF.md"), "status: DRAFT").unwrap();
+        assert!(!found());
+        std::fs::remove_file(app.join("HANDOFF.md")).unwrap();
+        // No `.git` up to the root of the disk: only `cwd` itself.
+        std::fs::remove_file(wt.join(".git")).unwrap();
+        assert!(!found());
+        // `.git` may be a folder.
+        std::fs::create_dir(wt.join(".git")).unwrap();
+        assert!(found());
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    #[test]
+    fn the_successor_is_matched_with_the_folder_of_the_file() {
+        let top = std::env::temp_dir().join(format!("ghorc-heir-{}", std::process::id()));
+        let wt = top.join("wt");
+        std::fs::create_dir_all(wt.join("app")).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: elsewhere").unwrap();
+        let file = "status: SENT\nold_session_id: s1\n";
+        std::fs::write(wt.join("HANDOFF.md"), file).unwrap();
+        let mut old = row("s1", SessionStatus::Idle, 0);
+        old.info.cwd = wt.join("app").display().to_string();
+        let handoff = handoff_written(&old.info.cwd, "s1").unwrap();
+        let now = handoff.written + QUIET_MS;
+        old.last_ms = handoff.written;
+        old.prompt_ms = Some(handoff.written - MIN);
+        let handoffs = BTreeMap::from([("s1".to_string(), handoff)]);
+        let nudged_beside = |cwd: PathBuf| {
+            let mut new = row("s2", SessionStatus::Working, 0);
+            new.info.cwd = cwd.display().to_string();
+            new.last_ms = now;
+            !decide(&[old.clone(), new], &handoffs, now).is_empty()
+        };
+        assert!(!nudged_beside(wt.join("web")), "a sibling of the old cwd");
+        assert!(
+            nudged_beside(top.join("else")),
+            "beside the folder of the file"
+        );
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    #[test]
     fn a_handoff_of_an_earlier_turn_is_left_alone() {
         let idle = row("s1", SessionStatus::Idle, 11);
         let after = |prompt: Option<u64>| {
@@ -1214,16 +1297,16 @@ mod tests {
         for cwd in ["c:/W/", "C:\\w\\rust", "c:/w/.claude/worktrees/a", "C:\\"] {
             assert!(other(1, cwd).is_empty(), "{cwd}");
         }
-        // A worker has a name of its own; a lead has one that starts so, or none.
+        // Only a lead by name: a worker has another one, or none, or the pane id.
         let named = |title: Option<&str>| {
             let mut o = row("s2", SessionStatus::Working, 1);
             o.info.title = title.map(str::to_string);
             got(&[old.clone(), o], Some(15))
         };
-        assert!(named(Some("lead-n2")).is_empty());
-        assert!(named(None).is_empty());
-        assert!(named(Some("w1:s2")).is_empty(), "the pane id: no name");
-        assert_eq!(named(Some("a1-implementer")), [(What::Handoff, 1)]);
+        assert!(named(Some("lead-x")).is_empty());
+        for worker in [None, Some("w1:s2"), Some("a1-implementer")] {
+            assert_eq!(named(worker), [(What::Handoff, 1)], "{worker:?}");
+        }
         // It reported before the file was written, or it is of another folder.
         assert_eq!(other(20, "C:\\w"), [(What::Handoff, 1)]);
         assert_eq!(other(1, "C:\\else"), [(What::Handoff, 1)]);
