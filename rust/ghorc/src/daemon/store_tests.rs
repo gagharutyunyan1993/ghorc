@@ -529,14 +529,21 @@ fn documents<S: Store>(make: Make<S>) {
         cwd: "C:\\w".into(),
         project: None,
         title: None,
+        pane: None,
         status: SessionStatus::Working,
         hook_event: None,
         message: None,
         updated_at: rfc3339(1),
         last_seen: rfc3339(2),
+        nudged_at: None,
     };
-    s.atomic(|s| s.put_session(&SessionRow { info, last_ms: 2 }))
-        .unwrap();
+    let row = SessionRow {
+        info,
+        last_ms: 2,
+        nudges: 0,
+        prompt_ms: None,
+    };
+    s.atomic(|s| s.put_session(&row)).unwrap();
     assert_eq!(s.session("s1").unwrap().unwrap().last_ms, 2);
     assert!(s.atomic(|s| s.remove_session("s1")).unwrap() && s.sessions().unwrap().is_empty());
     assert!(s.atomic(|s| s.remove_engine("p")).unwrap() && s.engine("p").unwrap().is_none());

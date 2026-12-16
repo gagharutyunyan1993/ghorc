@@ -8,6 +8,7 @@ use super::check::*;
 use super::core::{Core, Executor, limit_range};
 use super::core_watch::MISSED_PERIODS;
 use super::logs::LogState;
+use super::nudge;
 use super::store::*;
 use crate::proto::*;
 
@@ -306,13 +307,29 @@ impl<S: Store, E: Executor> Core<S, E> {
         })
     }
 
-    pub(super) fn session(&mut self, now: u64, a: SessionArgs) -> Reply<Value> {
+    pub(super) fn session(&mut self, now: u64, mut a: SessionArgs) -> Reply<Value> {
         if a.status == SessionStatus::Lost {
             return Err(invalid("status lost is set by the daemon", "status"));
         }
         check_session(&a)?;
         let known = self.store.session(&a.session_id)?;
+        // `idle_prompt` after a failed turn is not the end of a turn: the error stays.
+        if let Some(k) = &known
+            && k.info.status == SessionStatus::Error
+            && a.status == SessionStatus::Idle
+            && a.hook_event.as_deref() == Some("Notification")
+        {
+            a.status = SessionStatus::Error;
+            a.hook_event = k.info.hook_event.clone();
+            a.message = k.info.message.clone();
+        }
+        let nudges = nudge::count_after(&a, known.as_ref(), now);
         let changed = known.as_ref().is_none_or(|s| s.info.status != a.status);
+        let prompt_ms = if a.hook_event.as_deref() == Some("UserPromptSubmit") {
+            Some(now)
+        } else {
+            known.as_ref().and_then(|k| k.prompt_ms)
+        };
         self.store.atomic(|s| {
             if a.status == SessionStatus::Ended {
                 s.remove_session(&a.session_id)?;
@@ -330,13 +347,18 @@ impl<S: Store, E: Executor> Core<S, E> {
                             .title
                             .clone()
                             .or_else(|| known.as_ref()?.info.title.clone()),
+                        // Not inherited: a session resumed elsewhere has left its pane.
+                        pane: a.pane.clone().filter(|p| !p.is_empty()),
                         status: a.status,
                         hook_event: a.hook_event.clone(),
                         message: a.message.clone(),
                         updated_at,
                         last_seen: rfc3339(now),
+                        nudged_at: known.as_ref().and_then(|k| k.info.nudged_at.clone()),
                     },
                     last_ms: now,
+                    nudges,
+                    prompt_ms,
                 })?;
             }
             if changed {
@@ -455,7 +477,8 @@ impl<S: Store, E: Executor> Core<S, E> {
         let mut sessions = self.store.sessions()?;
         sessions.sort_by_key(|s| (std::cmp::Reverse(s.last_ms), s.info.session_id.clone()));
         let (sessions, cut_sessions) = capped(sessions, defaults::STATUS_SESSIONS_MAX);
-        let truncated = (cut_holders || cut_sessions).then_some(true);
+        let (nudge_lines, cut_lines) = self.nudge_lines();
+        let truncated = (cut_holders || cut_sessions || cut_lines).then_some(true);
         to_value(&StatusResult {
             daemon: DaemonInfo {
                 version: crate::VERSION.to_string(),
@@ -517,6 +540,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             latest_seq: self.store.latest_seq()?,
             epoch: self.store.epoch().to_string(),
             load: self.load(),
+            nudge_lines,
             truncated,
         })
     }

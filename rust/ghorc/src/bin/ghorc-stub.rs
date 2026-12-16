@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 use ghorc::proto::EffectiveLimits;
 use ghorc::run::{self, Hooks, Spec};
 use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, NORMAL_PRIORITY_CLASS};
 use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
 fn ms(n: u64) -> Duration {
@@ -86,9 +86,13 @@ fn console_pids() -> Vec<u32> {
 /// visible one: it gets a hidden one instead.
 fn copy(me: &PathBuf) -> Command {
     let mut c = Command::new(me);
-    if console_pids().is_empty() {
-        c.creation_flags(CREATE_NO_WINDOW);
-    }
+    let hidden = if console_pids().is_empty() {
+        CREATE_NO_WINDOW
+    } else {
+        0
+    };
+    // Asked for, so a test sees that the job of a run does not give it.
+    c.creation_flags(NORMAL_PRIORITY_CLASS | hidden);
     c
 }
 

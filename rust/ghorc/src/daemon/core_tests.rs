@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use super::alarm::Alarm;
 use super::check::rfc3339;
 use super::core::*;
+use super::core_sched::{MAX_CPU_PERCENT, MAX_POOL_MIB};
 use super::core_watch::{PRESSURE_ALARM_S, RECOVER_ALARM_S};
 use super::store::*;
 use super::store_memory::MemoryStore;
@@ -149,6 +150,57 @@ fn kinds<S: Store>(c: &Core<S, Quiet>) -> Vec<String> {
             )
         })
         .collect()
+}
+
+// ---------------------------------------------------------------- sessions
+
+fn a_session_keeps_its_pane_and_its_nudges<S: Store>(make: Make<S>) {
+    let mut c = boot(make(), &Machine::default(), opts(4), T0);
+    let report = |status: &str, event: &str, more: Value| {
+        let mut a = json!({"session_id": "s1", "cwd": "C:/w", "status": status,
+                           "hook_event": event});
+        a.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        a
+    };
+    let first = json!({"pane": "w1:p1", "message": "rate_limit", "title": "lead-n1"});
+    call(&mut c, 0, "session", report("error", "StopFailure", first));
+    c.nudged(T0 + 1000, "s1", 2).unwrap();
+    // The idle notification after a failed turn leaves the error.
+    let same = json!({"pane": "w1:p1"});
+    call(&mut c, 2, "session", report("idle", "Notification", same));
+    let SessionRow {
+        info: i, nudges, ..
+    } = c.store.session("s1").unwrap().unwrap();
+    assert_eq!(i.pane.as_deref(), Some("w1:p1"));
+    assert_eq!(
+        (i.status, i.message.as_deref()),
+        (SessionStatus::Error, Some("rate_limit"))
+    );
+    assert_eq!((i.nudged_at.clone(), nudges), (Some(rfc3339(T0 + 1000)), 2));
+    let shown = call(&mut c, 3, "status", json!({}));
+    let shown = &shown["result"]["sessions"][0];
+    assert_eq!(
+        (&shown["pane"], &shown["nudged_at"]),
+        (&json!("w1:p1"), &json!(rfc3339(T0 + 1000)))
+    );
+    call(
+        &mut c,
+        70,
+        "session",
+        report("working", "UserPromptSubmit", json!({})),
+    );
+    let row = c.store.session("s1").unwrap().unwrap();
+    assert_eq!((row.nudges, row.prompt_ms), (0, Some(T0 + 70_000)));
+    // A report without a pane forgets it; the start of the turn stays.
+    let empty = json!({"pane": ""});
+    call(&mut c, 80, "session", report("idle", "Stop", empty));
+    let row = c.store.session("s1").unwrap().unwrap();
+    assert_eq!((row.info.pane, row.prompt_ms), (None, Some(T0 + 70_000)));
+    // A session that is gone takes no note.
+    c.nudged(T0, "s2", 1).unwrap();
+    assert!(c.store.session("s2").unwrap().is_none());
 }
 
 // ---------------------------------------------------------------- idempotence
@@ -1487,6 +1539,92 @@ fn a_loaded_machine_holds_new_starts_and_leaves_the_running<S: Store>(make: Make
     assert_eq!(waits(&c, "d"), None);
 }
 
+/// The processor and the pools hold like the count of processes: from the limit, let go 5 % below
+/// it, and ring if it lasts.
+fn a_busy_processor_or_full_pools_hold<S: Store>(make: Make<S>) {
+    for (max, cpu, part) in [
+        (MAX_CPU_PERCENT, true, "CPU 70% (max 70)"),
+        (MAX_POOL_MIB, false, "kernel pools 14336 MiB (max 14336)"),
+    ] {
+        let machine = Machine::default();
+        let measured = |value: u64| {
+            *machine.load.lock().unwrap() = Some(Load {
+                cpu_percent: cpu.then_some(value),
+                pool_mib: if cpu { 0 } else { value },
+                ..Load::default()
+            });
+        };
+        measured(max - 1);
+        let mut c = boot(make(), &machine, opts(8), T0);
+        call(&mut c, 1, "submit", run_args("p", "a"));
+        assert_eq!(c.exec.started, ["a"]);
+        measured(max);
+        call(&mut c, 2, "submit", run_args("p", "b"));
+        let waits = state_of(&c, "p", "b").wait_reason;
+        assert_eq!(waits, Some(WaitReason::MachinePressure));
+        assert_eq!((running(&c), c.exec.cancelled.len()), (1, 0));
+        let load = call(&mut c, 3, "status", json!({}))["result"]["load"].clone();
+        assert_eq!(load["pressure"], true, "{load}");
+        let field = if cpu { "cpu_percent" } else { "pool_mib" };
+        assert_eq!(load[field], max, "{load}");
+        c.tick(T0 + (3 + PRESSURE_ALARM_S) * 1000).unwrap();
+        let message = c.store.alerts().unwrap().remove(0).message;
+        assert!(message.contains(part), "{message}");
+        measured(max - max / 20);
+        c.tick(T0 + 70_000).unwrap();
+        assert_eq!(c.exec.started, ["a"]);
+        measured(max - max / 20 - 1);
+        c.tick(T0 + 71_000).unwrap();
+        assert_eq!(c.exec.started, ["a", "b"]);
+        assert!(c.store.alerts().unwrap().is_empty());
+    }
+}
+
+/// The processor and the pools are of the whole machine: with nothing of its own going, the
+/// service still starts one run or lease. Memory and the count of processes hold even then.
+fn a_busy_machine_lets_one_of_its_own_start<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    *machine.load.lock().unwrap() = Some(Load {
+        cpu_percent: Some(100),
+        pool_mib: MAX_POOL_MIB,
+        ..Load::default()
+    });
+    // The wrappers of the two leases live.
+    machine
+        .alive
+        .lock()
+        .unwrap()
+        .extend([(4242, 5000), (4343, 5000)]);
+    let mut c = boot(make(), &machine, opts(8), T0);
+    call(&mut c, 1, "submit", run_args("p", "a"));
+    call(&mut c, 2, "submit", run_args("p", "b"));
+    assert_eq!(c.exec.started, ["a"]);
+    let waits = state_of(&c, "p", "b").wait_reason;
+    assert_eq!(waits, Some(WaitReason::MachinePressure));
+    let lease = call(&mut c, 3, "hold", hold_args("w1", 4242, 5000));
+    assert_eq!(
+        lease["result"]["lease"]["wait_reason"], "machine_pressure",
+        "{lease}"
+    );
+    let cancel = json!({"project": "p", "run_id": "b"});
+    call(&mut c, 4, "cancel", cancel);
+    call(&mut c, 5, "unhold", json!({"key": "w1"}));
+    c.finish("p", "a", T0 + 7000, Outcome::Succeeded).unwrap();
+    // Nothing is going: a lease is given, and it holds the next run.
+    let lease = call(&mut c, 8, "hold", hold_args("w2", 4343, 5000));
+    assert_eq!(lease["result"]["lease"]["state"], "held", "{lease}");
+    call(&mut c, 9, "submit", run_args("p", "d"));
+    assert_eq!(c.exec.started, ["a"]);
+    call(&mut c, 10, "unhold", json!({"key": "w2"}));
+    assert_eq!(c.exec.started, ["a", "d"]);
+
+    let machine = Machine::default();
+    machine.loaded(MAX_PROCESSES, None);
+    let mut c = boot(make(), &machine, opts(8), T0);
+    call(&mut c, 1, "submit", run_args("p", "a"));
+    assert!(c.exec.started.is_empty());
+}
+
 /// A quick start right after a slow one: the wait goes on while the slow one still counts.
 fn a_slow_start_that_still_counts_holds<S: Store>(make: Make<S>) {
     let machine = Machine::default();
@@ -1710,9 +1848,12 @@ both!(
     a_refused_write_changes_nothing,
     a_loaded_machine_holds_new_starts_and_leaves_the_running,
     a_slow_start_that_still_counts_holds,
+    a_busy_processor_or_full_pools_hold,
+    a_busy_machine_lets_one_of_its_own_start,
     only_a_machine_that_is_slow_now_rings,
     a_wait_that_does_not_end_rings,
     a_wait_that_ends_in_time_is_quiet,
     pressure_that_holds_rings_and_goes,
     a_count_at_the_limit_holds_until_five_percent_below,
+    a_session_keeps_its_pane_and_its_nudges,
 );

@@ -134,7 +134,17 @@ pub fn alive(r: &Record) -> bool {
 /// time; then, after a pause, again (a late record would name a process that escaped).
 /// Returns the number of distinct processes checked.
 pub fn assert_dead_within_2s(pidfile: &std::path::Path, t0: Instant, min: usize) -> usize {
-    let deadline = t0 + Duration::from_secs(2);
+    assert_dead_within(Duration::from_secs(2), pidfile, t0, min)
+}
+
+/// `assert_dead_within_2s` with the time given.
+pub fn assert_dead_within(
+    limit: Duration,
+    pidfile: &std::path::Path,
+    t0: Instant,
+    min: usize,
+) -> usize {
+    let deadline = t0 + limit;
     loop {
         let alive: Vec<Record> = records(pidfile).into_iter().filter(alive).collect();
         if alive.is_empty() {
@@ -142,7 +152,7 @@ pub fn assert_dead_within_2s(pidfile: &std::path::Path, t0: Instant, min: usize)
         }
         assert!(
             Instant::now() < deadline,
-            "alive 2 s after the kill: {alive:?}\n{:?}",
+            "alive {limit:?} after the kill: {alive:?}\n{:?}",
             lines(pidfile)
         );
         std::thread::sleep(Duration::from_millis(10));

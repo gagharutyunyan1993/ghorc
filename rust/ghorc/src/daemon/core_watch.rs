@@ -178,7 +178,10 @@ impl<S: Store, E: Executor> Core<S, E> {
             }
         }
         // A machine that is slow now rings soon; the wait after a slow start only if it lasts.
-        let slow = |l: &Load| self.crowded.get() || l.spawn_ms >= Some(l.max_spawn_ms);
+        let slow = |l: &Load| {
+            let over = self.crowded.get() || self.busy.get() || self.swollen.get();
+            over || l.spawn_ms >= Some(l.max_spawn_ms)
+        };
         let load = self.load().filter(|l| l.pressure);
         self.watch.paused = load.and(self.watch.paused.or(Some(now)));
         let since = self.watch.paused.unwrap_or(now);
@@ -186,9 +189,15 @@ impl<S: Store, E: Executor> Core<S, E> {
         if let Some(l) = load.filter(|l| long || slow(l)) {
             let min = now.saturating_sub(since) / 60_000;
             let spawn = l.spawn_ms.map_or("?".to_string(), |ms| ms.to_string());
+            let cpu = l.cpu_percent.map_or("?".to_string(), |p| p.to_string());
             let message = format!(
-                "new attempts have waited {min} min: {} processes (max {}), a process start takes {spawn} ms (max {}; after a slow one, {CALM_RUN} in a row under {CALM_MS} ms)",
-                l.processes, l.max_processes, l.max_spawn_ms
+                "new attempts have waited {min} min: CPU {cpu}% (max {}), kernel pools {} MiB (max {}), {} processes (max {}), a process start takes {spawn} ms (max {}; after a slow one, {CALM_RUN} in a row under {CALM_MS} ms)",
+                l.max_cpu_percent,
+                l.pool_mib,
+                l.max_pool_mib,
+                l.processes,
+                l.max_processes,
+                l.max_spawn_ms
             );
             let w = want(MachinePressure, [None, None], message, since);
             out.extend(timed(w.clone(), PRESSURE_ALARM_S).or(long.then_some(w)));

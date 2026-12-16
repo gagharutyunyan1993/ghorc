@@ -92,6 +92,9 @@ pub fn plan(
             cwd: clip(cwd, CWD_MAX).to_string(),
             project: super::config::project_name(root).map(|n| clip(&n, PROJECT_MAX).to_string()),
             title: title.map(|t| clip(&t, PROJECT_MAX).to_string()),
+            pane: var("HERDR_PANE_ID")
+                .filter(|p| !p.is_empty())
+                .map(|p| clip(&p, PROJECT_MAX).to_string()),
             status,
             hook_event: Some(event.to_string()),
             message: message.map(str::to_string),
@@ -287,7 +290,13 @@ mod tests {
             assert_eq!(title(e, bare.clone(), &empty), None);
             assert_eq!(title(e, bare.clone(), &[]), None);
         }
-        assert_eq!(title("Stop", own, &both), None);
+        assert_eq!(title("Stop", own.clone(), &both), None);
+        // The pane goes with every report.
+        for e in ["SessionStart", "PreToolUse", "Stop", "StopFailure"] {
+            let pane = |env: &[(&str, &str)]| plan_of(e, own.clone(), env).unwrap().args.pane;
+            assert_eq!(pane(&both).as_deref(), Some("w9:p1"), "{e}");
+            assert_eq!(pane(&[("HERDR_PANE_ID", "")]), None, "{e}");
+        }
         let long = json!({"session_id": "s1", "session_title": "é".repeat(100) + "x"});
         let cut = title("SessionStart", long, &[]).unwrap();
         assert_eq!(cut, "é".repeat(PROJECT_MAX / 2));

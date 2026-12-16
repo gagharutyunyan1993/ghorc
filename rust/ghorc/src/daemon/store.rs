@@ -235,6 +235,12 @@ pub struct EngineRow {
 pub struct SessionRow {
     pub info: SessionInfo,
     pub last_ms: u64,
+    /// Nudges of the current stop (`nudge`).
+    #[serde(default)]
+    pub nudges: u32,
+    /// When the last turn started: the last `UserPromptSubmit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_ms: Option<u64>,
 }
 
 /// Which runs `query_runs` returns: arrival order, or newest first.
