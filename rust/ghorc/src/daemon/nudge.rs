@@ -64,10 +64,14 @@ fn candidate(s: &SessionRow, now: u64) -> bool {
         && now.saturating_sub(s.last_ms) >= QUIET_MS
 }
 
-/// One folder, however its path is written.
-fn same_dir(a: &str, b: &str) -> bool {
-    let plain = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_lowercase();
-    plain(a) == plain(b)
+/// The same folder or one inside the other, by the parts of the path, however it is written.
+fn related_dirs(a: &str, b: &str) -> bool {
+    let parts = |p: &str| -> Vec<String> {
+        let parts = p.split(['/', '\\']).filter(|s| !s.is_empty());
+        parts.map(str::to_lowercase).collect()
+    };
+    let (a, b) = (parts(a), parts(b));
+    a.starts_with(&b) || b.starts_with(&a)
 }
 
 /// `handoffs`: by session id, when the `HANDOFF.md` that this session has sent was written.
@@ -84,11 +88,14 @@ pub fn decide(rows: &[SessionRow], handoffs: &BTreeMap<String, u64>, now: u64) -
             && s.nudges < MAX_NUDGES
             && nudged.is_some_and(|n| now.saturating_sub(n) >= AGAIN_MS);
         // The file counts only if the last turn of this session wrote it, and no other session
-        // of the folder has reported since: that one is the new lead.
+        // of the folder, or of one inside or around it, has reported since: that one is the new
+        // lead.
         let written = handoffs.get(&i.session_id).filter(|&&w| {
             let in_last_turn = s.prompt_ms.is_some_and(|p| w > p);
             let succeeded = rows.iter().any(|o| {
-                o.info.session_id != i.session_id && same_dir(&o.info.cwd, &i.cwd) && o.last_ms > w
+                o.info.session_id != i.session_id
+                    && related_dirs(&o.info.cwd, &i.cwd)
+                    && o.last_ms > w
             });
             in_last_turn && !succeeded
         });
@@ -873,9 +880,15 @@ mod tests {
             o.info.cwd = cwd.into();
             got(&[old.clone(), o], Some(15))
         };
-        assert!(other(1, "c:/W/").is_empty());
+        // The same folder, one inside it, one around it.
+        for cwd in ["c:/W/", "C:\\w\\rust", "c:/w/.claude/worktrees/a", "C:\\"] {
+            assert!(other(1, cwd).is_empty(), "{cwd}");
+        }
         // It reported before the file was written, or it is of another folder.
         assert_eq!(other(20, "C:\\w"), [(What::Handoff, 1)]);
         assert_eq!(other(1, "C:\\else"), [(What::Handoff, 1)]);
+        // By the parts of the path, not by the start of the text.
+        assert_eq!(other(1, "C:\\w2"), [(What::Handoff, 1)]);
+        assert!(!related_dirs("D:/x/proj", "D:/x/proj2"));
     }
 }
