@@ -343,6 +343,12 @@ test('a machine that recovers after a slow start says so instead of the numbers'
   for (const load of [{ spawn_ms: 1000 }, { processes: 1425 }, { processes: 1600 }, { spawn_ms: undefined }]) {
     assert.ok(!wait(load).includes(recovering), JSON.stringify(load));
   }
+  // The processor and the kernel pools hold in the same way.
+  const limits = { max_cpu_percent: 70, max_pool_mib: 14336 };
+  assert.ok(wait({ ...limits, cpu_percent: 66, pool_mib: 13619 }).includes(recovering));
+  for (const load of [{ cpu_percent: 67 }, { pool_mib: 13620 }]) {
+    assert.ok(!wait({ ...limits, ...load }).includes(recovering), JSON.stringify(load));
+  }
 });
 
 test('a session with a title is named by it in the row and in the panel', () => {

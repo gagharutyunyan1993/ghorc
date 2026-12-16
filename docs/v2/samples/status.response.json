@@ -112,6 +112,10 @@
       "handles": 512000,
       "commit_percent": 41,
       "spawn_ms": 11,
+      "cpu_percent": 23,
+      "pool_mib": 2150,
+      "max_cpu_percent": 70,
+      "max_pool_mib": 14336,
       "max_processes": 1500,
       "max_spawn_ms": 1000,
       "pressure": false

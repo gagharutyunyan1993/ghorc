@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemProcessInformation,
 };
-use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::Foundation::{FILETIME, WAIT_OBJECT_0};
 use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows_sys::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSFreeMemory, WTSINFOW,
@@ -20,7 +20,7 @@ use windows_sys::Win32::System::RemoteDesktop::{
 use windows_sys::Win32::System::SystemInformation::{
     GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
+use windows_sys::Win32::System::Threading::{GetSystemTimes, WaitForSingleObject};
 use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 
 use super::core::{CALM_MS, CALM_RUN, Host};
@@ -100,6 +100,34 @@ pub fn probe_if_due() -> Option<std::io::Error> {
     let took = probe(&exe.with_file_name("ghorcd.exe"));
     spawns().probing = None;
     took.map(record_spawn).err()
+}
+
+/// Idle and total processor time at the last sample, and the busy share between the last two.
+static CPU: Mutex<Sample> = Mutex::new((None, None));
+type Sample = (Option<(u64, u64)>, Option<u64>);
+
+/// Takes a sample. The service does it every `PROBE_EVERY`, so the share is a mean over that.
+pub fn sample_cpu() {
+    next_sample(&mut CPU.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+fn next_sample(cpu: &mut Sample) {
+    let zero = FILETIME::default();
+    let (mut idle, mut kernel, mut user) = (zero, zero, zero);
+    // SAFETY: three valid out-pointers.
+    let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } != 0;
+    let ticks = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    // The kernel time includes the idle time.
+    let now = ok.then(|| (ticks(idle), ticks(kernel) + ticks(user)));
+    let share = cpu.0.zip(now).and_then(|(a, b)| busy_percent(a, b));
+    *cpu = (now, share);
+}
+
+/// The busy share between two samples of (idle, total).
+fn busy_percent(before: (u64, u64), after: (u64, u64)) -> Option<u64> {
+    let total = after.1.checked_sub(before.1).filter(|&t| t > 0)?;
+    let idle = after.0.saturating_sub(before.0).min(total);
+    Some((total - idle) * 100 / total)
 }
 
 /// `ghorcd.exe --probe`, from the start to the exit. It is a program of the Windows subsystem:
@@ -193,6 +221,9 @@ impl Host for SystemHost {
             commit_percent: info.CommitTotal as u64 * 100 / (info.CommitLimit as u64).max(1),
             spawn_ms: spawns.ms(),
             held_ms: spawns.held_ms(),
+            cpu_percent: CPU.lock().unwrap_or_else(|e| e.into_inner()).1,
+            pool_mib: ((info.KernelPaged + info.KernelNonpaged) as u64 * info.PageSize as u64)
+                >> 20,
             ..Load::default()
         })
     }
@@ -291,11 +322,25 @@ mod tests {
     }
 
     #[test]
+    fn the_busy_share_of_the_processors_is_the_time_not_idle() {
+        assert_eq!(busy_percent((100, 1000), (400, 2000)), Some(70));
+        assert_eq!(busy_percent((100, 1000), (100, 2000)), Some(100));
+        assert_eq!(busy_percent((100, 1000), (100, 1000)), None);
+        // A sample of its own: the shared one holds the real services of the other tests.
+        let mut cpu = (None, None);
+        next_sample(&mut cpu);
+        std::thread::sleep(Duration::from_millis(100));
+        next_sample(&mut cpu);
+        assert!(cpu.1.is_some_and(|p| p <= 100), "{cpu:?}");
+    }
+
+    #[test]
     fn the_load_of_this_machine_is_read() {
         record_spawn(Duration::from_millis(5));
         let load = SystemHost.load().expect("the load of this machine");
         assert!(load.processes > 0 && load.handles > load.processes);
         assert!(load.commit_percent <= 100 && load.spawn_ms.is_some());
+        assert!(load.pool_mib > 0);
     }
 
     #[test]

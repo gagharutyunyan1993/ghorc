@@ -5,6 +5,7 @@
 //! executor creates the process, then `mark_running` (or `finish_run` with `start_failed`).
 //! Only a `queued` run is started, so a run is never started twice.
 
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -55,6 +56,16 @@ impl Item {
 /// A start is not seen in the free memory right away: for this long the limit of an attempt
 /// the core started is reserved (protocol: free memory "under the limit of the attempt").
 const RESERVE_MS: u64 = 60_000;
+/// New work waits from this busy share of the processors, and from this much kernel pool.
+pub const MAX_CPU_PERCENT: u64 = 70;
+pub const MAX_POOL_MIB: u64 = 14 * 1024;
+
+/// Held from the limit on, let go only 5 % below it: the figure jitters. 0: not checked.
+fn over(held: &Cell<bool>, value: u64, max: u64) -> bool {
+    let floor = max - if held.get() { max / 20 } else { 0 };
+    held.set(max > 0 && value >= floor);
+    held.get()
+}
 
 /// Slots in use: runs `starting` or `running`, and held leases; and the memory the machine
 /// does not show yet.
@@ -144,11 +155,14 @@ impl<S: Store, E: Executor> Core<S, E> {
         let mut l = self.host.load()?;
         l.max_processes = self.opts.max_processes;
         l.max_spawn_ms = self.opts.max_spawn_ms;
-        // Held from the limit on, let go only 5 % below it: the count jitters.
-        let max = l.max_processes;
-        let floor = max - if self.crowded.get() { max / 20 } else { 0 };
-        self.crowded.set(max > 0 && l.processes >= floor);
-        l.pressure = self.crowded.get()
+        (l.max_cpu_percent, l.max_pool_mib) = (MAX_CPU_PERCENT, MAX_POOL_MIB);
+        let crowded = over(&self.crowded, l.processes, l.max_processes);
+        let cpu = l.cpu_percent.unwrap_or(0);
+        let busy = over(&self.busy, cpu, l.max_cpu_percent);
+        let swollen = over(&self.swollen, l.pool_mib, l.max_pool_mib);
+        l.pressure = crowded
+            || busy
+            || swollen
             || (l.max_spawn_ms > 0 && l.spawn_ms.max(l.held_ms) >= Some(l.max_spawn_ms));
         Some(l)
     }

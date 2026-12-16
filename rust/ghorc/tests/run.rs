@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 use common::*;
 use ghorc::proto::{EnvSpec, Outcome, StartFailure};
 use ghorc::run::{self, Hooks, Snapshot};
+use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::System::Threading::{
+    BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 const LONG: Duration = Duration::from_secs(30);
 
@@ -163,6 +167,29 @@ fn deadline_counts_from_the_start() {
         "{took:?}"
     );
     assert_dead_within_2s(&pids_of(&s), Instant::now(), 1);
+}
+
+/// The children of the stub ask for the normal priority: the job does not give it.
+#[test]
+fn the_whole_tree_runs_below_normal() {
+    let tree = ["tree", "--parent-ms", "60000", "--linger-ms", "60000"];
+    let s = spec("priority", &tree);
+    let r = run::start(&s, Hooks::default()).expect("start");
+    let pids = pids_of(&s);
+    assert!(wait_lines(&pids, LONG, |l| count(l, "grandchild") == 1));
+    let tree = records(&pids);
+    assert!(tree.iter().any(|p| p.role == "grandchild"), "{tree:?}");
+    for p in tree {
+        // SAFETY: opening by PID; the handle is closed below.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p.pid) };
+        assert!(!h.is_null(), "{p:?}");
+        // SAFETY: the handle just opened, closed once.
+        let class = unsafe { GetPriorityClass(h) };
+        unsafe { CloseHandle(h) };
+        assert_eq!(class, BELOW_NORMAL_PRIORITY_CLASS, "{p:?}");
+    }
+    r.cancel(None);
+    r.wait_timeout(LONG).expect("finished");
 }
 
 #[test]

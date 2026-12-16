@@ -18,7 +18,7 @@ use super::awake::{KeepAwake, keep_awake, system_call};
 use super::check::now_ms;
 use super::core::{Core, CoreOptions, Host, MAX_PROCESSES, MAX_SPAWN_MS};
 use super::exec;
-use super::host::{PROBE_EVERY, SystemHost, metrics, probe_if_due, session_start_ms};
+use super::host::{PROBE_EVERY, SystemHost, metrics, probe_if_due, sample_cpu, session_start_ms};
 use super::real::{self, RealExec};
 use super::store_sqlite::SqliteStore;
 use super::svclog::ServiceLog;
@@ -376,11 +376,14 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         let (drained, quit) = (drained.clone(), quit.clone());
         std::thread::spawn(move || {
             let (mut since, mut checkpointed, mut metered) = (None, Instant::now(), Instant::now());
+            // The first sample is only the start of the first minute.
+            sample_cpu();
             while !quit.load(Ordering::SeqCst) {
                 std::thread::sleep(CLOCK);
                 // Before the core is locked, so the line of this minute does not wait for the lock.
                 if metered.elapsed() >= PROBE_EVERY {
                     metered = Instant::now();
+                    sample_cpu();
                     log.line(&metrics());
                 }
                 exec.tick(SystemTime::now());
