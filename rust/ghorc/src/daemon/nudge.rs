@@ -31,8 +31,8 @@ const CALL: Duration = Duration::from_secs(5);
 /// Between `/clear` and the next line, and between the looks at the pane after it.
 pub const PAUSE: Duration = Duration::from_secs(3);
 const HEADER_BYTES: u64 = 8192;
-/// The line after `/clear`.
-const NEXT: &str = "прочитай STATE.md и HANDOFF.md и продолжай";
+/// The lines typed into a lead, in Russian: the one after a rate limit, then the one after `/clear`.
+const LINES: &str = include_str!("nudge.ru.txt");
 /// Passes that try a second line which did not go at once.
 const LINE_TRIES: u32 = 10;
 /// Passes a line waits while the pane shows the old session: then `/clear` has not worked.
@@ -347,14 +347,14 @@ pub fn follow_up(
     }
     seen.idle()?;
     if !f.typed {
-        type_line(herdr, &f.pane, NEXT, &mut || f.typed = true)?;
+        type_line(herdr, &f.pane, next_line(), &mut || f.typed = true)?;
         return Ok(Step::Sent);
     }
     // Minutes may have passed: Enter would submit whatever is in the input by now.
     let screen = herdr.call(&[
         "pane", "read", &f.pane, "--source", "recent", "--lines", "15",
     ])?;
-    if input_line(&screen) != Some(NEXT) {
+    if input_line(&screen) != Some(next_line()) {
         return Ok(Step::Dropped(
             "the input of the pane does not hold the line",
         ));
@@ -393,7 +393,7 @@ pub fn send(
         return Err("the pane shows another session".to_string());
     }
     if n.what == What::Limit {
-        return type_line(herdr, pane, "продолжай", typed).map(|()| After::Done);
+        return type_line(herdr, pane, limit_line(), typed).map(|()| After::Done);
     }
     // Without it the second line could not be checked: then `/clear` is not typed either.
     let Some(terminal) = seen.terminal else {
@@ -432,6 +432,14 @@ pub(super) struct Followup {
     shown: NudgeLine,
     /// Passes that found the old session in the pane.
     waits: u32,
+}
+
+fn limit_line() -> &'static str {
+    LINES.lines().next().unwrap_or_default()
+}
+
+fn next_line() -> &'static str {
+    LINES.lines().nth(1).unwrap_or_default()
 }
 
 fn short(mut error: String) -> String {
@@ -854,12 +862,18 @@ mod tests {
         (matches!(done, Ok(After::Done)), fake.typed())
     }
 
-    const LIMIT: [&str; 2] = ["pane send-text p продолжай", "pane send-keys p enter"];
     const CLEAR: [&str; 2] = ["pane send-text p /clear", "pane send-keys p enter"];
+
+    fn limit() -> [String; 2] {
+        [
+            format!("pane send-text p {}", limit_line()),
+            "pane send-keys p enter".into(),
+        ]
+    }
 
     fn second() -> [String; 2] {
         [
-            format!("pane send-text p {NEXT}"),
+            format!("pane send-text p {}", next_line()),
             "pane send-keys p enter".into(),
         ]
     }
@@ -873,7 +887,7 @@ mod tests {
         }
         assert_eq!(
             sent(What::Limit, vec![shown("done")]),
-            (true, LIMIT.map(String::from).to_vec())
+            (true, limit().to_vec())
         );
         let states = vec![shown("idle"), fresh("working"), fresh("idle")];
         let both = [CLEAR.map(String::from), second()].concat();
@@ -960,7 +974,7 @@ mod tests {
             if comes_back {
                 // Enter fails once: the text is not typed a second time.
                 fake.show(fresh("idle"));
-                *fake.screen.borrow_mut() = format!("❯ {NEXT}\n");
+                *fake.screen.borrow_mut() = format!("❯ {}\n", next_line());
                 *fake.broken.borrow_mut() = Some("pane send-keys");
                 round();
                 *fake.broken.borrow_mut() = None;
@@ -1116,10 +1130,13 @@ mod tests {
     #[test]
     fn enter_alone_only_while_the_input_holds_the_line() {
         let screens = [
-            (format!("───\n ❯\u{a0}{NEXT}  \n───\n  ? for help\n"), true),
-            (format!("❯ {NEXT} и ещё черновик\n"), false),
+            (
+                format!("───\n ❯\u{a0}{}  \n───\n  ? for help\n", next_line()),
+                true,
+            ),
+            (format!("❯ {} and a draft\n", next_line()), false),
             // Submitted already: the input below it is empty.
-            (format!("❯ {NEXT}\n● читаю\n❯\u{a0}\n"), false),
+            (format!("❯ {}\n● reading\n❯\u{a0}\n", next_line()), false),
             (String::new(), false),
         ];
         for (i, (screen, goes)) in screens.into_iter().enumerate() {
@@ -1148,8 +1165,15 @@ mod tests {
     }
 
     #[test]
+    fn the_file_holds_the_two_lines() {
+        assert_eq!(LINES.lines().count(), 2);
+        assert!(!limit_line().is_empty() && !limit_line().contains("STATE.md"));
+        assert!(next_line().contains("STATE.md") && next_line().contains("HANDOFF.md"));
+    }
+
+    #[test]
     fn a_long_error_is_cut() {
-        let cut = short("ж".repeat(200));
+        let cut = short("é".repeat(200));
         assert!(cut.len() <= ERROR_BYTES && cut.ends_with('…'), "{cut}");
     }
 
