@@ -659,7 +659,7 @@ pub fn pass<S: Store, E: Executor>(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub mod tests {
     use std::cell::RefCell;
 
     use super::*;
