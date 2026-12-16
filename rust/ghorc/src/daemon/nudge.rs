@@ -59,10 +59,15 @@ pub struct Nudge {
     pub count: u32,
 }
 
+/// Named as a lead. A worker may have no name at all: the hook then sends its pane id.
+fn is_lead(i: &SessionInfo) -> bool {
+    i.title.as_deref().is_some_and(|t| t.starts_with("lead-"))
+}
+
 /// A session the service may type into, whatever its files say.
 fn candidate(s: &SessionRow, now: u64) -> bool {
     let i = &s.info;
-    i.title.as_deref().is_some_and(|t| t.starts_with("lead-"))
+    is_lead(i)
         && i.pane.is_some()
         && matches!(i.status, SessionStatus::Idle | SessionStatus::Error)
         && now.saturating_sub(s.last_ms) >= QUIET_MS
@@ -78,12 +83,6 @@ fn related_dirs(a: &str, b: &str) -> bool {
     a.starts_with(&b) || b.starts_with(&a)
 }
 
-/// Whether the session may be the lead that took over: named as a lead, or not named at all.
-/// The hook sends the pane id as the title of a session with no name of its own.
-fn may_lead(i: &SessionInfo) -> bool {
-    (i.title.as_deref()).is_none_or(|t| t.starts_with("lead-") || i.pane.as_deref() == Some(t))
-}
-
 /// `handoffs`: by session id, when the `HANDOFF.md` that this session has sent was written.
 pub fn decide(rows: &[SessionRow], handoffs: &BTreeMap<String, u64>, now: u64) -> Vec<Nudge> {
     let due = |s: &SessionRow| {
@@ -97,13 +96,13 @@ pub fn decide(rows: &[SessionRow], handoffs: &BTreeMap<String, u64>, now: u64) -
         let again = s.nudges > 0
             && s.nudges < MAX_NUDGES
             && nudged.is_some_and(|n| now.saturating_sub(n) >= AGAIN_MS);
-        // The file counts only if the last turn of this session wrote it, and no session that
-        // may be the new lead, of the folder or of one inside or around it, has reported since.
+        // The file counts only if the last turn of this session wrote it, and no other lead, of
+        // the folder or of one inside or around it, has reported since.
         let written = handoffs.get(&i.session_id).filter(|&&w| {
             let in_last_turn = s.prompt_ms.is_some_and(|p| w > p);
             let succeeded = rows.iter().any(|o| {
                 o.info.session_id != i.session_id
-                    && may_lead(&o.info)
+                    && is_lead(&o.info)
                     && related_dirs(&o.info.cwd, &i.cwd)
                     && o.last_ms > w
             });
@@ -1248,16 +1247,16 @@ mod tests {
         for cwd in ["c:/W/", "C:\\w\\rust", "c:/w/.claude/worktrees/a", "C:\\"] {
             assert!(other(1, cwd).is_empty(), "{cwd}");
         }
-        // A worker has a name of its own; a lead has one that starts so, or none.
+        // Only a lead by name: a worker has another one, or none, or the pane id.
         let named = |title: Option<&str>| {
             let mut o = row("s2", SessionStatus::Working, 1);
             o.info.title = title.map(str::to_string);
             got(&[old.clone(), o], Some(15))
         };
-        assert!(named(Some("lead-n2")).is_empty());
-        assert!(named(None).is_empty());
-        assert!(named(Some("w1:s2")).is_empty(), "the pane id: no name");
-        assert_eq!(named(Some("a1-implementer")), [(What::Handoff, 1)]);
+        assert!(named(Some("lead-x")).is_empty());
+        for worker in [None, Some("w1:s2"), Some("a1-implementer")] {
+            assert_eq!(named(worker), [(What::Handoff, 1)], "{worker:?}");
+        }
         // It reported before the file was written, or it is of another folder.
         assert_eq!(other(20, "C:\\w"), [(What::Handoff, 1)]);
         assert_eq!(other(1, "C:\\else"), [(What::Handoff, 1)]);
