@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
@@ -162,8 +162,17 @@ pub fn handoff_sent(text: &str, session_id: &str) -> bool {
         && field(&text, "old_session_id:") == Some(session_id)
 }
 
+/// The nearest `HANDOFF.md` from `cwd` up to the first folder with `.git` (a file or a folder),
+/// that one included; with no `.git` above, only the one of `cwd` itself.
+fn handoff_file(cwd: &Path) -> Option<PathBuf> {
+    let root = cwd.ancestors().position(|d| d.join(".git").exists());
+    (cwd.ancestors().take(root.map_or(1, |up| up + 1)))
+        .map(|d| d.join("HANDOFF.md"))
+        .find(|f| f.exists())
+}
+
 fn handoff_written(cwd: &str, session_id: &str) -> Option<u64> {
-    let file = std::fs::File::open(Path::new(cwd).join("HANDOFF.md")).ok()?;
+    let file = std::fs::File::open(handoff_file(Path::new(cwd))?).ok()?;
     let written = file.metadata().ok()?.modified().ok()?;
     let mut header = Vec::new();
     file.take(HEADER_BYTES).read_to_end(&mut header).ok()?;
@@ -1186,6 +1195,31 @@ mod tests {
         let out = run(cmd, CALL);
         let _ = std::fs::remove_file(&file);
         assert_eq!(out.map(|o| o.len()), Ok(300_000));
+    }
+
+    #[test]
+    fn a_handoff_is_looked_for_up_to_the_folder_with_git() {
+        let top = std::env::temp_dir().join(format!("ghorc-up-{}", std::process::id()));
+        let (wt, app) = (top.join("wt"), top.join("wt").join("app"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: elsewhere").unwrap();
+        let file = "status: SENT\nold_session_id: s1\n";
+        let found = || handoff_written(&app.display().to_string(), "s1").is_some();
+        std::fs::write(top.join("HANDOFF.md"), file).unwrap();
+        assert!(!found(), "above the folder with .git");
+        std::fs::write(wt.join("HANDOFF.md"), file).unwrap();
+        assert!(found());
+        // The nearest file is the one, whatever it says.
+        std::fs::write(app.join("HANDOFF.md"), "status: DRAFT").unwrap();
+        assert!(!found());
+        std::fs::remove_file(app.join("HANDOFF.md")).unwrap();
+        // No `.git` up to the root of the disk: only `cwd` itself.
+        std::fs::remove_file(wt.join(".git")).unwrap();
+        assert!(!found());
+        // `.git` may be a folder.
+        std::fs::create_dir(wt.join(".git")).unwrap();
+        assert!(found());
+        let _ = std::fs::remove_dir_all(&top);
     }
 
     #[test]
