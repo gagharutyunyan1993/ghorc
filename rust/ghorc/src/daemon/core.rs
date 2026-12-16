@@ -233,6 +233,8 @@ pub struct Core<S: Store, E: Executor> {
     pub(super) watch: WatchState,
     /// Second lines of handoff nudges, by pane (`nudge`); a restart forgets them.
     pub(super) followups: BTreeMap<String, super::nudge::Followup>,
+    /// Alert lines, by alert and session (`notice`); a restart forgets them.
+    pub(super) notices: BTreeMap<(String, String), super::notice::Notice>,
     /// The process count holds new work back (`Core::load`).
     pub(super) crowded: Cell<bool>,
     /// The same for the processor and for the pools of the kernel.
@@ -299,6 +301,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             started: BTreeMap::new(),
             watch: WatchState::default(),
             followups: BTreeMap::new(),
+            notices: BTreeMap::new(),
             crowded: Cell::new(false),
             busy: Cell::new(false),
             swollen: Cell::new(false),

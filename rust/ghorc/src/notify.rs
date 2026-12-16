@@ -53,7 +53,7 @@ fn quote(text: &str) -> String {
 }
 
 /// The text of the message, from the alert.
-fn text_of(alert: &Value) -> String {
+pub(crate) fn text_of(alert: &Value) -> String {
     let field = |k: &str| alert[k].as_str().unwrap_or("");
     let project = match field("project") {
         "" => String::new(),

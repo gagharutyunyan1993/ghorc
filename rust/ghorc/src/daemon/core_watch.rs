@@ -42,14 +42,17 @@ pub fn kind_name(kind: AlertKind) -> String {
 /// The queue is ready but nothing starts: a queued run in time that the scheduler found no
 /// reason to hold, or that waits for memory while nothing of ours runs (so nothing will free it).
 pub fn queue_ready(queued: &[QueuedRun], now: u64, busy: bool) -> bool {
-    queued.iter().any(|r| {
-        r.expire_at_ms.is_none_or(|at| now < at)
-            && match r.wait_reason {
-                None => true,
-                Some(WaitReason::Memory) => !busy,
-                Some(_) => false,
-            }
-    })
+    queued.iter().any(|r| ready(r, now, busy))
+}
+
+/// One run that `queue_ready` counts.
+pub(super) fn ready(r: &QueuedRun, now: u64, busy: bool) -> bool {
+    r.expire_at_ms.is_none_or(|at| now < at)
+        && match r.wait_reason {
+            None => true,
+            Some(WaitReason::Memory) => !busy,
+            Some(_) => false,
+        }
 }
 
 /// The first tick that saw `id` (`now` if new). A condition that is gone is forgotten.

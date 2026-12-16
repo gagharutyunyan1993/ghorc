@@ -14,6 +14,7 @@ pub mod core_watch;
 pub mod exec;
 pub mod host;
 pub mod logs;
+pub mod notice;
 pub mod nudge;
 pub mod real;
 pub mod server;

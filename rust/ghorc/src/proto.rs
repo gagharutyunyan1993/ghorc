@@ -988,7 +988,8 @@ pub struct StatusResult {
     pub epoch: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load: Option<Load>,
-    /// The second lines of handoff nudges that did not go at once (section 4.5).
+    /// The second lines of handoff nudges that did not go at once, and the alert lines
+    /// (section 4.5).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nudge_lines: Vec<NudgeLine>,
     /// `true`: more sessions, alerts, heavy holders or nudge lines exist than are shown (the
@@ -1024,9 +1025,21 @@ pub enum NudgeLineState {
     GaveUp,
 }
 
-/// The line after `/clear` of one pane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NudgeLineKind {
+    /// The second line of a handoff, after `/clear`.
+    #[default]
+    AfterClear,
+    /// A `queue_stuck` or `engine_idle` alert.
+    Alert,
+}
+
+/// A line of the service for one pane.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NudgeLine {
+    #[serde(default)]
+    pub kind: NudgeLineKind,
     pub pane: String,
     pub state: NudgeLineState,
     /// Passes that have tried it.

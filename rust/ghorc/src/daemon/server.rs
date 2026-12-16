@@ -19,6 +19,7 @@ use super::check::now_ms;
 use super::core::{Core, CoreOptions, Host, MAX_PROCESSES, MAX_SPAWN_MS};
 use super::exec;
 use super::host::{PROBE_EVERY, SystemHost, metrics, probe_if_due, sample_cpu, session_start_ms};
+use super::notice;
 use super::nudge;
 use super::real::{self, RealExec};
 use super::store_sqlite::SqliteStore;
@@ -437,6 +438,7 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         })
     };
     // On its own thread: it waits for herdr and between the lines it types.
+    let repeat_ms = o.alarm_repeat_s * 1000;
     let nudger = {
         let (core, log, quit) = (core.clone(), log.clone(), quit.clone());
         std::thread::spawn(move || {
@@ -446,7 +448,9 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
                 if last.elapsed() >= NUDGE_EVERY {
                     last = Instant::now();
                     let pause = || std::thread::sleep(nudge::PAUSE);
-                    nudge::pass(&core, &nudge::Cli, &pause, &mut said, &|m| log.line(m));
+                    let say = |m: &str| log.line(m);
+                    let taken = nudge::pass(&core, &nudge::Cli, &pause, &mut said, &say);
+                    notice::pass(&core, &nudge::Cli, repeat_ms, taken, &say);
                 }
             }
         })
