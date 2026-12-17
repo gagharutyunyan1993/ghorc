@@ -2,7 +2,7 @@
 //! `/clear`, or a turn ended by a usage limit. `decide` is pure; `send` types into the herdr
 //! pane of the session, and only while herdr shows that session idle in it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -40,7 +40,7 @@ const OLD_PASSES: u32 = 10;
 /// Why a waiting line was not tried: not a failure.
 const OLD_SESSION: &str = "the pane still shows the old session";
 /// Second lines the core remembers, and those `status` shows (protocol 4.7).
-const LINES_KEPT: usize = 16;
+pub(super) const LINES_KEPT: usize = 16;
 const LINES_SHOWN: usize = 4;
 const ERROR_BYTES: usize = 128;
 
@@ -180,7 +180,7 @@ fn handoff_file(cwd: &Path) -> Option<PathBuf> {
         .find(|f| f.exists())
 }
 
-fn handoff_written(cwd: &str, session_id: &str) -> Option<Handoff> {
+pub(super) fn handoff_written(cwd: &str, session_id: &str) -> Option<Handoff> {
     let path = handoff_file(Path::new(cwd))?;
     let file = std::fs::File::open(&path).ok()?;
     let written = file.metadata().ok()?.modified().ok()?;
@@ -264,15 +264,15 @@ fn run(mut command: Command, limit: Duration) -> std::result::Result<String, Str
 }
 
 /// What `herdr pane get` shows of a pane with Claude.
-struct Seen {
-    session: Option<String>,
+pub(super) struct Seen {
+    pub(super) session: Option<String>,
     terminal: Option<String>,
     status: Option<String>,
 }
 
 impl Seen {
     /// `Ok` only for `idle` or `done`: nothing is typed into any other pane.
-    fn idle(&self) -> std::result::Result<(), String> {
+    pub(super) fn idle(&self) -> std::result::Result<(), String> {
         match self.status.as_deref() {
             Some("idle" | "done") => Ok(()),
             other => Err(format!("the pane is {}", other.unwrap_or("not known"))),
@@ -280,7 +280,7 @@ impl Seen {
     }
 }
 
-fn look(herdr: &dyn Herdr, pane: &str) -> std::result::Result<Seen, String> {
+pub(super) fn look(herdr: &dyn Herdr, pane: &str) -> std::result::Result<Seen, String> {
     let text = herdr.call(&["pane", "get", pane])?;
     let answer: Value = serde_json::from_str(&text).map_err(|e| format!("pane get: {e}"))?;
     let shown = &answer["result"]["pane"];
@@ -295,7 +295,7 @@ fn look(herdr: &dyn Herdr, pane: &str) -> std::result::Result<Seen, String> {
     })
 }
 
-fn type_line(
+pub(super) fn type_line(
     herdr: &dyn Herdr,
     pane: &str,
     text: &str,
@@ -335,7 +335,7 @@ pub enum Step {
 pub type Prompted<'a> = dyn Fn(&str) -> std::result::Result<Option<u64>, String> + 'a;
 
 /// The input line of Claude Code: the last `❯` line of the screen.
-fn input_line(screen: &str) -> Option<&str> {
+pub(super) fn input_line(screen: &str) -> Option<&str> {
     let lines = screen.lines().rev();
     lines
         .filter_map(|l| l.trim().strip_prefix('❯'))
@@ -465,7 +465,7 @@ fn next_line() -> &'static str {
     LINES.lines().nth(1).unwrap_or_default()
 }
 
-fn short(mut error: String) -> String {
+pub(super) fn short(mut error: String) -> String {
     if error.len() > ERROR_BYTES {
         let mut end = ERROR_BYTES - '…'.len_utf8();
         while !error.is_char_boundary(end) {
@@ -495,12 +495,20 @@ impl<S: Store, E: Executor> Core<S, E> {
             .collect()
     }
 
-    fn line_waits(&self, pane: &str) -> bool {
+    pub(super) fn line_waits(&self, pane: &str) -> bool {
         (self.followups.get(pane)).is_some_and(|f| f.shown.state == NudgeLineState::Waiting)
+    }
+
+    /// Whether an alert line has its text in the pane and waits for Enter: a nudge would add its
+    /// own text to it, and Enter would send both as one request.
+    pub(super) fn notice_typed(&self, pane: &str) -> bool {
+        (self.notices.values())
+            .any(|n| n.shown.pane == pane && n.shown.state == NudgeLineState::Waiting && n.typed)
     }
 
     fn keep_line(&mut self, now: u64, line: Follow, why: String) {
         let shown = NudgeLine {
+            kind: NudgeLineKind::AfterClear,
             pane: line.pane.clone(),
             state: NudgeLineState::Waiting,
             tries: 0,
@@ -544,10 +552,12 @@ impl<S: Store, E: Executor> Core<S, E> {
         self.followups.insert(f.line.pane.clone(), f);
     }
 
-    /// The second lines for `status`: the waiting ones first, then the newest; `true`: more
+    /// The second lines and the alert lines for `status`: the waiting ones first, then the newest; `true`: more
     /// than are shown.
     pub(super) fn nudge_lines(&self) -> (Vec<NudgeLine>, bool) {
-        let mut all: Vec<NudgeLine> = self.followups.values().map(|f| f.shown.clone()).collect();
+        let after_clear = self.followups.values().map(|f| &f.shown);
+        let alerts = self.notices.values().map(|n| &n.shown);
+        let mut all: Vec<NudgeLine> = after_clear.chain(alerts).cloned().collect();
         all.sort_by(|a, b| {
             let waits = |l: &NudgeLine| l.state == NudgeLineState::Waiting;
             (waits(b), &b.at).cmp(&(waits(a), &a.at))
@@ -560,14 +570,15 @@ impl<S: Store, E: Executor> Core<S, E> {
 
 /// One round: tries the waiting second lines, then decides over the sessions and types, all
 /// with the core unlocked. `said` keeps the last failure of each session, so that one that lasts
-/// is logged once.
+/// is logged once. Returns the panes it has typed into.
 pub fn pass<S: Store, E: Executor>(
     core: &Mutex<Core<S, E>>,
     herdr: &dyn Herdr,
     pause: &dyn Fn(),
     said: &mut BTreeMap<String, String>,
     log: &dyn Fn(&str),
-) {
+) -> BTreeSet<String> {
+    let mut taken = BTreeSet::new();
     let lock = || core.lock().unwrap_or_else(|e| e.into_inner());
     let prompted = |id: &str| -> std::result::Result<Option<u64>, String> {
         let row = lock().store.session(id).map_err(|e| e.to_string())?;
@@ -581,6 +592,9 @@ pub fn pass<S: Store, E: Executor>(
             if f.waits >= OLD_PASSES {
                 done = Ok(Step::Dropped(OLD_SESSION));
             }
+        }
+        if done != Ok(Step::Waits) {
+            taken.insert(f.line.pane.clone());
         }
         let who = format!("nudge pane {}: second line", f.line.pane);
         match &done {
@@ -596,7 +610,10 @@ pub fn pass<S: Store, E: Executor>(
     }
     let rows = match lock().store.sessions() {
         Ok(rows) => rows,
-        Err(e) => return log(&format!("nudge: {e}")),
+        Err(e) => {
+            log(&format!("nudge: {e}"));
+            return taken;
+        }
     };
     let now = now_ms();
     // The files are read without the lock: a slow disk must not stop the service.
@@ -608,7 +625,11 @@ pub fn pass<S: Store, E: Executor>(
         })
         .collect();
     for n in decide(&rows, &handoffs, now) {
-        if lock().line_waits(&n.pane) {
+        let waits = {
+            let core = lock();
+            core.line_waits(&n.pane) || core.notice_typed(&n.pane)
+        };
+        if waits {
             continue;
         }
         let mut sent = false;
@@ -620,6 +641,7 @@ pub fn pass<S: Store, E: Executor>(
         });
         let who = format!("nudge {} pane {}: {:?}", n.session_id, n.pane, n.what);
         if sent {
+            taken.insert(n.pane.clone());
             log(&format!("{who} #{}", n.count));
         }
         match done {
@@ -644,10 +666,11 @@ pub fn pass<S: Store, E: Executor>(
             }
         }
     }
+    taken
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::cell::RefCell;
 
     use super::*;
@@ -657,7 +680,7 @@ mod tests {
     const NOW: u64 = 1_000_000_000_000;
     const MIN: u64 = 60_000;
 
-    fn row(id: &str, status: SessionStatus, quiet_min: u64) -> SessionRow {
+    pub(crate) fn row(id: &str, status: SessionStatus, quiet_min: u64) -> SessionRow {
         SessionRow {
             info: SessionInfo {
                 session_id: id.into(),
@@ -793,7 +816,7 @@ mod tests {
     }
 
     /// The test starts no work.
-    struct Idle;
+    pub(crate) struct Idle;
 
     impl Executor for Idle {
         fn start(&mut self, _: &RunRow, _: u64) -> std::result::Result<Launched, StartError> {
@@ -802,7 +825,7 @@ mod tests {
         fn cancel(&mut self, _: &str, _: &str, _: u64) {}
     }
 
-    fn shown(state: &str) -> Value {
+    pub(crate) fn shown(state: &str) -> Value {
         serde_json::json!({
             "agent": "claude",
             "agent_status": state,
@@ -824,28 +847,28 @@ mod tests {
 
     /// Answers `pane get` from a list (the last one stays) and records every call.
     #[derive(Default)]
-    struct Fake {
+    pub(crate) struct Fake {
         states: RefCell<Vec<Value>>,
         calls: RefCell<Vec<String>>,
         /// What `pane read` shows.
-        screen: RefCell<String>,
+        pub(crate) screen: RefCell<String>,
         /// A call starting with this fails.
-        broken: RefCell<Option<&'static str>>,
+        pub(crate) broken: RefCell<Option<&'static str>>,
     }
 
     impl Fake {
-        fn of(states: Vec<Value>) -> Fake {
+        pub(crate) fn of(states: Vec<Value>) -> Fake {
             Fake {
                 states: RefCell::new(states),
                 ..Fake::default()
             }
         }
 
-        fn show(&self, state: Value) {
+        pub(crate) fn show(&self, state: Value) {
             *self.states.borrow_mut() = vec![state];
         }
 
-        fn typed(&self) -> Vec<String> {
+        pub(crate) fn typed(&self) -> Vec<String> {
             let calls = self.calls.borrow();
             let typed = calls.iter().filter(|c| c.starts_with("pane send"));
             typed.cloned().collect()
