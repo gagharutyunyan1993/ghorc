@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.5 - 2026-12-18
+
+### Added
+- `capacity.interlocutorNamePrefix` (default `talk-`, empty turns it off). A lead may now open the tab of an interlocutor:
+  `herdr tab create --label talk-<x> --env GHORC_ROLE=interlocutor ...`, then `herdr agent start talk-<x>` (or `hc run --name talk-<x>`).
+  The guard refuses such a tab without that role or with another one, and refuses `GHORC_ROLE=interlocutor` on any other name.
+  An interlocutor tab takes no slot of `tabs.maxWorkers` or `capacity.agents` and gets no BADNAME, STALLED, NORESULT, FINISHED, OVERTIME or GONE.
+
 ## 1.1.4 - 2026-12-14
 
 ### Fixed
