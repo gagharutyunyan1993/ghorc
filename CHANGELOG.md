@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.11 - 2026-12-17
+
+### Added
+- Alert line. While `queue_stuck` or `engine_idle` is active, the service types the alert text as one line (up to 70
+  characters) into the herdr pane of every `lead-*` or `talk-*` session of the project: when the alert starts and then
+  at each alert repeat; only into an idle pane with an empty input field; retried for up to 10 ticks. Shown in
+  `status.nudge_lines` (`kind: alert`).
+
 ## 2.0.10 - 2026-12-16
 
 ### Fixed
