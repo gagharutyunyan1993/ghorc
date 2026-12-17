@@ -1511,6 +1511,69 @@ test('interlocutor: parseName reads the prefix after the lead prefix, a bare pre
   assert.equal(tabs.settings({ capacity: { interlocutorNamePrefix: 5 } }).talkPrefix, 'talk-');
 });
 
+test('interlocutor: a quoted or spaced GHORC_ROLE=interlocutor on another name is refused like a plain one', () => {
+  const p = project();
+  const NEW = /GHORC_ROLE=interlocutor is only for a tab named talk-<name>/;
+  const tab = (label, envs) => `herdr tab create --label ${label} --cwd . ${envs} ${WSF}`;
+  const forms = [
+    '--env "GHORC_ROLE=interlocutor"',
+    "--env 'GHORC_ROLE=interlocutor'",
+    '--env GHORC_ROLE="interlocutor"',
+    "--env GHORC_ROLE='interlocutor'",
+    '--env "GHORC_ROLE= interlocutor "',
+    '--env "ghorc_role=INTERLOCUTOR"',
+    '--env="GHORC_ROLE=interlocutor"',
+    '--env GHORC_ROLE=worker --env "GHORC_ROLE=interlocutor"',
+    '--env "GHORC_ROLE=worker" --env \'GHORC_ROLE=interlocutor\'',
+  ];
+  for (const label of ['a1-implementer', 'lead-next', 'a-runner']) {
+    for (const f of forms) {
+      const r = pre(p, tab(label, f));
+      assert.ok(denied(r), `${label} ${f}`);
+      assert.match(reasonOf(r), NEW, `${label} ${f}`);
+      const fixed = /Corrected form: (.*)/.exec(reasonOf(r))[1];
+      assert.doesNotMatch(fixed, /interlocutor/i, `${label} ${f}: ${fixed}`);
+    }
+  }
+  // the PowerShell form
+  const ps = pre(p, tab('a1-implementer', '--env "GHORC_ROLE=interlocutor"'), { tool: 'PowerShell' });
+  assert.ok(denied(ps));
+  assert.match(reasonOf(ps), NEW);
+  // the right interlocutor tab with a quoted role stays fine, and other quoted words are not touched
+  allowed(pre(p, tab('talk-vids', '--env "GHORC_ROLE=interlocutor"')));
+  allowed(pre(p, tab('talk-vids', "--env 'GHORC_ROLE=interlocutor'")));
+  allowed(pre(p, tab('a1-implementer', '--env GHORC_ROLE=worker --env "FOO=bar"')));
+});
+
+test('interlocutor: a GHORC_ROLE value that cannot be read is refused on a tab that is not talk-*', () => {
+  const p = project();
+  for (const label of ['a1-implementer', 'lead-next', 'a-runner']) {
+    for (const f of ['--env "GHORC_ROLE=$R"', '--env GHORC_ROLE=$R', '--env GHORC_ROLE=worker --env "$X"']) {
+      const r = pre(p, `herdr tab create --label ${label} --cwd . ${f} ${WSF}`);
+      assert.ok(denied(r), `${label} ${f}`);
+      assert.match(reasonOf(r), /the --env value of GHORC_ROLE cannot be read/, `${label} ${f}`);
+    }
+    // a substitution cuts the segment: refused too, for another reason
+    assert.ok(denied(pre(p, `herdr tab create --label ${label} --cwd . --env GHORC_ROLE=$(echo interlocutor) ${WSF}`)), label);
+  }
+});
+
+test('interlocutor: hc run with a quoted second GHORC_ROLE=interlocutor on another name is refused', () => {
+  const p = project();
+  const run = (envs, name) => `hc run --bg --name ${name} --cwd . env ${envs} claude ${ARGS} -n ${name} ${PERM} "do it"`;
+  for (const [name, role] of [['a-implementer', 'worker'], ['lead-next', 'lead'], ['a-runner', 'worker']]) {
+    for (const f of [`GHORC_ROLE=${role} GHORC_ROLE="interlocutor"`, `GHORC_ROLE=${role} GHORC_ROLE='interlocutor'`, `GHORC_ROLE=${role} GHORC_ROLE=" interlocutor "`]) {
+      const r = pre(p, run(f, name));
+      assert.ok(denied(r), `${name} ${f}`);
+      assert.match(reasonOf(r), /GHORC_ROLE=interlocutor is only for a tab named talk-<name>/, `${name} ${f}`);
+      assert.doesNotMatch(/Corrected form: (.*)/.exec(reasonOf(r))[1], /interlocutor/i, `${name} ${f}`);
+    }
+    const unread = pre(p, run(`GHORC_ROLE=${role} GHORC_ROLE=$R`, name));
+    assert.ok(denied(unread), name);
+    assert.match(reasonOf(unread), /GHORC_ROLE value in front of claude cannot be read/);
+  }
+});
+
 test('interlocutor: herdr tab create passes with the role env and is refused without it or with another role', () => {
   const p = project();
   allowed(pre(p, TAB('talk-vids', 'interlocutor')));
@@ -1624,7 +1687,7 @@ test('interlocutor: a talk-* tab holds no slot, takes no flag and is no BADNAME'
 test('interlocutor: the worker spawn check names it, it is no worker.cjs role', () => {
   const s = tabs.settings({});
   const r = tabs.checkWorkerCommand('node scripts/worker.cjs spawn --name talk-vids --model opus --effort medium --cwd . --brief b.md', { s });
-  assert.match(r || '', /--name talk-vids is a interlocutor name but --role is worker/);
+  assert.match(r || '', /--name talk-vids is an interlocutor name but --role is worker/);
 });
 
 test('interlocutor: a long-lived tab with the interlocutor role is refused and its corrected form drops it', () => {

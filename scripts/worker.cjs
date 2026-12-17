@@ -424,7 +424,7 @@ function cmdSpawn(x, o) {
   if (!parsed || !parsed.ok) throw fail('bad-name', `${name}: ${parsed && parsed.why}`);
   const role = o.role || parsed.role;
   if (!c.ROLES.includes(role)) throw fail('bad-args', `--role is one of ${c.ROLES.join(', ')}`);
-  if (role !== parsed.role) throw fail('bad-name', `${name} is named as a ${parsed.role}, not a ${role}`);
+  if (role !== parsed.role) throw fail('bad-name', `${name} is named as ${parsed.role === 'interlocutor' ? 'an' : 'a'} ${parsed.role}, not a ${role}`);
   if (!x.tabs().MODELS.includes(o.model)) throw fail('bad-args', `--model is one of ${x.tabs().MODELS.join(', ')}`);
   if (!x.tabs().EFFORTS.includes(o.effort)) throw fail('bad-args', `--effort is one of ${x.tabs().EFFORTS.join(', ')}`);
 
