@@ -25,7 +25,9 @@ terminal pane. Every hook treats it as a worker (never a lead). The one differen
 the tabs guard allows ([below](#tabs-guardcjs)): a name that starts with `capacity.interlocutorNamePrefix` (default
 `talk-`) and `GHORC_ROLE=interlocutor` on the tab. The tab is not a worker for the tabs guard: it is not counted in
 `tabs.maxWorkers`, never flagged and never closed by a clean-up. A registered worker stays a worker whatever the
-variable says.
+variable says. With `isolation.workerProfile` a `talk-*` tab starts without the worker profile, but every hook still
+treats it as a worker. `herdr agent start` does not compare the agent name with the label of the tab's pane (a known
+limit, as for `lead-*` names).
 
 **Failure behavior.** A hook that fails internally (bad stdin, unreadable state, an exception) allows the call. The
 only deliberate deny on an error is the "config invalid" one of the heavy guard, and the opt-in isolation checks

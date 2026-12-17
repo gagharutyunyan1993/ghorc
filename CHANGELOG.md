@@ -7,6 +7,8 @@
   `herdr tab create --label talk-<x> --env GHORC_ROLE=interlocutor ...`, then `herdr agent start talk-<x>` (or `hc run --name talk-<x>`).
   The guard refuses such a tab without that role or with another one, and refuses `GHORC_ROLE=interlocutor` on any other name.
   An interlocutor tab takes no slot of `tabs.maxWorkers` or `capacity.agents` and gets no BADNAME, STALLED, NORESULT, FINISHED, OVERTIME or GONE.
+  The role word is read with its quotes off and spaces trimmed (`--env "GHORC_ROLE=interlocutor"`); a `GHORC_ROLE` value the guard cannot read is refused on any tab that is not `talk-*`.
+  A name of the form `talk-<pkg>-<kind>` is now read as an interlocutor, not as a worker; `worker.cjs spawn` does not take such a name.
 
 ## 1.1.4 - 2026-12-14
 
