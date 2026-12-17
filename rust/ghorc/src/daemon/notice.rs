@@ -12,7 +12,7 @@ use super::alarm::due;
 use super::check::{now_ms, rfc3339};
 use super::core::{Core, Executor};
 use super::core_watch::{kind_name, ready};
-use super::nudge::{Herdr, LINES_KEPT, Step, handoff_written, input_line, look, short, type_line};
+use super::nudge::{Herdr, Step, handoff_written, input_line, look, short, type_line};
 use super::store::*;
 use crate::proto::*;
 
@@ -92,16 +92,12 @@ fn line_of(a: &Alert, count: u32) -> String {
 }
 
 impl<S: Store, E: Executor> Core<S, E> {
-    /// Forgets the pairs of sessions the store no longer has, then the oldest over `LINES_KEPT`.
-    fn keep_notices(&mut self, sessions: &[SessionRow]) {
-        self.notices
-            .retain(|(_, id), _| sessions.iter().any(|s| s.info.session_id == *id));
-        while self.notices.len() > LINES_KEPT {
-            let oldest = (self.notices.iter())
-                .min_by_key(|(_, n)| n.queued_ms)
-                .map(|(key, _)| key.clone());
-            oldest.and_then(|key| self.notices.remove(&key));
-        }
+    /// Keeps the pairs whose alert still burns and whose session the store still has. The number of
+    /// pairs is not bounded otherwise: a pair left out would be told again at the next round.
+    fn keep_notices(&mut self, burning: &BTreeSet<&str>, sessions: &[SessionRow]) {
+        self.notices.retain(|(alert, id), _| {
+            burning.contains(alert.as_str()) && sessions.iter().any(|s| s.info.session_id == *id)
+        });
     }
 
     /// Queues the lines that are due, gives up those of alerts that are gone, and returns what
@@ -126,11 +122,8 @@ impl<S: Store, E: Executor> Core<S, E> {
                 ));
             }
         }
-        self.notices.retain(|(alert, _), n| {
-            burning.contains(alert.as_str()) || now < n.queued_ms.saturating_add(repeat_ms)
-        });
         let sessions = self.store.sessions()?;
-        self.keep_notices(&sessions);
+        self.keep_notices(&burning, &sessions);
         let queued = self.store.queued_runs()?;
         let busy = self.store.count_runs(RunState::Starting)?
             + self.store.count_runs(RunState::Running)?
@@ -611,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn the_memory_of_the_lines_keeps_the_sessions_of_the_store_and_is_bounded() {
+    fn the_memory_of_the_lines_keeps_the_live_pairs_and_forgets_the_rest() {
         let (core, fake) = one();
         round(&core, &fake, HOUR);
         let mut c = core.lock().unwrap();
@@ -620,24 +613,96 @@ mod tests {
             let mut n = notice.clone();
             n.queued_ms = i;
             c.notices
-                .insert(("engine_idle:vids".into(), format!("gone{i}")), n);
+                .insert(("engine_idle:vids".into(), format!("gone{i}")), n.clone());
+            c.notices.insert((format!("cleared{i}"), "s1".into()), n);
         }
         let mut said = Vec::new();
         c.queue_notices(now_ms(), HOUR, &mut said).unwrap();
-        let ids: Vec<&String> = c.notices.keys().map(|k| &k.1).collect();
-        assert_eq!(ids, ["s1"]);
-        // Bounded even when the sessions are all there.
-        let rows: Vec<SessionRow> = (0..40)
-            .map(|i| session(&format!("t{i}"), "lead-x", "vids", None))
+        let keys: Vec<(&str, &str)> = (c.notices.keys())
+            .map(|k| (k.0.as_str(), k.1.as_str()))
             .collect();
-        for (i, r) in rows.iter().enumerate() {
-            let mut n = notice.clone();
-            n.queued_ms = i as u64;
-            c.notices
-                .insert(("engine_idle:vids".into(), r.info.session_id.clone()), n);
+        assert_eq!(keys, [("engine_idle:vids", "s1")]);
+    }
+
+    #[test]
+    fn many_live_pairs_are_all_kept_and_none_is_told_again() {
+        let mut rows = Vec::new();
+        for p in 0..5 {
+            for (i, t) in ["lead-x", "talk-x"].into_iter().enumerate() {
+                let pane = format!("p{p}{i}");
+                rows.push(session(
+                    &format!("s{p}{i}"),
+                    t,
+                    &format!("pr{p}"),
+                    Some(&pane),
+                ));
+            }
         }
-        c.keep_notices(&rows);
-        assert_eq!(c.notices.len(), LINES_KEPT);
-        assert!(c.notices.keys().all(|k| k.1 != "t0"));
+        let core = core(&rows);
+        let alerts: Vec<Alert> = (0..5)
+            .flat_map(|p| {
+                let project = format!("pr{p}");
+                [AlertKind::QueueStuck, AlertKind::EngineIdle].map(|kind| Alert {
+                    id: format!("{}:{project}", kind_name(kind)),
+                    kind,
+                    project: Some(project.clone()),
+                    ..idle_alert()
+                })
+            })
+            .collect();
+        alerts.iter().for_each(|a| put_alert(&core, a));
+        let mut said = Vec::new();
+        let first = (core.lock().unwrap())
+            .queue_notices(now_ms(), HOUR, &mut said)
+            .unwrap();
+        // Each of 5 projects has its lead and its companion, and two alerts burn about it.
+        assert_eq!(first.len(), 20);
+        assert!(first.len() > 16);
+        // Typed and sent: the next round, a minute on, is still inside the repeat.
+        {
+            let mut c = core.lock().unwrap();
+            for n in c.notices.values_mut() {
+                n.shown.state = NudgeLineState::Sent;
+            }
+        }
+        let again = (core.lock().unwrap())
+            .queue_notices(now_ms() + 60_000, HOUR, &mut said)
+            .unwrap();
+        assert!(again.is_empty(), "{} lines told again", again.len());
+        assert_eq!(core.lock().unwrap().notices.len(), 20);
+    }
+
+    #[test]
+    fn a_nudge_does_not_type_into_a_pane_that_holds_an_alert_line() {
+        let (core, fake) = one();
+        *fake.broken.borrow_mut() = Some("pane send-keys");
+        round(&core, &fake, HOUR);
+        *fake.broken.borrow_mut() = None;
+        assert!(core.lock().unwrap().notice_typed("p"));
+        // The lead has handed over and been quiet: a nudge is due for it.
+        let dir = std::env::temp_dir().join(format!("ghorc-notice-skip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = "status: SENT\nold_session_id: s1\n";
+        std::fs::write(dir.join("HANDOFF.md"), file).unwrap();
+        let mut lead = session("s1", "lead-x", "vids", Some("p"));
+        lead.info.cwd = dir.display().to_string();
+        (core.lock().unwrap().store)
+            .atomic(|s| s.put_session(&lead))
+            .unwrap();
+        let nudge = || {
+            let mut said = std::collections::BTreeMap::new();
+            crate::daemon::nudge::pass(&core, &fake, &|| {}, &mut said, &|_| {})
+        };
+        let before = fake.typed().len();
+        assert!(nudge().is_empty());
+        assert_eq!(fake.typed().len(), before, "a nudge typed into the line");
+        // Without the line the same nudge goes: the skip is what held it back.
+        core.lock().unwrap().notices.clear();
+        assert!(nudge().contains("p"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            fake.typed()
+                .contains(&"pane send-text p /clear".to_string())
+        );
     }
 }
