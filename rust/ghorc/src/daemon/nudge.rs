@@ -40,7 +40,7 @@ const OLD_PASSES: u32 = 10;
 /// Why a waiting line was not tried: not a failure.
 const OLD_SESSION: &str = "the pane still shows the old session";
 /// Second lines the core remembers, and those `status` shows (protocol 4.7).
-const LINES_KEPT: usize = 16;
+pub(super) const LINES_KEPT: usize = 16;
 const LINES_SHOWN: usize = 4;
 const ERROR_BYTES: usize = 128;
 
@@ -499,6 +499,13 @@ impl<S: Store, E: Executor> Core<S, E> {
         (self.followups.get(pane)).is_some_and(|f| f.shown.state == NudgeLineState::Waiting)
     }
 
+    /// Whether an alert line has its text in the pane and waits for Enter: a nudge would add its
+    /// own text to it, and Enter would send both as one request.
+    pub(super) fn notice_typed(&self, pane: &str) -> bool {
+        (self.notices.values())
+            .any(|n| n.shown.pane == pane && n.shown.state == NudgeLineState::Waiting && n.typed)
+    }
+
     fn keep_line(&mut self, now: u64, line: Follow, why: String) {
         let shown = NudgeLine {
             kind: NudgeLineKind::AfterClear,
@@ -618,7 +625,11 @@ pub fn pass<S: Store, E: Executor>(
         })
         .collect();
     for n in decide(&rows, &handoffs, now) {
-        if lock().line_waits(&n.pane) {
+        let waits = {
+            let core = lock();
+            core.line_waits(&n.pane) || core.notice_typed(&n.pane)
+        };
+        if waits {
             continue;
         }
         let mut sent = false;

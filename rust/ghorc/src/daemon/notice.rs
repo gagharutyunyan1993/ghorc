@@ -12,7 +12,7 @@ use super::alarm::due;
 use super::check::{now_ms, rfc3339};
 use super::core::{Core, Executor};
 use super::core_watch::{kind_name, ready};
-use super::nudge::{Herdr, Step, handoff_written, input_line, look, short, type_line};
+use super::nudge::{Herdr, LINES_KEPT, Step, handoff_written, input_line, look, short, type_line};
 use super::store::*;
 use crate::proto::*;
 
@@ -21,6 +21,9 @@ const TRIES: u32 = 10;
 const PREFIXES: [&str; 2] = ["lead-", "talk-"];
 const HANDED_OVER: &str = "the session has sent its handoff";
 const GONE: &str = "the alert is gone";
+/// Characters of a line: more would wrap in a narrow pane, and the check before Enter reads the
+/// first screen line only.
+const LINE_CHARS: usize = 70;
 
 /// The id of the alert and the id of the session.
 type Key = (String, String);
@@ -33,7 +36,7 @@ pub(super) struct Notice {
     count: u32,
     queued_ms: u64,
     /// The text is in the pane and only Enter is missing.
-    typed: bool,
+    pub(super) typed: bool,
 }
 
 /// A line to try, with what tells whether its session has handed over.
@@ -57,24 +60,50 @@ fn projects(a: &Alert, queued: &[QueuedRun], now: u64, busy: bool) -> BTreeSet<S
     }
 }
 
-/// The pane of a session that is to be told about the projects.
-fn pane_of<'a>(s: &'a SessionRow, projects: &BTreeSet<String>) -> Option<&'a str> {
+/// The pane of a session that is to be told about the projects. Not one that has ended, and not
+/// one whose pane a later session owns: typing would reach that one.
+fn pane_of<'a>(
+    s: &'a SessionRow,
+    rows: &[SessionRow],
+    projects: &BTreeSet<String>,
+) -> Option<&'a str> {
     let i = &s.info;
+    let gone = matches!(i.status, SessionStatus::Ended | SessionStatus::Lost);
+    let taken = (rows.iter()).any(|o| o.info.pane == i.pane && o.last_ms > s.last_ms);
     let named = (i.title.as_deref()).is_some_and(|t| PREFIXES.iter().any(|p| t.starts_with(p)));
     let ours = i.project.as_ref().is_some_and(|p| projects.contains(p));
     // A pane id is an argument of herdr: it must not read as a flag.
-    (i.pane.as_deref()).filter(|p| named && ours && !p.starts_with('-'))
+    (i.pane.as_deref()).filter(|p| named && ours && !gone && !taken && !p.starts_with('-'))
 }
 
 /// The text of the Telegram message, as one line that can be typed.
 fn line_of(a: &Alert, count: u32) -> String {
     let body = json!({"kind": kind_name(a.kind), "project": a.project, "message": a.message,
                       "since": a.since, "count": count});
-    let text = crate::notify::text_of(&body);
-    text.chars().filter(|c| !c.is_control()).collect()
+    let text: Vec<char> = (crate::notify::text_of(&body).chars())
+        .filter(|c| !c.is_control())
+        .collect();
+    if text.len() <= LINE_CHARS {
+        return text.into_iter().collect();
+    }
+    let mut cut: String = text[..LINE_CHARS - 1].iter().collect();
+    cut.push('…');
+    cut
 }
 
 impl<S: Store, E: Executor> Core<S, E> {
+    /// Forgets the pairs of sessions the store no longer has, then the oldest over `LINES_KEPT`.
+    fn keep_notices(&mut self, sessions: &[SessionRow]) {
+        self.notices
+            .retain(|(_, id), _| sessions.iter().any(|s| s.info.session_id == *id));
+        while self.notices.len() > LINES_KEPT {
+            let oldest = (self.notices.iter())
+                .min_by_key(|(_, n)| n.queued_ms)
+                .map(|(key, _)| key.clone());
+            oldest.and_then(|key| self.notices.remove(&key));
+        }
+    }
+
     /// Queues the lines that are due, gives up those of alerts that are gone, and returns what
     /// waits to be typed. `log` gets the lines given up.
     fn queue_notices(
@@ -101,6 +130,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             burning.contains(alert.as_str()) || now < n.queued_ms.saturating_add(repeat_ms)
         });
         let sessions = self.store.sessions()?;
+        self.keep_notices(&sessions);
         let queued = self.store.queued_runs()?;
         let busy = self.store.count_runs(RunState::Starting)?
             + self.store.count_runs(RunState::Running)?
@@ -108,7 +138,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         for a in &alerts {
             let projects = projects(a, &queued, now, busy);
             for s in &sessions {
-                let Some(pane) = pane_of(s, &projects) else {
+                let Some(pane) = pane_of(s, &sessions, &projects) else {
                     continue;
                 };
                 let key = (a.id.clone(), s.info.session_id.clone());
@@ -116,13 +146,27 @@ impl<S: Store, E: Executor> Core<S, E> {
                 if had.is_some_and(|n| n.shown.state == NudgeLineState::Waiting) {
                     continue;
                 }
-                // Whether it is due is asked of the memory of this pair, not of the alert.
-                let told = Alert {
-                    notified: had.map(|n| Notified {
+                // Whether it is due is asked of the memory of this pair. A pair that is not in it
+                // (the service has restarted) goes by the last call of the alarm command, or, where
+                // there is none, by the start of the service if the alert burnt before it.
+                let notified = match had {
+                    Some(n) => Some(Notified {
                         count: n.count,
                         last_at: rfc3339(n.queued_ms),
                         last_exit_code: None,
                     }),
+                    None if a.notified.is_none() && repeat_ms > 0 => {
+                        let burnt = parse_rfc3339(&a.since).is_some_and(|s| s < self.started_ms);
+                        burnt.then(|| Notified {
+                            count: 0,
+                            last_at: rfc3339(self.started_ms),
+                            last_exit_code: None,
+                        })
+                    }
+                    None => a.notified.clone(),
+                };
+                let told = Alert {
+                    notified,
                     ..a.clone()
                 };
                 if !due(&told, now, repeat_ms, None) {
@@ -282,7 +326,7 @@ mod tests {
         Alert {
             id: "engine_idle:vids".into(),
             kind: AlertKind::EngineIdle,
-            since: "2026-01-01T00:00:00Z".into(),
+            since: "2026-01-01T00:00:00.000Z".into(),
             project: Some("vids".into()),
             run_id: None,
             message: "vids reports 2 ready and nothing runs".into(),
@@ -295,6 +339,8 @@ mod tests {
         let host = Box::new(NoHost);
         let opts = CoreOptions::default();
         let mut core = Core::new(store, Idle, host, opts, now_ms()).unwrap();
+        // The service has run since before the alert burnt.
+        core.started_ms = 0;
         for s in sessions {
             core.store.atomic(|t| t.put_session(s)).unwrap();
         }
@@ -490,5 +536,108 @@ mod tests {
                 assert_eq!(line(&core).state, NudgeLineState::GaveUp);
             }
         }
+    }
+
+    fn put_alert(core: &Tested, a: &Alert) {
+        (core.lock().unwrap().store)
+            .atomic(|s| s.put_alert(a))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_restart_does_not_say_again_what_was_said_inside_the_repeat() {
+        let told = |at: u64| Notified {
+            count: 1,
+            last_at: rfc3339(at),
+            last_exit_code: None,
+        };
+        // (notified, the alert burnt before the restart, goes at once)
+        for (notified, burnt, goes) in [
+            (Some(told(now_ms())), true, false),
+            (Some(told(now_ms() - 2 * HOUR)), true, true),
+            (None, true, false),
+            (None, false, true),
+        ] {
+            let (core, fake) = one();
+            let mut a = idle_alert();
+            a.notified = notified;
+            if !burnt {
+                a.since = rfc3339(now_ms());
+            }
+            put_alert(&core, &a);
+            core.lock().unwrap().started_ms = if burnt { now_ms() } else { 1 };
+            round(&core, &fake, HOUR);
+            assert_eq!(!fake.typed().is_empty(), goes, "{a:?} {burnt}");
+        }
+    }
+
+    #[test]
+    fn a_line_is_short_and_enter_is_checked_against_the_short_line() {
+        let mut a = idle_alert();
+        a.message = "x".repeat(300);
+        let text = line_of(&a, 1);
+        assert_eq!(text.chars().count(), LINE_CHARS);
+        assert!(text.ends_with('…'));
+        assert!(line_of(&idle_alert(), 1).chars().count() <= LINE_CHARS);
+
+        let (core, fake) = one();
+        put_alert(&core, &a);
+        *fake.broken.borrow_mut() = Some("pane send-keys");
+        round(&core, &fake, HOUR);
+        *fake.broken.borrow_mut() = None;
+        assert!(core.lock().unwrap().notice_typed("p"));
+        assert!(!core.lock().unwrap().notice_typed("other"));
+        *fake.screen.borrow_mut() = format!("❯ {text}\n");
+        round(&core, &fake, HOUR);
+        assert_eq!(line(&core).state, NudgeLineState::Sent);
+        assert!(!core.lock().unwrap().notice_typed("p"));
+    }
+
+    #[test]
+    fn an_ended_session_or_one_whose_pane_was_taken_is_not_told() {
+        let mut ended = session("s1", "lead-x", "vids", Some("p1"));
+        ended.info.status = SessionStatus::Ended;
+        let mut old = session("s2", "lead-x", "vids", Some("p2"));
+        old.last_ms = 1;
+        let mut new = session("s3", "lead-x", "vids", Some("p2"));
+        new.last_ms = 2;
+        let core = core(&[ended, old, new]);
+        let mut said = Vec::new();
+        let waiting = (core.lock().unwrap())
+            .queue_notices(now_ms(), HOUR, &mut said)
+            .unwrap();
+        let ids: Vec<&str> = waiting.iter().map(|w| w.key.1.as_str()).collect();
+        assert_eq!(ids, ["s3"]);
+    }
+
+    #[test]
+    fn the_memory_of_the_lines_keeps_the_sessions_of_the_store_and_is_bounded() {
+        let (core, fake) = one();
+        round(&core, &fake, HOUR);
+        let mut c = core.lock().unwrap();
+        let notice = c.notices.values().next().unwrap().clone();
+        for i in 0..40 {
+            let mut n = notice.clone();
+            n.queued_ms = i;
+            c.notices
+                .insert(("engine_idle:vids".into(), format!("gone{i}")), n);
+        }
+        let mut said = Vec::new();
+        c.queue_notices(now_ms(), HOUR, &mut said).unwrap();
+        let ids: Vec<&String> = c.notices.keys().map(|k| &k.1).collect();
+        assert_eq!(ids, ["s1"]);
+        // Bounded even when the sessions are all there.
+        let rows: Vec<SessionRow> = (0..40)
+            .map(|i| session(&format!("t{i}"), "lead-x", "vids", None))
+            .collect();
+        for (i, r) in rows.iter().enumerate() {
+            let mut n = notice.clone();
+            n.queued_ms = i as u64;
+            c.notices
+                .insert(("engine_idle:vids".into(), r.info.session_id.clone()), n);
+        }
+        c.keep_notices(&rows);
+        assert_eq!(c.notices.len(), LINES_KEPT);
+        assert!(c.notices.keys().all(|k| k.1 != "t0"));
     }
 }
