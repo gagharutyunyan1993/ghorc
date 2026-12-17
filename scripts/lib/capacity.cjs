@@ -34,6 +34,7 @@ function settings(cfg) {
     weeklyNoNewPct: num(c.weeklyNoNewPct, 0),
     idleMarker: text(c.idleMarker, 'Idle:').trim() || 'Idle:',
     leadNamePrefix: text(c.leadNamePrefix, 'lead-'),
+    interlocutorNamePrefix: text(c.interlocutorNamePrefix, 'talk-'), // '' is off
   };
 }
 
@@ -95,7 +96,10 @@ function agentsFromTasks(tasks, log = () => {}) {
 }
 
 // --- herdr workers ------------------------------------------------------------------------------------------------
-// Live workers in the text of `herdr agent list`: status working or blocked, name not starting with the lead prefix,
+// The interlocutor prefix of a count call (opts.talkPrefix, capacity.interlocutorNamePrefix): omitted is the default, '' is off.
+const talkPrefixOf = (opts) => String(opts && typeof opts.talkPrefix === 'string' ? opts.talkPrefix : 'talk-').toLowerCase();
+
+// Live workers in the text of `herdr agent list`: status working or blocked, name not starting with the lead prefix or the interlocutor prefix,
 // session not this one. An `unknown` status counts too (H-F13: a fresh session shows it before its first prompt) when the row is a
 // Claude agent (it has an agent session, and an `agent` field, when present, says claude) and its report has no result line:
 // opts.root (a path, or a function that returns one) and opts.outbox name where the report would be; without a root the result line
@@ -111,6 +115,7 @@ function workersFromHerdr(text, session, leadPrefix = 'lead-', opts = {}) {
   }
   if (!Array.isArray(list)) return null;
   const prefix = String(leadPrefix || '').toLowerCase();
+  const talk = talkPrefixOf(opts);
   let root;
   const rootOnce = () => {
     if (root === undefined) {
@@ -136,7 +141,9 @@ function workersFromHerdr(text, session, leadPrefix = 'lead-', opts = {}) {
     if (!a || typeof a !== 'object') return false;
     const status = String(a.agent_status == null ? '' : a.agent_status).toLowerCase();
     if (!LIVE_WORKER.has(status) && !(status === 'unknown' && unknownLive(a))) return false;
-    if (prefix && String(a.name == null ? '' : a.name).toLowerCase().startsWith(prefix)) return false;
+    const name = String(a.name == null ? '' : a.name).toLowerCase();
+    if (prefix && name.startsWith(prefix)) return false;
+    if (talk && name.startsWith(talk)) return false; // an interlocutor tab is the owner's conversation, not a worker
     return !(a.agent_session && a.agent_session.value === session);
   }).length;
 }
@@ -233,10 +240,10 @@ function liveWorkers(session, leadPrefix, log = () => {}, opts = {}) {
 function hostWorkers(session, leadPrefix, log = () => {}, opts = {}) {
   const env = opts.env || process.env;
   // the root of a worker's report, asked only when a row with an unknown status needs it
-  const herdrOpts = { root: () => opts.root || require('./root.cjs').projectRoot(process.cwd()) };
+  const herdrOpts = { root: () => opts.root || require('./root.cjs').projectRoot(process.cwd()), talkPrefix: opts.talkPrefix };
   try {
     if (env.GHORC_CAPACITY_HC_JSON !== undefined) {
-      const n = backend.workersFromHc(env.GHORC_CAPACITY_HC_JSON, env.HC_TERMINAL_ID, leadPrefix);
+      const n = backend.workersFromHc(env.GHORC_CAPACITY_HC_JSON, env.HC_TERMINAL_ID, leadPrefix, talkPrefixOf(opts));
       if (n === null) log('hc ls: not the expected JSON');
       return n;
     }
@@ -250,7 +257,7 @@ function hostWorkers(session, leadPrefix, log = () => {}, opts = {}) {
     if (d.backend === 'hc') {
       const raw = backend.hcText(env, opts.exec);
       if (raw === null) return 0; // hc vanished from PATH: nothing to count
-      const n = backend.workersFromHc(raw, d.terminal, leadPrefix);
+      const n = backend.workersFromHc(raw, d.terminal, leadPrefix, talkPrefixOf(opts));
       if (n === null) log('hc ls: not the expected JSON');
       return n;
     }

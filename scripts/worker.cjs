@@ -420,7 +420,7 @@ function cmdSpawn(x, o) {
   if (Boolean(o.cwd) === Boolean(o.clone)) throw fail('bad-args', 'spawn needs exactly one of --cwd and --clone');
   const name = o.name;
   if (!c.isName(name)) throw fail('bad-name', `${JSON.stringify(name)} does not match ${c.NAME_RE}`);
-  const parsed = x.tabs().parseName(name, ts.leadPrefix);
+  const parsed = x.tabs().parseName(name, ts.leadPrefix, ts.talkPrefix);
   if (!parsed || !parsed.ok) throw fail('bad-name', `${name}: ${parsed && parsed.why}`);
   const role = o.role || parsed.role;
   if (!c.ROLES.includes(role)) throw fail('bad-args', `--role is one of ${c.ROLES.join(', ')}`);
@@ -486,7 +486,7 @@ function cmdSpawn(x, o) {
     const live = W.liveCount({ root: x.root, leadSession: x.session || undefined, leadPid: x.leadPid() || undefined, now: now0 });
     if (live >= ts.maxWorkers) throw fail('capacity', `tabs.maxWorkers is ${ts.maxWorkers} and ${live} workers are live`);
     if (isObj(cfg.capacity) && cfg.capacity.enabled === true) {
-      const n = x.deps.agentCount ? x.deps.agentCount() : require('./lib/capacity.cjs').liveWorkers(x.session, ts.leadPrefix);
+      const n = x.deps.agentCount ? x.deps.agentCount() : require('./lib/capacity.cjs').liveWorkers(x.session, ts.leadPrefix, undefined, { talkPrefix: ts.talkPrefix });
       const limit = require('./lib/capacity.cjs').settings(cfg).agents;
       if (Number.isInteger(n) && n >= limit) throw fail('capacity', `capacity.agents is ${limit} and ${n} agents run on this machine`);
     }
