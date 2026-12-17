@@ -15,7 +15,7 @@ if (process.argv.includes('--help')) {
     'tabs-guard.cjs: hook for PreToolUse(Bash|PowerShell), UserPromptSubmit, SessionStart (startup, resume) and Stop; the lead only ' +
       '(no agent_id, not GHORC_ROLE=worker) and only with tabs.enabled (default true). ' +
       'PreToolUse denies `herdr tab create`, `herdr agent start` and `hc run` that break the tab policy: name <pkg>-<kind> (worker) or ' +
-      'capacity.leadNamePrefix + name (lead), a letter first then [a-z0-9-], 32 characters at most; herdr tab create needs --workspace (the own one), --no-focus and --cwd inside the project; the lead may not create, close or start in another workspace (the own workspace is read from this session\'s row in herdr agent list, else HERDR_PANE_ID / HERDR_WORKSPACE_ID);  GHORC_ROLE on the tab; --model alias, --effort, ' +
+      'capacity.leadNamePrefix + name (lead), capacity.interlocutorNamePrefix (default talk-) + name with GHORC_ROLE=interlocutor on herdr tab create (an interlocutor: not counted, never flagged), a letter first then [a-z0-9-], 32 characters at most; herdr tab create needs --workspace (the own one), --no-focus and --cwd inside the project; the lead may not create, close or start in another workspace (the own workspace is read from this session\'s row in herdr agent list, else HERDR_PANE_ID / HERDR_WORKSPACE_ID);  GHORC_ROLE on the tab; --model alias, --effort, ' +
       '`herdr pane run|send-text` text with a newline, a double quote or a backtick (judged on the decoded argument); a text send (pane run|send-text, send-keys of more than single keys) to a pane whose row in a fresh herdr agent list is blocked (single keys and unknown are allowed); ' +
       '-n equal to the tab name, worker.permissionArgs / handoff.candidatePermissionArgs; no live name twice; at most tabs.maxWorkers agent workers; ' +
       '--outlive-parent for full/runner/train. `worker.cjs spawn` is checked the same way (--model, --effort, --name), and a raw start of a worker by tmux, wezterm cli, wtcli, wt or a warp:// URI is denied with the worker.cjs form. The workers started through worker.cjs are judged from their registration and status files on every host (BLOCKED, FINISHED, NORESULT, STALLED, OVERTIME, GONE) and count in tabs.maxWorkers. The reason shows the corrected form. Internal errors and unreadable lists allow the command. ' +
@@ -139,7 +139,7 @@ run((input) => {
       list,
       clones,
       // the registered workers hold names and slots like tabs do (B-13)
-      registered: tabs.readRegistered({ root, session, env: process.env, leadPrefix: s.leadPrefix }),
+      registered: tabs.readRegistered({ root, session, env: process.env, leadPrefix: s.leadPrefix, talkPrefix: s.talkPrefix }),
     });
     if (reason) {
       deny(reason);
@@ -157,6 +157,7 @@ run((input) => {
         root,
         self: String(process.env.HC_TERMINAL_ID || '').trim(),
         leadPrefix: s.leadPrefix,
+        talkPrefix: s.talkPrefix,
         workspace: () => tabs.ownWorkspace(process.env, list('herdr'), session),
         clones,
       }),
@@ -170,7 +171,7 @@ run((input) => {
   const live = tabs.readLive(process.env, cwd, undefined, session);
   // the registered workers are judged from their files on every host, file mode included (G-d): no host list is no reason to stay silent
   const now = Date.now();
-  const regs = tabs.readRegistered({ root, session, env: process.env, now, leadPrefix: s.leadPrefix });
+  const regs = tabs.readRegistered({ root, session, env: process.env, now, leadPrefix: s.leadPrefix, talkPrefix: s.talkPrefix });
   if (!live && !regs.length) {
     if (clonesText) out({ hookSpecificOutput: { hookEventName: event, additionalContext: clonesText } });
     return;

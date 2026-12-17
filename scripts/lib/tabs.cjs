@@ -24,10 +24,11 @@ const KINDS_BY_LENGTH =[...AGENT_KINDS, ...LONG_KINDS].sort((a, b) => b.length -
 const PKG = /^[a-z0-9][a-z0-9-]*$/;
 
 const POLICY_TEXT =
-  `a tab name starts with a lowercase letter, then [a-z0-9-], at most ${MAX_NAME} characters in all: a worker is <pkg>-<kind> (kind: ${AGENT_KINDS.join(', ')}; long-lived: ${LONG_KINDS.join(', ')}), a lead starts with the lead prefix`;
+  `a tab name starts with a lowercase letter, then [a-z0-9-], at most ${MAX_NAME} characters in all: a worker is <pkg>-<kind> (kind: ${AGENT_KINDS.join(', ')}; long-lived: ${LONG_KINDS.join(', ')}), a lead starts with the lead prefix, an interlocutor with the interlocutor prefix (capacity.interlocutorNamePrefix, default talk-; empty turns it off)`;
 
-// parseName(name, leadPrefix) -> { ok: true, role: 'lead'|'worker', kind, pkg, long } | { ok: false, why }
-function parseName(name, leadPrefix = 'lead-') {
+// parseName(name, leadPrefix, talkPrefix) -> { ok: true, role: 'lead'|'interlocutor'|'worker', kind, pkg, long } | { ok: false, why }
+// The lead prefix is judged first, then the interlocutor prefix (capacity.interlocutorNamePrefix; '' turns it off). An omitted talkPrefix is the default.
+function parseName(name, leadPrefix = 'lead-', talkPrefix = 'talk-') {
   const n = String(name == null ? '' : name);
   if (!n) return { ok: false, why: 'empty' };
   if (n.length > MAX_NAME) return { ok: false, why: `longer than ${MAX_NAME} characters` };
@@ -36,6 +37,10 @@ function parseName(name, leadPrefix = 'lead-') {
   const prefix = String(leadPrefix == null ? '' : leadPrefix).toLowerCase();
   if (prefix && n.startsWith(prefix)) {
     return n.length > prefix.length ? { ok: true, role: 'lead', kind: 'lead', pkg: n.slice(prefix.length), long: true } : { ok: false, why: `nothing after the lead prefix "${prefix}"` };
+  }
+  const talk = String(talkPrefix == null ? '' : talkPrefix).toLowerCase();
+  if (talk && n.startsWith(talk)) {
+    return n.length > talk.length ? { ok: true, role: 'interlocutor', kind: 'interlocutor', pkg: n.slice(talk.length), long: true } : { ok: false, why: `nothing after the interlocutor prefix "${talk}"` };
   }
   for (const kind of KINDS_BY_LENGTH) {
     if (n.endsWith(`-${kind}`)) {
@@ -53,6 +58,8 @@ function settings(cfg) {
   const bool = (v, d) => (typeof v === 'boolean' ? v : d);
   const strs = (v, d) => (Array.isArray(v) && v.every((x) => typeof x === 'string') ? v : d);
   const lead = (cfg && cfg.capacity && typeof cfg.capacity.leadNamePrefix === 'string' && cfg.capacity.leadNamePrefix) || 'lead-';
+  // '' is a real value here (it turns the interlocutor tab off); only a wrong type falls back to the default
+  const talk = cfg && cfg.capacity && typeof cfg.capacity.interlocutorNamePrefix === 'string' ? cfg.capacity.interlocutorNamePrefix : 'talk-';
   const iso = (cfg && cfg.isolation && typeof cfg.isolation === 'object' && !Array.isArray(cfg.isolation) && cfg.isolation) || {};
   // worker clones need the profile (same predicate as clone.cloneOn && profile.profileOn; lib/clone.cjs is loaded only for a start,
   // the SessionStart line and a lead command that names a clone)
@@ -66,6 +73,7 @@ function settings(cfg) {
     notify: bool(t.notify, true),
     devCommands: Array.isArray(t.devCommands) ? t.devCommands.filter((x) => typeof x === 'string' && x) : [],
     leadPrefix: lead.toLowerCase(),
+    talkPrefix: talk.toLowerCase(),
     workerPerm: strs(cfg && cfg.worker && cfg.worker.permissionArgs, []),
     leadPerm: strs(cfg && cfg.handoff && cfg.handoff.candidatePermissionArgs, []),
     // isolation.workerProfile (same predicate as profile.profileOn; lib/profile.cjs is loaded only when this is true)
@@ -1232,19 +1240,19 @@ const inWorkspace = (e, workspace) => {
 };
 
 // The project's worker tabs: entries with a policy-valid worker name; herdr by workspace (when known) and cwd, hc by parent or cwd.
-function inventory(entries, kind, { root, self, leadPrefix, workspace, clones }) {
+function inventory(entries, kind, { root, self, leadPrefix, talkPrefix, workspace, clones }) {
   return entries
     .filter((e) => kind !== 'herdr' || inWorkspace(e, workspace))
-    .map((e) => ({ ...e, parsed: parseName(String(e.name).toLowerCase(), leadPrefix) })) // names compare case-insensitively here; the policy is for new starts
+    .map((e) => ({ ...e, parsed: parseName(String(e.name).toLowerCase(), leadPrefix, talkPrefix) })) // names compare case-insensitively here; the policy is for new starts
     .filter((e) => e.parsed.ok && e.parsed.role === 'worker')
     .filter((e) => (kind === 'hc' ? Boolean(self && e.parent === self) || belongs(e.cwd, root, clones) : belongs(e.cwd, root, clones)));
 }
 
 // Live agents in this workspace and project whose names are not valid for the policy (this session's own tab is never one).
-function badNames(entries, kind, { root, self, session, leadPrefix, workspace, clones }) {
+function badNames(entries, kind, { root, self, session, leadPrefix, talkPrefix, workspace, clones }) {
   return entries
     .filter((e) => (kind === 'hc' ? Boolean(e.agent) && e.address !== self && ((Boolean(self) && e.parent === self) || belongs(e.cwd, root, clones)) : inWorkspace(e, workspace) && belongs(e.cwd, root, clones) && !(session && e.session === session)))
-    .filter((e) => !parseName(String(e.name).toLowerCase(), leadPrefix).ok);
+    .filter((e) => !parseName(String(e.name).toLowerCase(), leadPrefix, talkPrefix).ok);
 }
 
 // The own herdr workspace. First the row of this session in the live list (entries, matched by session id): a pane the owner
@@ -1270,9 +1278,10 @@ const ENV_EXAMPLE = process.platform === 'win32' ? '"C:\\Program Files\\Git\\usr
 // a blanked quoted value is shown as "...", the blanked prompt (the last word) as "<task>"
 const show = (tokens) => tokens.map((t, i) => (t === '""' ? (i === tokens.length - 1 ? '"<task>"' : '"..."') : t)).join(' ');
 
-function suggestName(label, role) {
+function suggestName(label, role, talkPrefix = 'talk-') {
   const s = String(label == null ? '' : label).toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').slice(0, MAX_NAME);
-  return s && parseName(s, role === 'lead' ? 'lead-' : '').ok ? s : role === 'lead' ? 'lead-<name>' : '<pkg>-<kind>';
+  const talk = role === 'interlocutor' && talkPrefix ? talkPrefix : '';
+  return s && parseName(s, role === 'lead' ? 'lead-' : '', talk).ok ? s : role === 'lead' ? 'lead-<name>' : talk ? `${talk}<name>` : '<pkg>-<kind>';
 }
 
 // Violations of the claude arguments (model alias, effort, -n equal to the tab name, permission args) and the fixed list.
@@ -1292,15 +1301,16 @@ const ROLE_ROW = {
   'log-reader': ['haiku', 'medium'],
   'finding-verifier': ['opus', 'max'],
 };
-function roleRow(name, leadPrefix) {
-  const p = name ? parseName(String(name).toLowerCase(), leadPrefix) : null;
+// An interlocutor starts on the row of the lead (the owner talks to it like to a lead); its permission args are the worker's.
+function roleRow(name, leadPrefix, talkPrefix) {
+  const p = name ? parseName(String(name).toLowerCase(), leadPrefix, talkPrefix) : null;
   if (!p || !p.ok) return ['sonnet', 'medium'];
-  return ROLE_ROW[p.role === 'lead' ? 'lead' : p.kind] || ['sonnet', 'medium'];
+  return ROLE_ROW[p.role === 'lead' || p.role === 'interlocutor' ? 'lead' : p.kind] || ['sonnet', 'medium'];
 }
 
-function checkClaudeArgs(args, name, cmp, permArgs, v, leadPrefix = 'lead-') {
+function checkClaudeArgs(args, name, cmp, permArgs, v, leadPrefix = 'lead-', talkPrefix = 'talk-') {
   const fixed = args.slice();
-  const [rowModel, rowEffort] = roleRow(name, leadPrefix);
+  const [rowModel, rowEffort] = roleRow(name, leadPrefix, talkPrefix);
   const val = (names) => {
     for (let i = 0; i < args.length; i++) {
       const t = args[i];
@@ -1352,8 +1362,8 @@ function checkClaudeArgs(args, name, cmp, permArgs, v, leadPrefix = 'lead-') {
   return [...fixed.filter((t) => t !== '""'), ...prompt];
 }
 
-function nameViolation(name, leadPrefix, what) {
-  const p = parseName(name, leadPrefix);
+function nameViolation(name, leadPrefix, what, talkPrefix) {
+  const p = parseName(name, leadPrefix, talkPrefix);
   return p.ok ? null : `${what} "${name}" is not allowed (${p.why}); ${POLICY_TEXT} (${leadPrefix}<name>)`;
 }
 
@@ -2521,7 +2531,7 @@ function checkClone(p, ctx, v, name, cwds, msys = false) {
     const lib = cloneLib();
     const plugin = profileLib().pluginRoot();
     const D = slashes(lib.clonesDir(ctx.root));
-    const pn = name ? parseName(name, s.leadPrefix) : null;
+    const pn = name ? parseName(name, s.leadPrefix, s.talkPrefix) : null;
     const role = pn && pn.ok && pn.role === 'worker' && !pn.long && s.cloneRoles.includes(pn.kind);
     const C = `${D}/${name || '<n>'}`;
     out.C = C;
@@ -2563,6 +2573,34 @@ function checkClone(p, ctx, v, name, cwds, msys = false) {
     v.push(`clone: the clone registry could not be read (${err && err.message}), so the start is refused.`);
   }
   return out;
+}
+
+// The --env values of a tab create, quotes read: from the decoded one-line form when it has as many --env options as the blanked
+// words (cmd.cjs blanks quoted text, so "GHORC_ROLE=interlocutor" is `""` there), else the blanked values.
+function tabEnvVals(p, ctx) {
+  const blanked = optVals(p.opts, '--env').map((o) => o.value);
+  const c = canonicalTabCreate(ctx.command || '', ctx.powershell);
+  if (c) {
+    const dd = c.words.indexOf('--');
+    const dec = optVals(scan(c.words, 3, dd < 0 ? c.words.length : dd, HERDR_VALUE_OPTS).opts, '--env').map((o) => o.value);
+    if (dec.length === blanked.length) return dec;
+  }
+  return blanked;
+}
+// The role a NAME=value word sets, as lib/role.cjs reads it (case-insensitive name, simple quotes off, spaces trimmed):
+// null when the word is not GHORC_ROLE, { value } the lower-case role word, { value: null } when the name or the value is a variable,
+// a substitution or blanked quoted text (the word could be GHORC_ROLE=anything).
+function roleWord(w) {
+  const s = w === undefined ? null : String(w);
+  if (s === null) return null;
+  const eq = s.indexOf('=');
+  const name = eq < 0 ? s : s.slice(0, eq);
+  const hidden = /[$`%"'(){}\\]/;
+  if (eq < 0 || hidden.test(name)) return eq < 0 && !hidden.test(name) ? null : { value: null };
+  if (!/^GHORC_ROLE$/i.test(name)) return null;
+  const rest = s.slice(eq + 1);
+  if (/[$`%(){}\\]/.test(rest)) return { value: null };
+  return { value: rest.replace(/["']/g, '').trim().toLowerCase() };
 }
 
 // The --cwd values of a start: tab create from the decoded one-line form (else the blanked words), hc run from the decoded
@@ -2607,7 +2645,7 @@ function checkParsed(p, ctx) {
   const kind = p.type === 'hc-run' ? 'hc' : 'herdr';
   const closeHint = kind === 'hc' ? 'hc kill <name>; hc rm <name>' : 'herdr tab close <tab_id> (tab_id from its herdr agent list row)';
   const roleOf = (name) => {
-    const parsed = parseName(name, s.leadPrefix);
+    const parsed = parseName(name, s.leadPrefix, s.talkPrefix);
     return parsed.ok ? parsed.role : 'worker';
   };
   const ownWs = String(ctx.workspace || '').toLowerCase();
@@ -2620,7 +2658,7 @@ function checkParsed(p, ctx) {
   // a valid name: not used by a live tab, and room for one more agent worker
   const LIVE = require('./hosts/contract.cjs').LIVE_STATES;
   const dupAndLimit = (name) => {
-    const parsed = parseName(name, s.leadPrefix);
+    const parsed = parseName(name, s.leadPrefix, s.talkPrefix);
     // this session's own tab is neither a duplicate nor a worker (the second handoff of a lead named lead-next starts lead-next again)
     const own = (e) => (kind === 'hc' ? Boolean(ctx.self) && e.address === ctx.self : Boolean(ctx.session) && e.session === ctx.session);
     const all = ctx.list(kind);
@@ -2634,7 +2672,7 @@ function checkParsed(p, ctx) {
       v.push(`name ${name} is already used by a live tab: pick another name, or close the old tab first (${kind === 'hc' ? `hc kill ${name}; hc rm ${name}` : `herdr tab close ${(dup && dup.tab) || '<tab_id>'}`})`);
     } else if (parsed.role === 'worker' && !parsed.long && entries) {
       const regKeys = new Set((ctx.registered || []).map((r) => r.key));
-      const inv = inventory(entries, kind, { root: ctx.root, self: ctx.self, leadPrefix: s.leadPrefix, workspace: ownWs, clones: ctx.clones }).filter((e) => !e.parsed.long && !regKeys.has(e.name.toLowerCase()));
+      const inv = inventory(entries, kind, { root: ctx.root, self: ctx.self, leadPrefix: s.leadPrefix, talkPrefix: s.talkPrefix, workspace: ownWs, clones: ctx.clones }).filter((e) => !e.parsed.long && !regKeys.has(e.name.toLowerCase()));
       const held = regs.filter((r) => !r.long);
       const n = inv.length + held.length + ctx.pending.filter((x) => x.agent).length;
       if (n >= s.maxWorkers) {
@@ -2651,26 +2689,48 @@ function checkParsed(p, ctx) {
     const label = labels.length ? labels[0] : null;
     const envs = optVals(p.opts, '--env');
     let valid = false;
+    let roleReplaced = false; // a wrong GHORC_ROLE word of the corrected form was replaced in place, so no second one is added
     let cloneRes = null;
     if (!label) {
       v.push('--label is missing: every tab is named, --label <pkg>-<kind> for a worker or --label <lead prefix><name> for a lead');
       tk.splice(p.at, 0, '--label', '<pkg>-<kind>');
       if (!envs.some((o) => /^GHORC_ROLE=/i.test(o.value || ''))) tail.push('--env', 'GHORC_ROLE=worker');
     } else if (!unknownValue(label.value)) {
-      const bad = nameViolation(label.value, s.leadPrefix, '--label');
+      const bad = nameViolation(label.value, s.leadPrefix, '--label', s.talkPrefix);
       const role = roleOf(label.value);
       if (bad) {
         v.push(bad);
-        const sug = suggestName(label.value, role);
+        const sug = suggestName(label.value, role, s.talkPrefix);
         if (label.inline) tk[label.i] = `--label=${sug}`;
         else tk[label.i + 1] = sug;
       }
       // a long-lived command tab (full, runner, train) runs a command, not a Claude session: it needs no role
-      const pn = parseName(label.value, s.leadPrefix);
+      const pn = parseName(label.value, s.leadPrefix, s.talkPrefix);
       const needsRole = !(pn.ok && pn.role === 'worker' && pn.long);
       const hasRole = !needsRole || envs.some((o) => /^GHORC_ROLE=/i.test(o.value || '') && o.value.slice(11).toLowerCase() === role);
+      const envVals = tabEnvVals(p, ctx); // quotes read: --env "GHORC_ROLE=interlocutor" is the same word as without them
       if (!bad && !hasRole && !envs.some((o) => unknownValue(o.value))) {
-        v.push(`a ${role} tab needs --env GHORC_ROLE=${role} on herdr tab create (a variable set in front of herdr agent start never reaches the session)`);
+        v.push(`${role === 'interlocutor' ? 'an' : 'a'} ${role} tab needs --env GHORC_ROLE=${role} on herdr tab create (a variable set in front of herdr agent start never reaches the session)`);
+        // the corrected form of an interlocutor carries the role once: a wrong GHORC_ROLE value is replaced, not doubled
+        if (role === 'interlocutor') {
+          for (const o of envs) {
+            if (!/^GHORC_ROLE=/i.test(o.value || '')) continue;
+            tk[o.inline ? o.i : o.i + 1] = o.inline ? `--env=GHORC_ROLE=${role}` : `GHORC_ROLE=${role}`;
+            roleReplaced = true;
+          }
+        }
+      }
+      // GHORC_ROLE=interlocutor belongs to the tab named with the interlocutor prefix alone (with the prefix off, to none); on any other
+      // tab a GHORC_ROLE value that cannot be read (quoted text the guard cannot see, a variable, a substitution) could be it
+      const roleBad = envs.map((o, k) => ({ o, w: roleWord(envVals[k]) })).filter((x) => x.w && (x.w.value === null || x.w.value === 'interlocutor'));
+      if (!bad && role !== 'interlocutor' && roleBad.length) {
+        const only = `${s.talkPrefix ? `${s.talkPrefix}<name>` : '(none: capacity.interlocutorNamePrefix is empty, so interlocutor tabs are off)'}`;
+        if (roleBad.some((x) => x.w.value === 'interlocutor')) v.push(`GHORC_ROLE=interlocutor is only for a tab named ${only}; ${label.value} is a ${role} tab: use --env GHORC_ROLE=${role}`);
+        if (roleBad.some((x) => x.w.value === null)) v.push(`the --env value of GHORC_ROLE cannot be read (a variable, a substitution or text the guard cannot see), and GHORC_ROLE=interlocutor is only for a tab named ${only}; ${label.value} is a ${role} tab: write --env GHORC_ROLE=${role} in plain text`);
+        for (const { o } of roleBad) {
+          tk[o.inline ? o.i : o.i + 1] = o.inline ? `--env=GHORC_ROLE=${role}` : `GHORC_ROLE=${role}`;
+          roleReplaced = true;
+        }
       }
       // the worker clone (isolation.clone): K-1..K-3 come before the profile words, they are the ones the lead acts on first
       if (s.clone && !bad) {
@@ -2684,7 +2744,7 @@ function checkParsed(p, ctx) {
         tail.push(...prof.tail);
         if (prof.drop.size) tk.splice(0, tk.length, ...tk.filter((_, k) => !prof.drop.has(k)));
       }
-      if (v.length && !hasRole && !(prof && prof.tail.includes(`GHORC_ROLE=${role}`))) tail.push('--env', `GHORC_ROLE=${role}`);
+      if (v.length && !hasRole && !roleReplaced && !(prof && prof.tail.includes(`GHORC_ROLE=${role}`))) tail.push('--env', `GHORC_ROLE=${role}`);
       valid = !bad;
     }
     // the own workspace and the owner's focus
@@ -2729,7 +2789,7 @@ function checkParsed(p, ctx) {
     if (!p.name) v.push('the agent name is missing: herdr agent start <pkg>-<kind> --kind claude --pane <pane> -- <claude args>');
     else if (!unknownValue(p.name.t)) {
       name = p.name.t;
-      const bad = nameViolation(name, s.leadPrefix, 'agent name');
+      const bad = nameViolation(name, s.leadPrefix, 'agent name', s.talkPrefix);
       if (bad) {
         v.push(bad);
         name = suggestName(name, 'worker');
@@ -2746,11 +2806,11 @@ function checkParsed(p, ctx) {
     // with the profile on, a worker name is a worker start whatever else the line says: without --kind claude (or with another kind)
     // herdr may still start claude from the words after `--`, and the guard cannot tell, so the line is judged as a claude start and
     // refused with D-9 (no recorded tab for the start as written: the nearest text); a missing --pane has D-9 anyway
-    const workerStart = Boolean(s.profile) && roleOf(name) === 'worker' && !(known && parseName(name, s.leadPrefix).long);
+    const workerStart = Boolean(s.profile) && roleOf(name) === 'worker' && !(known && parseName(name, s.leadPrefix, s.talkPrefix).long);
     if (isClaude || workerStart) {
       const before = v.length;
       let shift = 0; // tokens inserted in front of `--` in the corrected form
-      let fixedArgs = checkClaudeArgs(p.args, name, known, known ? (roleOf(name) === 'lead' ? s.leadPerm : s.workerPerm) : s.workerPerm, v, s.leadPrefix);
+      let fixedArgs = checkClaudeArgs(p.args, name, known, known ? (roleOf(name) === 'lead' ? s.leadPerm : s.workerPerm) : s.workerPerm, v, s.leadPrefix, s.talkPrefix);
       if (workerStart) {
         const prof = checkProfile(p, ctx, v, fixedArgs, known ? name : null);
         if (prof.args) fixedArgs = prof.args;
@@ -2805,7 +2865,7 @@ function checkParsed(p, ctx) {
       inserts.push('--name', '<pkg>-<kind>');
     } else if (!unknownValue(nm.value)) {
       name = nm.value;
-      const bad = nameViolation(name, s.leadPrefix, '--name');
+      const bad = nameViolation(name, s.leadPrefix, '--name', s.talkPrefix);
       if (bad) {
         v.push(bad);
         name = suggestName(name, 'worker');
@@ -2813,7 +2873,7 @@ function checkParsed(p, ctx) {
         else tk[nm.i + 1] = name;
       } else known = true;
     }
-    const parsed = known ? parseName(name, s.leadPrefix) : null;
+    const parsed = known ? parseName(name, s.leadPrefix, s.talkPrefix) : null;
     const role = parsed ? parsed.role : 'worker';
     if (parsed && parsed.long && parsed.role === 'worker' && !p.opts.some((o) => o.name === '--outlive-parent')) {
       v.push(`${name} is a long-lived tab (kind ${parsed.kind}): start it with --outlive-parent, otherwise closing the lead kills it`);
@@ -2843,8 +2903,24 @@ function checkParsed(p, ctx) {
       if ((name !== null || !nm) && !p.assigns.some((a) => /^GHORC_ROLE=/i.test(a.t) && a.t.slice(11).toLowerCase() === role)) {
         v.push(`GHORC_ROLE=${role} is missing in front of claude (hc run has no --env): env GHORC_ROLE=${role} claude ...`);
         envRole = role;
+        // the corrected form of an interlocutor carries the role once: a wrong GHORC_ROLE word is replaced, not put behind a second one
+        if (role === 'interlocutor' && p.assigns.some((a) => /^GHORC_ROLE=/i.test(a.t))) {
+          for (const a of p.assigns) if (/^GHORC_ROLE=/i.test(a.t)) tk[a.i] = `GHORC_ROLE=${role}`;
+          envRole = null;
+        }
       }
-      fixedArgs = checkClaudeArgs(p.args, name, known, role === 'lead' ? s.leadPerm : s.workerPerm, v, s.leadPrefix);
+      // GHORC_ROLE=interlocutor belongs to the tab named with the interlocutor prefix alone (with the prefix off, to none)
+      // (the words are read decoded, so GHORC_ROLE="interlocutor" behind a right GHORC_ROLE=worker is seen; one that cannot be read is refused)
+      const dec = decodedPartner(p, ctx);
+      const roleBad = p.assigns.map((a) => ({ a, w: roleWord(dec && dec.tokens[a.i] !== undefined ? dec.tokens[a.i] : a.t) })).filter((x) => x.w && (x.w.value === null || x.w.value === 'interlocutor'));
+      if (role !== 'interlocutor' && roleBad.length) {
+        const only = s.talkPrefix ? `${s.talkPrefix}<name>` : '(none: capacity.interlocutorNamePrefix is empty, so interlocutor tabs are off)';
+        if (roleBad.some((x) => x.w.value === 'interlocutor')) v.push(`GHORC_ROLE=interlocutor is only for a tab named ${only}; use GHORC_ROLE=${role}`);
+        if (roleBad.some((x) => x.w.value === null)) v.push(`the GHORC_ROLE value in front of claude cannot be read (a variable, a substitution or text the guard cannot see), and GHORC_ROLE=interlocutor is only for a tab named ${only}; write GHORC_ROLE=${role} in plain text`);
+        for (const { a } of roleBad) tk[a.i] = `GHORC_ROLE=${role}`;
+        envRole = null;
+      }
+      fixedArgs = checkClaudeArgs(p.args, name, known, role === 'lead' ? s.leadPerm : s.workerPerm, v, s.leadPrefix, s.talkPrefix);
       // the worker profile: claude words, environment words and the start state (a lead or a long-lived tab gets none of it)
       if (s.profile && role === 'worker' && !(parsed && parsed.long)) {
         prof = checkProfile(p, ctx, v, fixedArgs);
@@ -3046,7 +3122,7 @@ function workerSpawnLines(words, s) {
   if (effort !== undefined) args.push('--effort', effort);
   if (name !== undefined) args.push('--name', name);
   const raw = [];
-  checkClaudeArgs(args, shownName, true, [], raw, s.leadPrefix);
+  checkClaudeArgs(args, shownName, true, [], raw, s.leadPrefix, s.talkPrefix);
   for (const x of raw) {
     if (/^-n /.test(x)) continue;
     v.push(x);
@@ -3054,11 +3130,11 @@ function workerSpawnLines(words, s) {
   if (name === undefined) {
     v.push(`--name is missing: pass --name <pkg>-<kind> for a worker, or --name ${s.leadPrefix}<name> with --role lead`);
   } else if (shownName !== null) {
-    const bad = nameViolation(shownName, s.leadPrefix, '--name');
+    const bad = nameViolation(shownName, s.leadPrefix, '--name', s.talkPrefix);
     if (bad) v.push(bad);
     else {
-      const p = parseName(shownName, s.leadPrefix);
-      if (p.role !== role) v.push(`--name ${shownName} is a ${p.role} name but --role is ${role}`);
+      const p = parseName(shownName, s.leadPrefix, s.talkPrefix);
+      if (p.role !== role) v.push(`--name ${shownName} is ${p.role === 'interlocutor' ? 'an' : 'a'} ${p.role} name but --role is ${role}`);
     }
   }
   return v;
@@ -3326,7 +3402,7 @@ function taskNames(command, powershell, list, ctx = {}) {
     const all = list('herdr');
     const same = (a) => (a.pane && a.pane.toLowerCase() === low) || (a.name && a.name.toLowerCase() === low);
     const ws = String(typeof ctx.workspace === 'function' ? ctx.workspace() : ctx.workspace || '').toLowerCase();
-    const mine = all ? inventory(all, 'herdr', { root: ctx.root, self: ctx.self, leadPrefix: ctx.leadPrefix, workspace: ws, clones: ctx.clones }).find(same) : null;
+    const mine = all ? inventory(all, 'herdr', { root: ctx.root, self: ctx.self, leadPrefix: ctx.leadPrefix, talkPrefix: ctx.talkPrefix, workspace: ws, clones: ctx.clones }).find(same) : null;
     if (mine) add(mine.name);
     else if (!target.includes(':') && !(all && all.some(same))) add(target);
   };
@@ -3387,8 +3463,8 @@ function profileTabNames(command, powershell, s) {
   for (const p of parseCommand(command, powershell)) {
     if (p.type !== 'tab-create') continue;
     const l = optVals(p.opts, '--label')[0];
-    if (!l || unknownValue(l.value) || nameViolation(l.value, s.leadPrefix, '--label')) continue;
-    const pn = parseName(l.value, s.leadPrefix);
+    if (!l || unknownValue(l.value) || nameViolation(l.value, s.leadPrefix, '--label', s.talkPrefix)) continue;
+    const pn = parseName(l.value, s.leadPrefix, s.talkPrefix);
     if (pn.ok && pn.role === 'worker' && !pn.long && !out.includes(l.value.toLowerCase())) out.push(l.value.toLowerCase());
   }
   return out;
@@ -3430,7 +3506,7 @@ function evaluate(live, prevState, now, { root, s, workspace = '', session = '',
   const ws = String(workspace || '').toLowerCase();
   const regKeys = new Set(regs.map((r) => r.key));
   // a worker with a registration is judged by it alone: its tab in the host list would be a second, contradicting reading
-  const inv = inventory(live.entries, live.kind, { root, self: live.self, leadPrefix: s.leadPrefix, workspace: ws, clones }).filter((e) => !regKeys.has(e.name.toLowerCase()));
+  const inv = inventory(live.entries, live.kind, { root, self: live.self, leadPrefix: s.leadPrefix, talkPrefix: s.talkPrefix, workspace: ws, clones }).filter((e) => !regKeys.has(e.name.toLowerCase()));
   const state = { workers: {} };
   const rows = [];
   const toNotify = [];
@@ -3590,8 +3666,8 @@ function evaluate(live, prevState, now, { root, s, workspace = '', session = '',
   }
   lines.push(...goneLines);
   // live agents of this workspace and project whose names break the policy are not workers to the guard; say so
-  for (const e of badNames(live.entries, live.kind, { root, self: live.self, session, leadPrefix: s.leadPrefix, workspace: ws, clones })) {
-    const why = parseName(String(e.name).toLowerCase(), s.leadPrefix).why;
+  for (const e of badNames(live.entries, live.kind, { root, self: live.self, session, leadPrefix: s.leadPrefix, talkPrefix: s.talkPrefix, workspace: ws, clones })) {
+    const why = parseName(String(e.name).toLowerCase(), s.leadPrefix, s.talkPrefix).why;
     lines.push(`tabs BADNAME: ${e.name ? JSON.stringify(e.name) : '(no name)'} (${e.status || '?'}) breaks the tab naming policy (${why}), so it is neither counted nor watched: rename it or close it`);
   }
   // a worker seen before that left the list without a fresh result line: its tab was closed or its session ended. Only a name
@@ -3603,7 +3679,7 @@ function evaluate(live, prevState, now, { root, s, workspace = '', session = '',
   if (!hasHost && Object.keys(goneOld).length) state.gone = { ...goneOld };
   for (const [key, w] of Object.entries(hasHost ? { ...goneOld, ...(prevState.workers || {}) } : {})) {
     if (listed.has(key) || !w || typeof w !== 'object' || typeof w.firstSeen !== 'number') continue;
-    if (parseName(key, s.leadPrefix).long) continue;
+    if (parseName(key, s.leadPrefix, s.talkPrefix).long) continue;
     const res = resultLine(root, key, s.outbox);
     if (res && res.mtimeMs >= freshSince(w.firstSeen, typeof taskedOld[key] === 'number' ? taskedOld[key] : 0)) continue;
     state.gone = { ...(state.gone || {}), [key]: w };
@@ -3651,7 +3727,7 @@ function markStopped(state, stopNew) {
 // older than a day is dropped. Scope: this lead's session or pid (a /clear keeps the pid) in this root. Never throws.
 const REG_GONE = ['dead', 'gone', 'host-gone', 'never_started'];
 const REG_KEEP_MS = 24 * 3600 * 1000;
-function readRegistered({ root, session = '', leadPid, now = Date.now(), env = process.env, leadPrefix = 'lead-' } = {}) {
+function readRegistered({ root, session = '', leadPid, now = Date.now(), env = process.env, leadPrefix = 'lead-', talkPrefix = 'talk-' } = {}) {
   try {
     const w = require('./workers.cjs');
     const c = require('./hosts/contract.cjs');
@@ -3669,7 +3745,7 @@ function readRegistered({ root, session = '', leadPid, now = Date.now(), env = p
       };
       const state = w.effectiveState({ reg, status, launch, ended, now, waitedMs: now - (Number(reg.spawned_at) || 0), alive, inHostList: null, hostDown: false });
       if (!c.LIVE_STATES.includes(state) && !(REG_GONE.includes(state) && now - (Number(reg.spawned_at) || 0) < REG_KEEP_MS)) continue;
-      const p = parseName(reg.name, leadPrefix);
+      const p = parseName(reg.name, leadPrefix, talkPrefix);
       out.push({ reg, name: reg.name, key: String(reg.name).toLowerCase(), state, status, fresh: w.freshResult(reg), quiet: w.quietFor(status, now), long: reg.role === 'lead' || (p.ok && p.long) });
     }
     return out;

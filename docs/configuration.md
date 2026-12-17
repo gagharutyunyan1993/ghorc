@@ -105,7 +105,8 @@ Since 1.0.0 every key below is part of the stable surface ([stability.md](stabil
     "weeklyCapPct": 0,
     "agentsOverPace": 0,
     "idleMarker": "Idle:",
-    "leadNamePrefix": "lead-"
+    "leadNamePrefix": "lead-",
+    "interlocutorNamePrefix": "talk-"
   },
   "git": { "guard": false, "protectedBranches": ["main", "master"] },
   "ciRetry": { "enabled": false, "freeRetries": 1, "hardCap": 3, "windowHours": 24 },
@@ -478,7 +479,10 @@ what is in flight, and Stop no longer raises the "machine underloaded" block. Bo
 on a stale value, see [hooks.md](hooks.md#capacity-guardcjs)). Each is 0..100 and, when non-zero, they must climb:
 `weeklyAgentsStepPct` <= `weeklyNoNewPct` <= `weeklyCapPct`; a violation is a config error. `idleMarker` (`Idle:`):
 a line starting with it and a reason lets the turn end. `leadNamePrefix` (`lead-`): herdr panes and hc terminals with this name
-prefix are lead sessions and are not counted as workers (empty: none excluded).
+prefix are lead sessions and are not counted as workers (empty: none excluded). `interlocutorNamePrefix` (`talk-`): the name prefix of
+the tab of a second session of the owner (`GHORC_ROLE=interlocutor`). The tabs guard lets a lead open such a tab (`herdr tab create --label talk-<x>
+--env GHORC_ROLE=interlocutor ...`), and neither the tabs guard nor the capacity count treats it as a worker: it takes no slot of
+`tabs.maxWorkers` or `capacity.agents` and is never flagged. An empty value turns it off: no interlocutor tab can be opened, and a `talk-*` tab is a bad name like any other.
 
 ### git
 The git guard (`scripts/git-guard.cjs`, [hooks.md](hooks.md#git-guardcjs)). Off by default; `/ghorc:setup` item
@@ -533,7 +537,7 @@ as `off`; a value in another case, or with spaces around it, is unknown and stat
   not before `herdr agent start` (it would not reach the session); with `hc run` (no `--env`) put `env GHORC_ROLE=worker`
   in front of the program. `lead` switches on the strict mode (`leadNoMedia`, `heavyGuard.requireLeadEnv`) and is the sure way to make a session a lead for
   `handoff.stickyOnCompact`. `interlocutor` marks a second session of the owner: a worker for every hook, except that
-  one `herdr pane run|send-keys|send-text` command is allowed to it ([hooks.md](hooks.md#heavy-check-guardcjs)). The
+  one `herdr pane run|send-keys|send-text` command is allowed to it ([hooks.md](hooks.md#heavy-check-guardcjs)). A lead opens its tab with a name that starts with `capacity.interlocutorNamePrefix` (see [with-herdr.md](with-herdr.md)). The
   value is trimmed and lowercased (`Worker` is `worker`).
 - `GHORC_ROLE`, `GHORC_WORKER_UUID`, `GHORC_TMP`: `worker.cjs spawn` sets them for the worker (role, its
   registration, the lead's tmp directory so its hooks write into the same `<tmp>/workers/`); not set by hand.
