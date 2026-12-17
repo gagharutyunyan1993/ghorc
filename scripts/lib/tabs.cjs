@@ -2575,6 +2575,34 @@ function checkClone(p, ctx, v, name, cwds, msys = false) {
   return out;
 }
 
+// The --env values of a tab create, quotes read: from the decoded one-line form when it has as many --env options as the blanked
+// words (cmd.cjs blanks quoted text, so "GHORC_ROLE=interlocutor" is `""` there), else the blanked values.
+function tabEnvVals(p, ctx) {
+  const blanked = optVals(p.opts, '--env').map((o) => o.value);
+  const c = canonicalTabCreate(ctx.command || '', ctx.powershell);
+  if (c) {
+    const dd = c.words.indexOf('--');
+    const dec = optVals(scan(c.words, 3, dd < 0 ? c.words.length : dd, HERDR_VALUE_OPTS).opts, '--env').map((o) => o.value);
+    if (dec.length === blanked.length) return dec;
+  }
+  return blanked;
+}
+// The role a NAME=value word sets, as lib/role.cjs reads it (case-insensitive name, simple quotes off, spaces trimmed):
+// null when the word is not GHORC_ROLE, { value } the lower-case role word, { value: null } when the name or the value is a variable,
+// a substitution or blanked quoted text (the word could be GHORC_ROLE=anything).
+function roleWord(w) {
+  const s = w === undefined ? null : String(w);
+  if (s === null) return null;
+  const eq = s.indexOf('=');
+  const name = eq < 0 ? s : s.slice(0, eq);
+  const hidden = /[$`%"'(){}\\]/;
+  if (eq < 0 || hidden.test(name)) return eq < 0 && !hidden.test(name) ? null : { value: null };
+  if (!/^GHORC_ROLE$/i.test(name)) return null;
+  const rest = s.slice(eq + 1);
+  if (/[$`%(){}\\]/.test(rest)) return { value: null };
+  return { value: rest.replace(/["']/g, '').trim().toLowerCase() };
+}
+
 // The --cwd values of a start: tab create from the decoded one-line form (else the blanked words), hc run from the decoded
 // reading of the same start. -> { vals, msys }
 function startCwds(p, ctx) {
@@ -2680,6 +2708,7 @@ function checkParsed(p, ctx) {
       const pn = parseName(label.value, s.leadPrefix, s.talkPrefix);
       const needsRole = !(pn.ok && pn.role === 'worker' && pn.long);
       const hasRole = !needsRole || envs.some((o) => /^GHORC_ROLE=/i.test(o.value || '') && o.value.slice(11).toLowerCase() === role);
+      const envVals = tabEnvVals(p, ctx); // quotes read: --env "GHORC_ROLE=interlocutor" is the same word as without them
       if (!bad && !hasRole && !envs.some((o) => unknownValue(o.value))) {
         v.push(`${role === 'interlocutor' ? 'an' : 'a'} ${role} tab needs --env GHORC_ROLE=${role} on herdr tab create (a variable set in front of herdr agent start never reaches the session)`);
         // the corrected form of an interlocutor carries the role once: a wrong GHORC_ROLE value is replaced, not doubled
@@ -2691,11 +2720,14 @@ function checkParsed(p, ctx) {
           }
         }
       }
-      // GHORC_ROLE=interlocutor belongs to the tab named with the interlocutor prefix alone (with the prefix off, to none)
-      if (!bad && role !== 'interlocutor' && envs.some((o) => /^GHORC_ROLE=interlocutor$/i.test(o.value || ''))) {
-        v.push(`GHORC_ROLE=interlocutor is only for a tab named ${s.talkPrefix ? `${s.talkPrefix}<name>` : '(none: capacity.interlocutorNamePrefix is empty, so interlocutor tabs are off)'}; ${label.value} is a ${role} tab: use --env GHORC_ROLE=${role}`);
-        for (const o of envs) {
-          if (!/^GHORC_ROLE=interlocutor$/i.test(o.value || '')) continue;
+      // GHORC_ROLE=interlocutor belongs to the tab named with the interlocutor prefix alone (with the prefix off, to none); on any other
+      // tab a GHORC_ROLE value that cannot be read (quoted text the guard cannot see, a variable, a substitution) could be it
+      const roleBad = envs.map((o, k) => ({ o, w: roleWord(envVals[k]) })).filter((x) => x.w && (x.w.value === null || x.w.value === 'interlocutor'));
+      if (!bad && role !== 'interlocutor' && roleBad.length) {
+        const only = `${s.talkPrefix ? `${s.talkPrefix}<name>` : '(none: capacity.interlocutorNamePrefix is empty, so interlocutor tabs are off)'}`;
+        if (roleBad.some((x) => x.w.value === 'interlocutor')) v.push(`GHORC_ROLE=interlocutor is only for a tab named ${only}; ${label.value} is a ${role} tab: use --env GHORC_ROLE=${role}`);
+        if (roleBad.some((x) => x.w.value === null)) v.push(`the --env value of GHORC_ROLE cannot be read (a variable, a substitution or text the guard cannot see), and GHORC_ROLE=interlocutor is only for a tab named ${only}; ${label.value} is a ${role} tab: write --env GHORC_ROLE=${role} in plain text`);
+        for (const { o } of roleBad) {
           tk[o.inline ? o.i : o.i + 1] = o.inline ? `--env=GHORC_ROLE=${role}` : `GHORC_ROLE=${role}`;
           roleReplaced = true;
         }
@@ -2878,9 +2910,14 @@ function checkParsed(p, ctx) {
         }
       }
       // GHORC_ROLE=interlocutor belongs to the tab named with the interlocutor prefix alone (with the prefix off, to none)
-      if (role !== 'interlocutor' && p.assigns.some((a) => /^GHORC_ROLE=interlocutor$/i.test(a.t))) {
-        v.push(`GHORC_ROLE=interlocutor is only for a tab named ${s.talkPrefix ? `${s.talkPrefix}<name>` : '(none: capacity.interlocutorNamePrefix is empty, so interlocutor tabs are off)'}; use GHORC_ROLE=${role}`);
-        for (const a of p.assigns) if (/^GHORC_ROLE=interlocutor$/i.test(a.t)) tk[a.i] = `GHORC_ROLE=${role}`;
+      // (the words are read decoded, so GHORC_ROLE="interlocutor" behind a right GHORC_ROLE=worker is seen; one that cannot be read is refused)
+      const dec = decodedPartner(p, ctx);
+      const roleBad = p.assigns.map((a) => ({ a, w: roleWord(dec && dec.tokens[a.i] !== undefined ? dec.tokens[a.i] : a.t) })).filter((x) => x.w && (x.w.value === null || x.w.value === 'interlocutor'));
+      if (role !== 'interlocutor' && roleBad.length) {
+        const only = s.talkPrefix ? `${s.talkPrefix}<name>` : '(none: capacity.interlocutorNamePrefix is empty, so interlocutor tabs are off)';
+        if (roleBad.some((x) => x.w.value === 'interlocutor')) v.push(`GHORC_ROLE=interlocutor is only for a tab named ${only}; use GHORC_ROLE=${role}`);
+        if (roleBad.some((x) => x.w.value === null)) v.push(`the GHORC_ROLE value in front of claude cannot be read (a variable, a substitution or text the guard cannot see), and GHORC_ROLE=interlocutor is only for a tab named ${only}; write GHORC_ROLE=${role} in plain text`);
+        for (const { a } of roleBad) tk[a.i] = `GHORC_ROLE=${role}`;
         envRole = null;
       }
       fixedArgs = checkClaudeArgs(p.args, name, known, role === 'lead' ? s.leadPerm : s.workerPerm, v, s.leadPrefix, s.talkPrefix);
@@ -3097,7 +3134,7 @@ function workerSpawnLines(words, s) {
     if (bad) v.push(bad);
     else {
       const p = parseName(shownName, s.leadPrefix, s.talkPrefix);
-      if (p.role !== role) v.push(`--name ${shownName} is a ${p.role} name but --role is ${role}`);
+      if (p.role !== role) v.push(`--name ${shownName} is ${p.role === 'interlocutor' ? 'an' : 'a'} ${p.role} name but --role is ${role}`);
     }
   }
   return v;
