@@ -124,7 +124,8 @@
     "weeklyAgentsStepPct": 0,
     "weeklyNoNewPct": 0,
     "idleMarker": "Idle:",
-    "leadNamePrefix": "lead-"
+    "leadNamePrefix": "lead-",
+    "interlocutorNamePrefix": "talk-"
   },
   "git": {
     "guard": false,

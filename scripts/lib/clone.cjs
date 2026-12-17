@@ -52,11 +52,12 @@ const limits = (cfg) => ({
 
 // A worker name (not a lead) whose kind is in isolation.cloneRoles. Does not look at isolation.clone itself.
 function isCloneWorker(cfg, name, leadPrefix) {
-  const p = require('./tabs.cjs').parseName(name, leadPrefix === undefined ? 'lead-' : leadPrefix);
+  const p = require('./tabs.cjs').parseName(name, leadPrefix === undefined ? 'lead-' : leadPrefix, talkPrefixOf(cfg));
   return !!(p && p.ok && p.role === 'worker' && cloneRoles(cfg).includes(p.kind));
 }
 
 const leadPrefixOf = (cfg) => (cfg && isObj(cfg.capacity) && typeof cfg.capacity.leadNamePrefix === 'string' && cfg.capacity.leadNamePrefix) || 'lead-';
+const talkPrefixOf = (cfg) => (cfg && isObj(cfg.capacity) && typeof cfg.capacity.interlocutorNamePrefix === 'string' ? cfg.capacity.interlocutorNamePrefix : 'talk-'); // '' is off
 
 // D: used in its realpath form once it exists.
 function clonesDir(root) {
@@ -636,7 +637,7 @@ function prepare(root, cfg, opts = {}) {
   const profile = require('./profile.cjs');
   const prob = profile.pathProblem(root);
   if (prob) return refuse(prob);
-  const parsed = require('./tabs.cjs').parseName(name, leadPrefixOf(cfg));
+  const parsed = require('./tabs.cjs').parseName(name, leadPrefixOf(cfg), talkPrefixOf(cfg));
   const roles = cloneRoles(cfg);
   if (!parsed || !parsed.ok || parsed.role !== 'worker' || !roles.includes(parsed.kind)) return refuse(C[3](name, roles.join(', ')));
   const ver = gitVersion();

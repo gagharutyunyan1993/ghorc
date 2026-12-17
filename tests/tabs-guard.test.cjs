@@ -1492,3 +1492,146 @@ test('F6: quoted and braced spellings of a write into <tmp>/workers/ are denied 
   assert.equal(cmd.matches('echo x > "${GHORC_TMP}/other/a.json"', cmd.BUILTIN_SUBAGENT_DENY), false);
   assert.equal(cmd.matches('cat ${GHORC_TMP}/workers/a.json', cmd.BUILTIN_SUBAGENT_DENY), false, 'reading is fine');
 });
+
+// ---- the interlocutor tab (capacity.interlocutorNamePrefix, default talk-) ----
+test('interlocutor: parseName reads the prefix after the lead prefix, a bare prefix and the off switch', () => {
+  const x = tabs.parseName('talk-vids', 'lead-', 'talk-');
+  assert.deepEqual({ ok: x.ok, role: x.role, kind: x.kind, pkg: x.pkg, long: x.long }, { ok: true, role: 'interlocutor', kind: 'interlocutor', pkg: 'vids', long: true });
+  assert.equal(tabs.parseName('talk-', 'lead-', 'talk-').ok, false);
+  assert.match(tabs.parseName('talk-', 'lead-', 'talk-').why, /nothing after the interlocutor prefix "talk-"/);
+  assert.equal(tabs.parseName('talk-vids', 'lead-', '').ok, false, 'an empty prefix turns it off');
+  assert.equal(tabs.parseName('chat-vids', 'lead-', 'chat-').role, 'interlocutor');
+  assert.equal(tabs.parseName('talk-vids', 'talk-', 'talk-').role, 'lead', 'the lead prefix is judged first');
+  assert.equal(tabs.parseName('a1-implementer', 'lead-', 'talk-').role, 'worker');
+  assert.equal(tabs.parseName('Talk-vids', 'lead-', 'talk-').ok, false, 'the name rule still holds');
+  // the settings: default, own value, empty, wrong type
+  assert.equal(tabs.settings({}).talkPrefix, 'talk-');
+  assert.equal(tabs.settings({ capacity: { interlocutorNamePrefix: 'Chat-' } }).talkPrefix, 'chat-');
+  assert.equal(tabs.settings({ capacity: { interlocutorNamePrefix: '' } }).talkPrefix, '');
+  assert.equal(tabs.settings({ capacity: { interlocutorNamePrefix: 5 } }).talkPrefix, 'talk-');
+});
+
+test('interlocutor: herdr tab create passes with the role env and is refused without it or with another role', () => {
+  const p = project();
+  allowed(pre(p, TAB('talk-vids', 'interlocutor')));
+  allowed(pre(p, `herdr tab create --label=talk-vids --cwd=. --env=GHORC_ROLE=interlocutor --workspace=$HERDR_WORKSPACE_ID --no-focus`));
+  for (const role of [null, 'worker', 'lead']) {
+    const r = pre(p, TAB('talk-vids', role));
+    assert.ok(denied(r), String(role));
+    assert.match(reasonOf(r), /an interlocutor tab needs --env GHORC_ROLE=interlocutor on herdr tab create/);
+    const fixed = /Corrected form: (.*)/.exec(reasonOf(r))[1];
+    assert.match(fixed, /--label talk-vids /);
+    assert.equal(fixed.match(/GHORC_ROLE=/g).length, 1, `${role}: the role stands once in ${fixed}`);
+    assert.match(fixed, /--env GHORC_ROLE=interlocutor/);
+  }
+  // the corrected form passes
+  allowed(pre(p, 'herdr tab create --label talk-vids --cwd . --env GHORC_ROLE=interlocutor --workspace "$HERDR_WORKSPACE_ID" --no-focus'));
+  // a bare prefix is no name
+  assert.match(reasonOf(pre(p, TAB('talk-', 'interlocutor'))), /--label "talk-" is not allowed/);
+});
+
+test('interlocutor: GHORC_ROLE=interlocutor on any other name is refused', () => {
+  const p = project();
+  for (const label of ['a1-implementer', 'lead-next', 'a-full', 'a-runner']) {
+    const r = pre(p, TAB(label, 'interlocutor'));
+    assert.ok(denied(r), label);
+    assert.match(reasonOf(r), /GHORC_ROLE=interlocutor is only for a tab named talk-<name>/);
+  }
+  // a second GHORC_ROLE behind a right one does not smuggle it in
+  assert.ok(denied(pre(p, `${TAB('a1-implementer', 'worker')} --env GHORC_ROLE=interlocutor`)));
+  const fix = /Corrected form: (.*)/.exec(reasonOf(pre(p, TAB('a1-implementer', 'interlocutor'))))[1];
+  assert.doesNotMatch(fix, /interlocutor/);
+  assert.match(fix, /--env GHORC_ROLE=worker/);
+  // the talk prefix off (empty): talk-vids is no name, and the role stays refused everywhere
+  const off = project({}, { capacity: { interlocutorNamePrefix: '' } });
+  assert.match(reasonOf(pre(off, TAB('talk-vids', 'interlocutor'))), /--label "talk-vids" is not allowed/);
+  assert.match(reasonOf(pre(off, TAB('a1-implementer', 'interlocutor'))), /capacity\.interlocutorNamePrefix is empty/);
+  // an own prefix from the config
+  const own = project({}, { capacity: { interlocutorNamePrefix: 'chat-' } });
+  allowed(pre(own, TAB('chat-vids', 'interlocutor')));
+  assert.ok(denied(pre(own, TAB('talk-vids', 'interlocutor'))));
+});
+
+test('interlocutor: herdr agent start takes the lead row for model and effort and the worker permission args', () => {
+  const p = project({}, { worker: { permissionArgs: ['--permission-mode', 'acceptEdits'] }, handoff: { candidatePermissionArgs: ['--dangerously-skip-permissions'] } });
+  const good = `${ARGS} -n talk-vids --permission-mode acceptEdits`;
+  allowed(pre(p, START('talk-vids', good)));
+  allowed(pre(p, `herdr agent start talk-vids --pane w1:p1 --kind claude -- ${good}`));
+  // the lead's permission args are not the interlocutor's
+  assert.ok(denied(pre(p, START('talk-vids', `${ARGS} -n talk-vids --dangerously-skip-permissions`))));
+  const noPerm = pre(p, START('talk-vids', `${ARGS} -n talk-vids`));
+  assert.match(reasonOf(noPerm), /permission arguments are missing: --permission-mode acceptEdits/);
+  // model and effort missing: the corrected form carries the lead row (opus medium)
+  const bare = pre(p, START('talk-vids', '--permission-mode acceptEdits'));
+  assert.ok(denied(bare));
+  assert.match(reasonOf(bare), /Corrected form: .*--model opus .*--effort medium/);
+  assert.match(reasonOf(bare), /-n talk-vids is missing/);
+  assert.match(reasonOf(pre(p, START('talk-vids', `--model claude-opus-5-5 --effort medium -n talk-vids --permission-mode acceptEdits`))), /--model claude-opus-5-5 is not an alias/);
+  assert.match(reasonOf(pre(p, START('talk-vids', `${ARGS} -n other --permission-mode acceptEdits`))), /-n other differs from the tab name talk-vids/);
+  // a bare prefix is no name
+  assert.ok(denied(pre(p, START('talk-', good))));
+});
+
+test('interlocutor: hc run takes the role env and refuses another role', () => {
+  const p = project();
+  const good = `${ARGS} -n talk-vids ${PERM}`;
+  allowed(pre(p, HC('talk-vids', 'interlocutor', good)));
+  for (const role of [null, 'worker']) {
+    const r = pre(p, HC('talk-vids', role, good));
+    assert.ok(denied(r), String(role));
+    assert.match(reasonOf(r), /GHORC_ROLE=interlocutor is missing in front of claude/);
+    const fixed = /Corrected form: (.*)/.exec(reasonOf(r))[1];
+    assert.equal(fixed.match(/GHORC_ROLE=/g).length, 1, fixed);
+    assert.match(fixed, /GHORC_ROLE=interlocutor claude/);
+  }
+  const other = pre(p, HC('a-implementer', 'interlocutor', `${ARGS} -n a-implementer ${PERM}`));
+  assert.ok(denied(other));
+  assert.match(reasonOf(other), /GHORC_ROLE=interlocutor is only for a tab named talk-<name>/);
+  assert.ok(denied(pre(p, HC('lead-next', 'interlocutor', `${ARGS} -n lead-next ${PERM}`))));
+  assert.ok(denied(pre(p, `hc run --bg --name a-implementer --cwd . env GHORC_ROLE=worker GHORC_ROLE=interlocutor claude ${ARGS} -n a-implementer ${PERM} "do it"`)));
+});
+
+test('interlocutor: a talk-* tab holds no slot, takes no flag and is no BADNAME', () => {
+  const p = project({ maxWorkers: 1 });
+  const talk = agent('talk-vids', 'working', p.cwd, { pane_id: 'w4:p3', tab_id: 'w4:t3' });
+  const list = hdr([talk]);
+  const env = { GHORC_CAPACITY_HERDR_JSON: list, GHORC_TABS_NOTIFY_LOG: path.join(p.cwd, 'notify.log') };
+  // the one worker slot is still free
+  allowed(pre(p, TAB('a1-implementer', 'worker'), { env }));
+  // a name used by the live talk tab is used
+  assert.match(reasonOf(pre(p, TAB('talk-vids', 'interlocutor'), { env })), /name talk-vids is already used by a live tab/);
+  // the report: no count line, no flag, no BADNAME, whatever its status and age
+  seedOld(p, { 'talk-vids': 'idle' }, 300);
+  for (const status of ['working', 'idle', 'blocked', 'done']) {
+    const r = mon(p, 'UserPromptSubmit', { ...env, GHORC_CAPACITY_HERDR_JSON: hdr([agent('talk-vids', status, p.cwd, { pane_id: 'w4:p3' })]) });
+    assert.equal(r.out.trim(), '', `${status}: ${r.out}`);
+  }
+  // Stop does not block on it, and it is not GONE after it leaves the list
+  assert.equal(blocks(mon(p, 'Stop', env)), false);
+  const gone = mon(p, 'UserPromptSubmit', { ...env, GHORC_CAPACITY_HERDR_JSON: NONE });
+  assert.equal(gone.out.trim(), '', gone.out);
+  // beside real workers it is not counted: one worker, maxWorkers 1, no OVER_LIMIT
+  const two = hdr([talk, agent('a1-implementer', 'working', p.cwd, { pane_id: 'w4:p1' })]);
+  const q = mon(p, 'UserPromptSubmit', { ...env, GHORC_CAPACITY_HERDR_JSON: two });
+  assert.equal(ctx(q).split('\n')[0], 'tabs: 1 live (a1-implementer working 0m)');
+  assert.doesNotMatch(ctx(q), /OVER_LIMIT|talk-vids/);
+  // with the prefix off the same tab is a BADNAME, as any name outside the policy
+  const off = project({}, { capacity: { interlocutorNamePrefix: '' } });
+  const o = mon(off, 'UserPromptSubmit', { GHORC_CAPACITY_HERDR_JSON: hdr([agent('talk-vids', 'working', off.cwd)]) });
+  assert.match(ctx(o), /^tabs BADNAME: "talk-vids" \(working\)/m);
+});
+
+test('interlocutor: the worker spawn check names it, it is no worker.cjs role', () => {
+  const s = tabs.settings({});
+  const r = tabs.checkWorkerCommand('node scripts/worker.cjs spawn --name talk-vids --model opus --effort medium --cwd . --brief b.md', { s });
+  assert.match(r || '', /--name talk-vids is a interlocutor name but --role is worker/);
+});
+
+test('interlocutor: a long-lived tab with the interlocutor role is refused and its corrected form drops it', () => {
+  const p = project();
+  const r = pre(p, TAB('a-runner', 'interlocutor'));
+  assert.ok(denied(r));
+  const fixed = /Corrected form: (.*)/.exec(reasonOf(r))[1];
+  assert.doesNotMatch(fixed, /interlocutor/);
+  allowed(pre(p, fixed));
+});

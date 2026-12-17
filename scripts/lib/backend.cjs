@@ -253,8 +253,8 @@ const isYes = (v) => /^(?:yes|true|1)$/i.test(String(v == null ? '' : v).trim())
 // --- workers --------------------------------------------------------------------------------------------------------
 // hc: `hc ls` (JSON when piped) lists { terminals: [{ address, name?, parent?, state, status?, ... }] }. A worker is a live
 // terminal that reports working or blocked, has a parent (a top-level terminal is a session the owner started: a lead),
-// has a name not starting with the lead prefix and is not this terminal. null when the text is not that JSON.
-function workersFromHc(text, self, leadPrefix = 'lead-') {
+// has a name not starting with the lead prefix or the interlocutor prefix and is not this terminal. null when the text is not that JSON.
+function workersFromHc(text, self, leadPrefix = 'lead-', talkPrefix = 'talk-') {
   let list;
   try {
     list = JSON.parse(text).terminals;
@@ -263,6 +263,7 @@ function workersFromHc(text, self, leadPrefix = 'lead-') {
   }
   if (!Array.isArray(list)) return null;
   const prefix = String(leadPrefix || '').toLowerCase();
+  const talk = String(talkPrefix == null ? '' : talkPrefix).toLowerCase(); // an interlocutor is the owner's conversation, not a worker
   const me = String(self || '').trim();
   return list.filter((t) => {
     if (!t || typeof t !== 'object') return false;
@@ -270,6 +271,7 @@ function workersFromHc(text, self, leadPrefix = 'lead-') {
     if (!LIVE_WORKER.has(String(t.status == null ? '' : t.status).toLowerCase())) return false;
     if (!t.parent) return false;
     if (prefix && String(t.name == null ? '' : t.name).toLowerCase().startsWith(prefix)) return false;
+    if (talk && String(t.name == null ? '' : t.name).toLowerCase().startsWith(talk)) return false;
     return !(me && t.address === me);
   }).length;
 }

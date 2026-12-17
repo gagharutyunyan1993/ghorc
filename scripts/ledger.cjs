@@ -279,7 +279,7 @@ function modelMatches(req, res) {
 // session name (`-n p3-implementer` -> implementer, `-n lead-x` -> lead), else from GHORC_ROLE at start. A readable
 // transcript is priced now (it may have grown since the snapshot); a cleaned-up one falls back to the newest SessionEnd
 // snapshot. Message ids are deduplicated across sessions, oldest first, so a resumed session is not counted twice.
-function computeSessions(lines, leadPrefix) {
+function computeSessions(lines, leadPrefix, talkPrefix) {
   const by = new Map();
   for (const l of lines) {
     if ((l.kind !== 'session' && l.kind !== 'sessionEnd') || typeof l.session !== 'string') continue;
@@ -296,7 +296,7 @@ function computeSessions(lines, leadPrefix) {
       const t = live || s.end;
       if (!t) return null;
       const name = typeof t.title === 'string' ? t.title.toLowerCase() : '';
-      const p = name ? require('./lib/tabs.cjs').parseName(name, leadPrefix) : null;
+      const p = name ? require('./lib/tabs.cjs').parseName(name, leadPrefix, talkPrefix) : null;
       const kind = p && p.ok ? (p.role === 'lead' ? 'lead' : p.kind) : (s.start && s.start.role) || 'lead';
       const models = Array.isArray(t.models) && t.models.length ? t.models.join('+') : '-';
       return { kind, models, tokens: t.tokens && t.tokens.total, cost: numOrNull(t.cost), unpriced: numOrNull(t.unpriced) || 0, live: Boolean(live) };
@@ -324,7 +324,7 @@ function computeSessions(lines, leadPrefix) {
   };
 }
 
-function compute(lines, leadPrefix = 'lead-') {
+function compute(lines, leadPrefix = 'lead-', talkPrefix = 'talk-') {
   const verdicts = lines.filter((l) => l.kind === 'verdict');
   const done = new Map();
   for (const l of lines) if (l.kind === 'done' && l.agentId) done.set(l.agentId, l);
@@ -388,7 +388,7 @@ function compute(lines, leadPrefix = 'lead-') {
   const causes = {};
   for (const v of verdicts) if (v.cause) causes[v.cause] = (causes[v.cause] || 0) + 1;
   const costTotal = sumOrNull(calls.map((c) => c.cost));
-  const ses = computeSessions(lines, leadPrefix);
+  const ses = computeSessions(lines, leadPrefix, talkPrefix);
   return {
     ...ses,
     costTotalAll: sumOrNull([costTotal, ses.sessionsCostTotal]),
@@ -472,12 +472,15 @@ function modeReport(args) {
     return;
   }
   let leadPrefix = 'lead-';
+  let talkPrefix = 'talk-';
   try {
-    leadPrefix = require('./lib/tabs.cjs').settings(load(process.cwd())).leadPrefix;
+    const ts = require('./lib/tabs.cjs').settings(load(process.cwd()));
+    leadPrefix = ts.leadPrefix;
+    talkPrefix = ts.talkPrefix;
   } catch {
     /* the default prefix */
   }
-  const r = compute(lines, leadPrefix);
+  const r = compute(lines, leadPrefix, talkPrefix);
   console.log(json ? JSON.stringify(r) : format(r));
 }
 

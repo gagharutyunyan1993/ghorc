@@ -93,7 +93,7 @@ run((input) => {
       let own = fromTasks;
       if (fromTasks === null) own = mine;
       else if (cap.otherAgentTaskInFlight(input.background_tasks)) own = Math.max(fromTasks, mine);
-      const workers = cap.liveWorkers(session, s.leadNamePrefix, log, { exec: cachedExec(session) });
+      const workers = cap.liveWorkers(session, s.leadNamePrefix, log, { exec: cachedExec(session), talkPrefix: s.interlocutorNamePrefix });
       const reason = cap.stopDecision(input, s, {
         agents: workers === null ? null : own + workers,
         workers: workers || 0,
@@ -107,7 +107,7 @@ run((input) => {
 
     // UserPromptSubmit
     const own = cap.readLedger(ledgerFile).filter((e) => e.session === session).length;
-    const workers = cap.liveWorkers(session, s.leadNamePrefix, log, { exec: cachedExec(session) });
+    const workers = cap.liveWorkers(session, s.leadNamePrefix, log, { exec: cachedExec(session), talkPrefix: s.interlocutorNamePrefix });
     const line = cap.promptLine(s, {
       agents: workers === null ? null : own + workers,
       workers: workers || 0,
