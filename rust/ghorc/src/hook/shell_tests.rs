@@ -114,6 +114,8 @@ fn p3_new_and_kept_forms() {
         "ghorc reports --args t.json",
         "ghorc wake done --outcome act --reason x",
         "ghorc wake_done --args w.json",
+        "ghorc clear --probe",
+        "ghorc.exe --json clear --storm a1",
         "ghorc fact --project p --branch b --kind ci --state failed",
         "ghorc.exe fact --args f.json",
         "bash -c \"ghorc reports --take\"",
