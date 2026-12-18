@@ -367,34 +367,51 @@ test('scrub: tmux gets env -u for the lead\'s Claude variables on spawn and on r
   assert.equal(w.calls.find((x) => x[0] === 'spawn')[1].argv[0], 'claude');
 });
 
-test('spawn on herdr names the pane, the folder and the session to ghorc expect, also after agent_not_ready; other hosts do not', () => {
-  const root = mkRoot();
-  fs.writeFileSync(path.join(root, 'brief.md'), 'x');
-  const spawnArgs = (n) => ['spawn', '--name', n, '--model', 'sonnet', '--effort', 'low', '--cwd', root, '--brief', path.join(root, 'brief.md')];
+test('spawn on herdr tells ghorc expect between tab create and agent start, so agent start does not meet the dialog; other hosts do not', () => {
+  const herdr = require('../scripts/lib/hosts/herdr.cjs').adapters.herdr;
+  const log = [];
+  let notReady = false;
+  // herdr itself is never run: its answers come from here.
+  const exec = (program, args, opts) => {
+    if (!/herdr/.test(program)) return fakeExec(program, args, opts);
+    const verb = args.slice(0, 2).join(' ');
+    log.push(verb);
+    if (verb === 'agent list') return JSON.stringify({ result: { agents: [{ agent_session: { value: 's1' }, workspace_id: 'w1', pane_id: 'w1:p1' }] } });
+    if (verb === 'tab create') return JSON.stringify({ result: { root_pane: { pane_id: 'w1:p7', tab_id: 'w1:t2' } } });
+    if (verb === 'agent start' && notReady) throw Object.assign(new Error('x'), { status: 1, stderr: 'agent_not_ready' });
+    return '';
+  };
   const said = [];
-  const expect = (exe, args) => said.push({ exe, args });
+  const expect = (exe, args) => {
+    log.push('expect');
+    said.push({ exe, args });
+  };
+  const hosts = { detect: () => ({ host: 'herdr', mode: c.HOST_MODE.herdr, verified: true, reason: '', caps: [], version: null }), get: () => herdr, remote: () => null };
   // One root each: tabs.maxWorkers counts the live workers of a project.
-  const other = () => { const d = mkRoot(); fs.writeFileSync(path.join(d, 'brief.md'), 'x'); return d; };
-  let uuid;
-  const h = stub('herdr');
-  h.ad.spawn = (ctx, spec) => { uuid = spec.uuid; return { ref: 'w1:p7|w1:t2|exp-implementer', title: spec.title, pane_pid: null }; };
-  let r = run(spawnArgs('exp-implementer'), { root, hosts: h.hosts, deps: { expect } });
+  const spawnIn = (n, h, deps) => {
+    const root = mkRoot();
+    fs.writeFileSync(path.join(root, 'brief.md'), 'x');
+    log.length = 0;
+    const r = run(['spawn', '--name', n, '--model', 'sonnet', '--effort', 'low', '--cwd', root, '--brief', path.join(root, 'brief.md')], { root, hosts: h, deps: { expect, exec, ...deps } });
+    return { ...r, root };
+  };
+  let r = spawnIn('exp-implementer', hosts);
   assert.equal(r.code, 0, r.err.join('\n'));
+  assert.deepEqual(log.filter((v) => v !== 'agent list'), ['tab create', 'pane wait-output', 'expect', 'agent start']);
   assert.equal(path.basename(said[0].exe), 'ghorc.exe');
-  assert.deepEqual(said[0].args, ['expect', '--pane', 'w1:p7', '--cwd', path.resolve(root), '--title', 'exp-implementer', '--session-id', uuid, '--ttl', '120']);
-  // The tab stands at a dialog: herdr gives up, the service is told all the same.
-  h.ad.spawn = () => { throw Object.assign(c.hostError('unsupported', 'agent_not_ready'), { ref: 'w1:p8|w1:t3|nr-implementer' }); };
-  r = run(spawnArgs('nr-implementer'), { root, hosts: h.hosts, deps: { expect } });
+  const uuid = W.findByName(r.root, 'exp-implementer').uuid;
+  assert.deepEqual(said[0].args, ['expect', '--pane', 'w1:p7', '--cwd', path.resolve(r.root), '--title', 'exp-implementer', '--session-id', uuid, '--ttl', '120']);
+  // herdr gives up all the same: the service has been told once, and only once.
+  notReady = true;
+  r = spawnIn('nr-implementer', hosts);
   assert.notEqual(r.code, 0);
   assert.equal(said.length, 2);
-  assert.equal(said[1].args[2], 'w1:p8');
+  notReady = false;
   // No service: the spawn goes on.
-  const g = stub('herdr');
-  r = run(spawnArgs('gone-implementer'), { root, hosts: g.hosts, deps: { expect: () => { throw new Error('no service'); } } });
+  r = spawnIn('gone-implementer', hosts, { expect: () => { throw new Error('no service'); } });
   assert.equal(r.code, 0, r.err.join('\n'));
   const t = stub('tmux');
-  const last = other();
-  r = run(spawnArgs('mux-implementer').map((a) => (a.startsWith(root) ? a.replace(root, last) : a)), { root: last, hosts: t.hosts, deps: { expect, platform: 'linux' } });
+  r = spawnIn('mux-implementer', t.hosts, { platform: 'linux' });
   assert.equal(r.code, 0, r.err.join('\n'));
   assert.equal(said.length, 2);
 });

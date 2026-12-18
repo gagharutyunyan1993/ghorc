@@ -125,6 +125,8 @@ function spawn(ctx, spec) {
     if (c.isHostError(e) && e.code === 'host-missing') throw e;
   }
   const ref = refOf(pane, tab, spec.name);
+  // The caller's word before claude runs: who names the pane later is too late for a dialog that stops `agent start`.
+  if (typeof spec.beforeStart === 'function') spec.beforeStart(pane);
   const start = run(ctx, ['agent', 'start', spec.name, '--kind', 'claude', '--pane', pane, '--', ...claudeArgs(spec.argv)], { timeoutMs: c.TIMING.hostSpawnMs });
   try {
     check(start, 'herdr agent start');
