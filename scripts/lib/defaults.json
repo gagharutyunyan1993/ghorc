@@ -4,6 +4,9 @@
     "full": ""
   },
   "heavyCommands": [],
+  "reactions": {
+    "review_cmd": []
+  },
   "readGuard": {
     "maxRepeat": 3,
     "maxImageBytes": 2097152,

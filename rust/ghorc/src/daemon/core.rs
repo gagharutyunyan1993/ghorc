@@ -366,7 +366,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             Ok(()) => match (!reads).then(may_control) {
                 Some(Err(who)) => Err(invalid(
                     format!(
-                        "{who} may only read (hello, get, list, status, logs, events, limits, reports): \
+                        "{who} may only read (hello, get, list, status, logs, events, limits, reports, fact_show): \
                          {name} is refused"
                     ),
                     "cmd",
@@ -489,6 +489,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             Command::Report(a) => self.report(now, a),
             Command::Reports(a) => self.reports_cmd(now, a),
             Command::WakeDone(a) => self.wake_done(now, a),
+            Command::Fact(a) => self.fact(now, a),
+            Command::FactShow(a) => self.fact_show(&a.id),
             Command::Limits(_) => self.limits(),
             Command::SetLimits(a) => self.set_limits(now, a),
             Command::SetScreen(a) => self.set_screen(a),

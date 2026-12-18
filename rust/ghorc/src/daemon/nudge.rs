@@ -774,6 +774,7 @@ pub mod tests {
             limit_runs: 0,
             stopped_ms: None,
             reported_ms: None,
+            done_ms: None,
             terminal: None,
         }
     }
@@ -913,8 +914,12 @@ pub mod tests {
     pub(crate) struct Idle;
 
     impl Executor for Idle {
-        fn start(&mut self, _: &RunRow, _: u64) -> std::result::Result<Launched, StartError> {
-            unreachable!()
+        fn start(&mut self, _: &RunRow, now: u64) -> std::result::Result<Launched, StartError> {
+            Ok(Launched {
+                pid: 1,
+                deadline_ms: now,
+                started_ms: None,
+            })
         }
         fn cancel(&mut self, _: &str, _: &str, _: u64) {}
     }

@@ -547,6 +547,7 @@ fn documents<S: Store>(make: Make<S>) {
         limit_runs: 0,
         stopped_ms: None,
         reported_ms: None,
+        done_ms: None,
         terminal: None,
     };
     s.atomic(|s| s.put_session(&row)).unwrap();

@@ -70,12 +70,18 @@ pub(super) fn pane_of<'a>(
     projects: &BTreeSet<String>,
 ) -> Option<&'a str> {
     let i = &s.info;
-    let gone = matches!(i.status, SessionStatus::Ended | SessionStatus::Lost);
-    let taken = (rows.iter()).any(|o| o.info.pane == i.pane && o.last_ms > s.last_ms);
     let named = (i.title.as_deref()).is_some_and(|t| PREFIXES.iter().any(|p| t.starts_with(p)));
     let ours = i.project.as_ref().is_some_and(|p| projects.contains(p));
+    live_pane(s, rows).filter(|_| named && ours)
+}
+
+/// The pane of a session, whatever it is called: not ended and not taken by a later one.
+pub(super) fn live_pane<'a>(s: &'a SessionRow, rows: &[SessionRow]) -> Option<&'a str> {
+    let i = &s.info;
+    let gone = matches!(i.status, SessionStatus::Ended | SessionStatus::Lost);
+    let taken = (rows.iter()).any(|o| o.info.pane == i.pane && o.last_ms > s.last_ms);
     // A pane id is an argument of herdr: it must not read as a flag.
-    (i.pane.as_deref()).filter(|p| named && ours && !gone && !taken && !p.starts_with('-'))
+    (i.pane.as_deref()).filter(|p| !gone && !taken && !p.starts_with('-'))
 }
 
 /// The text of the Telegram message, as one line that can be typed.
@@ -98,8 +104,8 @@ impl<S: Store, E: Executor> Core<S, E> {
     /// pairs is not bounded otherwise: a pair left out would be told again at the next round.
     fn keep_notices(&mut self, burning: &BTreeSet<&str>, sessions: &[SessionRow]) {
         self.notices.retain(|(alert, id), n| {
-            // A report line is `wake`'s to keep.
-            n.shown.kind == NudgeLineKind::Report
+            // Report and CI lines are kept by `wake` and `react`.
+            n.shown.kind != NudgeLineKind::Alert
                 || burning.contains(alert.as_str())
                     && sessions.iter().any(|s| s.info.session_id == *id)
         });
@@ -267,7 +273,7 @@ pub fn pass<S: Store, E: Executor>(
 }
 
 /// Tries the waiting lines, one into a pane at most, with the core unlocked. An alert line is
-/// given up after `TRIES`; a report line waits for as long as its lead works.
+/// given up after `TRIES`; a report or CI line waits for as long as its session works.
 pub(super) fn send<S: Store, E: Executor>(
     core: &Mutex<Core<S, E>>,
     herdr: &dyn Herdr,
@@ -281,7 +287,7 @@ pub(super) fn send<S: Store, E: Executor>(
     for w in waiting {
         let (mut n, (alert, session)) = (w.notice, w.key.clone());
         let pane = n.shown.pane.clone();
-        let report = n.shown.kind == NudgeLineKind::Report;
+        let kind = n.shown.kind;
         // Off: the line stays waiting, at no cost of a try.
         if !screen_act() {
             if n.shown.error.as_deref() != Some(OFF) {
@@ -302,7 +308,12 @@ pub(super) fn send<S: Store, E: Executor>(
             .is_some_and(|h| w.prompt_ms.is_some_and(|p| h.written > p));
         let upto = n.upto.clone();
         let mut before = || {
-            if report && let Err(e) = lock().wake_told(&alert, &session, &upto) {
+            let told = match kind {
+                NudgeLineKind::Report => lock().wake_told(&alert, &session, &upto),
+                NudgeLineKind::Ci => lock().ci_told(&alert),
+                _ => Ok(()),
+            };
+            if let Err(e) = told {
                 log(&format!("notice {alert}: {e}"));
             }
         };
@@ -329,7 +340,7 @@ pub(super) fn send<S: Store, E: Executor>(
             }
             Err(e) => {
                 n.shown.tries = n.shown.tries.saturating_add(1);
-                if !report && n.shown.tries >= TRIES {
+                if kind == NudgeLineKind::Alert && n.shown.tries >= TRIES {
                     n.shown.state = NudgeLineState::GaveUp;
                     log(&format!("{who} given up after {TRIES} tries: {e}"));
                 }

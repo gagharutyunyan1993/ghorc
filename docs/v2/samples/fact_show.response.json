@@ -1,0 +1,18 @@
+{
+  "proto": 1,
+  "id": "c-0021",
+  "ok": true,
+  "result": {
+    "id": "41",
+    "at": "2026-12-19T09:31:40.000Z",
+    "project": "demo",
+    "branch": "feature/login",
+    "head_sha": "64708a6f2b1c4d0e9a8b7c6d5e4f3a2b1c0d9e8f",
+    "kind": "ci",
+    "state": "failed",
+    "check": "test:unit",
+    "url": "https://ci.example.test/jobs/812",
+    "log_file": "D:/demo/ci/812.log",
+    "owner_title": "t50-implementer"
+  }
+}

@@ -7,6 +7,10 @@
   },
   "_comment_heavyCommands": "Regexes of commands subagents may not run, e.g. \"^npm\\s+run\\s+test:e2e\\b\". /ghorc:setup proposes them.",
   "heavyCommands": [],
+  "reactions": {
+    "_comment": "The service runs review_cmd for a branch head after its worker says done (v2). One argument each, no shell; {branch} and {sha} are whole arguments.",
+    "review_cmd": []
+  },
   "thresholds": {
     "_comment": "Lead context in tokens (enforced by the context guard hook): ctxPrepare - refresh STATE; ctxWarn - prepare the handoff (0 = ctxHandoff - 10000); ctxHandoff - handoff mode, hand the shift over.",
     "ctxPrepare": 235000,

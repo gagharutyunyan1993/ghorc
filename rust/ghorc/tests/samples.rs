@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-const COMMANDS: [&str; 20] = Command::NAMES;
+const COMMANDS: [&str; 22] = Command::NAMES;
 
 const ERRORS: [ErrorCode; 8] = [
     ErrorCode::VersionMismatch,
@@ -74,6 +74,8 @@ fn response_for(cmd: &str, name: &str, value: &Value) {
         "report" => check::<Response<ReportResult>>(name, value),
         "reports" => check::<Response<ReportsResult>>(name, value),
         "wake_done" => check::<Response<WakeDoneResult>>(name, value),
+        "fact" => check::<Response<FactResult>>(name, value),
+        "fact_show" => check::<Response<FactInfo>>(name, value),
         other => panic!("no result type for {other}"),
     }
 }

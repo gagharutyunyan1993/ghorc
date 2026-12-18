@@ -255,6 +255,9 @@ pub struct SessionRow {
     /// The last `report` of the session, or the `silent` the service wrote for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_ms: Option<u64>,
+    /// The last report of the session, when it said `done`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_ms: Option<u64>,
     /// The hc terminal: an hc session has no pane, and without a name this is its title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<String>,
@@ -285,6 +288,58 @@ pub struct WakeRow {
     pub digest: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest_ms: Option<u64>,
+}
+
+/// The line a failed CI fact owes the session of its branch (section 4.11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CiLine {
+    /// Not typed yet.
+    Waiting,
+    /// Written before it is typed: a restarted service does not type it again.
+    Told,
+    /// No session took it: the lead has a `blocked` report instead.
+    Reported,
+    /// The head of the branch has moved on.
+    Dropped,
+}
+
+/// One fact of a project, by its signature.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactRow {
+    pub info: FactInfo,
+    pub at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<CiLine>,
+}
+
+/// The head of one branch, as the facts told it, and the review of that head.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HeadRow {
+    pub project: String,
+    pub branch: String,
+    pub sha: String,
+    pub draft: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci: Option<String>,
+    pub review: ReviewState,
+    /// Failed runs of `review_cmd`.
+    pub attempts: u32,
+    /// The run of `review_cmd` that has not been judged yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// After a failed run the next one waits until this moment.
+    #[serde(default)]
+    pub retry_ms: u64,
+    /// When the last fact of the branch arrived.
+    pub at_ms: u64,
+}
+
+impl HeadRow {
+    pub fn id(project: &str, branch: &str) -> String {
+        format!("{project}\n{branch}")
+    }
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -321,6 +376,8 @@ pub enum Doc {
     Crashes,
     Reports,
     Wakes,
+    Facts,
+    Heads,
 }
 
 impl Doc {
@@ -333,6 +390,8 @@ impl Doc {
             Doc::Crashes => "crashes",
             Doc::Reports => "reports",
             Doc::Wakes => "wakes",
+            Doc::Facts => "facts",
+            Doc::Heads => "heads",
         }
     }
 }
@@ -531,6 +590,24 @@ pub trait Store: Sized {
         wakes,
         put_wake,
         remove_wake
+    );
+    typed_docs!(
+        Doc::Facts,
+        FactRow,
+        |r: &FactRow| r.info.id.clone(),
+        fact,
+        facts,
+        put_fact,
+        remove_fact
+    );
+    typed_docs!(
+        Doc::Heads,
+        HeadRow,
+        |r: &HeadRow| HeadRow::id(&r.project, &r.branch),
+        head,
+        heads,
+        put_head,
+        remove_head
     );
     typed_docs!(
         Doc::Leases,

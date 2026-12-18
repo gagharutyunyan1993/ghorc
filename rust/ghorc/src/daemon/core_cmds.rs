@@ -344,6 +344,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             _ => None,
         };
         let reported_ms = known.as_ref().and_then(|k| k.reported_ms);
+        let done_ms = known.as_ref().and_then(|k| k.done_ms);
         // The wait for a limit lasts while the session stands stopped by it; another failed turn
         // after the line was typed is a new limit.
         let limited =
@@ -395,6 +396,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                     limit_runs,
                     stopped_ms,
                     reported_ms,
+                    done_ms,
                     terminal: a.terminal.clone().filter(|p| !p.is_empty()),
                 })?;
             }
@@ -515,7 +517,9 @@ impl<S: Store, E: Executor> Core<S, E> {
         sessions.sort_by_key(|s| (std::cmp::Reverse(s.last_ms), s.info.session_id.clone()));
         let (sessions, cut_sessions) = capped(sessions, defaults::STATUS_SESSIONS_MAX);
         let (nudge_lines, cut_lines) = self.nudge_lines();
-        let truncated = (cut_holders || cut_sessions || cut_lines).then_some(true);
+        let (reactions, cut_reactions) = self.reactions()?;
+        let cut = cut_holders || cut_sessions || cut_lines || cut_reactions;
+        let truncated = cut.then_some(true);
         to_value(&StatusResult {
             daemon: DaemonInfo {
                 version: crate::VERSION.to_string(),
@@ -581,6 +585,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             nudge_lines,
             expects: self.expect_infos(now),
             reports: self.reports_status(now)?,
+            reactions,
             truncated,
         })
     }
