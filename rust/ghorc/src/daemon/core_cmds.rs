@@ -84,6 +84,10 @@ impl<S: Store, E: Executor> Core<S, E> {
                 "start_within_s",
             ));
         }
+        if req.uses.iter().any(|u| u != USES_CLAUDE) || req.uses.len() > 1 {
+            let why = format!("uses may only be [\"{USES_CLAUDE}\"]");
+            return Err(invalid(why, "uses"));
+        }
         check_time_caps(&req, self.opts.time_cap_s)?;
         check_sizes(&req)?;
         check_env(req.env.as_ref())?;
@@ -112,6 +116,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             timeout_s: req.timeout_s,
             start_within_s: req.start_within_s,
             silence_s: req.silence_s.unwrap_or(defaults::SILENCE_S),
+            uses: req.uses,
             fingerprint: fingerprint.clone(),
             state: RunState::Queued,
             wait_reason: None,
@@ -331,7 +336,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             a.message = k.info.message.clone();
         }
         let nudges = nudge::count_after(&a, known.as_ref(), now);
-        let changed = known.as_ref().is_none_or(|s| s.info.status != a.status);
+        let changed = (known.as_ref()).is_none_or(|s| s.lost || s.info.status != a.status);
         let prompt_ms = if a.hook_event.as_deref() == Some("UserPromptSubmit") {
             Some(now)
         } else {
@@ -398,6 +403,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                     reported_ms,
                     done_ms,
                     terminal: a.terminal.clone().filter(|p| !p.is_empty()),
+                    lost: false,
                 })?;
             }
             if changed {
@@ -507,7 +513,12 @@ impl<S: Store, E: Executor> Core<S, E> {
                     since: l.lease.granted_at.unwrap_or_default(),
                 }),
         );
-        let ttl_ms = defaults::SESSION_TTL_S * 1000;
+        let holds = self.store.holds()?;
+        let limit = self.subscription(now)?.map(|l| SubscriptionInfo {
+            until: rfc3339(l.until_ms),
+            kind: SubscriptionKind::Subscription,
+            source: l.source,
+        });
         // Caps of section 4.4, the most recent first: the largest `status` fits into a frame.
         let (holders, cut_holders) = capped(holders, defaults::STATUS_HOLDERS_MAX);
         let mut engines = self.store.engines()?;
@@ -573,7 +584,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 .map(|s| {
                     let mut info = s.info;
                     info.limit = s.limit.as_ref().map(LimitRow::view);
-                    if now.saturating_sub(s.last_ms) > ttl_ms {
+                    if s.lost {
                         info.status = SessionStatus::Lost;
                     }
                     info
@@ -586,6 +597,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             expects: self.expect_infos(now),
             reports: self.reports_status(now)?,
             reactions,
+            limit,
+            herdr: self.herdr_info(&holds.herdr),
             truncated,
         };
         // The other parts at their caps leave a few KiB of the frame: the reactions give way.
@@ -645,6 +658,14 @@ impl<S: Store, E: Executor> Core<S, E> {
                 }
             }
             next.trust_roots = roots;
+        }
+        if let Some(versions) = asked.herdr_verified {
+            let fits = |v: &String| !v.is_empty() && v.len() <= 32;
+            if versions.len() > 16 || !versions.iter().all(fits) {
+                let why = "at most 16 versions of 1 to 32 bytes";
+                return Err(invalid(why, "herdr_verified"));
+            }
+            next.herdr_verified = versions;
         }
         next.screen_act = asked.screen_act.unwrap_or(next.screen_act);
         next.accept_bypass = asked.accept_bypass.unwrap_or(next.accept_bypass);
@@ -723,6 +744,7 @@ fn screen_changes(
             ("screen_act", u8::from(s.screen_act).to_string()),
             ("accept_bypass", u8::from(s.accept_bypass).to_string()),
             ("trust_roots", roots),
+            ("herdr_verified", s.herdr_verified.join(",")),
         ]
     };
     (values(was).into_iter().zip(values(now)))

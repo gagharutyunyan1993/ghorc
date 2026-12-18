@@ -491,6 +491,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             Command::WakeDone(a) => self.wake_done(now, a),
             Command::Fact(a) => self.fact(now, a),
             Command::FactShow(a) => self.fact_show(&a.id),
+            Command::Clear(a) => self.clear(now, a),
             Command::Limits(_) => self.limits(),
             Command::SetLimits(a) => self.set_limits(now, a),
             Command::SetScreen(a) => self.set_screen(a),

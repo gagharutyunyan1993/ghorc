@@ -4,17 +4,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Mutex, mpsc};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-
 use super::check::{now_ms, rfc3339};
 use super::core::{Core, Executor};
+pub use super::herdr::Herdr;
+use super::herdr::{self, Trouble};
 use super::limit;
 use super::store::*;
 use crate::proto::*;
@@ -27,8 +25,6 @@ const AGAIN_MS: u64 = 30 * 60_000;
 const MAX_NUDGES: u32 = 48;
 /// `working` this soon after a nudge is the nudge itself being submitted.
 const ECHO_MS: u64 = 60_000;
-/// One call of herdr.
-const CALL: Duration = Duration::from_secs(5);
 /// Between `/clear` and the next line, and between the looks at the pane after it.
 pub const PAUSE: Duration = Duration::from_secs(3);
 const HEADER_BYTES: u64 = 8192;
@@ -40,6 +36,8 @@ const LINE_TRIES: u32 = 10;
 const OLD_PASSES: u32 = 10;
 /// Why a waiting line was not tried: not a failure.
 const OLD_SESSION: &str = "the pane still shows the old session";
+/// Why a waiting line is dropped at once: herdr has no such pane any more.
+pub(super) const PANE_GONE: &str = "the pane is gone";
 /// Second lines the core remembers, and those `status` shows (protocol 4.7).
 pub(super) const LINES_KEPT: usize = 16;
 const LINES_SHOWN: usize = 4;
@@ -197,75 +195,6 @@ pub(super) fn handoff_written(cwd: &str, session_id: &str) -> Option<Handoff> {
         written: ms.as_millis() as u64,
         dir: path.parent()?.display().to_string(),
     })
-}
-
-pub trait Herdr {
-    /// One `herdr` command; the standard output.
-    fn call(&self, args: &[&str]) -> std::result::Result<String, String>;
-}
-
-/// The `herdr` of PATH, with no shell and no window.
-pub struct Cli;
-
-impl Herdr for Cli {
-    fn call(&self, args: &[&str]) -> std::result::Result<String, String> {
-        let mut herdr = Command::new("herdr");
-        herdr.args(args);
-        run(herdr, CALL)
-    }
-}
-
-/// Reads a pipe of a child to its end on a thread: a child that fills the pipe must not wait
-/// for its own exit to be read.
-fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut bytes);
-        }
-        let _ = tx.send(bytes);
-    });
-    rx
-}
-
-/// The standard output of `command`, which is killed after `limit`.
-fn run(mut command: Command, limit: Duration) -> std::result::Result<String, String> {
-    let mut child = command
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot start herdr: {e}"))?;
-    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
-    let late = || format!("herdr did not answer in {} s", limit.as_secs());
-    let end = Instant::now() + limit;
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            break status;
-        }
-        if Instant::now() >= end {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(late());
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    // A grandchild may hold the pipes after the exit: no endless wait for their end.
-    let read = |rx: mpsc::Receiver<Vec<u8>>| {
-        let left = end.saturating_duration_since(Instant::now());
-        rx.recv_timeout(left.max(Duration::from_secs(1)))
-            .map_err(|_| late())
-    };
-    if status.success() {
-        return Ok(String::from_utf8_lossy(&read(out)?).into_owned());
-    }
-    let said = read(err)?;
-    Err(format!(
-        "herdr failed: {}",
-        String::from_utf8_lossy(&said).trim()
-    ))
 }
 
 /// What `herdr pane get` shows of a pane with Claude.
@@ -555,7 +484,15 @@ impl<S: Store, E: Executor> Core<S, E> {
                 self.followups.remove(&f.line.pane);
                 return;
             }
-            Err(e) => Some(short(e)),
+            Err(e) => {
+                // No answer of herdr costs no try: the line waits for it.
+                if herdr::classify(&e) == Trouble::Link {
+                    f.shown.error = Some(short(e));
+                    self.followups.insert(f.line.pane.clone(), f);
+                    return;
+                }
+                Some(short(e))
+            }
         };
         f.shown.tries += 1;
         f.shown.at = rfc3339(now);
@@ -620,6 +557,9 @@ pub fn pass<S: Store, E: Executor>(
             continue;
         }
         let mut done = follow_up(herdr, &mut f.line, &prompted);
+        if (done.as_ref().err()).is_some_and(|e| herdr::classify(e) == Trouble::Gone) {
+            done = Ok(Step::Dropped(PANE_GONE));
+        }
         if done == Ok(Step::Waits) {
             f.waits += 1;
             if f.waits >= OLD_PASSES {
@@ -728,7 +668,9 @@ pub fn pass<S: Store, E: Executor>(
             Ok(After::Waits(line, why)) => {
                 said.remove(&n.session_id);
                 log(&format!("{who} failed after /clear: {why}"));
-                lock().keep_line(now_ms(), line, why);
+                if herdr::classify(&why) != Trouble::Gone {
+                    lock().keep_line(now_ms(), line, why);
+                }
             }
             Err(e) => {
                 if said.insert(n.session_id.clone(), e.clone()).as_ref() != Some(&e) {
@@ -776,6 +718,7 @@ pub mod tests {
             reported_ms: None,
             done_ms: None,
             terminal: None,
+            lost: false,
         }
     }
 
@@ -1430,17 +1373,6 @@ pub mod tests {
     fn a_long_error_is_cut() {
         let cut = short("é".repeat(200));
         assert!(cut.len() <= ERROR_BYTES && cut.ends_with('…'), "{cut}");
-    }
-
-    #[test]
-    fn a_big_answer_is_read_while_the_call_runs() {
-        let file = std::env::temp_dir().join(format!("ghorc-big-{}.txt", std::process::id()));
-        std::fs::write(&file, "x".repeat(300_000)).unwrap();
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/d", "/c", "type"]).arg(&file);
-        let out = run(cmd, CALL);
-        let _ = std::fs::remove_file(&file);
-        assert_eq!(out.map(|o| o.len()), Ok(300_000));
     }
 
     #[test]

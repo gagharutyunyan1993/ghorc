@@ -171,7 +171,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 .any(|s| s.info.session_id == id && s.info.status == SessionStatus::Working)
         };
         let rested = |n: &Notice| {
-            n.shown.tries == 0
+            n.shown.tries == 0 && n.shown.error.is_none()
                 || parse_rfc3339(&n.shown.at).is_none_or(|at| now >= at.saturating_add(RETRY_MS))
         };
         let waiting = (self.notices.iter())
@@ -287,7 +287,7 @@ pub fn pass<S: Store, E: Executor>(
 ) {
     let waiting = {
         let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
-        (c.mark_silent(now))
+        (c.observe(now, false))
             .and_then(|()| c.flush_digests(now))
             .and_then(|()| c.prune_reports(now))
             .and_then(|()| c.react(now))

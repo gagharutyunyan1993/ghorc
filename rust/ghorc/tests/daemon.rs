@@ -793,7 +793,7 @@ const READS: [&str; 9] = [
     "reports",
     "fact_show",
 ];
-const CONTROLS: [&str; 14] = [
+const CONTROLS: [&str; 15] = [
     "fact",
     "heartbeat",
     "session",
@@ -807,6 +807,7 @@ const CONTROLS: [&str; 14] = [
     "report",
     "take",
     "wake_done",
+    "clear",
     "drain",
 ];
 
@@ -830,6 +831,7 @@ fn client_requests(dir: &Path, name: &str) -> std::path::PathBuf {
         "wake_done" => json!({"project": "p", "outcome": "act", "reason": "read"}),
         "fact" => json!({"project": "p", "branch": "b", "kind": "ci", "state": "passed"}),
         "fact_show" => json!({"id": "1"}),
+        "clear" => json!({"limit": true}),
         "submit" => json!({
             "project": "p", "run_id": format!("from-{name}"), "cmd": [STUB, "sleep", "--ms", "1"],
             "cwd": dir.to_string_lossy(), "timeout_s": 30,

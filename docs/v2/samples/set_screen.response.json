@@ -32,6 +32,9 @@
     "memory_total_mib": 65277,
     "screen": {
       "screen_act": true,
+      "herdr_verified": [
+        "0.9.5"
+      ],
       "accept_bypass": false,
       "trust_roots": [
         "D:\\work"

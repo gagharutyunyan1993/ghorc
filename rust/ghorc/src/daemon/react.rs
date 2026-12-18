@@ -54,6 +54,11 @@ fn run_id(branch: &str, sha: &str, failed: u32) -> String {
     format!("review:{}{tail}", &branch[..end])
 }
 
+/// The name of the runs of `review_cmd` of a branch in a storm of starts (section 4.13).
+fn storm_name(head: &HeadRow) -> String {
+    format!("{}/review:{}", head.project, head.branch)
+}
+
 /// `reactions.review_cmd` of the project of `cwd`, and the root of that project. In a linked
 /// worktree only the file of the main checkout counts: a branch does not choose its own review.
 fn review_cmd(cwd: &str) -> Option<(PathBuf, Vec<String>)> {
@@ -207,6 +212,12 @@ impl<S: Store, E: Executor> Core<S, E> {
             let mut head = was.clone();
             if let Some(run_id) = head.run_id.clone() {
                 let run = self.store.run(&head.project, &run_id)?;
+                if let Some(run) = run.as_ref()
+                    && matches!(run.rec.outcome, Some(Outcome::StartFailed { .. }))
+                {
+                    let (name, at) = (storm_name(&head), run.finished_ms.unwrap_or(now));
+                    self.edit_holds(|h| h.storm.hit(&name, at))?;
+                }
                 match run.map(|r| (r.rec.state, r.rec.outcome)) {
                     Some((RunState::Finished, Some(Outcome::Succeeded))) => {
                         head.run_id = None;
@@ -277,6 +288,10 @@ impl<S: Store, E: Executor> Core<S, E> {
             "{sha}" => head.sha.clone(),
             _ => a,
         });
+        let storm = self.store.holds()?.storm;
+        if storm.blocked.contains_key(&storm_name(head)) {
+            return Ok(());
+        }
         let run_id = run_id(&head.branch, &head.sha, head.attempts);
         let req = RunRequest {
             project: head.project.clone(),
@@ -292,6 +307,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             silence_s: None,
             slot: None,
             priority: None,
+            // A review is a claude: it waits while the subscription is at its limit.
+            uses: vec![USES_CLAUDE.to_string()],
         };
         let raw = serde_json::to_value(&req)?;
         match self.submit(now, req, &raw) {

@@ -353,16 +353,25 @@ pub(super) fn step<S: Store, E: Executor>(
         }
     };
     let hit = limit.hit_ms;
+    // The limit of the subscription, for the runs that use it: read on the screen.
+    if (menu.is_some() || limit.source == ResetSource::Screen)
+        && let Err(e) = lock().screen_limit(limit.until_ms)
+    {
+        (io.log)(&format!("limit of {id}: {e}"));
+    }
     if limit.far() || limit.spent {
         return Done::default();
     }
-    // `screen_act` is off: what it would do is logged once and stands in `status`.
+    // `screen_act` is off, or herdr is not verified: what it would do is logged once and stands
+    // in `status`.
     let would = |what: &str| {
         if limit.would.as_deref() != Some(what) {
             lock().limit_set(id, hit, |l| l.would = Some(what.to_string()));
-            (io.log)(&format!(
-                "limit of {id} pane {pane}: screen_act is off, would {what}"
-            ));
+            let why = match lock().screen.screen_act {
+                true => "herdr is not verified",
+                false => "screen_act is off",
+            };
+            (io.log)(&format!("limit of {id} pane {pane}: {why}, would {what}"));
         }
         Done::default()
     };
@@ -370,14 +379,14 @@ pub(super) fn step<S: Store, E: Executor>(
         if limit.pressed || !menu.on_pick {
             return waits("the limit menu is on the screen");
         }
-        if !screen_act {
+        if !lock().may_press() {
             return would("press enter");
         }
         if !dialog::settled(io.herdr, pane, io.pause, &menu) {
             return waits("the limit menu changed between two looks: nothing entered");
         }
         // It may have gone off during the two looks.
-        if !lock().screen.screen_act {
+        if !lock().may_press() {
             return would("press enter");
         }
         // Written before the key: a restart must not press again.

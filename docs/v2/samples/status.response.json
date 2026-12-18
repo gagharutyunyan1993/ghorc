@@ -157,6 +157,15 @@
       }
     },
     "latest_seq": 1210,
-    "epoch": "db-7f3a91c2"
+    "epoch": "db-7f3a91c2",
+    "limit": {
+      "until": "2026-12-11T13:40:00.000Z",
+      "kind": "subscription",
+      "source": "screen"
+    },
+    "herdr": {
+      "version": "0.9.5",
+      "verified": true
+    }
   }
 }

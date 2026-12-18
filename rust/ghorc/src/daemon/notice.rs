@@ -12,7 +12,8 @@ use super::alarm::due;
 use super::check::{now_ms, rfc3339};
 use super::core::{Core, Executor};
 use super::core_watch::{kind_name, ready};
-use super::nudge::{Herdr, OFF, Step, handoff_written, input_line, look, short, type_line};
+use super::herdr::{self, Trouble};
+use super::nudge::{Herdr, OFF, PANE_GONE, Step, handoff_written, input_line, look, short, type_line};
 use super::store::*;
 use crate::proto::*;
 
@@ -321,11 +322,14 @@ pub(super) fn send<S: Store, E: Executor>(
                 true
             })
         };
-        let done = if handed {
+        let mut done = if handed {
             Ok(Step::Dropped(HANDED_OVER))
         } else {
             deliver(herdr, &session, &mut n, &mut before)
         };
+        if (done.as_ref().err()).is_some_and(|e| herdr::classify(e) == Trouble::Gone) {
+            done = Ok(Step::Dropped(PANE_GONE));
+        }
         if n.typed {
             taken.insert(pane.clone());
         }
@@ -342,6 +346,8 @@ pub(super) fn send<S: Store, E: Executor>(
                 log(&format!("{who} #{} sent", n.count));
                 None
             }
+            // No answer of herdr costs no try.
+            Err(e) if herdr::classify(&e) == Trouble::Link => Some(short(e)),
             Err(e) => {
                 n.shown.tries = n.shown.tries.saturating_add(1);
                 if kind == NudgeLineKind::Alert && n.shown.tries >= TRIES {
@@ -462,6 +468,7 @@ mod tests {
             memory_mib: 1,
             expire_at_ms: None,
             start_within_s: None,
+            claude: false,
         };
         let queued = [
             run("vids", None),

@@ -22,6 +22,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::check::rfc3339;
+use super::holds::Holds;
 use super::limit::LimitRow;
 use crate::proto::*;
 
@@ -146,6 +147,8 @@ pub struct QueuedRun {
     pub memory_mib: u64,
     pub expire_at_ms: Option<u64>,
     pub start_within_s: Option<u64>,
+    /// It uses the subscription (`uses: claude`).
+    pub claude: bool,
 }
 
 impl QueuedRun {
@@ -160,6 +163,7 @@ impl QueuedRun {
             memory_mib: row.rec.limits.memory_mib,
             expire_at_ms: row.expire_at_ms,
             start_within_s: row.rec.start_within_s,
+            claude: row.rec.uses.iter().any(|u| u == USES_CLAUDE),
         }
     }
 }
@@ -261,6 +265,9 @@ pub struct SessionRow {
     /// The hc terminal: an hc session has no pane, and without a name this is its title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<String>,
+    /// The watch pass has taken it for lost, and said so in an event.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lost: bool,
 }
 
 /// One report of a worker (section 4.10). `id` grows with arrival.
@@ -381,6 +388,7 @@ pub enum Doc {
     Wakes,
     Facts,
     Heads,
+    Holds,
 }
 
 impl Doc {
@@ -395,6 +403,7 @@ impl Doc {
             Doc::Wakes => "wakes",
             Doc::Facts => "facts",
             Doc::Heads => "heads",
+            Doc::Holds => "holds",
         }
     }
 }
@@ -548,6 +557,16 @@ pub trait Store: Sized {
     fn save_screen(&mut self, screen: &ScreenSettings) -> Result<()>;
 
     // ------------------------------------------------------------ typed documents
+
+    /// One document; unreadable is as absent: it never keeps the service down.
+    fn holds(&self) -> Result<Holds> {
+        let text = self.doc_get(Doc::Holds, "holds")?;
+        Ok(text.and_then(|t| from_json(&t).ok()).unwrap_or_default())
+    }
+
+    fn put_holds(&mut self, holds: &Holds) -> Result<()> {
+        self.doc_put(Doc::Holds, "holds", &to_json(holds)?)
+    }
 
     typed_docs!(
         Doc::Engines,
@@ -875,8 +894,19 @@ pub trait Store: Sized {
             } else {
                 outcome
             };
+            let started = row.rec.started_at.as_deref().and_then(parse_rfc3339);
             settle(row, now_ms, outcome.clone());
             s.emit(now_ms, finished_event(&row.rec, outcome.clone()))?;
+            let claude = row.rec.uses.iter().any(|u| u == USES_CLAUDE);
+            if let Some(started) = started.filter(|_| claude) {
+                let exited = matches!(outcome, Outcome::Succeeded | Outcome::Failed { .. });
+                let was = s.holds()?;
+                let mut holds = was.clone();
+                holds.claude_ran(started, now_ms, exited);
+                if holds != was {
+                    s.put_holds(&holds)?;
+                }
+            }
             Ok(Some(outcome))
         })
     }

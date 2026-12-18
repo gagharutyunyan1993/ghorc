@@ -225,6 +225,7 @@ pub enum Command {
     WakeDone(WakeDoneArgs),
     Fact(FactArgs),
     FactShow(FactShowArgs),
+    Clear(ClearArgs),
 }
 
 /// Why `cmd` and `args` do not make a command of this version.
@@ -249,7 +250,7 @@ impl std::fmt::Display for CommandError {
 
 impl Command {
     /// Wire names of the commands of this version.
-    pub const NAMES: [&'static str; 22] = [
+    pub const NAMES: [&'static str; 23] = [
         "hello",
         "submit",
         "get",
@@ -272,6 +273,7 @@ impl Command {
         "wake_done",
         "fact",
         "fact_show",
+        "clear",
     ];
 
     /// The commands that change nothing; `reports` with `take` is not one of them.
@@ -312,6 +314,7 @@ impl Command {
             Command::WakeDone(_) => "wake_done",
             Command::Fact(_) => "fact",
             Command::FactShow(_) => "fact_show",
+            Command::Clear(_) => "clear",
         }
     }
 
@@ -511,6 +514,10 @@ pub struct RunRequest {
     /// Higher starts first; equal priority keeps submit order. Default 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
+    /// What the attempt needs of the machine; `claude`: the subscription, so it waits while
+    /// that is at its limit (section 4.12).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<String>,
 }
 
 /// Input of the run: a file whose bytes go to stdin. Read at start, not at submit.
@@ -605,6 +612,9 @@ pub struct RunRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_within_s: Option<u64>,
     pub silence_s: u64,
+    /// As requested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<String>,
     /// Opaque digest of the request as sent (canonical JSON); equal means the same request.
     pub fingerprint: String,
     pub state: RunState,
@@ -671,6 +681,8 @@ pub enum WaitReason {
     MachinePressure,
     /// The daemon is draining; the run starts after the next daemon start.
     Draining,
+    /// The run uses the subscription, and that is at its limit (section 4.12).
+    SubscriptionLimit,
     /// A reason of a later version, met in its database.
     #[serde(other)]
     Unknown,
@@ -1017,6 +1029,14 @@ pub struct ScreenSettings {
     pub accept_bypass: bool,
     /// Folders whose trust question is answered; empty: none.
     pub trust_roots: Vec<String>,
+    /// Versions of herdr whose screens the owner has checked: with any other one no key is
+    /// pressed.
+    #[serde(default = "herdr_verified")]
+    pub herdr_verified: Vec<String>,
+}
+
+fn herdr_verified() -> Vec<String> {
+    vec!["0.9.5".to_string()]
 }
 
 impl Default for ScreenSettings {
@@ -1025,6 +1045,7 @@ impl Default for ScreenSettings {
             screen_act: true,
             accept_bypass: false,
             trust_roots: Vec::new(),
+            herdr_verified: herdr_verified(),
         }
     }
 }
@@ -1038,6 +1059,65 @@ pub struct SetScreenArgs {
     pub accept_bypass: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_roots: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub herdr_verified: Option<Vec<String>>,
+}
+
+// ---------------------------------------------------------------- holds
+
+/// The one value of `uses`: the subscription of the machine.
+pub const USES_CLAUDE: &str = "claude";
+
+/// `clear`: what to let go of (sections 4.12 and 4.13).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClearArgs {
+    /// A guessed limit of the subscription; one read on a screen stays.
+    #[serde(default)]
+    pub limit: bool,
+    /// The next watch pass may apply what the fuse held back.
+    #[serde(default)]
+    pub probe: bool,
+    /// A name in a storm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storm: Option<String>,
+    /// The pane of the caller; none: the console of the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<String>,
+}
+
+/// What `clear` took away.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClearResult {
+    pub limit: bool,
+    pub probe: bool,
+    pub storm: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionKind {
+    Subscription,
+}
+
+/// The limit of the subscription that stands: one for the machine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubscriptionInfo {
+    pub until: String,
+    pub kind: SubscriptionKind,
+    /// `screen` or `guess`.
+    pub source: ResetSource,
+}
+
+/// herdr as the service sees it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HerdrInfo {
+    /// Absent: `herdr --version` has not answered yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub verified: bool,
+    /// The first of the failures in a row, when there are enough of them to hold off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_since: Option<String>,
 }
 
 /// Longest `expect.ttl_s`, and the one taken when it is left out.
@@ -1176,6 +1256,12 @@ pub struct StatusResult {
     /// What the facts of the branches say and how their reviews go (section 4.11).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<ReactionInfo>,
+    /// The limit of the subscription, while it stands (section 4.12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<SubscriptionInfo>,
+    /// Absent until the version of herdr is known or it fails (section 4.13).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub herdr: Option<HerdrInfo>,
     /// `true`: more sessions, alerts, heavy holders or nudge lines exist than are shown (the
     /// caps of section 4.4). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1370,6 +1456,16 @@ pub enum AlertKind {
     SessionLimited,
     /// A session being started shows a dialog the service does not answer.
     SessionDialog,
+    /// Short runs in a row: a limit of the subscription is guessed.
+    SubscriptionLimitGuess,
+    /// A watch pass would take too many sessions for dead, and changes nothing.
+    ProbeSuspect,
+    /// The version of herdr is not one of `herdr_verified`: no key is pressed.
+    HerdrUnverified,
+    /// herdr has failed several times in a row.
+    HerdrFailing,
+    /// The same name is started again and again: it is refused.
+    SpawnStorm,
     /// A kind of a later version, met in its database.
     #[serde(other)]
     Unknown,
