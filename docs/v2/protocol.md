@@ -220,7 +220,7 @@ ghorc не знает предмета работы проекта. `project`, `
 - `alerts` — активные тревоги `{id, kind, since, project?, run_id?, message, notified?}`; виды: `run_silent`,
   `run_processes_high`, `queue_stuck`, `engine_heartbeat_missed`, `engine_idle`, `machine_pressure` (раздел 4.8),
   `session_limited` (раздел 4.5), `session_dialog` (раздел 4.9), `subscription_limit_guess`, `probe_suspect`
-  (раздел 4.12), `herdr_unverified`, `herdr_failing`, `spawn_storm` (раздел 4.13).
+  (раздел 4.12), `herdr_unverified`, `herdr_failing`, `spawn_storm` (раздел 4.13), `order_failing` (раздел 4.14).
 - `limit?` — `{until, kind: "subscription", source}`: лимит подписки, пока он стоит (раздел 4.12).
 - `herdr?` — `{version?, verified, failing_since?}`: версия herdr и начало серии сбоев (раздел 4.13); нет ни того,
   ни другого — нет поля.
@@ -241,6 +241,7 @@ ghorc не знает предмета работы проекта. `project`, `
   ждущие, затем новыми вперёд по `at`; нет строк — нет поля.
 - `reports?` — отчёты воркеров и пробуждение без исхода (раздел 4.10).
 - `reactions?` — ветки из фактов проектов и их ревью (раздел 4.11).
+- `orders?` — заказы проектов (раздел 4.14), не больше 32.
 - `latest_seq` и `epoch` — номер последнего события и база, к которой он относится.
 - `truncated?` — `true`, если сессий, тревог, держателей тяжёлого слота или `nudge_lines` больше, чем показано; иначе поля нет
   (образец — `docs/v2/samples/status-truncated.response.json`). `status` показывает не больше 32 сессий (новыми
@@ -471,8 +472,9 @@ ghorc не знает предмета работы проекта. `project`, `
 | `min_free_memory_mib` | 24576 | 0 – память машины | Пока свободной памяти меньше, новое не стартует; 0 — не ждать |
 | `max_processes` | 1500 | 0–1000000 | Когда процессов на машине столько или больше, новое не стартует, пока их не станет на 5 % меньше; 0 — не проверять |
 | `max_spawn_ms` | 1000 | 0–10000 | Если запуск процесса занял столько или дольше, новое не стартует, пока три замера подряд не будут быстрее 300 мс; 0 — не проверять |
+| `orders` | 1 | 0–1 | 0 — по заказам (раздел 4.14) не запускается ничего |
 
-- Обе команды отвечают `{limits, memory_total_mib?, warning?, screen?}`, `screen` — настройки нажатий (ниже). `limits` — объект «имя → `{value, source}`» со всеми шестью
+- Обе команды отвечают `{limits, memory_total_mib?, warning?, screen?}`, `screen` — настройки нажатий (ниже). `limits` — объект «имя → `{value, source}`» со всеми семью
   именами; `value` — действующее значение, `source` — `default`, `saved` или `flag`.
 - Старшинство: флаг старта службы (`--slots`, `--min-free-memory-mib`, `--max-processes`, `--max-spawn-ms`) >
   сохранённое > по умолчанию.
@@ -778,6 +780,50 @@ herdr не имеет и считается отсутствующей. Пока
 **Откат** на 2.0.14 безопасен: таблицу `holds` и поле `uses` он не читает, новые причину ожидания и виды тревог
 читает как `unknown`.
 
+### 4.14. `orders`, `order_run`: заказы проекта
+
+Заказ — команда проекта, которую служба запускает по таймеру или по событию, в том числе без лида. Что делает
+команда, служба не знает (граница 1.7 сводного плана): это обычный `submit`.
+
+**Где заказы.** Ключ `orders` в `.claude/ghorc.json` основного checkout: `[{name, cmd, every_s | at | on,
+cooldown_s?, timeout_s?}]`; файл linked worktree и веток не читается. Файл перечитывается, когда меняется.
+`name` — `[a-z0-9-]{1,40}`, уникально в проекте; `cmd` — непустой список строк; ровно одно из:
+
+- `every_s` (не меньше 60) — каждые столько секунд от прошлого старта (новый заказ — сразу);
+- `at` (`"HH:MM"`, местное время) — раз в сутки; время, прошедшее, пока служба стояла или заказа не видела,
+  пропускается до следующих суток (строка в `service.log`);
+- `on` — список из `alert_raised`, `session_status`, `report_received`, `fact_received`, `run_finished`: события
+  только этого проекта после прошлого курсора дают один запуск, не чаще `cooldown_s` (по умолчанию 60). Новый заказ
+  прошлых событий не слышит. `run_finished` и тревоги запусков самих заказов и тревога `order_failing` не будят.
+
+`timeout_s` — 1–600, по умолчанию 60. Плохой заказ пропускается с одной строкой в `service.log`, остальные работают.
+
+**Проекты.** Основной корень проекта служба запоминает по `cwd` команд `session` и `submit` (git-корень; в linked
+worktree — основной checkout; без git — папка, чей `.claude` держит `ghorc.json`). `heartbeat` папки не несёт и
+только обновляет время известного проекта. Проект, не виденный 7 дней, заказов не получает (одна строка в лог). Два
+разных корня с одним именем проекта: действует виденный последним.
+
+**Запуск** — обычный `submit`: без оболочки (`.cmd`/`.bat` не запускаются), `cwd` — основной корень, `task` =
+`order`, класс не тяжёлый, `timeout_s` заказа, вывод — в обычные логи попытки. `run_id` = `order:<project>:<name>:<срез>`
+(длинное имя проекта обрезано). Курсор событий, время старта и счётчик пишутся в базу до запуска: перезапуск службы
+ничего не повторяет. Пока прошлый запуск этого заказа в очереди или идёт, срез таймера пропускается, а события ждут.
+Во время `drain` и при `orders` = 0 заказы не стартуют.
+
+**Неудачи.** Код не 0, срок, отказ старта, `killed` и отказ `submit` — неудача; `succeeded` сбрасывает счётчик;
+`cancelled`, `interrupted`, `expired` его не меняют. 3 неудачи подряд — тревога `order_failing`
+(`order_failing:<project>:<name>`), одна на серию.
+
+**`orders {project?}` → `{orders, truncated?}`** — чтение. Элемент: `{project, name, trigger, next_due?,
+last_result?, failures}`; `next_due` нет у заказа `on`; `status.orders` — то же, не больше 32 (отрезание —
+`truncated`).
+
+**`order_run {project, name}` → `{run_id}`** — запустить сейчас (`run_id` со срезом `m<мс>`). Лид и консоль
+владельца: из Job попытки запрещено (раздел 9), субагенту и попытке — хуком. `orders` = 0 — `invalid_request`,
+прошлый запуск ещё идёт — `conflict`, нет такого заказа — `not_found`.
+
+**Откат** на 2.0.15 безопасен: таблицы `projects` и `orders` он не читает, тревогу `order_failing` читает как
+неизвестную.
+
 ## 5. Попытка
 
 ### 5.1. Запрос попытки (`submit.args`)
@@ -1016,7 +1062,7 @@ queued ──> starting ──> running ──exit/limit/deadline/cancel──> 
 | `alert_raised` | `alert` (как в `status.alerts`) |
 | `alert_cleared` | `alert_id` |
 | `daemon_state` | `state` |
-| `session_status` | `session_id`, `status` |
+| `session_status` | `session_id`, `status`, `project?` |
 | `report_received` | `session_id`, `project`, `state` (текста нет) |
 | `fact_received` | `id`, `project`, `branch`, `fact_kind`, `state` |
 
@@ -1039,6 +1085,7 @@ queued ──> starting ──> running ──exit/limit/deadline/cancel──> 
 
 - `ghorc config [--json]` — это `limits`: по строке на предел с источником. `ghorc config set <имя> <число> [...]
   [--json]` — это `set_limits`; имена — из раздела 4.8, память в МиБ.
+- `ghorc orders [--project P]` и `ghorc order run <project> <name>` (это `order_run`) — раздел 4.14.
 - `ghorc config set screen_act 0|1`, `accept_bypass 0|1`, `trust_roots "D:\a;D:\b"` (`-` — очистить) — это
   `set_screen`; пределы и эти настройки одним вызовом не меняются. `screen_act 0` — служба не шлёт в панели ничего.
 - `ghorc config set herdr_verified 0.9.5,0.9.6` (`-` — очистить) — тоже `set_screen`.

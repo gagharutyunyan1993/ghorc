@@ -156,6 +156,16 @@
         "warning": "no `ghorc wake done` for 37 min"
       }
     },
+    "orders": [
+      {
+        "project": "demo",
+        "name": "tabs-sweep",
+        "trigger": "every 600s",
+        "next_due": "2026-12-11T09:50:00.000Z",
+        "last_result": "succeeded",
+        "failures": 0
+      }
+    ],
     "latest_seq": 1210,
     "epoch": "db-7f3a91c2",
     "limit": {

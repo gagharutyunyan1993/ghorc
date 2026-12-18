@@ -45,14 +45,16 @@ const USAGE: &str = "usage: ghorc <cmd> [--json] [--args FILE|-] [--project P] [
 [--after N] [--limit N] [--stream S] [--offset N] [--tail N] [--pane P --cwd D --title T \
 [--session-id ID] [--ttl S]]\n\
 cmd: hello submit get list cancel logs events heartbeat drain status session hold unhold limits set_limits \
-set_screen expect report reports wake_done fact clear\n\
+set_screen expect report reports wake_done fact clear orders\n\
 let go of what holds the service: clear [--limit [--screen]] [--probe] [--storm TITLE-OR-KEY] (the lead or the owner)\n\
+orders of projects: orders [--project P] | order run PROJECT NAME\n\
 facts of a project: fact --project P --branch B --head-sha S --kind ci|review --state X \
 [--check C --url U --log-file F --owner-title T --draft] | fact show ID\n\
 reports of workers: report --state checkpoint|needs_input|stuck|blocked|done|waiting --text T | \
 reports [--take] | wake done --outcome silent|digest|tell|act --reason R (the pane is that of the \
 caller; else --pane, --session ID or --project P)\n\
 also: config [set NAME VALUE ...] | screen classify FILE | install uninstall doctor update\n\
+config set orders 0: no order runs\n\
 config set screen_act 0: the service types nothing into any pane (limit and dialog screens, /clear, alert lines)";
 
 struct Invocation {
@@ -331,7 +333,7 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
     }
     // `wake done` is the command `wake_done`, `fact show ID` is `fact_show`.
     let (joined, shows) = (String::from("wake_done"), String::from("fact_show"));
-    let mut shown = None;
+    let (orders, mut shown) = (String::from("order_run"), Vec::new());
     let cmd = match (cmd.as_str(), rest.split_first()) {
         ("wake", Some((done, after))) if done == "done" => {
             rest = after;
@@ -339,8 +341,18 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
         }
         ("fact", Some((show, after))) if show == "show" => {
             let (id, after) = after.split_first().ok_or("fact show needs an id")?;
-            (shown, rest) = (Some(("id", json!(id))), after);
+            (shown, rest) = (vec![("id", json!(id))], after);
             &shows
+        }
+        ("order", Some((run, after))) if run == "run" => {
+            let [project, name, after @ ..] = after else {
+                return Err("order run needs a project and a name".into());
+            };
+            (shown, rest) = (
+                vec![("project", json!(project)), ("name", json!(name))],
+                after,
+            );
+            &orders
         }
         _ => cmd,
     };
@@ -349,7 +361,7 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
     }
     let mut json = false;
     let mut source: Option<String> = None;
-    let mut flags: Vec<(&'static str, Value)> = shown.into_iter().collect();
+    let mut flags: Vec<(&'static str, Value)> = shown;
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
         if flag == "--json" {

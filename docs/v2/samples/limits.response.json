@@ -20,6 +20,10 @@
         "value": 24576,
         "source": "default"
       },
+      "orders": {
+        "value": 1,
+        "source": "default"
+      },
       "project_limit": {
         "value": 3,
         "source": "default"

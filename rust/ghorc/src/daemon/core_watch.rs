@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::check::rfc3339;
 use super::core::{CALM_MS, CALM_RUN, Core, Executor};
 use super::holds::{OPEN_ALARM_MS, UNKNOWN};
+use super::orders::FAILING;
 use super::report;
 use super::store::*;
 use crate::proto::*;
@@ -139,6 +140,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             let lost_event = |row: &SessionRow| EventBody::SessionStatus {
                 session_id: row.info.session_id.clone(),
                 status,
+                project: row.info.project.clone(),
             };
             for row in &lost {
                 let mut row = (*row).clone();
@@ -327,6 +329,14 @@ impl<S: Store, E: Executor> Core<S, E> {
                 message,
                 notified: None,
             });
+        }
+        for row in self.store.order_rows()? {
+            if row.failures < FAILING {
+                continue;
+            }
+            let (p, n) = (row.project.as_str(), row.name.as_str());
+            let message = format!("order {n} of {p} failed {} times in a row", row.failures);
+            out.push(want(OrderFailing, [Some(p), Some(n)], message, now));
         }
         self.watch.seen = seen;
         Ok(out)

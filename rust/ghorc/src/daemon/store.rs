@@ -319,6 +319,36 @@ pub struct FactRow {
     pub line: Option<CiLine>,
 }
 
+/// A project the service has seen: the main checkout its orders come from (protocol 4.14).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectRow {
+    pub project: String,
+    pub root: String,
+    pub seen_ms: u64,
+}
+
+/// What the service remembers of one order.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OrderRow {
+    pub project: String,
+    pub name: String,
+    /// When it was last started (or its slice passed): `every_s` and `cooldown_s` count from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ms: Option<u64>,
+    /// The local day on which `at` was started or missed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day: Option<u64>,
+    /// `seq` of the last event answered.
+    pub cursor: u64,
+    /// The run that has not been judged yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Failed runs in a row.
+    pub failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_result: Option<String>,
+}
+
 /// The head of one branch, as the facts told it, and the review of that head.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HeadRow {
@@ -389,6 +419,8 @@ pub enum Doc {
     Facts,
     Heads,
     Holds,
+    Projects,
+    Orders,
 }
 
 impl Doc {
@@ -404,6 +436,8 @@ impl Doc {
             Doc::Facts => "facts",
             Doc::Heads => "heads",
             Doc::Holds => "holds",
+            Doc::Projects => "projects",
+            Doc::Orders => "orders",
         }
     }
 }
@@ -630,6 +664,24 @@ pub trait Store: Sized {
         heads,
         put_head,
         remove_head
+    );
+    typed_docs!(
+        Doc::Projects,
+        ProjectRow,
+        |r: &ProjectRow| r.project.clone(),
+        project,
+        projects,
+        put_project,
+        remove_project
+    );
+    typed_docs!(
+        Doc::Orders,
+        OrderRow,
+        |r: &OrderRow| format!("{}\n{}", r.project, r.name),
+        order_row,
+        order_rows,
+        put_order_row,
+        remove_order_row
     );
     typed_docs!(
         Doc::Leases,

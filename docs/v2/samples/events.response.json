@@ -61,7 +61,8 @@
         "at": "2026-12-11T09:40:00.000Z",
         "kind": "session_status",
         "session_id": "5b1e7c2a",
-        "status": "waiting_permission"
+        "status": "waiting_permission",
+        "project": "vids"
       },
       {
         "seq": 1208,

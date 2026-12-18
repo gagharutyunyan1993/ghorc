@@ -226,6 +226,8 @@ pub enum Command {
     Fact(FactArgs),
     FactShow(FactShowArgs),
     Clear(ClearArgs),
+    Orders(OrdersArgs),
+    OrderRun(OrderRunArgs),
 }
 
 /// Why `cmd` and `args` do not make a command of this version.
@@ -250,7 +252,7 @@ impl std::fmt::Display for CommandError {
 
 impl Command {
     /// Wire names of the commands of this version.
-    pub const NAMES: [&'static str; 23] = [
+    pub const NAMES: [&'static str; 25] = [
         "hello",
         "submit",
         "get",
@@ -274,10 +276,12 @@ impl Command {
         "fact",
         "fact_show",
         "clear",
+        "orders",
+        "order_run",
     ];
 
     /// The commands that change nothing; `reports` with `take` is not one of them.
-    pub const READS: [&str; 9] = [
+    pub const READS: [&str; 10] = [
         "hello",
         "get",
         "list",
@@ -287,6 +291,7 @@ impl Command {
         "limits",
         "reports",
         "fact_show",
+        "orders",
     ];
 
     /// Wire name of the command.
@@ -315,6 +320,8 @@ impl Command {
             Command::Fact(_) => "fact",
             Command::FactShow(_) => "fact_show",
             Command::Clear(_) => "clear",
+            Command::Orders(_) => "orders",
+            Command::OrderRun(_) => "order_run",
         }
     }
 
@@ -920,6 +927,9 @@ pub enum EventBody {
     SessionStatus {
         session_id: String,
         status: SessionStatus,
+        /// The project of the session, when it has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
     },
     /// A report was stored (section 4.10); its text is not in the event.
     ReportReceived {
@@ -984,13 +994,14 @@ pub struct DrainResult {
 // ---------------------------------------------------------------- limits
 
 /// The limits of the service that can be changed while it runs.
-pub const LIMITS: [&str; 6] = [
+pub const LIMITS: [&str; 7] = [
     "slots",
     "heavy_slots",
     "project_limit",
     "min_free_memory_mib",
     "max_processes",
     "max_spawn_ms",
+    "orders",
 ];
 /// Largest `slots`.
 pub const SLOTS_MAX: u32 = 256;
@@ -1265,6 +1276,9 @@ pub struct StatusResult {
     /// Absent until the version of herdr is known or it fails (section 4.13).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub herdr: Option<HerdrInfo>,
+    /// The orders of the projects the service has seen (section 4.14), at most 32.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orders: Vec<OrderInfo>,
     /// `true`: more sessions, alerts, heavy holders or nudge lines exist than are shown (the
     /// caps of section 4.4). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1469,9 +1483,53 @@ pub enum AlertKind {
     HerdrFailing,
     /// The same name is started again and again: it is refused.
     SpawnStorm,
+    /// An order of a project failed three times in a row (section 4.14).
+    OrderFailing,
     /// A kind of a later version, met in its database.
     #[serde(other)]
     Unknown,
+}
+
+// ---------------------------------------------------------------- orders, order_run
+
+/// One order of a project (section 4.14).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrderInfo {
+    pub project: String,
+    pub name: String,
+    /// `every 600s`, `at 10:00` or `on fact_received,...`.
+    pub trigger: String,
+    /// Absent for an order that waits for events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_due: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_result: Option<String>,
+    /// Failed runs in a row.
+    pub failures: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrdersArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrdersResult {
+    pub orders: Vec<OrderInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrderRunArgs {
+    pub project: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrderRunResult {
+    pub run_id: String,
 }
 
 // ---------------------------------------------------------------- fact, fact_show

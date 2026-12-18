@@ -110,6 +110,11 @@ impl SqliteStore {
         db(conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS holds(id TEXT PRIMARY KEY, data TEXT NOT NULL);",
         ))?;
+        // Added in 2.0.16.
+        db(conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY, data TEXT NOT NULL);",
+        ))?;
         crash_point();
         Ok(SqliteStore {
             conn,

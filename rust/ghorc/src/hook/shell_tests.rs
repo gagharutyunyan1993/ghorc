@@ -109,6 +109,7 @@ fn p3_new_and_kept_forms() {
         "ghorc expect --pane p --cwd C:/w --title t",
         "ghorc.exe set_screen --args a.json",
         "ghorc config set screen_act 0",
+        "ghorc order run vids sweep",
         "ghorc reports --take",
         "ghorc.exe --json reports --project demo --take",
         "ghorc reports --args t.json",

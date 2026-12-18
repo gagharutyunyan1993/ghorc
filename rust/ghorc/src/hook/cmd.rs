@@ -1796,7 +1796,7 @@ pub(crate) static AGENT_START: LazyLock<Vec<Gated>> = LazyLock::new(|| {
         ("wtcli", format!(r"{wtcli}(?:new-tab|send-keys|kill-pane)\b")),
         ("wt", format!(r"{wt}(?:new-tab|nt|split-pane|sp)\b")),
         ("warp", r"^.*\bwarp(?:preview)?:\/\/".to_string()),
-        ("ghorc", format!(r"{ghorc}(?:submit|cancel|drain|daemon|expect|set_screen|clear|config\s+(?:--json\s+)*set|wake|wake_done|fact\s+--|reports(?:\s+\S+)*\s+--(?:take|args))\b")),
+        ("ghorc", format!(r"{ghorc}(?:submit|cancel|drain|daemon|expect|set_screen|clear|config\s+(?:--json\s+)*set|wake|wake_done|order_run|order\s+run|fact\s+--|reports(?:\s+\S+)*\s+--(?:take|args))\b")),
     ]
     .into_iter()
     .map(|(word, src)| Gated { gate: Gate::word(word), src, re: Default::default() })
