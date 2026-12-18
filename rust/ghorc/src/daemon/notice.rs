@@ -12,7 +12,7 @@ use super::alarm::due;
 use super::check::{now_ms, rfc3339};
 use super::core::{Core, Executor};
 use super::core_watch::{kind_name, ready};
-use super::nudge::{Herdr, Step, handoff_written, input_line, look, short, type_line};
+use super::nudge::{Herdr, OFF, Step, handoff_written, input_line, look, short, type_line};
 use super::store::*;
 use crate::proto::*;
 
@@ -248,9 +248,21 @@ pub fn pass<S: Store, E: Executor>(
         Ok(waiting) => waiting,
         Err(e) => return log(&format!("notice: {e}")),
     };
+    let screen_act = lock().screen.screen_act;
     for w in waiting {
         let (mut n, (alert, session)) = (w.notice, w.key.clone());
         let pane = n.shown.pane.clone();
+        // Off: the line stays waiting, at no cost of a try.
+        if !screen_act {
+            if n.shown.error.as_deref() != Some(OFF) {
+                log(&format!(
+                    "notice {alert} session {session} pane {pane}: {OFF}, would type the line"
+                ));
+                n.shown.error = Some(OFF.to_string());
+                lock().notices.insert(w.key, n);
+            }
+            continue;
+        }
         // A line after `/clear` goes first: this one would count as a prompt of the owner.
         if taken.contains(&pane) || lock().line_waits(&pane) {
             continue;
@@ -704,5 +716,32 @@ mod tests {
             fake.typed()
                 .contains(&"pane send-text p /clear".to_string())
         );
+    }
+
+    /// Both ways a line goes: its text, and the Enter that is missing.
+    #[test]
+    fn with_screen_act_off_no_line_goes() {
+        for text_in_pane in [false, true] {
+            let (core, fake) = one();
+            if text_in_pane {
+                *fake.broken.borrow_mut() = Some("pane send-keys");
+                round(&core, &fake, HOUR);
+                *fake.broken.borrow_mut() = None;
+                *fake.screen.borrow_mut() = format!("\u{276f} {}\n", line_of(&idle_alert(), 1));
+            }
+            let before = fake.typed();
+            core.lock().unwrap().screen.screen_act = false;
+            let logged = round(&core, &fake, HOUR);
+            let again = round(&core, &fake, HOUR);
+            assert_eq!(fake.typed(), before, "{text_in_pane}");
+            assert!(
+                logged.iter().any(|m| m.contains("would type the line")),
+                "{logged:?}"
+            );
+            assert!(again.is_empty(), "{again:?}");
+            core.lock().unwrap().screen.screen_act = true;
+            round(&core, &fake, HOUR);
+            assert!(fake.typed().len() > before.len(), "{text_in_pane}");
+        }
     }
 }

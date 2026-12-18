@@ -1,0 +1,41 @@
+{
+  "proto": 1,
+  "id": "c-0017",
+  "ok": true,
+  "result": {
+    "limits": {
+      "heavy_slots": {
+        "value": 1,
+        "source": "default"
+      },
+      "max_processes": {
+        "value": 1500,
+        "source": "default"
+      },
+      "max_spawn_ms": {
+        "value": 1000,
+        "source": "default"
+      },
+      "min_free_memory_mib": {
+        "value": 24576,
+        "source": "default"
+      },
+      "project_limit": {
+        "value": 3,
+        "source": "default"
+      },
+      "slots": {
+        "value": 16,
+        "source": "default"
+      }
+    },
+    "memory_total_mib": 65277,
+    "screen": {
+      "screen_act": true,
+      "accept_bypass": false,
+      "trust_roots": [
+        "D:\\work"
+      ]
+    }
+  }
+}

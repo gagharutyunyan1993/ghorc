@@ -22,6 +22,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::check::rfc3339;
+use super::limit::LimitRow;
 use crate::proto::*;
 
 /// A full record stays this long after `finished_at`; so does the mark of a closed key.
@@ -241,6 +242,17 @@ pub struct SessionRow {
     /// When the last turn started: the last `UserPromptSubmit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_ms: Option<u64>,
+    /// The usage limit that stopped it (`limit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<LimitRow>,
+    /// Lines in a row typed after a limit whose reset the screen did not name (`limit`); the end
+    /// of a turn starts it over.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub limit_runs: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Which runs `query_runs` returns: arrival order, or newest first.
@@ -428,6 +440,10 @@ pub trait Store: Sized {
     /// The limits `set_limits` saved (name of `LIMITS` -> value).
     fn saved_limits(&self) -> Result<BTreeMap<String, u64>>;
     fn save_limits(&mut self, limits: &BTreeMap<String, u64>) -> Result<()>;
+
+    /// What `set_screen` saved; `None`: nothing yet.
+    fn saved_screen(&self) -> Result<Option<ScreenSettings>>;
+    fn save_screen(&mut self, screen: &ScreenSettings) -> Result<()>;
 
     // ------------------------------------------------------------ typed documents
 

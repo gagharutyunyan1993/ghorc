@@ -536,12 +536,15 @@ fn documents<S: Store>(make: Make<S>) {
         updated_at: rfc3339(1),
         last_seen: rfc3339(2),
         nudged_at: None,
+        limit: None,
     };
     let row = SessionRow {
         info,
         last_ms: 2,
         nudges: 0,
         prompt_ms: None,
+        limit: None,
+        limit_runs: 0,
     };
     s.atomic(|s| s.put_session(&row)).unwrap();
     assert_eq!(s.session("s1").unwrap().unwrap().last_ms, 2);

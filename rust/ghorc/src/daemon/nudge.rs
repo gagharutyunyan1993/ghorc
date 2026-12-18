@@ -15,12 +15,13 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use super::check::{now_ms, rfc3339};
 use super::core::{Core, Executor};
+use super::limit;
 use super::store::*;
 use crate::proto::*;
 
 /// No report of the session for this long before it is nudged.
 const QUIET_MS: u64 = 10 * 60_000;
-/// Between a nudge and its repeat.
+/// Between a handoff nudge and its repeat.
 const AGAIN_MS: u64 = 30 * 60_000;
 /// Nudges of one stop.
 const MAX_NUDGES: u32 = 48;
@@ -55,7 +56,7 @@ pub struct Nudge {
     pub session_id: String,
     pub pane: String,
     pub what: What,
-    /// Which nudge of this stop it is.
+    /// Which nudge of this stop it is; after a limit, the count as it was.
     pub count: u32,
 }
 
@@ -119,10 +120,14 @@ pub fn decide(rows: &[SessionRow], handoffs: &BTreeMap<String, Handoff>, now: u6
         });
         let written = handoff.map(|h| h.written);
         let limit = i.status == SessionStatus::Error && i.message.as_deref() == Some("rate_limit");
+        // The record of the limit says whether there is still anything to wait for or type.
+        let open = (s.limit.as_ref())
+            .is_none_or(|l| matches!(l.state, LimitState::Waiting | LimitState::Resuming));
         let (what, count) = if written.is_some_and(|w| nudged.is_none_or(|n| w > n)) {
             (What::Handoff, 1)
-        } else if limit && (s.nudges == 0 || again) {
-            (What::Limit, s.nudges + 1)
+        } else if limit && open {
+            // Waiting for a limit costs no nudge: the count stays.
+            (What::Limit, s.nudges)
         } else if written.is_some() && again {
             (What::Handoff, s.nudges + 1)
         } else {
@@ -271,6 +276,11 @@ pub(super) struct Seen {
 }
 
 impl Seen {
+    /// Claude waits for an answer.
+    pub(super) fn blocked(&self) -> bool {
+        self.status.as_deref() == Some("blocked")
+    }
+
     /// `Ok` only for `idle` or `done`: nothing is typed into any other pane.
     pub(super) fn idle(&self) -> std::result::Result<(), String> {
         match self.status.as_deref() {
@@ -403,6 +413,7 @@ pub fn send(
     n: &Nudge,
     prompted: &Prompted,
     pause: &dyn Fn(),
+    screen_act: &dyn Fn() -> bool,
     typed: &mut dyn FnMut(),
 ) -> std::result::Result<After, String> {
     let pane = n.pane.as_str();
@@ -434,6 +445,11 @@ pub fn send(
     let mut why = String::new();
     for _ in 0..5 {
         pause();
+        // It may have gone off during the pause.
+        if !screen_act() {
+            why = OFF.to_string();
+            break;
+        }
         match follow_up(herdr, &mut line, prompted) {
             Ok(Step::Sent) => return Ok(After::Done),
             Ok(Step::Dropped(why)) => return Ok(After::Dropped(why)),
@@ -568,6 +584,9 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 }
 
+/// Said of what `screen_act` off holds back.
+pub(super) const OFF: &str = "screen_act is off";
+
 /// One round: tries the waiting second lines, then decides over the sessions and types, all
 /// with the core unlocked. `said` keeps the last failure of each session, so that one that lasts
 /// is logged once. Returns the panes it has typed into.
@@ -584,8 +603,22 @@ pub fn pass<S: Store, E: Executor>(
         let row = lock().store.session(id).map_err(|e| e.to_string())?;
         Ok(row.and_then(|s| s.prompt_ms))
     };
+    // Off: no key and no text goes into any pane; what would go is logged once.
+    // Asked before each use: it may go off while a pass types.
+    let screen_act = || lock().screen.screen_act;
     let waiting = lock().waiting_lines();
     for mut f in waiting {
+        if !screen_act() {
+            if f.shown.error.as_deref() != Some(OFF) {
+                let pane = f.line.pane.clone();
+                log(&format!(
+                    "nudge pane {pane}: {OFF}, would type the second line"
+                ));
+                f.shown.error = Some(OFF.to_string());
+                lock().followups.insert(pane, f);
+            }
+            continue;
+        }
         let mut done = follow_up(herdr, &mut f.line, &prompted);
         if done == Ok(Step::Waits) {
             f.waits += 1;
@@ -624,16 +657,54 @@ pub fn pass<S: Store, E: Executor>(
             Some((s.info.session_id.clone(), handoff))
         })
         .collect();
+    let offset = limit::utc_offset_ms();
     for n in decide(&rows, &handoffs, now) {
         let waits = {
             let core = lock();
-            core.line_waits(&n.pane) || core.notice_typed(&n.pane)
+            // A pane with a starting session is left to `dialog`.
+            core.line_waits(&n.pane) || core.notice_typed(&n.pane) || core.expected(&n.pane)
         };
         if waits {
             continue;
         }
+        if n.what == What::Limit {
+            let io = limit::Io {
+                herdr,
+                prompted: &prompted,
+                pause,
+                log,
+            };
+            let done = limit::step(core, &io, &n, offset);
+            if done.typed {
+                taken.insert(n.pane.clone());
+            }
+            match done.why {
+                Some(why) => {
+                    if said.insert(n.session_id.clone(), why.clone()).as_ref() != Some(&why) {
+                        log(&format!("limit of {} pane {}: {why}", n.session_id, n.pane));
+                    }
+                }
+                None => {
+                    said.remove(&n.session_id);
+                }
+            }
+            continue;
+        }
+        if !screen_act() {
+            if said
+                .insert(n.session_id.clone(), OFF.to_string())
+                .as_deref()
+                != Some(OFF)
+            {
+                log(&format!(
+                    "nudge {} pane {}: {OFF}, would type /clear and the next line",
+                    n.session_id, n.pane
+                ));
+            }
+            continue;
+        }
         let mut sent = false;
-        let done = send(herdr, &n, &prompted, pause, &mut || {
+        let done = send(herdr, &n, &prompted, pause, &screen_act, &mut || {
             sent = true;
             if let Err(e) = lock().nudged(now_ms(), &n.session_id, n.count) {
                 log(&format!("nudge: {e}"));
@@ -694,10 +765,13 @@ pub mod tests {
                 updated_at: rfc3339(NOW),
                 last_seen: rfc3339(NOW),
                 nudged_at: None,
+                limit: None,
             },
             last_ms: NOW - quiet_min * MIN,
             nudges: 0,
             prompt_ms: Some(NOW - 10_000 * MIN),
+            limit: None,
+            limit_runs: 0,
         }
     }
 
@@ -729,7 +803,7 @@ pub mod tests {
     #[test]
     fn only_a_quiet_lead_with_a_pane() {
         let base = limited(10);
-        assert_eq!(got(std::slice::from_ref(&base), None), [(What::Limit, 1)]);
+        assert_eq!(got(std::slice::from_ref(&base), None), [(What::Limit, 0)]);
         assert!(got(&[limited(9)], None).is_empty());
         for change in [
             (|r| r.info.title = Some("a1-implementer".into())) as fn(&mut SessionRow),
@@ -767,14 +841,30 @@ pub mod tests {
     }
 
     #[test]
-    fn a_limit_and_its_repeats() {
+    fn a_limit_is_waited_for_at_no_cost_of_a_nudge() {
         let one = |r: SessionRow| got(&[r], None);
-        assert!(one(nudged(limited(11), 29, 1)).is_empty());
-        assert_eq!(one(nudged(limited(29), 30, 1)), [(What::Limit, 2)]);
-        assert_eq!(one(nudged(limited(29), 30, 47)), [(What::Limit, 48)]);
-        assert!(one(nudged(limited(29), 30, 48)).is_empty());
-        // A limit after a turn that worked: no wait for the old nudge.
-        assert_eq!(one(nudged(limited(10), 12, 0)), [(What::Limit, 1)]);
+        let record = |state| {
+            let mut r = nudged(limited(11), 29, 3);
+            r.limit = Some(limit::LimitRow {
+                hit_ms: 0,
+                until_ms: 0,
+                kind: LimitKind::Unknown,
+                source: ResetSource::Hook,
+                state,
+                pressed: false,
+                spent: false,
+                would: None,
+            });
+            r
+        };
+        // No repeat and no count: the record says when the line goes.
+        assert_eq!(one(nudged(limited(11), 29, 48)), [(What::Limit, 48)]);
+        for state in [LimitState::Waiting, LimitState::Resuming] {
+            assert_eq!(one(record(state)), [(What::Limit, 3)], "{state:?}");
+        }
+        for state in [LimitState::Resumed, LimitState::Unconfirmed] {
+            assert!(one(record(state)).is_empty(), "{state:?}");
+        }
     }
 
     #[test]
@@ -854,6 +944,8 @@ pub mod tests {
         pub(crate) screen: RefCell<String>,
         /// A call starting with this fails.
         pub(crate) broken: RefCell<Option<&'static str>>,
+        /// What `pane read` shows once `down` has gone to the pane.
+        pub(crate) after_down: RefCell<Option<String>>,
     }
 
     impl Fake {
@@ -864,8 +956,17 @@ pub mod tests {
             }
         }
 
+        /// What the next `pane get` calls answer, one after another.
+        pub(crate) fn play(&self, states: Vec<Value>) {
+            *self.states.borrow_mut() = states;
+        }
+
         pub(crate) fn show(&self, state: Value) {
             *self.states.borrow_mut() = vec![state];
+        }
+
+        pub(crate) fn calls(&self) -> Vec<String> {
+            self.calls.borrow().clone()
         }
 
         pub(crate) fn typed(&self) -> Vec<String> {
@@ -880,6 +981,12 @@ pub mod tests {
             let call = args.join(" ");
             if self.broken.borrow().is_some_and(|b| call.starts_with(b)) {
                 return Err("herdr failed: broken".into());
+            }
+            if args[1] == "send-keys"
+                && args.last() == Some(&"down")
+                && let Some(after) = self.after_down.borrow().clone()
+            {
+                *self.screen.borrow_mut() = after;
             }
             self.calls.borrow_mut().push(call);
             if args[1] == "read" {
@@ -910,7 +1017,14 @@ pub mod tests {
     /// Whether everything went, and what was typed.
     fn sent(what: What, states: Vec<Value>) -> (bool, Vec<String>) {
         let fake = Fake::of(states);
-        let done = send(&fake, &nudge(what), &|_| Ok(None), &|| {}, &mut || {});
+        let done = send(
+            &fake,
+            &nudge(what),
+            &|_| Ok(None),
+            &|| {},
+            &|| true,
+            &mut || {},
+        );
         (matches!(done, Ok(After::Done)), fake.typed())
     }
 
@@ -994,6 +1108,90 @@ pub mod tests {
         lead.last_ms = now_ms() - QUIET_MS;
         core.store.atomic(|s| s.put_session(&lead)).unwrap();
         Mutex::new(core)
+    }
+
+    fn switch(core: &Mutex<Core<MemoryStore, Idle>>, on: bool) {
+        core.lock().unwrap().screen.screen_act = on;
+    }
+
+    /// One pass; returns the log.
+    fn once(core: &Mutex<Core<MemoryStore, Idle>>, fake: &Fake) -> Vec<String> {
+        let logged = RefCell::new(Vec::new());
+        pass(core, fake, &|| {}, &mut BTreeMap::new(), &|m| {
+            logged.borrow_mut().push(m.to_string())
+        });
+        logged.into_inner()
+    }
+
+    #[test]
+    fn with_screen_act_off_no_clear_goes() {
+        let dir = std::env::temp_dir().join(format!("ghorc-nudge-off-{}", std::process::id()));
+        let core = handed_over(&dir);
+        switch(&core, false);
+        let fake = Fake::of(vec![shown("idle"), fresh("idle")]);
+        let logged = RefCell::new(Vec::<String>::new());
+        let mut said = BTreeMap::new();
+        for _ in 0..2 {
+            pass(&core, &fake, &|| {}, &mut said, &|m| {
+                logged.borrow_mut().push(m.into())
+            });
+        }
+        assert!(fake.typed().is_empty(), "{:?}", fake.typed());
+        let logged = logged.into_inner();
+        let would = logged.iter().filter(|m| m.contains("would type /clear"));
+        assert_eq!(would.count(), 1, "{logged:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The second line both ways: its text, and the Enter that is missing.
+    #[test]
+    fn with_screen_act_off_no_second_line_goes() {
+        let dir = std::env::temp_dir().join(format!("ghorc-nudge-off2-{}", std::process::id()));
+        for text_in_pane in [false, true] {
+            let core = handed_over(&dir);
+            let fake = Fake::of(vec![shown("idle"), fresh("working")]);
+            once(&core, &fake);
+            assert_eq!(fake.typed(), CLEAR);
+            fake.show(fresh("idle"));
+            if text_in_pane {
+                *fake.broken.borrow_mut() = Some("pane send-keys p");
+                once(&core, &fake);
+                *fake.broken.borrow_mut() = None;
+                *fake.screen.borrow_mut() = format!("\u{276f} {}\n", next_line());
+            }
+            let before = fake.typed();
+            switch(&core, false);
+            let logged = once(&core, &fake);
+            let again = once(&core, &fake);
+            assert_eq!(fake.typed(), before, "{text_in_pane}");
+            assert!(
+                logged
+                    .iter()
+                    .any(|m| m.contains("would type the second line")),
+                "{logged:?}"
+            );
+            assert!(!again.iter().any(|m| m.contains("would")), "{again:?}");
+            switch(&core, true);
+            once(&core, &fake);
+            assert!(fake.typed().len() > before.len(), "{text_in_pane}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn screen_act_put_off_after_clear_stops_the_second_line() {
+        let dir = std::env::temp_dir().join(format!("ghorc-nudge-off3-{}", std::process::id()));
+        let core = handed_over(&dir);
+        let fake = Fake::of(vec![shown("idle"), fresh("idle")]);
+        pass(
+            &core,
+            &fake,
+            &|| switch(&core, false),
+            &mut BTreeMap::new(),
+            &|_| {},
+        );
+        assert_eq!(fake.typed(), CLEAR);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

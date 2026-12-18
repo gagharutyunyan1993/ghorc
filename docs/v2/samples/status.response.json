@@ -105,6 +105,24 @@
         "status": "lost",
         "updated_at": "2026-12-10T19:02:00.000Z",
         "last_seen": "2026-12-10T19:05:00.000Z"
+      },
+      {
+        "session_id": "c4a9e610",
+        "cwd": "D:/work/demo",
+        "project": "demo",
+        "title": "lead-demo",
+        "pane": "w1:p2",
+        "status": "error",
+        "updated_at": "2026-12-11T09:20:00.000Z",
+        "hook_event": "StopFailure",
+        "message": "rate_limit",
+        "last_seen": "2026-12-11T09:20:00.000Z",
+        "limit": {
+          "until": "2026-12-11T11:40:00.000Z",
+          "kind": "five_hour",
+          "source": "screen",
+          "state": "waiting"
+        }
       }
     ],
     "load": {
@@ -120,6 +138,14 @@
       "max_spawn_ms": 1000,
       "pressure": false
     },
+    "expects": [
+      {
+        "pane": "w1:p7",
+        "title": "t50-implementer",
+        "state": "answered",
+        "dialog": "trust"
+      }
+    ],
     "latest_seq": 1210,
     "epoch": "db-7f3a91c2"
   }

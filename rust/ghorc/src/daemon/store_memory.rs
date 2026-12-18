@@ -23,6 +23,7 @@ struct State {
     /// `(number, at_ms)` of the starts still remembered.
     starts: Vec<(u64, u64)>,
     limits: BTreeMap<String, u64>,
+    screen: Option<ScreenSettings>,
 }
 
 /// What a write replaced; applying it puts the old value back.
@@ -35,6 +36,7 @@ enum Undo {
     Counter(Counter, Option<u64>),
     Starts(Vec<(u64, u64)>),
     Limits(BTreeMap<String, u64>),
+    Screen(Option<ScreenSettings>),
 }
 
 pub struct MemoryStore {
@@ -86,6 +88,7 @@ impl MemoryStore {
                 Undo::Counter(c, old) => restore(&mut self.state.counters, c, old),
                 Undo::Starts(old) => self.state.starts = old,
                 Undo::Limits(old) => self.state.limits = old,
+                Undo::Screen(old) => self.state.screen = old,
             }
         }
     }
@@ -274,6 +277,16 @@ impl Store for MemoryStore {
 
     fn last_start(&self) -> Result<Option<u64>> {
         Ok(self.state.starts.iter().map(|(_, at)| *at).max())
+    }
+
+    fn saved_screen(&self) -> Result<Option<ScreenSettings>> {
+        Ok(self.state.screen.clone())
+    }
+
+    fn save_screen(&mut self, screen: &ScreenSettings) -> Result<()> {
+        let old = self.state.screen.replace(screen.clone());
+        self.undo.push(Undo::Screen(old));
+        Ok(())
     }
 
     fn saved_limits(&self) -> Result<BTreeMap<String, u64>> {

@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.0.12 - 2026-12-19
+
+### Added
+- Usage-limit screen. The service sees the limit screen of a session in a herdr pane, presses Enter on `Stop and wait`
+  and reads the reset time. After the reset it reads the screen again and types one continue line. With a reset time it
+  cannot read it waits 1, 2, then 4 h (weekly limit: 6, 12, 24 h); after 3 such lines only the `session_limited` alarm.
+  Shown in `status.sessions[].limit`.
+- Startup dialogs, `ghorc expect`. On herdr `worker.cjs spawn` calls it between tab create and agent start. For up to
+  120 s the service answers known dialogs in that pane only: folder trust (only for a folder under `trust_roots`, empty
+  by default; the screens of Claude Code 2.1.352 and 2.1.353), resume from summary, and the bypass warning (only with
+  `accept_bypass 1`, off by default). Never a permission prompt. An unknown screen raises the `session_dialog` alarm.
+- `ghorc config set screen_act|accept_bypass|trust_roots` and `ghorc screen classify FILE`. `screen_act 0` stops every
+  key and text the service sends to a pane, the `/clear` and alert lines included; the log says what it would press.
+
+### Changed
+- A lead stopped on a usage limit is no longer sent `continue` every 30 minutes: it waits for the reset, as above.
+- The hooks deny `ghorc expect`, `set_screen` and `config set` to subagents and daemon attempts.
+
 ## 2.0.11 - 2026-12-17
 
 ### Added

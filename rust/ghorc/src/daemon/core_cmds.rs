@@ -2,15 +2,21 @@
 //! `session`, `hold` and `status`, over the `Store`. The order of the checks of `submit` is
 //! section 5.3 of the protocol.
 
+use std::path::Path;
+
 use serde_json::{Value, json};
 
 use super::check::*;
 use super::core::{Core, Executor, limit_range};
 use super::core_watch::MISSED_PERIODS;
+use super::limit::LimitRow;
 use super::logs::LogState;
 use super::nudge;
 use super::store::*;
 use crate::proto::*;
+
+const TRUST_ROOTS_MAX: usize = 32;
+const TRUST_ROOT_BYTES: usize = 1024;
 
 impl<S: Store, E: Executor> Core<S, E> {
     /// A key that is taken answers as before, whatever the settings are now (a lowered
@@ -313,6 +319,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         }
         check_session(&a)?;
         let known = self.store.session(&a.session_id)?;
+        let stop_failed = a.hook_event.as_deref() == Some("StopFailure");
         // `idle_prompt` after a failed turn is not the end of a turn: the error stays.
         if let Some(k) = &known
             && k.info.status == SessionStatus::Error
@@ -330,6 +337,23 @@ impl<S: Store, E: Executor> Core<S, E> {
         } else {
             known.as_ref().and_then(|k| k.prompt_ms)
         };
+        // The wait for a limit lasts while the session stands stopped by it; another failed turn
+        // after the line was typed is a new limit.
+        let limited =
+            a.status == SessionStatus::Error && a.message.as_deref() == Some("rate_limit");
+        let limit = (known.as_ref().and_then(|k| k.limit.clone()))
+            .filter(|l| limited && (!stop_failed || l.state == LimitState::Waiting));
+        // A turn that ended well: the session works again.
+        let limit_runs = if a.hook_event.as_deref() == Some("Stop") {
+            0
+        } else {
+            known.as_ref().map_or(0, |k| k.limit_runs)
+        };
+        if let Some(pane) = a.pane.as_deref()
+            && a.status != SessionStatus::Ended
+        {
+            self.expect_reported(pane, &a.session_id);
+        }
         self.store.atomic(|s| {
             if a.status == SessionStatus::Ended {
                 s.remove_session(&a.session_id)?;
@@ -355,10 +379,13 @@ impl<S: Store, E: Executor> Core<S, E> {
                         updated_at,
                         last_seen: rfc3339(now),
                         nudged_at: known.as_ref().and_then(|k| k.info.nudged_at.clone()),
+                        limit: None,
                     },
                     last_ms: now,
                     nudges,
                     prompt_ms,
+                    limit: limit.clone(),
+                    limit_runs,
                 })?;
             }
             if changed {
@@ -531,6 +558,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 .into_iter()
                 .map(|s| {
                     let mut info = s.info;
+                    info.limit = s.limit.as_ref().map(LimitRow::view);
                     if now.saturating_sub(s.last_ms) > ttl_ms {
                         info.status = SessionStatus::Lost;
                     }
@@ -541,6 +569,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             epoch: self.store.epoch().to_string(),
             load: self.load(),
             nudge_lines,
+            expects: self.expect_infos(now),
             truncated,
         })
     }
@@ -573,7 +602,37 @@ impl<S: Store, E: Executor> Core<S, E> {
             limits: limits.collect(),
             memory_total_mib: total,
             warning: half.then(|| "over half of the memory is kept free: tasks may wait".into()),
+            screen: Some(self.screen.clone()),
         })
+    }
+
+    /// All or nothing, as `set_limits`.
+    pub(super) fn set_screen(&mut self, asked: SetScreenArgs) -> Reply<Value> {
+        let mut next = self.screen.clone();
+        if let Some(roots) = asked.trust_roots {
+            if roots.len() > TRUST_ROOTS_MAX {
+                let why = format!("at most {TRUST_ROOTS_MAX} trust roots");
+                return Err(invalid(why, "trust_roots"));
+            }
+            for root in &roots {
+                check_bytes("trust_roots", root, TRUST_ROOT_BYTES)?;
+                let dots = root.split(['/', '\\']).any(|p| p == "..");
+                if !Path::new(root).is_absolute() || dots {
+                    let why = format!("not an absolute path: {}", clip(root));
+                    return Err(invalid(why, "trust_roots"));
+                }
+            }
+            next.trust_roots = roots;
+        }
+        next.screen_act = asked.screen_act.unwrap_or(next.screen_act);
+        next.accept_bypass = asked.accept_bypass.unwrap_or(next.accept_bypass);
+        self.store.atomic(|s| s.save_screen(&next))?;
+        for (name, was, now) in screen_changes(&self.screen, &next) {
+            self.lines
+                .push(format!("set_screen: {name} {was} -> {now}"));
+        }
+        self.screen = next;
+        self.limits()
     }
 
     /// All or nothing: every value is checked before one is written. Running attempts and held
@@ -626,4 +685,26 @@ impl<S: Store, E: Executor> Core<S, E> {
         self.schedule(now)?;
         self.limits()
     }
+}
+
+/// The screen settings that differ, as `(name, was, now)` for the service log.
+fn screen_changes(
+    was: &ScreenSettings,
+    now: &ScreenSettings,
+) -> Vec<(&'static str, String, String)> {
+    let values = |s: &ScreenSettings| {
+        let roots = match s.trust_roots.join(";") {
+            none if none.is_empty() => "none".to_string(),
+            roots => roots,
+        };
+        [
+            ("screen_act", u8::from(s.screen_act).to_string()),
+            ("accept_bypass", u8::from(s.accept_bypass).to_string()),
+            ("trust_roots", roots),
+        ]
+    };
+    (values(was).into_iter().zip(values(now)))
+        .filter(|(a, b)| a != b)
+        .map(|((name, a), (_, b))| (name, a, b))
+        .collect()
 }

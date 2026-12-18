@@ -1,0 +1,16 @@
+PS C:\Users\Developer\AppData\Local\Temp\claude\s\618692649760\scratchpad\live2012\proj-a> if((Get-Command claude -ErrorAction SilentlyContinue).CommandType -eq 'ExternalScript')
+{& claude '--session-id' d5fbd8f6-a0ab-4a91-8573-66b2328950ff '-n' live2012-scout '--model' haiku '--effort' low '--dangerously-skip-permissions' 'Read D:/Projects/ghorc-v2/.clau
+de/ghorc-out/briefs/live2012.md and do the task in it.'}else{Start-Process -FilePath claude -ArgumentList '--session-id d5fbd8f6-a0ab-4a91-8573-66b2328950ff -n live2012-scout --m
+odel haiku --effort low --dangerously-skip-permissions "Read D:/Projects/ghorc-v2/.claude/ghorc-out/briefs/live2012.md and do the task in it."' -NoNewWindow -Wait}
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Trust this folder?
+
+ C:\Users\Developer\AppData\Local\Temp\claude\s\618692649760\scratchpad\live2012\proj-a
+
+ Files here can run code without asking. Learn more: https://code.claude.com/docs/en/permissions
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ enter to confirm · esc to cancel

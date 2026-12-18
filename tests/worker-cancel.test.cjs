@@ -367,6 +367,55 @@ test('scrub: tmux gets env -u for the lead\'s Claude variables on spawn and on r
   assert.equal(w.calls.find((x) => x[0] === 'spawn')[1].argv[0], 'claude');
 });
 
+test('spawn on herdr tells ghorc expect between tab create and agent start, so agent start does not meet the dialog; other hosts do not', () => {
+  const herdr = require('../scripts/lib/hosts/herdr.cjs').adapters.herdr;
+  const log = [];
+  let notReady = false;
+  // herdr itself is never run: its answers come from here.
+  const exec = (program, args, opts) => {
+    if (!/herdr/.test(program)) return fakeExec(program, args, opts);
+    const verb = args.slice(0, 2).join(' ');
+    log.push(verb);
+    if (verb === 'agent list') return JSON.stringify({ result: { agents: [{ agent_session: { value: 's1' }, workspace_id: 'w1', pane_id: 'w1:p1' }] } });
+    if (verb === 'tab create') return JSON.stringify({ result: { root_pane: { pane_id: 'w1:p7', tab_id: 'w1:t2' } } });
+    if (verb === 'agent start' && notReady) throw Object.assign(new Error('x'), { status: 1, stderr: 'agent_not_ready' });
+    return '';
+  };
+  const said = [];
+  const expect = (exe, args) => {
+    log.push('expect');
+    said.push({ exe, args });
+  };
+  const hosts = { detect: () => ({ host: 'herdr', mode: c.HOST_MODE.herdr, verified: true, reason: '', caps: [], version: null }), get: () => herdr, remote: () => null };
+  // One root each: tabs.maxWorkers counts the live workers of a project.
+  const spawnIn = (n, h, deps) => {
+    const root = mkRoot();
+    fs.writeFileSync(path.join(root, 'brief.md'), 'x');
+    log.length = 0;
+    const r = run(['spawn', '--name', n, '--model', 'sonnet', '--effort', 'low', '--cwd', root, '--brief', path.join(root, 'brief.md')], { root, hosts: h, deps: { expect, exec, ...deps } });
+    return { ...r, root };
+  };
+  let r = spawnIn('exp-implementer', hosts);
+  assert.equal(r.code, 0, r.err.join('\n'));
+  assert.deepEqual(log.filter((v) => v !== 'agent list'), ['tab create', 'pane wait-output', 'expect', 'agent start']);
+  assert.equal(path.basename(said[0].exe), 'ghorc.exe');
+  const uuid = W.findByName(r.root, 'exp-implementer').uuid;
+  assert.deepEqual(said[0].args, ['expect', '--pane', 'w1:p7', '--cwd', path.resolve(r.root), '--title', 'exp-implementer', '--session-id', uuid, '--ttl', '120']);
+  // herdr gives up all the same: the service has been told once, and only once.
+  notReady = true;
+  r = spawnIn('nr-implementer', hosts);
+  assert.notEqual(r.code, 0);
+  assert.equal(said.length, 2);
+  notReady = false;
+  // No service: the spawn goes on.
+  r = spawnIn('gone-implementer', hosts, { expect: () => { throw new Error('no service'); } });
+  assert.equal(r.code, 0, r.err.join('\n'));
+  const t = stub('tmux');
+  r = spawnIn('mux-implementer', t.hosts, { platform: 'linux' });
+  assert.equal(r.code, 0, r.err.join('\n'));
+  assert.equal(said.length, 2);
+});
+
 // A stand-in for lib/profile.cjs: the real start check needs a passed canary on disk.
 const profStub = (over = {}) => ({
   startState: () => ({ ok: true, state: 'ok', text: '' }),

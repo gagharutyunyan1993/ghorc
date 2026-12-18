@@ -232,9 +232,18 @@ fn the_service_runs_attempts_without_a_console_and_logs_no_secrets() {
     rpc(&pipe, "submit", secret);
     wait_run(&pipe, "secret", "finished", finished);
 
+    rpc(
+        &pipe,
+        "set_screen",
+        json!({"screen_act": false, "accept_bypass": false}),
+    );
+
     rpc(&pipe, "drain", json!({}));
     assert_eq!(wait_exit(&mut svc, 20), Some(0), "{}", log_of(&home));
     let log = log_of(&home);
+    assert!(log.contains("set_screen: screen_act 1 -> 0"), "{log}");
+    // Only what has changed.
+    assert!(!log.contains("set_screen: accept_bypass"), "{log}");
     assert!(log.contains("cmd=submit key=p/secret -> ok"), "{log}");
     assert!(
         log.contains("cmd=submit key=p/huge -> invalid_request"),
@@ -733,7 +742,7 @@ fn a_silent_engine_is_told_to_the_alarm_command_and_the_token_stays_out() {
 }
 
 const READS: [&str; 7] = ["hello", "get", "list", "status", "logs", "events", "limits"];
-const CONTROLS: [&str; 8] = [
+const CONTROLS: [&str; 10] = [
     "heartbeat",
     "session",
     "hold",
@@ -741,6 +750,8 @@ const CONTROLS: [&str; 8] = [
     "submit",
     "cancel",
     "set_limits",
+    "set_screen",
+    "expect",
     "drain",
 ];
 
@@ -755,6 +766,7 @@ fn client_requests(dir: &Path, name: &str) -> std::path::PathBuf {
         "session" => json!({"session_id": "s", "cwd": "C:/x", "status": "working"}),
         "hold" => json!({"class": "heavy", "label": "l", "pid": std::process::id(), "key": "k"}),
         "unhold" => json!({"key": "k"}),
+        "expect" => json!({"pane": "p", "cwd": "C:/x", "title": "t"}),
         "submit" => json!({
             "project": "p", "run_id": format!("from-{name}"), "cmd": [STUB, "sleep", "--ms", "1"],
             "cwd": dir.to_string_lossy(), "timeout_s": 30,

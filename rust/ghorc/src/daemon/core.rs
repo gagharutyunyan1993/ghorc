@@ -221,6 +221,8 @@ pub struct Core<S: Store, E: Executor> {
     /// Lines for the service log, written once at start (the core has no log of its own): the
     /// daemon prints them, `doctor` (D6) can show them.
     pub warnings: Vec<String>,
+    /// Lines a request has left for the service log; the daemon prints and drops them.
+    pub lines: Vec<String>,
     pub(super) draining: bool,
     /// Not drained before this: `drain` plus `DRAIN_MIN_MS`.
     drain_until: u64,
@@ -235,6 +237,10 @@ pub struct Core<S: Store, E: Executor> {
     pub(super) followups: BTreeMap<String, super::nudge::Followup>,
     /// Alert lines, by alert and session (`notice`); a restart forgets them.
     pub(super) notices: BTreeMap<(String, String), super::notice::Notice>,
+    /// What `set_screen` has set (`limit`, `dialog`).
+    pub(super) screen: ScreenSettings,
+    /// Panes with a starting session, by pane (`dialog`); a restart forgets them.
+    pub(super) expects: BTreeMap<String, super::dialog::Expect>,
     /// The process count holds new work back (`Core::load`).
     pub(super) crowded: Cell<bool>,
     /// The same for the processor and for the pools of the kernel.
@@ -259,6 +265,14 @@ impl<S: Store, E: Executor> Core<S, E> {
             BTreeMap::new()
         });
         saved.retain(|name, _| !opts.pinned.contains(&name.as_str()));
+        // Unreadable: no key is pressed, the owner may have turned that off.
+        let screen = store.saved_screen().unwrap_or_else(|e| {
+            warnings.push(format!("saved screen settings are unreadable: {e}"));
+            Some(ScreenSettings {
+                screen_act: false,
+                ..ScreenSettings::default()
+            })
+        });
         let memory = host.total_memory_mib().unwrap_or(u64::MAX);
         // In the order of `LIMITS`: `slots` first, it bounds the two counts.
         for name in LIMITS {
@@ -295,6 +309,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             started_ms: now_ms,
             boot,
             warnings,
+            lines: Vec::new(),
             draining: false,
             drain_until: 0,
             min_free_mib,
@@ -302,6 +317,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             watch: WatchState::default(),
             followups: BTreeMap::new(),
             notices: BTreeMap::new(),
+            screen: screen.unwrap_or_default(),
+            expects: BTreeMap::new(),
             crowded: Cell::new(false),
             busy: Cell::new(false),
             swollen: Cell::new(false),
@@ -467,6 +484,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             Command::Status(_) => self.status(now),
             Command::Limits(_) => self.limits(),
             Command::SetLimits(a) => self.set_limits(now, a),
+            Command::SetScreen(a) => self.set_screen(a),
+            Command::Expect(a) => self.expect(now, a),
             Command::Session(a) => self.session(now, a),
             Command::Hold(a) => self.hold(now, a),
             Command::Unhold(a) => {
