@@ -81,7 +81,7 @@ pub(super) fn silent_report(
     sessions: &[SessionRow],
     now: u64,
 ) -> Option<ReportInfo> {
-    let i = &row.info;
+    let SessionRow { info: i, .. } = row;
     // A tab without a name of its own has the id of its pane as its title: that is the owner's,
     // not a worker.
     let worker = i.title.as_deref().is_some_and(|t| {

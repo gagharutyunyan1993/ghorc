@@ -14,7 +14,7 @@ use crate::proto::*;
 /// A run with `uses: claude` that ends sooner than this after its start is short.
 const SHORT_MS: u64 = 10_000;
 /// How long a guessed limit stands.
-const GUESS_MS: u64 = 3600_000;
+const GUESS_MS: u64 = 3_600_000;
 /// Failures of herdr in a row from which the service holds off and the alarm rings.
 pub const FAILS: u32 = 5;
 /// Versions told of, and codes logged, that are remembered.

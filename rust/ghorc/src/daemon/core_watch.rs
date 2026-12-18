@@ -27,7 +27,7 @@ pub const RECOVER_ALARM_S: u64 = 300;
 /// nothing: it is the probe that is wrong then (protocol 4.12).
 const FUSE_KNOWN: usize = 5;
 /// The alarm of the fuse rings no more often than this.
-const SUSPECT_EVERY_MS: u64 = 3600_000;
+const SUSPECT_EVERY_MS: u64 = 3_600_000;
 
 /// A session that stands because of a usage limit: not silent and not lost. `limited`: the
 /// limit of the subscription stands.
@@ -37,7 +37,7 @@ fn waits_limit(row: &SessionRow, now: u64, limited: bool) -> bool {
         matches!(l.state, LimitState::Waiting | LimitState::Resuming)
             && now < l.until_ms.saturating_add(ttl_ms)
     });
-    let i = &row.info;
+    let SessionRow { info: i, .. } = row;
     own || limited && i.status == SessionStatus::Error && i.message.as_deref() == Some("rate_limit")
 }
 
