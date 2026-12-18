@@ -348,7 +348,9 @@ mod tests {
         // One line, to the lead only: not to the companion, not to a worker.
         assert_eq!(fake.typed(), typed(BATCH));
         let c = core.lock().unwrap();
-        let line = c.nudge_lines().0.remove(0);
+        let lines = c.nudge_lines().0;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = &lines[0];
         assert_eq!(
             (line.kind, line.state),
             (NudgeLineKind::Report, NudgeLineState::Sent)
