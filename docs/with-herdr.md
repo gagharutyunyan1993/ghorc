@@ -65,6 +65,14 @@ A lead is proven on herdr by its agent name (the `<name>` of `herdr agent start 
 start it with `GHORC_ROLE=lead` (for example `herdr tab create ... --env GHORC_ROLE=lead`, or the variable set in the
 shell before `claude`) when `handoff.stickyOnCompact` should apply to it.
 
+The tab of an interlocutor (a second session of the owner that the lead talks to) is opened by the lead too, with the form
+the tabs guard allows: the label starts with `capacity.interlocutorNamePrefix` (default `talk-`) and the role goes into the tab,
+`herdr tab create --workspace "$HERDR_WORKSPACE_ID" --no-focus --label talk-<x> --cwd <dir> --env GHORC_ROLE=interlocutor`
+(PowerShell: `--workspace $env:HERDR_WORKSPACE_ID`), then `herdr agent start talk-<x> --kind claude --pane <pane> -- --model opus
+--effort medium -n talk-<x> <worker.permissionArgs>`. With `hc` it is `hc run --bg --name talk-<x> --cwd <dir> env GHORC_ROLE=interlocutor claude ...`.
+The guard refuses the tab without the role or with another one, and refuses `GHORC_ROLE=interlocutor` on any other name. The tab
+is not a worker: it takes no slot of `tabs.maxWorkers`, shows no flag in the `tabs:` line and is left alone by a clean-up.
+
 The read guard does not apply the media rule to a worker session (it has no `agent_id`), so a worker may read images
 and PDFs within the budgets. The limit (`capacity.agents` when the capacity guard is enabled, otherwise bounded by machine load)
 counts agents and workers together.

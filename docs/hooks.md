@@ -21,8 +21,13 @@ optional for the lead; `GHORC_ROLE=lead` only switches on the strict mode (`read
 **The interlocutor.** `GHORC_ROLE=interlocutor` marks a second session of the owner that talks to the lead through its
 terminal pane. Every hook treats it as a worker (never a lead). The one difference is in the heavy guard
 ([below](#heavy-check-guardcjs)). The owner sets the variable when starting the session by hand, for example
-`herdr tab create --env GHORC_ROLE=interlocutor ...`; the tabs guard does not let a lead create such a tab, and a
-registered worker stays a worker whatever the variable says.
+`herdr tab create --env GHORC_ROLE=interlocutor ...`. A lead may also open the tab itself, but only in the form
+the tabs guard allows ([below](#tabs-guardcjs)): a name that starts with `capacity.interlocutorNamePrefix` (default
+`talk-`) and `GHORC_ROLE=interlocutor` on the tab. The tab is not a worker for the tabs guard: it is not counted in
+`tabs.maxWorkers`, never flagged and never closed by a clean-up. A registered worker stays a worker whatever the
+variable says. With `isolation.workerProfile` a `talk-*` tab starts without the worker profile, but every hook still
+treats it as a worker. `herdr agent start` does not compare the agent name with the label of the tab's pane (a known
+limit, as for `lead-*` names).
 
 **Failure behavior.** A hook that fails internally (bad stdin, unreadable state, an exception) allows the call. The
 only deliberate deny on an error is the "config invalid" one of the heavy guard, and the opt-in isolation checks
@@ -401,18 +406,19 @@ that binds every session (lead, subagent, worker) is the dev-command rule below.
 **What PreToolUse denies.** Tab commands that break the policy. Every reason names the rule and ends with a
 `Corrected form:` of the command.
 - Names: a lowercase letter first, then `[a-z0-9-]`, at most 32 characters in all (herdr's agent-name rule is `[a-z][a-z0-9_-]{0,31}`; the policy is the stricter one). A lead is `capacity.leadNamePrefix` (default `lead-`) plus at least one
-  character. A worker is `<pkg>-<kind>`: kind `implementer`, `reviewer`, `reviewer-critical`, `scout`, `integrator`,
+  character. An interlocutor is `capacity.interlocutorNamePrefix` (default `talk-`) plus at least one character; an empty value turns
+  interlocutor tabs off, and the lead prefix is checked first. A worker is `<pkg>-<kind>`: kind `implementer`, `reviewer`, `reviewer-critical`, `scout`, `integrator`,
   `release`, `consult`, `media`, `log-reader`, `finding-verifier` (agent kinds)
   or `full`, `runner`, `train` (long-lived); `pkg` is `[a-z0-9][a-z0-9-]*`; the longest kind suffix wins
   (`a1-reviewer-critical` is pkg `a1`).
-- `herdr tab create`: `--workspace` equal to the own workspace and `--no-focus` (see "Workspace" below); `--label` present and valid; `--env GHORC_ROLE=worker` for an agent-kind worker label, `=lead` for a lead label (a long-lived `full`, `runner`, `train` tab runs a command, not a Claude session, and needs no role);
+- `herdr tab create`: `--workspace` equal to the own workspace and `--no-focus` (see "Workspace" below); `--label` present and valid; `--env GHORC_ROLE=worker` for an agent-kind worker label, `=lead` for a lead label, `=interlocutor` for an interlocutor label (a long-lived `full`, `runner`, `train` tab runs a command, not a Claude session, and needs no role). `GHORC_ROLE=interlocutor` on any other name is refused, and so is a `talk-*` label without it or with another role; the corrected form carries the role once. An interlocutor tab is not counted in `tabs.maxWorkers`;
   the label is not the name of a live agent (this session's own tab is never a duplicate or a worker: a lead named `lead-next` may start `lead-next` again, and no hint closes it; names compare case-insensitively); an agent-kind worker label is refused when `tabs.maxWorkers` agent-kind workers of
   the project are already live (tabs created earlier in the same command count).
 - `herdr agent start <NAME> --kind claude ... -- <claude args>` and `hc run ... claude[.exe] <args>`: NAME valid; the claude
   args hold `--model opus|sonnet|haiku|fable` (a full or versioned id is refused: the alias follows the newest model;
   `opus[1m]` is accepted), `--effort low|medium|high|xhigh|max`, `-n <NAME>` (or `--name`) equal to the tab name, and every element
-  of `worker.permissionArgs` (lead name: `handoff.candidatePermissionArgs`). `hc run` also needs `GHORC_ROLE=worker`
-  (`=lead` for a lead name) in front of claude (`env GHORC_ROLE=worker claude ...`), `--name`, the duplicate-name and
+  of `worker.permissionArgs` (lead name: `handoff.candidatePermissionArgs`; an interlocutor name: `worker.permissionArgs` too, because every hook treats it as a worker, with the model and effort of the lead row, `opus` and `medium`). `hc run` also needs `GHORC_ROLE=worker`
+  (`=lead` for a lead name, `=interlocutor` for an interlocutor name) in front of claude (`env GHORC_ROLE=worker claude ...`), `--name`, the duplicate-name and
   `maxWorkers` checks against `hc ls --json`, and `--outlive-parent` for kinds `full`, `runner`, `train`.
   An `hc run` of another program gets the name, duplicate, limit and `--outlive-parent` checks only.
   Behind `env` in an `hc run` the guard skips the options it understands (`-i`, a lone `-`, `--ignore-environment`, `-u NAME`,
@@ -597,7 +603,7 @@ inside the project (directories compare in one form: separators, case, a Windows
   the recorded send, so a worker with no recorded send has none. `NORESULT` is not raised for `full`, `runner`, `train`, nor for a tab that `RESULT?` asks about (a first sighting with a result line and no recorded send).
 - `STALLED`: idle (`idle` or `done`) for `tabs.idleMin` minutes with no fresh result line (a result line older than the last recorded send, else older than the first sighting of the tab, from an earlier round or an earlier worker of the same name, no longer silences it; the text then names that line and the send or first sighting it predates). It is not raised for a worker that has `NORESULT`: one flag per worker,
   and `NORESULT` is the one that blocks Stop. `OVERTIME`: running `tabs.overtimeMin` minutes and not finished. Neither applies to `full`, `runner`, `train`.
-- `OVER_LIMIT`: more than `tabs.maxWorkers` agent-kind workers are live.
+- `OVER_LIMIT`: more than `tabs.maxWorkers` agent-kind workers are live (an interlocutor tab is not one of them).
 - `RESULT?`: at the first sighting of a tab that is not `working` or `blocked`, its report already ends in a result line and no task send to the worker is recorded (a worker that
   finished before this lead saw it, e.g. after a lead restart; the line is older than the first sighting, so it is not "fresh" for `STALLED`; with a recorded send the line is placed: written after the send it is fresh and `FINISHED` applies, written before it it is the previous task's and `NORESULT` covers it): `tabs RESULT?: <name> has a result line from <HH:MM>: if it is the current
   round, accept it and close the tab`. Shown on that run only; it never blocks Stop, and the tab stays quiet (no OVERTIME) until its status changes.

@@ -1226,3 +1226,36 @@ test('capacity: info-line: the prompt line counts registered workers machine-wid
     assert.match(line(plain), /^agents 0\/3 machine-wide, CPU 20%/);
   });
 });
+
+test('interlocutor tab: talk-* is not a worker (herdr and hc); an own prefix and the empty value work', () => {
+  const list = (agents) => JSON.stringify({ result: { agents } });
+  const w = (name, status, session = 'someone-else') => ({ name, agent_status: status, agent_session: { value: session } });
+  const herdr = list([w('w1', 'working'), w('talk-vids', 'working'), w('Talk-Other', 'blocked'), w('w2', 'blocked')]);
+  // the library count, default prefix and an explicit one
+  assert.equal(cap.workersFromHerdr(herdr, 'me', 'lead-'), 2);
+  assert.equal(cap.workersFromHerdr(herdr, 'me', 'lead-', { talkPrefix: 'talk-' }), 2);
+  assert.equal(cap.workersFromHerdr(herdr, 'me', 'lead-', { talkPrefix: '' }), 4, 'an empty prefix turns it off');
+  assert.equal(cap.workersFromHerdr(herdr, 'me', 'lead-', { talkPrefix: 'chat-' }), 4);
+  assert.equal(cap.workersFromHerdr(list([w('chat-x', 'working'), w('w1', 'working')]), 'me', 'lead-', { talkPrefix: 'chat-' }), 1);
+  const hc = JSON.stringify({ terminals: [
+    { address: 't1', name: 'w1', parent: 'p', state: 'live', status: 'working' },
+    { address: 't2', name: 'talk-vids', parent: 'p', state: 'live', status: 'working' },
+    { address: 't3', name: 'w2', parent: 'p', state: 'live', status: 'blocked' },
+  ] });
+  assert.equal(require('../scripts/lib/backend.cjs').workersFromHc(hc, 'me', 'lead-'), 2);
+  assert.equal(require('../scripts/lib/backend.cjs').workersFromHc(hc, 'me', 'lead-', ''), 3);
+  // the hook: two workers and a talk tab are 2 of 3, the interlocutor does not tip the limit
+  const p = setup(base(), { herdr });
+  assert.match(reason(stop(p)), /agents 2 \((workers 2)\) of 3/);
+  assert.match(line(prompt(p)), /^agents 2 \((workers 2)\)\/3 machine-wide,/);
+  // the configured prefix is the one that counts
+  const q = setup(base({ interlocutorNamePrefix: 'chat-' }), { herdr: list([w('chat-1', 'working'), w('talk-1', 'working'), w('w1', 'working')]) });
+  assert.match(reason(stop(q)), /agents 2 \((workers 2)\) of 3/, 'talk-1 counts when the prefix is chat-');
+  // empty: the talk tab counts as any other tab
+  const r = setup(base({ interlocutorNamePrefix: '' }), { herdr: list([w('talk-1', 'working'), w('w1', 'working')]) });
+  assert.match(reason(stop(r)), /agents 2 \((workers 2)\) of 3/);
+  // the settings: default and wrong type
+  assert.equal(cap.settings({}).interlocutorNamePrefix, 'talk-');
+  assert.equal(cap.settings({ capacity: { interlocutorNamePrefix: '' } }).interlocutorNamePrefix, '');
+  assert.equal(cap.settings({ capacity: { interlocutorNamePrefix: 3 } }).interlocutorNamePrefix, 'talk-');
+});
