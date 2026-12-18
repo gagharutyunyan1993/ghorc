@@ -13,6 +13,7 @@ Since 1.0.0 every key below is part of the stable surface ([stability.md](stabil
 {
   "checks": { "fast": "", "full": "" },
   "heavyCommands": [],
+  "reactions": { "review_cmd": [] },
   "readGuard": {
     "maxRepeat": 3,
     "maxImageBytes": 2097152,
