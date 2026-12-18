@@ -129,6 +129,14 @@ only after you confirm (`setup.cjs --apply heavy`). Every script whose name cont
 typecheck becomes `npm run <name>` (`npm test` for `test`), unless `checks.fast` already matches that pattern, so a
 project with `test` and `test:full` gets `test:full` proposed even when `npm test` is its fast check. No new keys.
 
+### reactions
+- `review_cmd` ([]): the project's review command as an argument list, for example
+  `["node", "scripts/review.cjs", "{branch}", "{sha}"]`. The ghorc service (protocol 4.11) runs it once per branch head
+  after the branch's session has reported `done` and stayed quiet for a minute. `{branch}` and `{sha}` are replaced only
+  as whole arguments; there is no shell, so `.cmd` and `.bat` do not start. It runs in the project root of that
+  session, whose `ghorc.json` is the one read: a branch that edits the command changes what runs for it. An empty list
+  means no review. The project reports the result with `ghorc fact --kind review`.
+
 ### readGuard
 - `maxRepeat` (3): reads of one file allowed between edits of it, per agent. A file changed by someone else starts a
   new count.

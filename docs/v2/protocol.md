@@ -130,6 +130,8 @@ ghorc не знает предмета работы проекта. `project`, `
 | `report` | воркер | `{state, text, pane?, session_id?}` | `{repeated}`, раздел 4.10 |
 | `reports` | лид | `{take?, project?, pane?, session_id?}` | `{reports, truncated?}`, раздел 4.10 |
 | `wake_done` | лид | `{outcome, reason, project?, pane?, session_id?}` | `{project}`, раздел 4.10 |
+| `fact` | проект (движок, лид) | `{project, branch, head_sha?, kind, state, check?, url?, log_file?, owner_title?, draft?}` | `{id, repeated}`, раздел 4.11 |
+| `fact_show` | воркер, лид | `{id}` | факт, раздел 4.11 |
 
 `epoch` — идентификатор базы демона (непрозрачная строка). Он меняется, только когда база создана заново; номера
 событий (`seq`) имеют смысл только вместе с ним (раздел 6).
@@ -229,10 +231,11 @@ ghorc не знает предмета работы проекта. `project`, `
 - `expects?` — панели, где ждут диалог при старте: `{pane, title, state, dialog?, would?}` (раздел 4.9); нет ни
   одной — нет поля.
 - `nudge_lines?` — вторые строки толчка, не ушедшие сразу, и строки тревог (раздел 4.5):
-  `{kind, pane, state, tries, error?, at}`, `kind` — `after_clear`, `alert` или `report` (раздел 4.10), `state` — `waiting`,
+  `{kind, pane, state, tries, error?, at}`, `kind` — `after_clear`, `alert`, `report` (раздел 4.10) или `ci` (раздел 4.11), `state` — `waiting`,
   `sent` или `gave_up`, `tries` — число тактов, на которых пробовали, `error` — до 128 байт. Не больше 4: сначала
   ждущие, затем новыми вперёд по `at`; нет строк — нет поля.
 - `reports?` — отчёты воркеров и пробуждение без исхода (раздел 4.10).
+- `reactions?` — ветки из фактов проектов и их ревью (раздел 4.11).
 - `latest_seq` и `epoch` — номер последнего события и база, к которой он относится.
 - `truncated?` — `true`, если сессий, тревог, держателей тяжёлого слота или `nudge_lines` больше, чем показано; иначе поля нет
   (образец — `docs/v2/samples/status-truncated.response.json`). `status` показывает не больше 32 сессий (новыми
@@ -403,6 +406,11 @@ ghorc не знает предмета работы проекта. `project`, `
 | `hold` | `key` | 1–128 символов (раздел 4.6) |
 | `report` | `text` | 1–1 000 байт (раздел 4.10) |
 | `wake_done` | `reason` | 1–1 000 байт; `tell` — ещё 240 символов и 2 предложения |
+| `fact` | `project` | 1–128 байт |
+| `fact` | `branch` | 1–200 байт, не с `-`; без пробелов, управляющих и `"'&\|<>^%;` |
+| `fact` | `head_sha` | 7–64 шестнадцатеричных знака |
+| `fact` | `check`, `owner_title` | до 200 байт |
+| `fact` | `url`, `log_file` | до 1 000 байт |
 
 Строки, которые пишет сам демон: `alert.id` и `epoch` — до 64 символов, `alert.message` и
 `start_failed.message` — до 512 байт. `error.message` повторяет не больше 256 байт присланного значения (по границе
@@ -524,7 +532,7 @@ max_processes/20`), так что дрожание у порога не сбра
   commit_mib=… commit_pct=… paged_mib=… nonpaged_mib=… handles=… system_handles=…`: пулы ядра в МиБ, `handles` — все
   дескрипторы, `system_handles` — процесса System (PID 4; из списка процессов `NtQuerySystemInformation`, права
   администратора не нужны); `-` — Windows не ответила. Новых процессов и WMI ради этой строки нет.
-- Удачные ответы на команды чтения (`hello`, `get`, `list`, `status`, `logs`, `events`, `limits`, `reports` без `take`) в журнал не пишутся:
+- Удачные ответы на команды чтения (`hello`, `get`, `list`, `status`, `logs`, `events`, `limits`, `reports` без `take`, `fact_show`) в журнал не пишутся:
   окно спрашивает каждую секунду. Отказы и изменяющие команды пишутся. Журнал режется по 1 МиБ (прошлый кусок —
   `service.log.1`); минутные строки за трое суток занимают меньше.
 - Откат: в базе `machine_pressure` записан другой JSON-формой старого значения (`{"memory":null}`,
@@ -631,6 +639,54 @@ Claude в herdr, передаёт `--pane ""`. CLI кладёт `pane` вызы�
 нужны, событие `report_received` читается как `unknown`. При повторном обновлении незабранные отчёты и дайджест на
 месте (отчёты старше 7 дней забываются), а у сессий, о которых отчитывался 2.0.12, пропали время `Stop`, время
 последнего отчёта и `terminal`: `silent` для уже остановившейся сессии не появится.
+
+### 4.11. `fact`, `fact_show`: факты проекта
+
+Служба не ходит ни в GitLab, ни к модели, не сливает и не перебазирует (раздел 1.7 сводного плана). Что случилось с
+веткой, ей говорит проект; она на это делает две вещи: возвращает красный CI исполнителю и запускает ревью проекта.
+
+**`fact {project, branch, head_sha?, kind, state, check?, url?, log_file?, owner_title?, draft?}` → `{id,
+repeated}`.** `kind` — `ci` (`state`: `failed`, `passed`, `running`, `canceled`, `skipped`) или `review` (`approved`,
+`changes_requested`). `owner_title` — `title` сессии исполнителя ветки; факт без него берёт его у прежних фактов
+ветки. Факт с той же подписью `(project, branch, kind, head_sha, check, state)` — тот же факт: тот же `id`,
+`repeated: true`, второй строки нет. Пустая строка в необязательном поле — поля нет. Из Job попытки `fact` запрещён
+(раздел 9), субагенту и попытке — хуком; `fact_show` — чтение.
+
+**`fact_show {id}`** → `{id, at}` и поля факта; неизвестный `id` — `not_found`. Здесь исполнитель берёт `check`,
+`url` и `log_file`.
+
+**Голова ветки** — `head_sha` последнего факта. SHA, уже виденный на ветке и не текущий, — опоздавший результат
+старого конвейера: голову он назад не двигает (так же и принудительный возврат на прежний SHA). Новый SHA начинает
+ревью заново, `attempts` — с нуля. Факт без `head_sha` или с `draft: true` хранится, по нему не делается ничего.
+
+**Красный CI** (`ci` / `failed`; `canceled` и `skipped` — нет). Строка в панель самой новой незавершённой сессии
+проекта с `title = owner_title`, по правилам строк тревог раздела 4.5 (та же сессия в панели, `idle`, ввод пуст, не
+чаще раза в 60 с, `screen_act 0` — ни одной клавиши, работающую сессию не трогают): не длиннее 70 знаков,
+`[ghorc] CI failed on <branch>: ghorc fact show <id>`, длинное имя ветки обрезано. Ни текста лога, ни пути в ней
+нет. Одна строка на факт, не больше 3 на голову ветки. Голова ушла или стала черновиком до набора — строка снята. До
+набора в базе записано, что она сказана: после перезапуска службы её не повторяют.
+
+Нет `owner_title` — сразу, нет такой сессии с панелью 10 минут от первого факта — вместо строки отчёт лиду
+(раздел 4.10): `blocked`, `session_id` = `fact:<id>`, `text` = `CI failed on <branch> <check>`. Сессия hc панели
+herdr не имеет и считается отсутствующей. Пока сессия есть, но занята, строка ждёт, сколько нужно.
+
+**Ревью по SHA.** Состояние на `(branch, head_sha)`: `needs_review`, `running`, `up_to_date`, `changes_requested`.
+Служба подаёт попытку, когда сессия `owner_title` прислала `report` `done`, после него у неё не было нового хода и
+60 с не было нового отчёта. Команда — `reactions.review_cmd` из `.claude/ghorc.json`, найденного от `cwd` этой сессии
+(его же видит хук); нет команды — ничего. `{branch}` и `{sha}` заменяются только как целые аргументы, оболочки нет.
+Попытка — обычный `submit`: `run_id` = `review:<branch>:<sha>` (повторы — `:2`, `:3`; длинная ветка обрезана до
+предела ключа), `task` = `review`, `cwd` — корень проекта, `timeout_s` = 3600. Пока идёт — `running`; код 0 —
+остаётся `running`, пока проект не принесёт факт `review`: `approved` → `up_to_date`, `changes_requested` →
+`changes_requested`. Любой другой исход и отказ `submit` — `needs_review`, `attempts` +1, повтор не раньше чем через
+60 с; после третьего — отчёт лиду `blocked` `review failed 3 times on <branch>` (`session_id` = `review:<sha>`), и
+четвёртой попытки нет. Черновик, последний факт CI `canceled`, `drain` — не запускается.
+
+**`status.reactions?`** — `[{project, branch, head_sha, ci?, review, attempts}]`: последние сверху, не больше 100
+(больше — `truncated`); нет веток — нет поля. Событие — `fact_received`. Факты и головы хранятся 7 дней, фактов — не
+больше 1 000.
+
+**Откат** на 2.0.13 безопасен: таблицы `facts` и `heads` он не читает, событие `fact_received` читается как
+`unknown`.
 
 ## 5. Попытка
 
@@ -870,6 +926,7 @@ queued ──> starting ──> running ──exit/limit/deadline/cancel──> 
 | `daemon_state` | `state` |
 | `session_status` | `session_id`, `status` |
 | `report_received` | `session_id`, `project`, `state` (текста нет) |
+| `fact_received` | `id`, `project`, `branch`, `fact_kind`, `state` |
 
 ## 7. CLI
 
@@ -878,7 +935,7 @@ queued ──> starting ──> running ──exit/limit/deadline/cancel──> 
 - Аргументы: `--args <файл>` — JSON-объект `args` из файла, `--args -` — из stdin. Других имён у этого флага нет.
   Для простых полей есть флаги: `--project`, `--run-id`, `--after`, `--limit`, `--stream`, `--offset`, `--tail`,
   `--pane`, `--cwd`, `--title`, `--session-id` (или `--session`), `--ttl`, `--state`, `--text`, `--outcome`,
-  `--reason`, `--take`.
+  `--reason`, `--take`, `--branch`, `--head-sha`, `--kind`, `--check`, `--url`, `--log-file`, `--owner-title`, `--draft`.
   Флаг и `--args` вместе с одним и тем же полем — неверный вызов.
 - `--json` печатает на stdout ровно один кадр ответа (конверт раздела 2.2) и ничего больше. Без `--json` — текст
   для человека. Диагностика — в stderr.
@@ -896,6 +953,8 @@ queued ──> starting ──> running ──exit/limit/deadline/cancel──> 
 - `ghorc report --state S --text T`, `ghorc reports [--take]`, `ghorc wake done --outcome O --reason R` (это
   `wake_done`): без `--pane`, `--session` и `--project` CLI берёт панель вызывающего — `HERDR_PANE_ID`, затем
   `HC_TERMINAL_ID` (раздел 4.10); `reports --take` и `wake done` — панель вызывающего всегда.
+- `ghorc fact --project P --branch B --head-sha S --kind ci|review --state S [...]` и `ghorc fact show <id>` (это
+  `fact_show`) — раздел 4.11.
 
 Коды выхода:
 
@@ -933,7 +992,7 @@ queued ──> starting ──> running ──exit/limit/deadline/cancel──> 
   управляющие команды запрещает хук (строка 12 таблицы 2.2 сводного плана); под одной учётной записью это ремень
   безопасности, а не граница.
 - Клиенту из Job идущей попытки (вложенные Job тоже) демон разрешает только чтение: `hello`, `get`, `list`,
-  `status`, `logs`, `events`, `limits`, `reports` без `take`; любая другая команда получает `invalid_request` (`details.field` = `cmd`). Так же
+  `status`, `logs`, `events`, `limits`, `reports` без `take`, `fact_show`; любая другая команда получает `invalid_request` (`details.field` = `cmd`). Так же
   отвечает клиенту, которого проверить не удалось (нет PID, процесс уже вышел), и пишет причину в журнал. Процесс вне
   Job попытки этим не ограничен. Кадры, коды и `proto` не меняются.
 - **Без этой проверки** попытка могла всё, что может клиент канала. Проверено на живой службе (этап 5, S5-3):
