@@ -363,6 +363,12 @@ mod tests {
             round(&core, &fake, T0 + 20 * SEC + i * MIN);
         }
         assert!(fake.typed().is_empty());
+        let waits = core.lock().unwrap().nudge_lines().0.remove(0);
+        assert_eq!(
+            (waits.state, waits.tries),
+            (NudgeLineState::Waiting, 30),
+            "a report line is not given up"
+        );
         // The batch grows while it waits: the line says all of it.
         say(&core, T0 + 30 * MIN, "s3", ReportState::Done, "a.md");
         say(&core, T0 + 30 * MIN, "s4", ReportState::Done, "b.md");
