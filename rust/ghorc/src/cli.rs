@@ -573,7 +573,9 @@ mod tests {
             (inv.cmd.as_str(), Value::Object(inv.args)),
             ("set_screen", json!({"herdr_verified": ["0.9.5", "0.9.6"]}))
         );
-        let mut inv = parse_ok(&["clear", "--limit", "--probe", "--storm", "a1", "--pane", "p"]);
+        let mut inv = parse_ok(&[
+            "clear", "--limit", "--probe", "--storm", "a1", "--pane", "p",
+        ]);
         let pane = inv.args.remove("pane");
         assert_eq!(
             (pane, Value::Object(inv.args)),

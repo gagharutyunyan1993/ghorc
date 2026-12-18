@@ -493,6 +493,16 @@ mod tests {
     }
 
     #[test]
+    fn an_unverified_herdr_gets_no_key_at_a_dialog() {
+        let start = Start::trust();
+        start.with(|c| {
+            c.herdr_version(Some("0.9.6".into())).unwrap();
+        });
+        start.rounds();
+        assert!(start.fake.typed().is_empty(), "{:?}", start.fake.typed());
+    }
+
+    #[test]
     fn the_real_trust_screen_down_two_looks_then_enter() {
         let start = Start::trust();
         start.rounds();

@@ -38,9 +38,7 @@ fn waits_limit(row: &SessionRow, now: u64, limited: bool) -> bool {
             && now < l.until_ms.saturating_add(ttl_ms)
     });
     let i = &row.info;
-    own || limited
-        && i.status == SessionStatus::Error
-        && i.message.as_deref() == Some("rate_limit")
+    own || limited && i.status == SessionStatus::Error && i.message.as_deref() == Some("rate_limit")
 }
 
 #[derive(Default)]

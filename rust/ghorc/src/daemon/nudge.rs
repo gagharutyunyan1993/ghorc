@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use serde_json::Value;
 use super::check::{now_ms, rfc3339};
 use super::core::{Core, Executor};
 pub use super::herdr::Herdr;
@@ -16,6 +15,7 @@ use super::herdr::{self, Trouble};
 use super::limit;
 use super::store::*;
 use crate::proto::*;
+use serde_json::Value;
 
 /// No report of the session for this long before it is nudged.
 const QUIET_MS: u64 = 10 * 60_000;

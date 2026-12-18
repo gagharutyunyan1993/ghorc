@@ -13,7 +13,9 @@ use super::check::{now_ms, rfc3339};
 use super::core::{Core, Executor};
 use super::core_watch::{kind_name, ready};
 use super::herdr::{self, Trouble};
-use super::nudge::{Herdr, OFF, PANE_GONE, Step, handoff_written, input_line, look, short, type_line};
+use super::nudge::{
+    Herdr, OFF, PANE_GONE, Step, handoff_written, input_line, look, short, type_line,
+};
 use super::store::*;
 use crate::proto::*;
 

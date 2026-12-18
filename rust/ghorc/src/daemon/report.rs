@@ -76,7 +76,11 @@ pub(super) fn add<S: Store>(s: &mut S, now: u64, info: ReportInfo) -> Result<()>
 
 /// The `silent` report that is due for `row`: a worker that stopped `SILENT_MS` ago and has said
 /// nothing in that turn.
-pub(super) fn silent_report(row: &SessionRow, sessions: &[SessionRow], now: u64) -> Option<ReportInfo> {
+pub(super) fn silent_report(
+    row: &SessionRow,
+    sessions: &[SessionRow],
+    now: u64,
+) -> Option<ReportInfo> {
     let i = &row.info;
     // A tab without a name of its own has the id of its pane as its title: that is the owner's,
     // not a worker.
@@ -150,7 +154,8 @@ impl<S: Store, E: Executor> Core<S, E> {
         let other =
             |r: &SessionRow| !(r.info.title.as_deref()).is_some_and(|t| t.starts_with(LEAD));
         if self.holder(pane)?.as_ref().is_some_and(other) {
-            let m = "only the lead takes reports, closes a wake and clears: this session is not lead-*";
+            let m =
+                "only the lead takes reports, closes a wake and clears: this session is not lead-*";
             return Err(invalid(m, "pane"));
         }
         Ok(())

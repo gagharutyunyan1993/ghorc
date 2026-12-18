@@ -28,12 +28,14 @@ pub mod screen;
 pub mod server;
 pub mod store;
 pub mod store_memory;
-mod storm;
 pub mod store_sqlite;
+mod storm;
 pub mod svclog;
 pub mod wake;
 
 #[cfg(test)]
 mod core_tests;
+#[cfg(test)]
+mod holds_tests;
 #[cfg(test)]
 mod store_tests;

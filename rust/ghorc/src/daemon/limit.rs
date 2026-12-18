@@ -625,6 +625,31 @@ mod tests {
         assert!(lead.row().info.nudged_at.is_some());
     }
 
+    /// The limit the lead has read is the limit of the machine (section 4.12).
+    #[test]
+    fn the_limit_screen_is_the_limit_of_the_machine() {
+        let lead = Lead::new(LIMIT);
+        lead.round();
+        let holds = lead.core.lock().unwrap().store.holds().unwrap();
+        let limit = holds.limit.expect("no limit of the machine");
+        assert_eq!(
+            (limit.source, limit.until_ms),
+            (ResetSource::Screen, lead.limit().until_ms)
+        );
+    }
+
+    #[test]
+    fn an_unverified_herdr_gets_no_key_at_the_limit() {
+        let lead = Lead::new(LIMIT);
+        (lead.core.lock().unwrap())
+            .herdr_version(Some("0.9.6".into()))
+            .unwrap();
+        lead.round();
+        lead.round();
+        assert!(lead.fake.typed().is_empty());
+        assert_eq!(lead.limit().would.as_deref(), Some("press enter"));
+    }
+
     #[test]
     fn nothing_is_typed_over_a_draft_or_a_menu() {
         for screen in [

@@ -461,6 +461,18 @@ pub(super) mod tests {
         );
     }
 
+    /// Keys are off for a herdr that nobody has verified; the lines still go.
+    #[test]
+    fn an_unverified_herdr_still_gets_the_line() {
+        let (core, fake) = (memory(), pane("idle"));
+        (core.lock().unwrap())
+            .herdr_version(Some("0.9.6".into()))
+            .unwrap();
+        fact(&core, T0, ci(A, "failed", "unit"));
+        round(&core, &fake, T0 + SEC);
+        assert_eq!(lines(&fake).len(), 1);
+    }
+
     #[test]
     fn a_head_that_has_moved_on_takes_the_line_away() {
         let (core, fake) = (memory(), pane("working"));
@@ -638,6 +650,7 @@ pub(super) mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].run_id, first);
         assert_eq!(got[0].cmd, ["echo", "t50", A, "x{sha}"]);
+        assert_eq!(got[0].uses, [USES_CLAUDE]);
         assert_eq!(got[0].cwd, dir.display().to_string());
         assert_eq!(head(&core).review, ReviewState::Running);
 
@@ -677,6 +690,41 @@ pub(super) mod tests {
         verdict.kind = FactKind::Review;
         fact(&core, now + 12 * MIN, verdict);
         assert_eq!(head(&core).review, ReviewState::ChangesRequested);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Three starts that did not happen are a storm: the next head gets no run (section 4.13).
+    #[test]
+    fn a_review_that_cannot_start_three_times_is_a_storm() {
+        let (dir, core) = project("storm");
+        let fake = pane("working");
+        fact(&core, T0, ci(A, "passed", "unit"));
+        done(&core, T0, "r.md");
+        let mut now = T0 + 2 * MIN;
+        for _ in 0..3 {
+            round(&core, &fake, now);
+            let id = runs(&core).last().unwrap().run_id.clone();
+            let outcome = Outcome::StartFailed {
+                code: StartFailure::CreateFailed,
+                message: "no".into(),
+            };
+            (core.lock().unwrap())
+                .finish("vids", &id, now, outcome)
+                .unwrap();
+            round(&core, &fake, now);
+            now += 2 * MIN;
+        }
+        assert_eq!(runs(&core).len(), 3);
+        fact(&core, now, ci(B, "passed", "unit"));
+        done(&core, now, "r2.md");
+        round(&core, &fake, now + 2 * MIN);
+        round(&core, &fake, now + 4 * MIN);
+        assert_eq!(runs(&core).len(), 3, "a run of a storm");
+        let alarms = core.lock().unwrap().store.alerts().unwrap();
+        core.lock().unwrap().tick(now + 5 * MIN).unwrap();
+        let alarms = [alarms, core.lock().unwrap().store.alerts().unwrap()].concat();
+        let storm = "spawn_storm:vids/review:t50";
+        assert!(alarms.iter().any(|a| a.id == storm), "{alarms:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
