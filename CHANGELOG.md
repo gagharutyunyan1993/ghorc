@@ -1,5 +1,30 @@
 # Changelog
 
+## 2.0.14 - 2026-12-19
+
+### Added
+- Project facts. `ghorc fact --project P --branch B --head-sha S --kind ci|review --state S [--check --url --log-file
+  --owner-title --draft]` and `ghorc fact show <id>`. The service never calls GitLab or GitHub: the project's engine or
+  the lead sends the facts.
+- Red CI (`failed`): one line of at most 70 characters, `[ghorc] CI failed on <branch>: ghorc fact show <id>`, to the
+  branch's implementer session (`owner_title`), only while it is idle with an empty input; `screen_act 0` holds it. No
+  log text, path or link goes into the pane. One line per branch, SHA, check and state, at most 3 per head; the head is
+  checked again before the keys. Without `owner_title`, or with no such session in a pane for 10 minutes, the lead gets
+  a `blocked` report instead.
+- Review per head SHA: after the implementer's `done` and a minute of quiet the service runs `reactions.review_cmd`
+  from the main checkout's `.claude/ghorc.json` (never a branch's), without a shell, with `{branch}` and `{sha}` as
+  whole arguments. The verdict comes as `ghorc fact --kind review` within 2 hours of exit code 0. After the third failure
+  on a head the lead gets a report and there are no more runs.
+- Branch names: only `[A-Za-z0-9._/+@-]`, no `..`, no leading `-`.
+- A repeated fact fills the stored one; its empty fields erase nothing.
+- `status.reactions` (the latest 16 branches) and the `fact_received` event.
+
+### Changed
+- The hooks deny sending `ghorc fact` to subagents and daemon attempts.
+- The lead skill has a line on reviews and red CI.
+- `scripts/count-rust.cjs` no longer counts `pub(crate)` and `pub(super)` test modules.
+- Rollback to 2.0.13 is safe: it does not read the `facts` and `heads` tables and reads `fact_received` as `unknown`.
+
 ## 2.0.13 - 2026-12-19
 
 ### Added
