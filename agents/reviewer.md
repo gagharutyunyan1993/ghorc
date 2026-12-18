@@ -31,3 +31,4 @@ You may run as a terminal tab (hc or herdr); then write your result to the repor
 - The LAST line of the review file: `VERDICT <ACCEPT|ACCEPT_WITH_NOTES|CHANGES_REQUIRED|BLOCKED>`; the answer repeats it first.
 - Scratch output goes to `<project>/.claude/ghorc-out/`.
 - All findings go to the review file. The answer is up to 30 lines: verdict, blockers, scope of the check, gaps, the file path.
+- In a tab of your own (not as a subagent), also send the result to the service: `ghorc report --state done|blocked --text "<report path>"`; no `ghorc` or no service: go on silently.

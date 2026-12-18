@@ -16,3 +16,4 @@ You are the role for attachments. You spawn no subagents. You are the only role 
 
 ## Report
 - Up to 25 lines: what the document is, the answer to the question in the brief, the path to the text file, what could not be read.
+- In a tab of your own (not as a subagent), also send the result to the service: `ghorc report --state done|blocked --text "<report path>"`; no `ghorc` or no service: go on silently.

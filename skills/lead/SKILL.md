@@ -75,7 +75,7 @@ lead adds `cancelled` and `closed`, and `worker.cjs` derives `dead`, `never_star
 wakes on the first state of `--until`; `done` and `idle` count after a 3 s settle. The worker's report file stays the
 result: its LAST line is `DONE <name>` / `BLOCKED <name>: <reason>` / `HANDOFF <name>`, and a review ends with
 `VERDICT <ACCEPT|ACCEPT_WITH_NOTES|CHANGES_REQUIRED|BLOCKED>`; the path is printed by `spawn` (`report:`) and is the
-one the brief names. `worker.permissionArgs` is applied by `worker.cjs`; do not type a permission flag, because the mode is the owner's choice. `spawn
+one the brief names. With the service, a tab worker also sends `ghorc report --state done|blocked --text "<report path>"` (no service: it goes on silently); the service wakes you with one line, `ghorc reports --take` prints the batch, and each wake ends with `ghorc wake done --outcome silent|digest|tell|act --reason "..."` (`tell`: only what the owner must decide). `worker.permissionArgs` is applied by `worker.cjs`; do not type a permission flag, because the mode is the owner's choice. `spawn
 --profile` takes the profile words itself (you do not type them) and is refused unless the profile allows a start; `--clone
 <C>` needs `--profile` and runs in the clone; `--role lead` starts a handoff candidate.
 

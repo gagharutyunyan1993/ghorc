@@ -22,3 +22,4 @@ You are a scout. You do not change project code and you spawn no subagents. Writ
 
 ## Report
 - Facts go to the file (the path from the brief). Without a path in the brief the file goes to `.claude/ghorc-out/` of the lead session's project directory, never your own worktree. The answer is up to 25 lines: main conclusions, the file path, what you did not find.
+- In a tab of your own (not as a subagent), also send the result to the service: `ghorc report --state done|blocked --text "<report path>"`; no `ghorc` or no service: go on silently.
