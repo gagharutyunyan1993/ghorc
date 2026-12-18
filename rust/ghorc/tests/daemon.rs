@@ -733,7 +733,7 @@ fn a_silent_engine_is_told_to_the_alarm_command_and_the_token_stays_out() {
 }
 
 const READS: [&str; 7] = ["hello", "get", "list", "status", "logs", "events", "limits"];
-const CONTROLS: [&str; 9] = [
+const CONTROLS: [&str; 10] = [
     "heartbeat",
     "session",
     "hold",
@@ -742,6 +742,7 @@ const CONTROLS: [&str; 9] = [
     "cancel",
     "set_limits",
     "set_screen",
+    "expect",
     "drain",
 ];
 
@@ -756,6 +757,7 @@ fn client_requests(dir: &Path, name: &str) -> std::path::PathBuf {
         "session" => json!({"session_id": "s", "cwd": "C:/x", "status": "working"}),
         "hold" => json!({"class": "heavy", "label": "l", "pid": std::process::id(), "key": "k"}),
         "unhold" => json!({"key": "k"}),
+        "expect" => json!({"pane": "p", "cwd": "C:/x", "title": "t"}),
         "submit" => json!({
             "project": "p", "run_id": format!("from-{name}"), "cmd": [STUB, "sleep", "--ms", "1"],
             "cwd": dir.to_string_lossy(), "timeout_s": 30,

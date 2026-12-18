@@ -235,8 +235,10 @@ pub struct Core<S: Store, E: Executor> {
     pub(super) followups: BTreeMap<String, super::nudge::Followup>,
     /// Alert lines, by alert and session (`notice`); a restart forgets them.
     pub(super) notices: BTreeMap<(String, String), super::notice::Notice>,
-    /// What `set_screen` has set (`limit`).
+    /// What `set_screen` has set (`limit`, `dialog`).
     pub(super) screen: ScreenSettings,
+    /// Panes with a starting session, by pane (`dialog`); a restart forgets them.
+    pub(super) expects: BTreeMap<String, super::dialog::Expect>,
     /// The process count holds new work back (`Core::load`).
     pub(super) crowded: Cell<bool>,
     /// The same for the processor and for the pools of the kernel.
@@ -313,6 +315,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             followups: BTreeMap::new(),
             notices: BTreeMap::new(),
             screen: screen.unwrap_or_default(),
+            expects: BTreeMap::new(),
             crowded: Cell::new(false),
             busy: Cell::new(false),
             swollen: Cell::new(false),
@@ -479,6 +482,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             Command::Limits(_) => self.limits(),
             Command::SetLimits(a) => self.set_limits(now, a),
             Command::SetScreen(a) => self.set_screen(a),
+            Command::Expect(a) => self.expect(now, a),
             Command::Session(a) => self.session(now, a),
             Command::Hold(a) => self.hold(now, a),
             Command::Unhold(a) => {

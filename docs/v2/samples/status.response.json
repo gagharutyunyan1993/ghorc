@@ -138,6 +138,14 @@
       "max_spawn_ms": 1000,
       "pressure": false
     },
+    "expects": [
+      {
+        "pane": "w1:p7",
+        "title": "t50-implementer",
+        "state": "answered",
+        "dialog": "trust"
+      }
+    ],
     "latest_seq": 1210,
     "epoch": "db-7f3a91c2"
   }

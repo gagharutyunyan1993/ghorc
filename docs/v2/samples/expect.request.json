@@ -1,0 +1,12 @@
+{
+  "proto": 1,
+  "id": "c-0016",
+  "cmd": "expect",
+  "args": {
+    "pane": "w1:p7",
+    "cwd": "D:/work/demo/.claude/worktrees/t50",
+    "title": "t50-implementer",
+    "session_id": "0f5c2a4e-7d1b-4c39-9a2e-5b8f1d6c3a70",
+    "ttl_s": 120
+  }
+}

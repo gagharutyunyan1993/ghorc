@@ -229,6 +229,17 @@ impl<S: Store, E: Executor> Core<S, E> {
                 notified: None,
             });
         }
+        for (pane, message, since) in self.dialog_alarms(now) {
+            out.push(Alert {
+                id: format!("{}:{pane}", kind_name(SessionDialog)),
+                kind: SessionDialog,
+                since: rfc3339(since),
+                project: None,
+                run_id: None,
+                message,
+                notified: None,
+            });
+        }
         self.watch.seen = seen;
         Ok(out)
     }

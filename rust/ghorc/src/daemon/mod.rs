@@ -11,6 +11,7 @@ pub mod core;
 mod core_cmds;
 mod core_sched;
 pub mod core_watch;
+pub mod dialog;
 pub mod exec;
 pub mod host;
 pub mod limit;

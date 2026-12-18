@@ -343,6 +343,11 @@ impl<S: Store, E: Executor> Core<S, E> {
             a.status == SessionStatus::Error && a.message.as_deref() == Some("rate_limit");
         let limit = (known.as_ref().and_then(|k| k.limit.clone()))
             .filter(|l| limited && (!stop_failed || l.state == LimitState::Waiting));
+        if let Some(pane) = a.pane.as_deref()
+            && a.status != SessionStatus::Ended
+        {
+            self.expect_reported(pane, &a.session_id);
+        }
         self.store.atomic(|s| {
             if a.status == SessionStatus::Ended {
                 s.remove_session(&a.session_id)?;
@@ -557,6 +562,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             epoch: self.store.epoch().to_string(),
             load: self.load(),
             nudge_lines,
+            expects: self.expect_infos(now),
             truncated,
         })
     }

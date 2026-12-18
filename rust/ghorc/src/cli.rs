@@ -14,7 +14,7 @@ use crate::proto::{
 use crate::transport;
 
 /// Flags that fill one field of `args`: (flag, field, is a number).
-const FIELD_FLAGS: [(&str, &str, bool); 7] = [
+const FIELD_FLAGS: [(&str, &str, bool); 12] = [
     ("--project", "project", false),
     ("--run-id", "run_id", false),
     ("--after", "after", true),
@@ -22,12 +22,18 @@ const FIELD_FLAGS: [(&str, &str, bool); 7] = [
     ("--stream", "stream", false),
     ("--offset", "offset", true),
     ("--tail", "tail_bytes", true),
+    ("--pane", "pane", false),
+    ("--cwd", "cwd", false),
+    ("--title", "title", false),
+    ("--session-id", "session_id", false),
+    ("--ttl", "ttl_s", true),
 ];
 
 const USAGE: &str = "usage: ghorc <cmd> [--json] [--args FILE|-] [--project P] [--run-id R] \
-[--after N] [--limit N] [--stream S] [--offset N] [--tail N]\n\
+[--after N] [--limit N] [--stream S] [--offset N] [--tail N] [--pane P --cwd D --title T \
+[--session-id ID] [--ttl S]]\n\
 cmd: hello submit get list cancel logs events heartbeat drain status session hold unhold limits set_limits \
-set_screen\n\
+set_screen expect\n\
 also: config [set NAME VALUE ...] | screen classify FILE | install uninstall doctor update";
 
 struct Invocation {
@@ -397,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn config_of_the_screens() {
+    fn config_of_the_screens_and_expect() {
         let inv = parse_ok(&[
             "config",
             "set",
@@ -416,6 +422,23 @@ mod tests {
         assert!(parse_err(&["config", "set", "accept_bypass", "yes"]).contains("0 or 1"));
         assert!(
             parse_err(&["config", "set", "slots", "1", "screen_act", "1"]).contains("two calls")
+        );
+        let inv = parse_ok(&[
+            "expect",
+            "--pane",
+            "w1:p2",
+            "--cwd",
+            "D:\\w",
+            "--title",
+            "a1",
+            "--session-id",
+            "u",
+            "--ttl",
+            "90",
+        ]);
+        assert_eq!(
+            Value::Object(inv.args),
+            json!({"pane": "w1:p2", "cwd": "D:\\w", "title": "a1", "session_id": "u", "ttl_s": 90})
         );
     }
 

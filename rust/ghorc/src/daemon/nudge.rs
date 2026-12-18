@@ -276,6 +276,11 @@ pub(super) struct Seen {
 }
 
 impl Seen {
+    /// Claude waits for an answer.
+    pub(super) fn blocked(&self) -> bool {
+        self.status.as_deref() == Some("blocked")
+    }
+
     /// `Ok` only for `idle` or `done`: nothing is typed into any other pane.
     pub(super) fn idle(&self) -> std::result::Result<(), String> {
         match self.status.as_deref() {
@@ -633,7 +638,8 @@ pub fn pass<S: Store, E: Executor>(
     for n in decide(&rows, &handoffs, now) {
         let waits = {
             let core = lock();
-            core.line_waits(&n.pane) || core.notice_typed(&n.pane)
+            // A pane with a starting session is left to `dialog`.
+            core.line_waits(&n.pane) || core.notice_typed(&n.pane) || core.expected(&n.pane)
         };
         if waits {
             continue;
@@ -900,6 +906,8 @@ pub mod tests {
         pub(crate) screen: RefCell<String>,
         /// A call starting with this fails.
         pub(crate) broken: RefCell<Option<&'static str>>,
+        /// What `pane read` shows once `down` has gone to the pane.
+        pub(crate) after_down: RefCell<Option<String>>,
     }
 
     impl Fake {
@@ -914,6 +922,10 @@ pub mod tests {
             *self.states.borrow_mut() = vec![state];
         }
 
+        pub(crate) fn calls(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+
         pub(crate) fn typed(&self) -> Vec<String> {
             let calls = self.calls.borrow();
             let typed = calls.iter().filter(|c| c.starts_with("pane send"));
@@ -926,6 +938,12 @@ pub mod tests {
             let call = args.join(" ");
             if self.broken.borrow().is_some_and(|b| call.starts_with(b)) {
                 return Err("herdr failed: broken".into());
+            }
+            if args[1] == "send-keys"
+                && args.last() == Some(&"down")
+                && let Some(after) = self.after_down.borrow().clone()
+            {
+                *self.screen.borrow_mut() = after;
             }
             self.calls.borrow_mut().push(call);
             if args[1] == "read" {

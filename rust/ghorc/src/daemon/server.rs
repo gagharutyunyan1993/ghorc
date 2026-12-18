@@ -17,6 +17,7 @@ use super::alarm::Alarm;
 use super::awake::{KeepAwake, keep_awake, system_call};
 use super::check::now_ms;
 use super::core::{Core, CoreOptions, Host, MAX_PROCESSES, MAX_SPAWN_MS};
+use super::dialog;
 use super::exec;
 use super::host::{PROBE_EVERY, SystemHost, metrics, probe_if_due, sample_cpu, session_start_ms};
 use super::notice;
@@ -42,6 +43,9 @@ pub(super) const DRAIN_TREES_WAIT: Duration = Duration::from_secs(60);
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(300);
 /// How often the stopped leads are looked for.
 const NUDGE_EVERY: Duration = Duration::from_secs(60);
+/// Between two looks at the panes of `expect`, and before the looks that follow a key.
+const EXPECT_EVERY: Duration = Duration::from_secs(1);
+const EXPECT_PAUSE: Duration = Duration::from_millis(500);
 const LOG_MAX_BYTES: u64 = 1 << 20;
 const USAGE: &str = "usage: ghorc daemon [--home DIR] [--pipe NAME] [--slots N] [--max-connections N] [--min-free-memory-mib N]\n  [--max-processes N] [--max-spawn-ms N]  [--alarm-cmd JSON_ARRAY] [--alarm-repeat-s N] [--stuck-after-s N] [--idle-after-s N]\n  --alarm-cmd defaults to `ghorc notify telegram` only without --home and GHORC_HOME; else there is none";
 
@@ -443,8 +447,15 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         let (core, log, quit) = (core.clone(), log.clone(), quit.clone());
         std::thread::spawn(move || {
             let (mut last, mut said) = (Instant::now(), Default::default());
+            let mut looked = Instant::now();
             while !quit.load(Ordering::SeqCst) {
                 std::thread::sleep(CLOCK);
+                // A starting session waits at its dialog: a look each second, while one is expected.
+                if looked.elapsed() >= EXPECT_EVERY && lock(&core).has_expects() {
+                    looked = Instant::now();
+                    let pause = || std::thread::sleep(EXPECT_PAUSE);
+                    dialog::pass(&core, &nudge::Cli, &pause, &|m| log.line(m));
+                }
                 if last.elapsed() >= NUDGE_EVERY {
                     last = Instant::now();
                     let pause = || std::thread::sleep(nudge::PAUSE);

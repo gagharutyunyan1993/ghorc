@@ -215,6 +215,7 @@ pub enum Command {
     Limits(LimitsArgs),
     SetLimits(SetLimitsArgs),
     SetScreen(SetScreenArgs),
+    Expect(ExpectArgs),
 }
 
 /// Why `cmd` and `args` do not make a command of this version.
@@ -239,7 +240,7 @@ impl std::fmt::Display for CommandError {
 
 impl Command {
     /// Wire names of the commands of this version.
-    pub const NAMES: [&'static str; 16] = [
+    pub const NAMES: [&'static str; 17] = [
         "hello",
         "submit",
         "get",
@@ -256,6 +257,7 @@ impl Command {
         "limits",
         "set_limits",
         "set_screen",
+        "expect",
     ];
 
     /// The commands that change nothing.
@@ -280,6 +282,7 @@ impl Command {
             Command::Limits(_) => "limits",
             Command::SetLimits(_) => "set_limits",
             Command::SetScreen(_) => "set_screen",
+            Command::Expect(_) => "expect",
         }
     }
 
@@ -994,6 +997,52 @@ pub struct SetScreenArgs {
     pub trust_roots: Option<Vec<String>>,
 }
 
+/// Longest `expect.ttl_s`, and the one taken when it is left out.
+pub const EXPECT_TTL_MAX_S: u64 = 120;
+pub const EXPECT_TTL_S: u64 = 60;
+
+/// The one who starts a session in a pane asks the service to answer its known dialogs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExpectArgs {
+    pub pane: String,
+    /// The folder the session starts in: the trust question must show it.
+    pub cwd: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_s: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExpectResult {
+    /// The service stops watching the pane then.
+    pub until: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpectState {
+    Watching,
+    /// A dialog was answered; the session may still show another one.
+    Answered,
+    /// The time ran out with nothing answered.
+    GaveUp,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExpectInfo {
+    pub pane: String,
+    pub title: String,
+    pub state: ExpectState,
+    /// The name of the last dialog seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialog: Option<String>,
+    /// With `screen_act` off: the keys that were not pressed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub would: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LimitKind {
@@ -1075,6 +1124,9 @@ pub struct StatusResult {
     /// (section 4.5).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nudge_lines: Vec<NudgeLine>,
+    /// The panes watched for startup dialogs (`expect`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expects: Vec<ExpectInfo>,
     /// `true`: more sessions, alerts, heavy holders or nudge lines exist than are shown (the
     /// caps of section 4.4). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1263,6 +1315,8 @@ pub enum AlertKind {
     MachinePressure,
     /// A lead waits for its usage limit to reset.
     SessionLimited,
+    /// A session being started shows a dialog the service does not answer.
+    SessionDialog,
     /// A kind of a later version, met in its database.
     #[serde(other)]
     Unknown,
