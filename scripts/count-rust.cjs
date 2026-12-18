@@ -9,7 +9,7 @@ const path = require('path');
 const root = process.argv[2] || process.cwd();
 
 function stripTestModules(src) {
-  const re = /#\[cfg\(test\)\]\s*(pub\s+)?mod\s+\w+\s*(\{|;)/g;
+  const re = /#\[cfg\(test\)\]\s*(pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*(\{|;)/g;
   let out = '';
   let from = 0;
   let m;
