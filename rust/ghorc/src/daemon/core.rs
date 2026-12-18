@@ -237,6 +237,8 @@ pub struct Core<S: Store, E: Executor> {
     pub(super) followups: BTreeMap<String, super::nudge::Followup>,
     /// Alert lines, by alert and session (`notice`); a restart forgets them.
     pub(super) notices: BTreeMap<(String, String), super::notice::Notice>,
+    /// Messages of the leads to the owner that the alarm command has not been started on.
+    pub(super) outbox: Vec<Value>,
     /// What `set_screen` has set (`limit`, `dialog`).
     pub(super) screen: ScreenSettings,
     /// Panes with a starting session, by pane (`dialog`); a restart forgets them.
@@ -317,6 +319,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             watch: WatchState::default(),
             followups: BTreeMap::new(),
             notices: BTreeMap::new(),
+            outbox: Vec::new(),
             screen: screen.unwrap_or_default(),
             expects: BTreeMap::new(),
             crowded: Cell::new(false),
@@ -357,12 +360,13 @@ impl<S: Store, E: Executor> Core<S, E> {
         };
         let name = command.name();
         // The list is of the reads: a new command is refused until it is named here.
-        let reads = Command::READS.contains(&name);
+        let reads =
+            Command::READS.contains(&name) && !matches!(&command, Command::Reports(a) if a.take);
         let result = match self.tick(now_ms) {
             Ok(()) => match (!reads).then(may_control) {
                 Some(Err(who)) => Err(invalid(
                     format!(
-                        "{who} may only read (hello, get, list, status, logs, events, limits): \
+                        "{who} may only read (hello, get, list, status, logs, events, limits, reports): \
                          {name} is refused"
                     ),
                     "cmd",
@@ -482,6 +486,9 @@ impl<S: Store, E: Executor> Core<S, E> {
                 })
             }
             Command::Status(_) => self.status(now),
+            Command::Report(a) => self.report(now, a),
+            Command::Reports(a) => self.reports_cmd(now, a),
+            Command::WakeDone(a) => self.wake_done(now, a),
             Command::Limits(_) => self.limits(),
             Command::SetLimits(a) => self.set_limits(now, a),
             Command::SetScreen(a) => self.set_screen(a),

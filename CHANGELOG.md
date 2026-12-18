@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.0.13 - 2026-12-19
+
+### Added
+- Worker reports. `ghorc report --state checkpoint|needs_input|stuck|blocked|done|waiting --text T` is stored by the
+  service and never typed into a pane. A `lead-*` or `talk-*` session sends no report. The service marks a named worker
+  `silent` 10 minutes after its turn ends without a report.
+- Without a model the service batches the reports and wakes the `lead-*` session of the project with one line, only
+  while it is idle with an empty input; not after its handoff is sent; `screen_act 0` holds the line.
+- `ghorc reports [--take]` and `ghorc wake done --outcome silent|digest|tell|act --reason R`; a session that is not
+  `lead-*` may not take reports or close a wake. `tell` (at most 240 characters and 2 sentences) and `digest` (at 8
+  items or after 4 h) go to the owner through the alarm command.
+- `status.reports` and the `report_received` event.
+
+### Changed
+- The hooks deny `ghorc reports --take` and `ghorc wake` to subagents and daemon attempts.
+- The lead skill and the worker roles add `ghorc report` next to the report file. `session` carries `terminal` (hc).
+- Rollback to 2.0.12 is safe: it reads the same database and reads `report_received` as `unknown`; after the next
+  update, a session it reported on and that had already stopped gets no `silent`.
+
 ## 2.0.12 - 2026-12-19
 
 ### Added

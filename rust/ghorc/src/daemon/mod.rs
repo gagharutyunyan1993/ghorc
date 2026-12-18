@@ -19,12 +19,14 @@ pub mod logs;
 pub mod notice;
 pub mod nudge;
 pub mod real;
+pub mod report;
 pub mod screen;
 pub mod server;
 pub mod store;
 pub mod store_memory;
 pub mod store_sqlite;
 pub mod svclog;
+pub mod wake;
 
 #[cfg(test)]
 mod core_tests;

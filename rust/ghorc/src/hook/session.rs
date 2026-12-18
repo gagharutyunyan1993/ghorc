@@ -95,6 +95,9 @@ pub fn plan(
             pane: var("HERDR_PANE_ID")
                 .filter(|p| !p.is_empty())
                 .map(|p| clip(&p, PROJECT_MAX).to_string()),
+            terminal: var("HC_TERMINAL_ID")
+                .filter(|p| !p.is_empty())
+                .map(|p| clip(&p, PROJECT_MAX).to_string()),
             status,
             hook_event: Some(event.to_string()),
             message: message.map(str::to_string),
@@ -296,6 +299,8 @@ mod tests {
             let pane = |env: &[(&str, &str)]| plan_of(e, own.clone(), env).unwrap().args.pane;
             assert_eq!(pane(&both).as_deref(), Some("w9:p1"), "{e}");
             assert_eq!(pane(&[("HERDR_PANE_ID", "")]), None, "{e}");
+            let terminal = plan_of(e, own.clone(), &both).unwrap().args.terminal;
+            assert_eq!(terminal.as_deref(), Some("t7"), "{e}");
         }
         let long = json!({"session_id": "s1", "session_title": "é".repeat(100) + "x"});
         let cut = title("SessionStart", long, &[]).unwrap();

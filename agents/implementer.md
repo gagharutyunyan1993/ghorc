@@ -37,5 +37,6 @@ You may run as a terminal tab (hc or herdr); then write your result to the repor
 - Level understated: if a package called ordinary or light has a path to paying twice, losing a paid result or corrupting data, stop and write to the lead `level understated: <file:line, why>`.
 - The DONE line goes into the report FILE at the absolute path from the brief: a line printed only to the terminal is never seen, because the lead's tabs guard reads that file and not your screen, and a relative path lands in your worktree.
 - Reports, scratch and large outputs go to `.claude/ghorc-out/` of the lead session's project directory, at the absolute path the brief gives, never your own worktree (not into the conversation, not into tracked files).
+- In a tab of your own (not as a subagent), also send the result to the service: `ghorc report --state done|blocked --text "<report path>"`; no `ghorc` or no service: go on silently.
 
 Keep working until every item in `<you_own>` and `<steps>` is complete; do not stop to check in. Before reporting done, run a real check that exercises the change (a test, build or reproducible command; a type check alone is not one) and paste the command and result. If blocked, state the blocker, what you tried and the smallest next step. Do not add unrequested changes.

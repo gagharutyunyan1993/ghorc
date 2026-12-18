@@ -249,6 +249,42 @@ pub struct SessionRow {
     /// of a turn starts it over.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub limit_runs: u32,
+    /// When the session stopped (`Stop`); gone when it works again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_ms: Option<u64>,
+    /// The last `report` of the session, or the `silent` the service wrote for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_ms: Option<u64>,
+    /// The hc terminal: an hc session has no pane, and without a name this is its title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
+}
+
+/// One report of a worker (section 4.10). `id` grows with arrival.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReportRow {
+    pub id: String,
+    pub info: ReportInfo,
+    pub at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_ms: Option<u64>,
+}
+
+/// What the service remembers about waking the lead of a project.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WakeRow {
+    pub project: String,
+    /// Reports were taken and no outcome is written yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_ms: Option<u64>,
+    /// Session of a lead -> the newest report its line was typed for: not said again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub told: BTreeMap<String, String>,
+    /// Items of the digest that waits, and when the oldest was written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub digest: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_ms: Option<u64>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -283,6 +319,8 @@ pub enum Doc {
     Alerts,
     /// Start number -> moment of a start that followed a crash.
     Crashes,
+    Reports,
+    Wakes,
 }
 
 impl Doc {
@@ -293,6 +331,8 @@ impl Doc {
             Doc::Sessions => "sessions",
             Doc::Alerts => "alerts",
             Doc::Crashes => "crashes",
+            Doc::Reports => "reports",
+            Doc::Wakes => "wakes",
         }
     }
 }
@@ -473,6 +513,24 @@ pub trait Store: Sized {
         alerts,
         put_alert,
         remove_alert
+    );
+    typed_docs!(
+        Doc::Reports,
+        ReportRow,
+        |r: &ReportRow| r.id.clone(),
+        report,
+        reports,
+        put_report,
+        remove_report
+    );
+    typed_docs!(
+        Doc::Wakes,
+        WakeRow,
+        |w: &WakeRow| w.project.clone(),
+        wake,
+        wakes,
+        put_wake,
+        remove_wake
     );
     typed_docs!(
         Doc::Leases,

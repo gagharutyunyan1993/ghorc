@@ -1,0 +1,10 @@
+{
+  "proto": 1,
+  "id": "c-0017",
+  "cmd": "report",
+  "args": {
+    "state": "done",
+    "text": "D:/work/demo/.claude/ghorc-out/t50.md",
+    "pane": "w1:p7"
+  }
+}

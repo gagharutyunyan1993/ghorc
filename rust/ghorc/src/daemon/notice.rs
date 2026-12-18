@@ -23,28 +23,30 @@ const HANDED_OVER: &str = "the session has sent its handoff";
 const GONE: &str = "the alert is gone";
 /// Characters of a line: more would wrap in a narrow pane, and the check before Enter reads the
 /// first screen line only.
-const LINE_CHARS: usize = 70;
+pub(super) const LINE_CHARS: usize = 70;
 
-/// The id of the alert and the id of the session.
+/// The id of the alert (or `reports:<project>`, `wake`) and the id of the session.
 type Key = (String, String);
 
 #[derive(Debug, Clone)]
 pub(super) struct Notice {
     pub(super) shown: NudgeLine,
-    text: String,
+    pub(super) text: String,
     /// Which line about this alert to this session it is.
-    count: u32,
-    queued_ms: u64,
+    pub(super) count: u32,
+    pub(super) queued_ms: u64,
+    /// The newest report a report line covers (`wake`); empty for an alert line.
+    pub(super) upto: String,
     /// The text is in the pane and only Enter is missing.
     pub(super) typed: bool,
 }
 
 /// A line to try, with what tells whether its session has handed over.
-struct Waiting {
-    key: Key,
-    notice: Notice,
-    cwd: String,
-    prompt_ms: Option<u64>,
+pub(super) struct Waiting {
+    pub(super) key: Key,
+    pub(super) notice: Notice,
+    pub(super) cwd: String,
+    pub(super) prompt_ms: Option<u64>,
 }
 
 /// The projects an alert is about. `queue_stuck` names none: those of the queued runs that
@@ -62,7 +64,7 @@ fn projects(a: &Alert, queued: &[QueuedRun], now: u64, busy: bool) -> BTreeSet<S
 
 /// The pane of a session that is to be told about the projects. Not one that has ended, and not
 /// one whose pane a later session owns: typing would reach that one.
-fn pane_of<'a>(
+pub(super) fn pane_of<'a>(
     s: &'a SessionRow,
     rows: &[SessionRow],
     projects: &BTreeSet<String>,
@@ -95,8 +97,11 @@ impl<S: Store, E: Executor> Core<S, E> {
     /// Keeps the pairs whose alert still burns and whose session the store still has. The number of
     /// pairs is not bounded otherwise: a pair left out would be told again at the next round.
     fn keep_notices(&mut self, burning: &BTreeSet<&str>, sessions: &[SessionRow]) {
-        self.notices.retain(|(alert, id), _| {
-            burning.contains(alert.as_str()) && sessions.iter().any(|s| s.info.session_id == *id)
+        self.notices.retain(|(alert, id), n| {
+            // A report line is `wake`'s to keep.
+            n.shown.kind == NudgeLineKind::Report
+                || burning.contains(alert.as_str())
+                    && sessions.iter().any(|s| s.info.session_id == *id)
         });
     }
 
@@ -113,7 +118,10 @@ impl<S: Store, E: Executor> Core<S, E> {
             .collect();
         let burning: BTreeSet<&str> = alerts.iter().map(|a| a.id.as_str()).collect();
         for ((alert, _), n) in &mut self.notices {
-            if n.shown.state == NudgeLineState::Waiting && !burning.contains(alert.as_str()) {
+            if n.shown.kind == NudgeLineKind::Alert
+                && n.shown.state == NudgeLineState::Waiting
+                && !burning.contains(alert.as_str())
+            {
                 n.shown.state = NudgeLineState::GaveUp;
                 n.shown.error = Some(GONE.to_string());
                 log.push(format!(
@@ -178,13 +186,16 @@ impl<S: Store, E: Executor> Core<S, E> {
                     text: line_of(a, count),
                     count,
                     queued_ms: now,
+                    upto: String::new(),
                     typed: false,
                 };
                 self.notices.insert(key, notice);
             }
         }
         let waiting = (self.notices.iter())
-            .filter(|(_, n)| n.shown.state == NudgeLineState::Waiting)
+            .filter(|(_, n)| {
+                n.shown.kind == NudgeLineKind::Alert && n.shown.state == NudgeLineState::Waiting
+            })
             .map(|(key, n)| {
                 let row = sessions.iter().find(|s| s.info.session_id == key.1);
                 Waiting {
@@ -199,11 +210,13 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 }
 
-/// One try. `typed` of the notice is set as soon as the text has reached the pane.
+/// One try. `typed` of the notice is set as soon as the text has reached the pane; `before` is
+/// called when every check has passed and the text is about to be typed.
 fn deliver(
     herdr: &dyn Herdr,
     session_id: &str,
     n: &mut Notice,
+    before: &mut dyn FnMut(),
 ) -> std::result::Result<Step, String> {
     let pane = n.shown.pane.as_str();
     let seen = look(herdr, pane)?;
@@ -226,34 +239,51 @@ fn deliver(
         if input_line(&screen) != Some("") {
             return Err("the input of the pane is not empty".to_string());
         }
+        before();
         type_line(herdr, pane, &n.text, &mut || n.typed = true)?;
     }
     Ok(Step::Sent)
 }
 
-/// One round after the nudges: queues what is due and tries the waiting lines, one into a pane at
-/// most, with the core unlocked. `taken`: the panes the nudges of this round have typed into.
+/// One round after the nudges: queues what is due and tries the waiting lines. `taken`: the
+/// panes the nudges of this round have typed into; returned with those typed into here.
 pub fn pass<S: Store, E: Executor>(
     core: &Mutex<Core<S, E>>,
     herdr: &dyn Herdr,
     repeat_ms: u64,
     mut taken: BTreeSet<String>,
     log: &dyn Fn(&str),
+) -> BTreeSet<String> {
+    let mut said = Vec::new();
+    let now = now_ms();
+    let lock = || core.lock().unwrap_or_else(|e| e.into_inner());
+    let waiting = lock().queue_notices(now, repeat_ms, &mut said);
+    said.iter().for_each(|m| log(m));
+    match waiting {
+        Ok(waiting) => send(core, herdr, waiting, &mut taken, now, log),
+        Err(e) => log(&format!("notice: {e}")),
+    }
+    taken
+}
+
+/// Tries the waiting lines, one into a pane at most, with the core unlocked. An alert line is
+/// given up after `TRIES`; a report line waits for as long as its lead works.
+pub(super) fn send<S: Store, E: Executor>(
+    core: &Mutex<Core<S, E>>,
+    herdr: &dyn Herdr,
+    waiting: Vec<Waiting>,
+    taken: &mut BTreeSet<String>,
+    now: u64,
+    log: &dyn Fn(&str),
 ) {
     let lock = || core.lock().unwrap_or_else(|e| e.into_inner());
-    let mut said = Vec::new();
-    let waiting = lock().queue_notices(now_ms(), repeat_ms, &mut said);
-    said.iter().for_each(|m| log(m));
-    let waiting = match waiting {
-        Ok(waiting) => waiting,
-        Err(e) => return log(&format!("notice: {e}")),
-    };
-    let screen_act = lock().screen.screen_act;
+    let screen_act = || lock().screen.screen_act;
     for w in waiting {
         let (mut n, (alert, session)) = (w.notice, w.key.clone());
         let pane = n.shown.pane.clone();
+        let report = n.shown.kind == NudgeLineKind::Report;
         // Off: the line stays waiting, at no cost of a try.
-        if !screen_act {
+        if !screen_act() {
             if n.shown.error.as_deref() != Some(OFF) {
                 log(&format!(
                     "notice {alert} session {session} pane {pane}: {OFF}, would type the line"
@@ -270,10 +300,16 @@ pub fn pass<S: Store, E: Executor>(
         // A turn started now would hide the handoff from the nudge that types `/clear`.
         let handed = handoff_written(&w.cwd, &session)
             .is_some_and(|h| w.prompt_ms.is_some_and(|p| h.written > p));
+        let upto = n.upto.clone();
+        let mut before = || {
+            if report && let Err(e) = lock().wake_told(&alert, &session, &upto) {
+                log(&format!("notice {alert}: {e}"));
+            }
+        };
         let done = if handed {
             Ok(Step::Dropped(HANDED_OVER))
         } else {
-            deliver(herdr, &session, &mut n)
+            deliver(herdr, &session, &mut n, &mut before)
         };
         if n.typed {
             taken.insert(pane.clone());
@@ -286,14 +322,14 @@ pub fn pass<S: Store, E: Executor>(
                 Some(why.to_string())
             }
             Ok(_) => {
-                n.shown.tries += 1;
+                n.shown.tries = n.shown.tries.saturating_add(1);
                 n.shown.state = NudgeLineState::Sent;
                 log(&format!("{who} #{} sent", n.count));
                 None
             }
             Err(e) => {
-                n.shown.tries += 1;
-                if n.shown.tries >= TRIES {
+                n.shown.tries = n.shown.tries.saturating_add(1);
+                if !report && n.shown.tries >= TRIES {
                     n.shown.state = NudgeLineState::GaveUp;
                     log(&format!("{who} given up after {TRIES} tries: {e}"));
                 }
@@ -301,7 +337,7 @@ pub fn pass<S: Store, E: Executor>(
             }
         };
         n.shown.error = failed;
-        n.shown.at = rfc3339(now_ms());
+        n.shown.at = rfc3339(now);
         lock().notices.insert(w.key, n);
     }
 }

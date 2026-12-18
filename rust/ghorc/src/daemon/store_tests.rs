@@ -545,6 +545,9 @@ fn documents<S: Store>(make: Make<S>) {
         prompt_ms: None,
         limit: None,
         limit_runs: 0,
+        stopped_ms: None,
+        reported_ms: None,
+        terminal: None,
     };
     s.atomic(|s| s.put_session(&row)).unwrap();
     assert_eq!(s.session("s1").unwrap().unwrap().last_ms, 2);
@@ -1198,4 +1201,42 @@ fn killed_at_every_write_point_the_store_is_whole() {
         points > 60,
         "only {points} write points: the script no longer covers the writes"
     );
+}
+
+/// 2.0.12 made schema 1 without `reports` and `wakes`, and its sessions have fewer fields.
+#[test]
+fn a_database_of_2_0_12_opens_with_nothing_lost() {
+    let dir = TempDir::new();
+    let path = dir.0.join("ghorc.db");
+    let epoch = SqliteStore::open(&path, 8, 1).unwrap().epoch().to_string();
+    let session = concat!(
+        r#"{"info":{"session_id":"s1","cwd":"C:/w","project":"p","title":"lead-x","#,
+        r#""pane":"w1:p1","status":"idle","updated_at":"2026-12-19T00:00:00.000Z","#,
+        r#""last_seen":"2026-12-19T00:00:00.000Z"},"last_ms":7,"nudges":2,"prompt_ms":5}"#
+    );
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("DROP TABLE reports; DROP TABLE wakes;")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO sessions(id, data) VALUES ('s1', ?1)",
+        [session],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut s = SqliteStore::open(&path, 8, 2).unwrap();
+    assert_eq!(s.epoch(), epoch);
+    let row = s.session("s1").unwrap().unwrap();
+    assert_eq!((row.info.title.as_deref(), row.nudges), (Some("lead-x"), 2));
+    assert_eq!(
+        (row.stopped_ms, row.reported_ms, &row.terminal),
+        (None, None, &None)
+    );
+    assert!(s.reports().unwrap().is_empty() && s.wakes().unwrap().is_empty());
+    let wake = WakeRow {
+        project: "p".into(),
+        ..WakeRow::default()
+    };
+    s.atomic(|s| s.put_wake(&wake)).unwrap();
+    assert_eq!(s.wake("p").unwrap(), Some(wake));
 }

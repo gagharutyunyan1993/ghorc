@@ -38,6 +38,8 @@ pub struct Alarm {
     flights: HashMap<String, Flight>,
     /// The last call by alert id, while it is younger than `repeat_ms` (an alert raised again).
     called: HashMap<String, u64>,
+    /// Messages of the leads launched so far: each has its own files.
+    sent: u64,
 }
 
 /// Whether the command is to be called for `a` at `now`; `last` is the last call of its `id` that
@@ -108,6 +110,7 @@ impl Alarm {
             env: run::build_env(None, "ghorc", "alarm", &daemon),
             flights: HashMap::new(),
             called: HashMap::new(),
+            sent: 0,
         }
     }
 
@@ -127,6 +130,25 @@ impl Alarm {
             self.timeout_s,
         )?;
         Ok(Flight { run, files })
+    }
+
+    /// Without a command the message is in the log only, as it is when the command fails to
+    /// start.
+    fn tell(&mut self, body: &Value, log: &dyn Fn(&str)) {
+        self.sent += 1;
+        let id = format!("message-{}", self.sent);
+        let (cmd, dir) = (&self.cmd, &self.dir);
+        let started = if cmd.is_empty() {
+            Err("no alarm command".to_string())
+        } else {
+            start_command(cmd, dir, &stem(&id), body, &self.env, self.timeout_s)
+        };
+        match started {
+            Ok((run, files)) => {
+                self.flights.insert(id, Flight { run, files });
+            }
+            Err(e) => log(&format!("{id} not sent: {e}: {body}")),
+        }
     }
 
     /// Writes down how a finished command ended (`last_exit_code`; -1: killed, no code).
@@ -173,6 +195,10 @@ impl Alarm {
         log: &dyn Fn(&str),
     ) -> Result<()> {
         self.reap(core, log)?;
+        // The messages of the leads (`wake done`, the digest): once each, no repeat.
+        for body in std::mem::take(&mut core.outbox) {
+            self.tell(&body, log);
+        }
         if self.cmd.is_empty() {
             return Ok(()); // no command: nothing is noted on the alert
         }

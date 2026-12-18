@@ -146,6 +146,16 @@
         "dialog": "trust"
       }
     ],
+    "reports": {
+      "pending": 2,
+      "held": 1,
+      "next_wake_at": "2026-12-11T09:42:30.000Z",
+      "open_wake": {
+        "project": "demo",
+        "since": "2026-12-11T09:05:00.000Z",
+        "warning": "no `ghorc wake done` for 37 min"
+      }
+    },
     "latest_seq": 1210,
     "epoch": "db-7f3a91c2"
   }

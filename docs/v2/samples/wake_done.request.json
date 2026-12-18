@@ -1,0 +1,10 @@
+{
+  "proto": 1,
+  "id": "c-0019",
+  "cmd": "wake_done",
+  "args": {
+    "outcome": "tell",
+    "reason": "t50 is done. Release it today?",
+    "project": "demo"
+  }
+}

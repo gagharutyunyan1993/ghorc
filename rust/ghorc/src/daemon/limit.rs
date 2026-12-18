@@ -731,6 +731,7 @@ mod tests {
             project: None,
             title: None,
             pane: Some("p".into()),
+            terminal: None,
             status,
             hook_event: Some(event.into()),
             message: message.map(str::to_string),

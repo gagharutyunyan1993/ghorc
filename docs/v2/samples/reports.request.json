@@ -1,0 +1,9 @@
+{
+  "proto": 1,
+  "id": "c-0018",
+  "cmd": "reports",
+  "args": {
+    "take": true,
+    "project": "demo"
+  }
+}
