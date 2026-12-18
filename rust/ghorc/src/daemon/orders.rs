@@ -252,9 +252,13 @@ impl<S: Store, E: Executor> Core<S, E> {
             return Ok(());
         };
         let root = root.display().to_string();
-        let known = self.store.project(project)?;
-        if known.is_some_and(|p| p.root == root && now < p.seen_ms.saturating_add(SEEN_STEP_MS)) {
-            return Ok(());
+        if let Some(p) = self.store.project(project)? {
+            let fresh = now.saturating_sub(p.seen_ms) <= PROJECT_FRESH_MS;
+            // Another folder of the same name does not take over the orders of a live one.
+            let taken = p.root != root && fresh && Path::new(&p.root).is_dir();
+            if taken || p.root == root && now < p.seen_ms.saturating_add(SEEN_STEP_MS) {
+                return Ok(());
+            }
         }
         let row = ProjectRow {
             project: project.to_string(),

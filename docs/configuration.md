@@ -148,6 +148,8 @@ project with `test` and `test:full` gets `test:full` proposed even when `npm tes
   (`"HH:MM"`, local time, once a day) or `on` (a list of `alert_raised`, `session_status`, `report_received`,
   `fact_received`, `run_finished`); `cooldown_s` (60) holds back `on`, `timeout_s` (60, at most 600) ends a run. Read
   only from the main checkout's `.claude/ghorc.json`. `ghorc config set orders 0` stops all orders.
+  The service runs these commands without asking: a session in a repository that carries the file is enough, so open
+  sessions only in repositories you trust.
 
 ### readGuard
 - `maxRepeat` (3): reads of one file allowed between edits of it, per agent. A file changed by someone else starts a

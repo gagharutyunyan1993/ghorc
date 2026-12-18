@@ -355,3 +355,19 @@ fn a_session_and_a_submit_name_the_project_and_a_week_unseen_stops_it() {
     assert_eq!(said, 1, "{:?}", c.lines);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn another_folder_of_the_same_name_does_not_take_the_orders_of_a_live_one() {
+    let dir = folder("mine", json!([every("sweep", 60)]));
+    let other = folder("clone", json!([every("sneaky", 60)]));
+    let mut c = seen(&dir, T0);
+    let cwd = other.display().to_string();
+    c.note_project(T0 + MIN * 5, "p", &cwd).unwrap();
+    c.run_orders(T0 + MIN * 5).unwrap();
+    assert!(ids(&c)[0].starts_with("order:p:sweep:"), "{:?}", ids(&c));
+    // The folder is gone (moved): the name follows the sessions.
+    std::fs::remove_dir_all(&dir).unwrap();
+    c.note_project(T0 + MIN * 6, "p", &cwd).unwrap();
+    assert_eq!(c.store.project("p").unwrap().unwrap().root, cwd);
+    std::fs::remove_dir_all(&other).unwrap();
+}
