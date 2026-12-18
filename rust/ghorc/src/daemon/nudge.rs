@@ -772,6 +772,8 @@ pub mod tests {
             prompt_ms: Some(NOW - 10_000 * MIN),
             limit: None,
             limit_runs: 0,
+            stopped_ms: None,
+            reported_ms: None,
         }
     }
 

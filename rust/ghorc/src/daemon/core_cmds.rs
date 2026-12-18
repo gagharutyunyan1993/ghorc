@@ -337,6 +337,13 @@ impl<S: Store, E: Executor> Core<S, E> {
         } else {
             known.as_ref().and_then(|k| k.prompt_ms)
         };
+        // `hook_event` is overwritten by the idle notification that follows: the moment is kept.
+        let stopped_ms = match a.status {
+            _ if a.hook_event.as_deref() == Some("Stop") => Some(now),
+            SessionStatus::Idle => known.as_ref().and_then(|k| k.stopped_ms),
+            _ => None,
+        };
+        let reported_ms = known.as_ref().and_then(|k| k.reported_ms);
         // The wait for a limit lasts while the session stands stopped by it; another failed turn
         // after the line was typed is a new limit.
         let limited =
@@ -386,6 +393,8 @@ impl<S: Store, E: Executor> Core<S, E> {
                     prompt_ms,
                     limit: limit.clone(),
                     limit_runs,
+                    stopped_ms,
+                    reported_ms,
                 })?;
             }
             if changed {
@@ -570,6 +579,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             load: self.load(),
             nudge_lines,
             expects: self.expect_infos(now),
+            reports: self.reports_status(now)?,
             truncated,
         })
     }

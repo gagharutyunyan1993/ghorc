@@ -25,6 +25,7 @@ use super::nudge;
 use super::real::{self, RealExec};
 use super::store_sqlite::SqliteStore;
 use super::svclog::ServiceLog;
+use super::wake;
 use crate::pipe::Stop;
 use crate::proto::{Command, ENV_HOME, defaults};
 use crate::transport::{self, Conns, Handler, Incoming};
@@ -43,6 +44,8 @@ pub(super) const DRAIN_TREES_WAIT: Duration = Duration::from_secs(60);
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(300);
 /// How often the stopped leads are looked for.
 const NUDGE_EVERY: Duration = Duration::from_secs(60);
+/// The reports of the workers are looked at this often.
+const REPORT_EVERY: Duration = Duration::from_secs(5);
 /// Between two looks at the panes of `expect`, and before the looks that follow a key.
 const EXPECT_EVERY: Duration = Duration::from_secs(1);
 const EXPECT_PAUSE: Duration = Duration::from_millis(500);
@@ -447,7 +450,7 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         let (core, log, quit) = (core.clone(), log.clone(), quit.clone());
         std::thread::spawn(move || {
             let (mut last, mut said) = (Instant::now(), Default::default());
-            let mut looked = Instant::now();
+            let (mut looked, mut reported) = (Instant::now(), Instant::now());
             while !quit.load(Ordering::SeqCst) {
                 std::thread::sleep(CLOCK);
                 // A starting session waits at its dialog: a look each second, while one is expected.
@@ -456,12 +459,19 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
                     let pause = || std::thread::sleep(EXPECT_PAUSE);
                     dialog::pass(&core, &nudge::Cli, &pause, &|m| log.line(m));
                 }
-                if last.elapsed() >= NUDGE_EVERY {
+                let say = |m: &str| log.line(m);
+                let mut taken = Default::default();
+                let due = last.elapsed() >= NUDGE_EVERY;
+                if due {
                     last = Instant::now();
                     let pause = || std::thread::sleep(nudge::PAUSE);
-                    let say = |m: &str| log.line(m);
-                    let taken = nudge::pass(&core, &nudge::Cli, &pause, &mut said, &say);
-                    notice::pass(&core, &nudge::Cli, repeat_ms, taken, &say);
+                    let nudged = nudge::pass(&core, &nudge::Cli, &pause, &mut said, &say);
+                    taken = notice::pass(&core, &nudge::Cli, repeat_ms, nudged, &say);
+                }
+                // The filter counts in seconds; with the nudges, so that one pane gets one line.
+                if due || reported.elapsed() >= REPORT_EVERY {
+                    reported = Instant::now();
+                    wake::pass(&core, &nudge::Cli, now_ms(), &mut taken, &say);
                 }
             }
         })

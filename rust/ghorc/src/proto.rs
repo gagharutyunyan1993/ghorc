@@ -69,6 +69,10 @@ pub mod defaults {
     pub const HOOK_EVENT_MAX_BYTES: usize = 128;
     pub const SESSION_MESSAGE_MAX_BYTES: usize = 2048;
     pub const HOLD_LABEL_MAX_BYTES: usize = 256;
+    /// Text of `report` and the reason of `wake done`.
+    pub const REPORT_TEXT_MAX_BYTES: usize = 1000;
+    /// Reports one `reports` answers with: the largest answer fits into a frame.
+    pub const REPORTS_MAX: usize = 100;
     pub const ENGINE_MAX_BYTES: usize = 128;
     /// `status` shows at most this many sessions and alerts (the most recent first) and heavy
     /// slot holders, with `truncated: true` when there were more; so the largest `status` fits
@@ -216,6 +220,9 @@ pub enum Command {
     SetLimits(SetLimitsArgs),
     SetScreen(SetScreenArgs),
     Expect(ExpectArgs),
+    Report(ReportArgs),
+    Reports(ReportsArgs),
+    WakeDone(WakeDoneArgs),
 }
 
 /// Why `cmd` and `args` do not make a command of this version.
@@ -240,7 +247,7 @@ impl std::fmt::Display for CommandError {
 
 impl Command {
     /// Wire names of the commands of this version.
-    pub const NAMES: [&'static str; 17] = [
+    pub const NAMES: [&'static str; 20] = [
         "hello",
         "submit",
         "get",
@@ -258,10 +265,15 @@ impl Command {
         "set_limits",
         "set_screen",
         "expect",
+        "report",
+        "reports",
+        "wake_done",
     ];
 
-    /// The commands that change nothing.
-    pub const READS: [&str; 7] = ["hello", "get", "list", "status", "logs", "events", "limits"];
+    /// The commands that change nothing; `reports` with `take` is not one of them.
+    pub const READS: [&str; 8] = [
+        "hello", "get", "list", "status", "logs", "events", "limits", "reports",
+    ];
 
     /// Wire name of the command.
     pub fn name(&self) -> &'static str {
@@ -283,6 +295,9 @@ impl Command {
             Command::SetLimits(_) => "set_limits",
             Command::SetScreen(_) => "set_screen",
             Command::Expect(_) => "expect",
+            Command::Report(_) => "report",
+            Command::Reports(_) => "reports",
+            Command::WakeDone(_) => "wake_done",
         }
     }
 
@@ -880,6 +895,12 @@ pub enum EventBody {
         session_id: String,
         status: SessionStatus,
     },
+    /// A report was stored (section 4.10); its text is not in the event.
+    ReportReceived {
+        session_id: String,
+        project: String,
+        state: ReportState,
+    },
     /// An event of a later version, met in its database.
     #[serde(other)]
     Unknown,
@@ -1127,6 +1148,9 @@ pub struct StatusResult {
     /// The panes watched for startup dialogs (`expect`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expects: Vec<ExpectInfo>,
+    /// The reports of the workers not taken yet and the wake without an outcome (section 4.10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reports: Option<ReportsStatus>,
     /// `true`: more sessions, alerts, heavy holders or nudge lines exist than are shown (the
     /// caps of section 4.4). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1168,6 +1192,8 @@ pub enum NudgeLineKind {
     AfterClear,
     /// A `queue_stuck` or `engine_idle` alert.
     Alert,
+    /// The line that wakes a lead for the reports of its workers.
+    Report,
 }
 
 /// A line of the service for one pane.
@@ -1320,6 +1346,126 @@ pub enum AlertKind {
     /// A kind of a later version, met in its database.
     #[serde(other)]
     Unknown,
+}
+
+// ---------------------------------------------------------------- report, reports, wake done
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportState {
+    Checkpoint,
+    NeedsInput,
+    Stuck,
+    Blocked,
+    Done,
+    Waiting,
+    /// Set by the service, never by `report`: a worker stopped and said nothing for 10 min.
+    Silent,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReportArgs {
+    pub state: ReportState,
+    pub text: String,
+    /// The herdr or hc pane of the session; the CLI fills it from the environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReportResult {
+    /// The same report of the same session was stored less than 15 min ago: nothing new.
+    pub repeated: bool,
+}
+
+/// Whose reports: a project, or that of a pane or of a session; `reports` alone: all of them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReportsArgs {
+    /// Marks the reports of the project taken and opens a wake.
+    #[serde(default)]
+    pub take: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReportInfo {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub project: String,
+    pub state: ReportState,
+    pub text: String,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReportsResult {
+    /// Oldest first, the ones not taken yet.
+    pub reports: Vec<ReportInfo>,
+    /// `true`: more than shown; with `take` only the shown ones are taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+}
+
+/// What the lead did about a wake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeOutcome {
+    /// Nothing for the owner.
+    Silent,
+    /// One item of the next digest to the owner.
+    Digest,
+    /// A message to the owner now.
+    Tell,
+    /// The lead acted on the reports.
+    Act,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WakeDoneArgs {
+    pub outcome: WakeOutcome,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WakeDoneResult {
+    pub project: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReportsStatus {
+    /// Reports not taken that wake a lead.
+    pub pending: u32,
+    /// `checkpoint` and `waiting` ones not taken: they go with the next wake.
+    pub held: u32,
+    /// When a line to a lead is next due, by the filter; in the past while the lead works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_wake_at: Option<String>,
+    /// The oldest wake that has no outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_wake: Option<OpenWake>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenWake {
+    pub project: String,
+    pub since: String,
+    /// Set after 30 min without `wake done`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 // ---------------------------------------------------------------- session

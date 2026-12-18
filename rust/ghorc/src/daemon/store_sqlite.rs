@@ -96,6 +96,11 @@ impl SqliteStore {
         let epoch = Self::migrate(&conn, now_ms)?;
         // Added after 2.0.2 to schema 1, which that build still reads: made at every open.
         db(conn.execute_batch("CREATE TABLE IF NOT EXISTS crashes(id PRIMARY KEY, data)"))?;
+        // Added in 2.0.13, the same way.
+        db(conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS reports(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS wakes(id TEXT PRIMARY KEY, data TEXT NOT NULL);",
+        ))?;
         crash_point();
         Ok(SqliteStore {
             conn,

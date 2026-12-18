@@ -545,6 +545,8 @@ fn documents<S: Store>(make: Make<S>) {
         prompt_ms: None,
         limit: None,
         limit_runs: 0,
+        stopped_ms: None,
+        reported_ms: None,
     };
     s.atomic(|s| s.put_session(&row)).unwrap();
     assert_eq!(s.session("s1").unwrap().unwrap().last_ms, 2);

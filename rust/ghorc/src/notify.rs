@@ -21,6 +21,8 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 pub const API: &str = "https://api.telegram.org";
 const STDIN_MAX: u64 = 64 * 1024;
 const TEXT_MAX: usize = 1000;
+/// A digest of the leads is longer than an alert; the Bot API takes 4096 characters.
+const MESSAGE_MAX: usize = 4000;
 
 type Failure = (i32, String);
 
@@ -59,6 +61,11 @@ pub(crate) fn text_of(alert: &Value) -> String {
         "" => String::new(),
         p => format!(" {p}"),
     };
+    // What a lead tells the owner (`wake done`) is no alert: no `since`, no count of notices.
+    if matches!(field("kind"), "tell" | "digest") {
+        let text = format!("[ghorc] {}{project}: {}", field("kind"), field("message"));
+        return text.chars().take(MESSAGE_MAX).collect();
+    }
     let text = format!(
         "[ghorc] {}{project}: {} (since {}, notice {})",
         field("kind"),
