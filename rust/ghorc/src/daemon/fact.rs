@@ -20,7 +20,7 @@ const KEPT_MS: u64 = 7 * 24 * 3600 * 1000;
 /// And no more facts than this are kept: the oldest go first.
 const KEPT: usize = 1000;
 /// Branches `status` shows, the latest first.
-const REACTIONS_MAX: usize = 100;
+const REACTIONS_MAX: usize = 16;
 
 fn check(a: &mut FactArgs) -> Reply<()> {
     for field in [
@@ -36,9 +36,10 @@ fn check(a: &mut FactArgs) -> Reply<()> {
         return Err(invalid("project is empty", "project"));
     }
     check_bytes("project", &a.project, defaults::PROJECT_MAX_BYTES)?;
-    // A branch reaches a pane and the arguments of `review_cmd`.
-    let bad = |c: char| c.is_whitespace() || c.is_control() || "\"'&|<>^%;".contains(c);
-    if a.branch.is_empty() || a.branch.starts_with('-') || a.branch.contains(bad) {
+    // A branch reaches a pane and the arguments of `review_cmd`, and a fork names its own.
+    let good = |c: char| c.is_ascii_alphanumeric() || "._/+@-".contains(c);
+    let b = &a.branch;
+    if b.is_empty() || b.starts_with('-') || b.contains("..") || !b.chars().all(good) {
         return Err(invalid("branch is not a branch name", "branch"));
     }
     check_bytes("branch", &a.branch, BRANCH_MAX_BYTES)?;
@@ -151,6 +152,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 review: ReviewState::NeedsReview,
                 attempts: 0,
                 run_id: None,
+                result_by_ms: None,
                 retry_ms: 0,
                 at_ms: now,
             },

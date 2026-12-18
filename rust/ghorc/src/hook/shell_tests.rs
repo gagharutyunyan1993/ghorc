@@ -134,6 +134,8 @@ fn p3_new_and_kept_forms() {
         "ghorc.exe report --state blocked --text \"reports --take\"",
         "ghorc reports",
         "ghorc reports --project demo --json",
+        "ghorc fact show 1",
+        "ghorc.exe --json fact show 1",
         "echo ghorc submit",
         "git submit",
         // O13: the worker forms are gone with the tabs

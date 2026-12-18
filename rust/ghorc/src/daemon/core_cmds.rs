@@ -520,7 +520,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         let (reactions, cut_reactions) = self.reactions()?;
         let cut = cut_holders || cut_sessions || cut_lines || cut_reactions;
         let truncated = cut.then_some(true);
-        to_value(&StatusResult {
+        let mut status = StatusResult {
             daemon: DaemonInfo {
                 version: crate::VERSION.to_string(),
                 proto: self.opts.proto,
@@ -587,7 +587,13 @@ impl<S: Store, E: Executor> Core<S, E> {
             reports: self.reports_status(now)?,
             reactions,
             truncated,
-        })
+        };
+        // The other parts at their caps leave a few KiB of the frame: the reactions give way.
+        while !status.reactions.is_empty() && to_value(&status)?.to_string().len() > RESULT_BUDGET {
+            status.reactions.pop();
+            status.truncated = Some(true);
+        }
+        to_value(&status)
     }
 
     pub(super) fn limits(&self) -> Reply<Value> {

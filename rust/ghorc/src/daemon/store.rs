@@ -329,6 +329,9 @@ pub struct HeadRow {
     /// The run of `review_cmd` that has not been judged yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// After a run with exit code 0: the moment by which the `review` fact has to be here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_by_ms: Option<u64>,
     /// After a failed run the next one waits until this moment.
     #[serde(default)]
     pub retry_ms: u64,

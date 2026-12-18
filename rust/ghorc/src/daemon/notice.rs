@@ -222,7 +222,7 @@ fn deliver(
     herdr: &dyn Herdr,
     session_id: &str,
     n: &mut Notice,
-    before: &mut dyn FnMut(),
+    before: &mut dyn FnMut() -> bool,
 ) -> std::result::Result<Step, String> {
     let pane = n.shown.pane.as_str();
     let seen = look(herdr, pane)?;
@@ -245,7 +245,9 @@ fn deliver(
         if input_line(&screen) != Some("") {
             return Err("the input of the pane is not empty".to_string());
         }
-        before();
+        if !before() {
+            return Ok(Step::Dropped("the head of the branch has moved on"));
+        }
         type_line(herdr, pane, &n.text, &mut || n.typed = true)?;
     }
     Ok(Step::Sent)
@@ -309,13 +311,15 @@ pub(super) fn send<S: Store, E: Executor>(
         let upto = n.upto.clone();
         let mut before = || {
             let told = match kind {
-                NudgeLineKind::Report => lock().wake_told(&alert, &session, &upto),
+                NudgeLineKind::Report => lock().wake_told(&alert, &session, &upto).map(|()| true),
                 NudgeLineKind::Ci => lock().ci_told(&alert),
-                _ => Ok(()),
+                _ => Ok(true),
             };
-            if let Err(e) = told {
+            // A store that fails to write holds no line back.
+            told.unwrap_or_else(|e| {
                 log(&format!("notice {alert}: {e}"));
-            }
+                true
+            })
         };
         let done = if handed {
             Ok(Step::Dropped(HANDED_OVER))

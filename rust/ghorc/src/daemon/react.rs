@@ -24,6 +24,8 @@ const MISSING_MS: u64 = 10 * 60_000;
 const ATTEMPTS: u32 = 3;
 const RETRY_MS: u64 = 60_000;
 const REVIEW_TIMEOUT_S: u64 = 3600;
+/// After a run with exit code 0 the `review` fact is waited for this long, then the run failed.
+const REVIEW_RESULT_TIMEOUT_S: u64 = 7200;
 
 /// `[ghorc] CI failed on <branch>: ghorc fact show <id>`, at most `LINE_CHARS`.
 fn ci_line(branch: &str, id: &str) -> String {
@@ -52,16 +54,28 @@ fn run_id(branch: &str, sha: &str, failed: u32) -> String {
     format!("review:{}{tail}", &branch[..end])
 }
 
-/// `reactions.review_cmd` of the project of `cwd`, and the root of that project.
+/// `reactions.review_cmd` of the project of `cwd`, and the root of that project. In a linked
+/// worktree only the file of the main checkout counts: a branch does not choose its own review.
 fn review_cmd(cwd: &str) -> Option<(PathBuf, Vec<String>)> {
     let cwd = Path::new(cwd);
-    let file = config::find_config(cwd.is_absolute().then_some(cwd)?, None).ok()??;
+    let cwd = cwd.is_absolute().then_some(cwd)?;
+    let top = config::ancestors(cwd).pop()?;
+    let dot_git = top.join(".git");
+    let file = match dot_git.is_file() {
+        true => (config::common_root(&dot_git)?.join(".claude")).join("ghorc.json"),
+        false => config::find_config(cwd, None).ok()??,
+    };
     let text = std::fs::read_to_string(&file).ok()?;
     let data: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
     let cmd = data.pointer("/reactions/review_cmd")?.clone();
     let cmd: Vec<String> = serde_json::from_value(cmd).ok()?;
     let root = file.parent()?.parent()?.to_path_buf();
     (!cmd.is_empty()).then_some((root, cmd))
+}
+
+/// Whether the branch is still at the head of this fact, and not a draft.
+fn is_head(head: &HeadRow, f: &FactArgs) -> bool {
+    !head.draft && Some(&head.sha) == f.head_sha.as_ref()
 }
 
 /// The sessions of the project with that title that have not ended.
@@ -87,28 +101,17 @@ impl<S: Store, E: Executor> Core<S, E> {
 
     /// Queues the lines that wait and drops those of a head the branch has left.
     fn queue_ci(&mut self, now: u64) -> Result<()> {
-        let facts = self.store.facts()?;
+        let mut facts = self.store.facts()?;
         let sessions = self.store.sessions()?;
         let heads = self.store.heads()?;
         let head_of =
             |f: &FactArgs| (heads.iter()).find(|h| h.project == f.project && h.branch == f.branch);
-        let current = |row: &FactRow| {
-            head_of(&row.info.fact)
-                .is_some_and(|h| !h.draft && Some(&h.sha) == row.info.fact.head_sha.as_ref())
-        };
-        // A line whose text is in the pane already stays: only its Enter is missing.
-        self.notices.retain(|(key, _), n| {
-            let Some(id) = key.strip_prefix(KEY) else {
-                return true;
-            };
-            n.typed && n.shown.state == NudgeLineState::Waiting
-                || facts.iter().any(|f| f.info.id == id && current(f))
-        });
-        for row in facts.iter().filter(|f| f.line == Some(CiLine::Waiting)) {
-            let mut row = row.clone();
-            if !current(&row) {
+        let current =
+            |row: &FactRow| head_of(&row.info.fact).is_some_and(|h| is_head(h, &row.info.fact));
+        for row in facts.iter_mut().filter(|f| f.line == Some(CiLine::Waiting)) {
+            if !current(row) {
                 row.line = Some(CiLine::Dropped);
-                self.store.atomic(|s| s.put_fact(&row))?;
+                self.store.atomic(|s| s.put_fact(row))?;
                 continue;
             }
             let f = &row.info.fact;
@@ -156,23 +159,46 @@ impl<S: Store, E: Executor> Core<S, E> {
             };
             row.line = Some(CiLine::Reported);
             self.store.atomic(|s| {
-                s.put_fact(&row)?;
+                s.put_fact(row)?;
                 report::add(s, now, info)
             })?;
         }
+        // A line whose text is in the pane already stays: only its Enter is missing. Any other
+        // stays while its head is the head and the lead was not told instead (`Told` is written
+        // before the text goes, so such a line may still have to be tried again).
+        self.notices.retain(|(key, _), n| {
+            let Some(id) = key.strip_prefix(KEY) else {
+                return true;
+            };
+            n.typed && n.shown.state == NudgeLineState::Waiting
+                || facts.iter().any(|f| {
+                    f.info.id == id
+                        && matches!(f.line, Some(CiLine::Waiting | CiLine::Told))
+                        && current(f)
+                })
+        });
         Ok(())
     }
 
-    /// Written before the line is typed: a restarted service does not type it again.
-    pub(super) fn ci_told(&mut self, key: &str) -> Result<()> {
+    /// Written before the line is typed: a restarted service does not type it again. `false`:
+    /// the branch has left the head since the line was queued, and it is not typed.
+    pub(super) fn ci_told(&mut self, key: &str) -> Result<bool> {
         let Some(id) = key.strip_prefix(KEY) else {
-            return Ok(());
+            return Ok(true);
         };
         let Some(mut row) = self.store.fact(id)? else {
-            return Ok(());
+            return Ok(false);
         };
-        row.line = Some(CiLine::Told);
-        self.store.atomic(|s| s.put_fact(&row))
+        let f = &row.info.fact;
+        let head = self.store.head(&HeadRow::id(&f.project, &f.branch))?;
+        let current = head.is_some_and(|h| is_head(&h, f));
+        row.line = Some(if current {
+            CiLine::Told
+        } else {
+            CiLine::Dropped
+        });
+        self.store.atomic(|s| s.put_fact(&row))?;
+        Ok(current)
     }
 
     /// Judges the runs of `review_cmd` and starts those that are due.
@@ -182,10 +208,17 @@ impl<S: Store, E: Executor> Core<S, E> {
             if let Some(run_id) = head.run_id.clone() {
                 let run = self.store.run(&head.project, &run_id)?;
                 match run.map(|r| (r.rec.state, r.rec.outcome)) {
-                    Some((RunState::Finished, Some(Outcome::Succeeded))) => head.run_id = None,
+                    Some((RunState::Finished, Some(Outcome::Succeeded))) => {
+                        head.run_id = None;
+                        head.result_by_ms = Some(now + REVIEW_RESULT_TIMEOUT_S * 1000);
+                    }
                     Some((RunState::Finished, _)) | None => self.review_failed(now, &mut head)?,
                     Some(_) => {}
                 }
+            } else if head.review == ReviewState::Running
+                && head.result_by_ms.is_some_and(|by| now >= by)
+            {
+                self.review_failed(now, &mut head)?;
             }
             self.start_review(now, &mut head)?;
             if head != was {
@@ -196,7 +229,7 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 
     fn review_failed(&mut self, now: u64, head: &mut HeadRow) -> Result<()> {
-        head.run_id = None;
+        (head.run_id, head.result_by_ms) = (None, None);
         head.review = ReviewState::NeedsReview;
         head.attempts += 1;
         head.retry_ms = now + RETRY_MS;
@@ -278,8 +311,11 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::daemon::nudge::tests::{Fake, Idle, shown};
-    use crate::daemon::report::tests::{MIN, T0, core, report, session};
+    use crate::daemon::check::RESULT_BUDGET;
+    use crate::daemon::core::{CoreOptions, Launched, NoHost, StartError};
+    use crate::daemon::nudge::Herdr;
+    use crate::daemon::nudge::tests::{Fake, shown};
+    use crate::daemon::report::tests::{MIN, T0, report, session};
     use crate::daemon::store_memory::MemoryStore;
     use crate::daemon::store_sqlite::SqliteStore;
     use crate::daemon::wake;
@@ -288,7 +324,30 @@ mod tests {
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-    type Tested = Mutex<Core<MemoryStore, Idle>>;
+    /// An executor whose runs start and then last until the test ends them.
+    struct Starts;
+
+    impl Executor for Starts {
+        fn start(&mut self, _: &RunRow, now: u64) -> std::result::Result<Launched, StartError> {
+            Ok(Launched {
+                pid: 1,
+                deadline_ms: now,
+                started_ms: None,
+            })
+        }
+        fn cancel(&mut self, _: &str, _: &str, _: u64) {}
+    }
+
+    fn core<S: Store>(store: S, sessions: &[SessionRow]) -> Core<S, Starts> {
+        let opts = CoreOptions::default();
+        let mut core = Core::new(store, Starts, Box::new(NoHost), opts, T0).unwrap();
+        for s in sessions {
+            core.store.atomic(|t| t.put_session(s)).unwrap();
+        }
+        core
+    }
+
+    type Tested = Mutex<Core<MemoryStore, Starts>>;
 
     /// The worker `s1` of branch `t50` (the fake pane shows `s1`) and the lead of the project.
     fn sessions(cwd: &str) -> Vec<SessionRow> {
@@ -307,7 +366,7 @@ mod tests {
         fake
     }
 
-    fn round<S: Store>(core: &Mutex<Core<S, Idle>>, fake: &Fake, now: u64) {
+    fn round<S: Store>(core: &Mutex<Core<S, Starts>>, fake: &dyn Herdr, now: u64) {
         wake::pass(core, fake, now, &mut BTreeSet::new(), &|_| {});
     }
 
@@ -326,7 +385,7 @@ mod tests {
         }
     }
 
-    fn fact<S: Store>(c: &Mutex<Core<S, Idle>>, now: u64, a: FactArgs) -> FactResult {
+    fn fact<S: Store>(c: &Mutex<Core<S, Starts>>, now: u64, a: FactArgs) -> FactResult {
         let said = c.lock().unwrap().fact(now, a).unwrap();
         serde_json::from_value(said).unwrap()
     }
@@ -337,7 +396,7 @@ mod tests {
     }
 
     /// `(title, text)` of the reports the service wrote.
-    fn told<S: Store>(c: &Mutex<Core<S, Idle>>) -> Vec<(Option<String>, String)> {
+    fn told<S: Store>(c: &Mutex<Core<S, Starts>>) -> Vec<(Option<String>, String)> {
         let rows = c.lock().unwrap().store.reports().unwrap();
         (rows.into_iter())
             .filter(|r| r.info.state == ReportState::Blocked)
@@ -345,7 +404,7 @@ mod tests {
             .collect()
     }
 
-    fn head<S: Store>(c: &Mutex<Core<S, Idle>>) -> HeadRow {
+    fn head<S: Store>(c: &Mutex<Core<S, Starts>>) -> HeadRow {
         let c = c.lock().unwrap();
         c.store.head(&HeadRow::id("vids", "t50")).unwrap().unwrap()
     }
@@ -396,6 +455,71 @@ mod tests {
         assert_eq!(lines(&fake), Vec::<String>::new());
         assert!(core.lock().unwrap().nudge_lines().0.is_empty());
         assert!(told(&core).is_empty());
+    }
+
+    /// A pane in which a fact of a new head arrives while the line for the old one is on its way.
+    struct Moves<'a> {
+        fake: &'a Fake,
+        core: &'a Tested,
+    }
+
+    impl Herdr for Moves<'_> {
+        fn call(&self, args: &[&str]) -> std::result::Result<String, String> {
+            if args.starts_with(&["pane", "read"]) {
+                fact(self.core, T0 + SEC, ci(B, "running", "unit"));
+            }
+            self.fake.call(args)
+        }
+    }
+
+    #[test]
+    fn a_head_that_moves_between_the_queue_and_the_keys_stops_the_line() {
+        let (core, fake) = (memory(), pane("idle"));
+        let first = fact(&core, T0, ci(A, "failed", "unit"));
+        let moves = Moves {
+            fake: &fake,
+            core: &core,
+        };
+        round(&core, &moves, T0 + SEC);
+        assert_eq!(head(&core).sha, B);
+        assert_eq!(lines(&fake), Vec::<String>::new());
+        let row = core.lock().unwrap().store.fact(&first.id).unwrap().unwrap();
+        assert_eq!(row.line, Some(CiLine::Dropped));
+    }
+
+    /// The session ends before its line could go, and comes back after the lead was told.
+    #[test]
+    fn a_reported_line_is_never_typed() {
+        let (core, fake) = (memory(), pane("working"));
+        let first = fact(&core, T0, ci(A, "failed", "unit"));
+        round(&core, &fake, T0 + SEC);
+        let status = |status| {
+            let mut c = core.lock().unwrap();
+            let mut s = c.store.session("s1").unwrap().unwrap();
+            s.info.status = status;
+            c.store.atomic(|t| t.put_session(&s)).unwrap();
+        };
+        status(SessionStatus::Ended);
+        fake.show(shown("idle"));
+        round(&core, &fake, T0 + 10 * MIN);
+        assert_eq!(told(&core).len(), 1);
+        status(SessionStatus::Idle);
+        round(&core, &fake, T0 + 12 * MIN);
+        assert_eq!(lines(&fake), Vec::<String>::new());
+        let row = core.lock().unwrap().store.fact(&first.id).unwrap().unwrap();
+        assert_eq!(row.line, Some(CiLine::Reported));
+    }
+
+    #[test]
+    fn a_line_that_did_not_reach_the_pane_is_tried_again() {
+        let (core, fake) = (memory(), pane("idle"));
+        fact(&core, T0, ci(A, "failed", "unit"));
+        *fake.broken.borrow_mut() = Some("pane send-text");
+        round(&core, &fake, T0 + SEC);
+        *fake.broken.borrow_mut() = None;
+        round(&core, &fake, T0 + 5 * MIN);
+        round(&core, &fake, T0 + 6 * MIN);
+        assert_eq!(lines(&fake).len(), 1, "the second try did not go");
     }
 
     #[test]
@@ -536,6 +660,102 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_worktree_does_not_choose_the_review() {
+        let base = std::env::temp_dir().join(format!("ghorc-linked-{}", std::process::id()));
+        let (main, tree) = (base.join("main"), base.join("tree"));
+        let gitdir = main.join(".git/worktrees/tree");
+        for dir in [&gitdir, &main.join(".claude"), &tree.join(".claude")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+        let pointer = format!("gitdir: {}\n", gitdir.display());
+        std::fs::write(tree.join(".git"), pointer).unwrap();
+        let cfg = |name: &str| format!(r#"{{"reactions":{{"review_cmd":["{name}"]}}}}"#);
+        std::fs::write(tree.join(".claude/ghorc.json"), cfg("branch")).unwrap();
+        let cwd = tree.display().to_string();
+        assert_eq!(review_cmd(&cwd), None, "the main checkout has no review");
+        std::fs::write(main.join(".claude/ghorc.json"), cfg("main")).unwrap();
+        let got = review_cmd(&cwd);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(got, Some((main, vec!["main".to_string()])));
+    }
+
+    #[test]
+    fn a_review_that_brings_no_verdict_in_two_hours_has_failed() {
+        const WAIT: u64 = REVIEW_RESULT_TIMEOUT_S * SEC;
+        assert_eq!(WAIT, 120 * MIN);
+        let (dir, core) = project("verdict");
+        let fake = pane("working");
+        fact(&core, T0, ci(A, "passed", "unit"));
+        done(&core, T0, "r.md");
+        round(&core, &fake, T0 + MIN);
+        let first = format!("review:t50:{A}");
+        let ok = |now: u64, id: &str| {
+            let outcome = Outcome::Succeeded;
+            core.lock()
+                .unwrap()
+                .finish("vids", id, now, outcome)
+                .unwrap();
+        };
+        let mut now = T0 + 2 * MIN;
+        for (n, id) in [first.clone(), format!("{first}:2"), format!("{first}:3")]
+            .into_iter()
+            .enumerate()
+        {
+            ok(now, &id);
+            round(&core, &fake, now);
+            round(&core, &fake, now + WAIT - 1);
+            let h = head(&core);
+            assert_eq!((h.review, h.attempts), (ReviewState::Running, n as u32));
+            round(&core, &fake, now + WAIT);
+            let h = head(&core);
+            let failed = (ReviewState::NeedsReview, n as u32 + 1);
+            assert_eq!((h.review, h.attempts), failed);
+            now += WAIT + 2 * MIN;
+            round(&core, &fake, now);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(runs(&core).len(), 3, "no fourth run");
+        let want = (
+            Some("a1".to_string()),
+            "review failed 3 times on t50".into(),
+        );
+        assert_eq!(told(&core), [want]);
+    }
+
+    #[test]
+    fn status_shows_the_latest_sixteen_branches_and_fewer_in_a_full_frame() {
+        let core = memory();
+        for n in 0..20 {
+            let mut a = ci(A, "passed", "unit");
+            a.branch = format!("b{n}");
+            fact(&core, T0 + n * SEC, a);
+        }
+        let status = || {
+            let said = core.lock().unwrap().status(T0 + MIN).unwrap();
+            let len = said.to_string().len();
+            let s: StatusResult = serde_json::from_value(said).unwrap();
+            (s, len)
+        };
+        let (s, _) = status();
+        let names: Vec<&str> = s.reactions.iter().map(|r| r.branch.as_str()).collect();
+        assert_eq!((names.len(), s.truncated), (16, Some(true)));
+        assert_eq!((names[0], names[15]), ("b19", "b4"));
+        // The rest of the status leaves no room for all of them.
+        let mut big = session("s9", "a9", None);
+        big.info.message = Some("x".repeat(RESULT_BUDGET - 3000));
+        (core.lock().unwrap().store)
+            .atomic(|t| t.put_session(&big))
+            .unwrap();
+        let (s, len) = status();
+        assert!(len <= RESULT_BUDGET, "{len}");
+        let shown = s.reactions.len();
+        assert!(shown > 0 && shown < 16, "{shown}");
+        assert_eq!(s.reactions[0].branch, "b19");
+        assert_eq!(s.truncated, Some(true));
+    }
+
+    #[test]
     fn a_draft_a_canceled_check_and_a_session_back_at_work_start_nothing() {
         let (dir, core) = project("quiet");
         let fake = pane("idle");
@@ -584,6 +804,13 @@ mod tests {
                 "branch",
             ),
             (|a| a.branch = "a&calc".into(), "branch"),
+            (|a| a.branch = "a b".into(), "branch"),
+            (|a| a.branch = "a\nb".into(), "branch"),
+            (|a| a.branch = "a\u{202e}b".into(), "branch"),
+            (|a| a.branch = "a\u{200b}b".into(), "branch"),
+            (|a| a.branch = "$(x)".into(), "branch"),
+            (|a| a.branch = "a`x`".into(), "branch"),
+            (|a| a.branch = "a..b".into(), "branch"),
             (|a| a.head_sha = Some("HEAD".into()), "head_sha"),
             (|a| a.state = "approved".into(), "state"),
         ] {
@@ -592,6 +819,9 @@ mod tests {
             let e = core.lock().unwrap().fact(T0, a).unwrap_err();
             assert_eq!(e.code, ErrorCode::InvalidRequest, "{field}");
         }
+        let mut plain = ci(A, "passed", "unit");
+        (plain.branch, plain.head_sha) = ("feature/a.b_c+d@1-2".into(), None);
+        fact(&core, T0, plain);
         let mut headless = ci(A, "failed", "unit");
         headless.head_sha = None;
         headless.owner_title = None;

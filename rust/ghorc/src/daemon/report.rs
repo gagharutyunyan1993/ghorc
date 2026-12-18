@@ -372,8 +372,8 @@ pub mod tests {
         core(MemoryStore::new("e", 64), sessions)
     }
 
-    pub(crate) fn report<S: Store>(
-        c: &mut Core<S, Idle>,
+    pub(crate) fn report<S: Store, E: Executor>(
+        c: &mut Core<S, E>,
         now: u64,
         id: &str,
         state: ReportState,
