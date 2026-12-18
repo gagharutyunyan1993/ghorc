@@ -173,7 +173,7 @@ impl<S: Store, E: Executor> Core<S, E> {
 
     pub(super) fn fact_show(&self, id: &str) -> Reply<Value> {
         match self.store.fact(id)? {
-            Some(row) => to_value(&row.info),
+            Some(FactRow { info, .. }) => to_value(&info),
             None => {
                 let m = format!("no fact {}", clip(id));
                 Err(ErrorBody::new(ErrorCode::NotFound, m))
