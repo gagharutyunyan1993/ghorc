@@ -1,0 +1,17 @@
+{
+  "proto": 1,
+  "id": "c-0018",
+  "ok": true,
+  "result": {
+    "reports": [
+      {
+        "session_id": "0f5c2a4e-7d1b-4c39-9a2e-5b8f1d6c3a70",
+        "title": "t50-implementer",
+        "project": "demo",
+        "state": "done",
+        "text": "D:/work/demo/.claude/ghorc-out/t50.md",
+        "at": "2026-12-11T09:40:12.000Z"
+      }
+    ]
+  }
+}

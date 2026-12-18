@@ -741,8 +741,48 @@ fn a_silent_engine_is_told_to_the_alarm_command_and_the_token_stays_out() {
     }
 }
 
-const READS: [&str; 7] = ["hello", "get", "list", "status", "logs", "events", "limits"];
-const CONTROLS: [&str; 10] = [
+/// G3 on the real service: `report`, `reports --take` and `wake done --outcome tell` through the
+/// pipe; the message of the lead goes to the alarm command, and only it.
+#[test]
+fn a_tell_of_a_lead_goes_to_the_alarm_command() {
+    let home = dir("svc-tell");
+    let profile = profile("svc-tell-profile", "T0KEN-1:x", "-1");
+    let api = Receiver::start(200, Duration::ZERO);
+    let cmd = json!([GHORC, "notify", "telegram", "--api", api.url]).to_string();
+    let pipe = pipe_of("tell");
+    let env = [("USERPROFILE", profile.to_string_lossy().into_owned())];
+    let _svc = start_at(&home, &pipe, &["--alarm-cmd", &cmd], &env);
+    let ok = |cmd: &str, args: Value| {
+        let answer = rpc(&pipe, cmd, args);
+        assert_eq!(answer["ok"], true, "{cmd}: {answer}");
+        answer["result"].clone()
+    };
+    let session = json!({"session_id": "s", "cwd": "C:/x", "project": "p", "title": "t1",
+                         "status": "working"});
+    ok("session", session);
+    let text = "secret-report-text";
+    ok(
+        "report",
+        json!({"session_id": "s", "state": "blocked", "text": text}),
+    );
+    let taken = ok("reports", json!({"project": "p", "take": true}));
+    assert_eq!(taken["reports"][0]["text"], text, "{taken}");
+    let done = json!({"project": "p", "outcome": "tell", "reason": "ReleaseToday?"});
+    ok("wake_done", done);
+    assert!(api.wait_for(1, 20), "nothing sent\n{}", log_of(&home));
+    let got = api.got.lock().unwrap().join("\n");
+    assert!(
+        got.contains("tell") && got.contains("ReleaseToday"),
+        "{got}"
+    );
+    assert!(!got.contains(text) && !got.contains("since"), "{got}");
+    assert!(log_of(&home).contains("wake done p: tell: ReleaseToday?"));
+}
+
+const READS: [&str; 8] = [
+    "hello", "get", "list", "status", "logs", "events", "limits", "reports",
+];
+const CONTROLS: [&str; 13] = [
     "heartbeat",
     "session",
     "hold",
@@ -752,21 +792,30 @@ const CONTROLS: [&str; 10] = [
     "set_limits",
     "set_screen",
     "expect",
+    "report",
+    "take",
+    "wake_done",
     "drain",
 ];
 
 /// The request file of `ghorc-stub client`: every command of the protocol, the reads first and
-/// `drain` last, with valid `args`; the `id` of a request is its command.
+/// `drain` last, with valid `args`; the `id` of a request is its command, but `take` is `reports`
+/// with `take`, which is no read.
 fn client_requests(dir: &Path, name: &str) -> std::path::PathBuf {
     let victim = json!({"project": "p", "run_id": "victim"});
     let args = |cmd: &str| match cmd {
         "get" | "logs" | "cancel" => victim.clone(),
         "events" => json!({"after": 0}),
         "heartbeat" => json!({"project": "p", "interval_s": 60, "ready": 0, "running": 0}),
-        "session" => json!({"session_id": "s", "cwd": "C:/x", "status": "working"}),
+        "session" => json!({
+            "session_id": "s", "cwd": "C:/x", "project": "p", "status": "working"
+        }),
         "hold" => json!({"class": "heavy", "label": "l", "pid": std::process::id(), "key": "k"}),
         "unhold" => json!({"key": "k"}),
         "expect" => json!({"pane": "p", "cwd": "C:/x", "title": "t"}),
+        "report" => json!({"session_id": "s", "state": "done", "text": "r.md"}),
+        "take" => json!({"project": "p", "take": true}),
+        "wake_done" => json!({"project": "p", "outcome": "act", "reason": "read"}),
         "submit" => json!({
             "project": "p", "run_id": format!("from-{name}"), "cmd": [STUB, "sleep", "--ms", "1"],
             "cwd": dir.to_string_lossy(), "timeout_s": 30,
@@ -776,7 +825,10 @@ fn client_requests(dir: &Path, name: &str) -> std::path::PathBuf {
     let lines: Vec<String> = READS
         .iter()
         .chain(&CONTROLS)
-        .map(|c| json!({"proto": 1, "id": c, "cmd": c, "args": args(c)}).to_string())
+        .map(|c| {
+            let cmd = if *c == "take" { "reports" } else { c };
+            json!({"proto": 1, "id": c, "cmd": cmd, "args": args(c)}).to_string()
+        })
         .collect();
     let file = dir.join(format!("{name}.requests"));
     std::fs::write(&file, lines.join("\n")).unwrap();

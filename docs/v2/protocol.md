@@ -127,6 +127,9 @@ ghorc не знает предмета работы проекта. `project`, `
 | `set_limits` | окно, `ghorc config set` | пределы раздела 4.8, любое подмножество | раздел 4.8 |
 | `set_screen` | `ghorc config set` | `{screen_act?, accept_bypass?, trust_roots?}` | раздел 4.8 |
 | `expect` | `worker.cjs spawn`, владелец | `{pane, cwd, title, session_id?, ttl_s?}` | `{until}`, раздел 4.9 |
+| `report` | воркер | `{state, text, pane?, session_id?}` | `{repeated}`, раздел 4.10 |
+| `reports` | лид | `{take?, project?, pane?, session_id?}` | `{reports, truncated?}`, раздел 4.10 |
+| `wake_done` | лид | `{outcome, reason, project?, pane?, session_id?}` | `{project}`, раздел 4.10 |
 
 `epoch` — идентификатор базы демона (непрозрачная строка). Он меняется, только когда база создана заново; номера
 событий (`seq`) имеют смысл только вместе с ним (раздел 6).
@@ -226,9 +229,10 @@ ghorc не знает предмета работы проекта. `project`, `
 - `expects?` — панели, где ждут диалог при старте: `{pane, title, state, dialog?, would?}` (раздел 4.9); нет ни
   одной — нет поля.
 - `nudge_lines?` — вторые строки толчка, не ушедшие сразу, и строки тревог (раздел 4.5):
-  `{kind, pane, state, tries, error?, at}`, `kind` — `after_clear` или `alert`, `state` — `waiting`,
+  `{kind, pane, state, tries, error?, at}`, `kind` — `after_clear`, `alert` или `report` (раздел 4.10), `state` — `waiting`,
   `sent` или `gave_up`, `tries` — число тактов, на которых пробовали, `error` — до 128 байт. Не больше 4: сначала
   ждущие, затем новыми вперёд по `at`; нет строк — нет поля.
+- `reports?` — отчёты воркеров и пробуждение без исхода (раздел 4.10).
 - `latest_seq` и `epoch` — номер последнего события и база, к которой он относится.
 - `truncated?` — `true`, если сессий, тревог, держателей тяжёлого слота или `nudge_lines` больше, чем показано; иначе поля нет
   (образец — `docs/v2/samples/status-truncated.response.json`). `status` показывает не больше 32 сессий (новыми
@@ -395,6 +399,8 @@ ghorc не знает предмета работы проекта. `project`, `
 | `session` | `message` | до 2 048 байт |
 | `hold` | `label` | 1–256 байт |
 | `hold` | `key` | 1–128 символов (раздел 4.6) |
+| `report` | `text` | 1–1 000 байт (раздел 4.10) |
+| `wake_done` | `reason` | 1–1 000 байт; `tell` — ещё 240 символов и 2 предложения |
 
 Строки, которые пишет сам демон: `alert.id` и `epoch` — до 64 символов, `alert.message` и
 `start_failed.message` — до 512 байт. `error.message` повторяет не больше 256 байт присланного значения (по границе
@@ -551,6 +557,62 @@ max_processes/20`), так что дрожание у порога не сбра
 - `screen_act` выключен — клавиш нет, `expects[].would` и строка в `service.log`.
 - Пока `expect` открыт, толчок в эту панель не печатается.
 - `ghorc screen classify <файл>` — без службы: что она увидела бы на сохранённом экране и что нажала бы.
+
+### 4.10. `report`, `reports`, `wake_done`: отчёты воркеров
+
+Воркер говорит службе, что с ним; служба без модели решает, когда разбудить лида проекта, и будит одной строкой.
+Лид забирает пачку и на каждое пробуждение отвечает исходом. Файл отчёта воркера остаётся его итогом: `report`
+его только дублирует.
+
+**`report {state, text, pane?, session_id?}` → `{repeated}`.** `state` — `checkpoint`, `needs_input`, `stuck`,
+`blocked`, `done` или `waiting`; `text` — до 1 000 байт. Сессия ищется по `session_id`, иначе по панели (`pane`;
+у сессии hc панели нет — по `title`, там номер терминала). Не нашлась — `not_found`, у сессии нет проекта —
+`invalid_request`. Текст лежит в базе службы и **в панели не печатается никогда**. Тот же `(сессия, state, text)`
+в пределах 15 минут от записанного — `repeated: true`: не записывается и никого не будит.
+
+**`silent`** ставит только служба: сессия с `title` не `lead-*` и не `talk-*` остановилась (`Stop`) и 10 минут
+ничего не сообщила за этот ход. Сессия без `title` (не вкладка herdr или hc) не считается.
+
+**Когда будить** (время — от записи отчёта):
+
+| `state` | Пробуждение |
+|---|---|
+| `needs_input`, `stuck`, `blocked`, `silent` | через 20 с после первого такого отчёта |
+| `done` | когда отчёты проекта молчат 15 с, но не позже 5 минут после первого `done` |
+| `checkpoint`, `waiting` | не будят: уходят со следующим пробуждением |
+
+**Строка** — в панели сессий `lead-*` проекта, по правилам строк тревог раздела 4.5 (та же сессия в панели,
+`agent_status` — `idle`, ввод пуст; не после `/clear` и не лиду, отправившему `HANDOFF.md`): не длиннее 70 знаков,
+например `[ghorc] reports: 1 blocked, 2 done: ghorc reports --take`. Работающего лида не будят: строка ждёт, сколько
+нужно, без сдачи после 10 тактов. Она считает все незабранные отчёты. До набора в базе записано, до какого отчёта
+лиду сказано, поэтому после перезапуска службы о той же пачке строки нет; следующую вызывает новый отчёт.
+`screen_act 0` — ни одной клавиши, строка «would type the line» в `service.log`. Отчёты смотрят раз в 5 с.
+
+**`reports {take?, project?, pane?, session_id?}` → `{reports, truncated?}`.** Незабранные отчёты, старыми вперёд:
+`{session_id, title?, project, state, text, at}`, не больше 100 (`truncated: true`; с `take` забираются только
+показанные). Без `project`, `pane` и `session_id` — всех проектов, но `take` требует один из них. `take` помечает
+отчёты забранными и открывает пробуждение проекта. Без `take` это чтение; с `take` — управление: попытке оно
+запрещено (раздел 9), субагенту и попытке — хуком.
+
+**`wake_done {outcome, reason, project?, pane?, session_id?}` → `{project}`.** Закрывает открытое пробуждение;
+нет открытого — `not_found`. `reason` — до 1 000 байт.
+
+| `outcome` | Что дальше |
+|---|---|
+| `silent`, `act` | только `service.log` |
+| `tell` | сообщение владельцу сразу; не больше 240 знаков и 2 предложений (конец — перевод строки или `.!?…` перед пробелом или в конце), иначе `invalid_request` и пробуждение открыто |
+| `digest` | копится; уходит одним сообщением на 8-м пункте или через 4 часа после первого, пункт обрезан до 240 знаков |
+
+Сообщения идут командой тревоги (`alarm_cmd`, на stdin `{kind: "tell"|"digest", project, message, since, count}`),
+один раз, без повторов; без команды — только журнал. `ghorc notify telegram` шлёт `[ghorc] <kind> <project>:
+<message>`.
+
+**`status.reports?`** — `{pending, held, next_wake_at?, open_wake?}`: `pending` — незабранные, что будят, `held` —
+незабранные `checkpoint` и `waiting`, `next_wake_at` — когда по фильтру пора строка о том, чего ни одному лиду не
+сказано, `open_wake` — `{project, since, warning?}`, самое старое пробуждение без исхода; `warning` — после 30
+минут. Это предупреждение, ничего не блокируется. Нечего показать — нет поля.
+
+Забранный отчёт служба забывает через 15 минут, любой — через 7 дней, и хранит не больше 1 000.
 
 ## 5. Попытка
 
@@ -789,6 +851,7 @@ queued ──> starting ──> running ──exit/limit/deadline/cancel──> 
 | `alert_cleared` | `alert_id` |
 | `daemon_state` | `state` |
 | `session_status` | `session_id`, `status` |
+| `report_received` | `session_id`, `project`, `state` (текста нет) |
 
 ## 7. CLI
 
@@ -796,7 +859,8 @@ queued ──> starting ──> running ──exit/limit/deadline/cancel──> 
   шлёт его демону и выводит ответ.
 - Аргументы: `--args <файл>` — JSON-объект `args` из файла, `--args -` — из stdin. Других имён у этого флага нет.
   Для простых полей есть флаги: `--project`, `--run-id`, `--after`, `--limit`, `--stream`, `--offset`, `--tail`,
-  `--pane`, `--cwd`, `--title`, `--session-id`, `--ttl`.
+  `--pane`, `--cwd`, `--title`, `--session-id` (или `--session`), `--ttl`, `--state`, `--text`, `--outcome`,
+  `--reason`, `--take`.
   Флаг и `--args` вместе с одним и тем же полем — неверный вызов.
 - `--json` печатает на stdout ровно один кадр ответа (конверт раздела 2.2) и ничего больше. Без `--json` — текст
   для человека. Диагностика — в stderr.
@@ -811,6 +875,9 @@ queued ──> starting ──> running ──exit/limit/deadline/cancel──> 
 - `ghorc config set screen_act 0|1`, `accept_bypass 0|1`, `trust_roots "D:\a;D:\b"` (`-` — очистить) — это
   `set_screen`; пределы и эти настройки одним вызовом не меняются. `screen_act 0` — служба не шлёт в панели ничего.
 - `ghorc screen classify <файл>` — разбор сохранённого экрана (раздел 4.9), службу не зовёт.
+- `ghorc report --state S --text T`, `ghorc reports [--take]`, `ghorc wake done --outcome O --reason R` (это
+  `wake_done`): без `--pane`, `--session` и `--project` CLI берёт панель вызывающего — `HERDR_PANE_ID`, затем
+  `HC_TERMINAL_ID` (раздел 4.10).
 
 Коды выхода:
 
@@ -848,7 +915,7 @@ queued ──> starting ──> running ──exit/limit/deadline/cancel──> 
   управляющие команды запрещает хук (строка 12 таблицы 2.2 сводного плана); под одной учётной записью это ремень
   безопасности, а не граница.
 - Клиенту из Job идущей попытки (вложенные Job тоже) демон разрешает только чтение: `hello`, `get`, `list`,
-  `status`, `logs`, `events`, `limits`; любая другая команда получает `invalid_request` (`details.field` = `cmd`). Так же
+  `status`, `logs`, `events`, `limits`, `reports` без `take`; любая другая команда получает `invalid_request` (`details.field` = `cmd`). Так же
   отвечает клиенту, которого проверить не удалось (нет PID, процесс уже вышел), и пишет причину в журнал. Процесс вне
   Job попытки этим не ограничен. Кадры, коды и `proto` не меняются.
 - **Без этой проверки** попытка могла всё, что может клиент канала. Проверено на живой службе (этап 5, S5-3):
