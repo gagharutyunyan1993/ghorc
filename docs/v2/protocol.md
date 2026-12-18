@@ -536,7 +536,7 @@ max_processes/20`), так что дрожание у порога не сбра
 
 | Диалог | Что нажимает | Условие |
 |---|---|---|
-| `trust` | `down`, два чтения подряд с `❯` на `Yes`, `enter` | строка под `Accessing workspace:` равна `cwd` (путь целиком, регистр и `\`/`/` не важны), и `cwd` внутри `trust_roots` |
+| `trust` | `down`, два чтения подряд с `❯` на `Yes`, `enter` | строка под `Accessing workspace:` (2.1.352) или `Trust this folder?` (2.1.353) равна `cwd` (путь целиком, регистр и `\`/`/` не важны), и `cwd` внутри `trust_roots` |
 | `bypass` | так же | `accept_bypass` |
 | `resume` | `enter` на `Resume from summary` | |
 | `limit` | `enter` на `Stop and wait` | |

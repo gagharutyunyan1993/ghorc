@@ -1,6 +1,7 @@
 # The screens of Claude Code the service knows (protocol 4.9). A new wording is a change here
 # only. The texts of `limit`, `resume` and `bypass` come from other tools and are not checked on
-# the screens of the current Claude Code; `trust` is checked on 2.1.352.
+# the screens of the current Claude Code; `trust` is checked on 2.1.352
+# and 2.1.353.
 #
 # [name]   the first block that fits wins: what is never answered stands first
 # act      limit | trust | resume | bypass | alert (no key, only the alarm)
@@ -52,6 +53,19 @@ last enter to confirm
 pick Yes, I trust this folder | Yes, proceed
 from No, exit
 folder Accessing workspace:
+
+# Claude Code 2.1.353.
+[trust]
+act trust
+tail 20
+has Trust this folder?
+has Files here can run code
+has No, exit
+has Yes, I trust this folder
+last enter to confirm
+pick Yes, I trust this folder
+from No, exit
+folder Trust this folder?
 
 [bypass]
 act bypass

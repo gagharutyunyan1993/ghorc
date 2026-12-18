@@ -413,6 +413,7 @@ pub fn send(
     n: &Nudge,
     prompted: &Prompted,
     pause: &dyn Fn(),
+    screen_act: &dyn Fn() -> bool,
     typed: &mut dyn FnMut(),
 ) -> std::result::Result<After, String> {
     let pane = n.pane.as_str();
@@ -444,6 +445,11 @@ pub fn send(
     let mut why = String::new();
     for _ in 0..5 {
         pause();
+        // It may have gone off during the pause.
+        if !screen_act() {
+            why = OFF.to_string();
+            break;
+        }
         match follow_up(herdr, &mut line, prompted) {
             Ok(Step::Sent) => return Ok(After::Done),
             Ok(Step::Dropped(why)) => return Ok(After::Dropped(why)),
@@ -598,10 +604,11 @@ pub fn pass<S: Store, E: Executor>(
         Ok(row.and_then(|s| s.prompt_ms))
     };
     // Off: no key and no text goes into any pane; what would go is logged once.
-    let screen_act = lock().screen.screen_act;
+    // Asked before each use: it may go off while a pass types.
+    let screen_act = || lock().screen.screen_act;
     let waiting = lock().waiting_lines();
     for mut f in waiting {
-        if !screen_act {
+        if !screen_act() {
             if f.shown.error.as_deref() != Some(OFF) {
                 let pane = f.line.pane.clone();
                 log(&format!(
@@ -683,7 +690,7 @@ pub fn pass<S: Store, E: Executor>(
             }
             continue;
         }
-        if !screen_act {
+        if !screen_act() {
             if said
                 .insert(n.session_id.clone(), OFF.to_string())
                 .as_deref()
@@ -697,7 +704,7 @@ pub fn pass<S: Store, E: Executor>(
             continue;
         }
         let mut sent = false;
-        let done = send(herdr, &n, &prompted, pause, &mut || {
+        let done = send(herdr, &n, &prompted, pause, &screen_act, &mut || {
             sent = true;
             if let Err(e) = lock().nudged(now_ms(), &n.session_id, n.count) {
                 log(&format!("nudge: {e}"));
@@ -1010,7 +1017,14 @@ pub mod tests {
     /// Whether everything went, and what was typed.
     fn sent(what: What, states: Vec<Value>) -> (bool, Vec<String>) {
         let fake = Fake::of(states);
-        let done = send(&fake, &nudge(what), &|_| Ok(None), &|| {}, &mut || {});
+        let done = send(
+            &fake,
+            &nudge(what),
+            &|_| Ok(None),
+            &|| {},
+            &|| true,
+            &mut || {},
+        );
         (matches!(done, Ok(After::Done)), fake.typed())
     }
 
@@ -1161,6 +1175,22 @@ pub mod tests {
             once(&core, &fake);
             assert!(fake.typed().len() > before.len(), "{text_in_pane}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn screen_act_put_off_after_clear_stops_the_second_line() {
+        let dir = std::env::temp_dir().join(format!("ghorc-nudge-off3-{}", std::process::id()));
+        let core = handed_over(&dir);
+        let fake = Fake::of(vec![shown("idle"), fresh("idle")]);
+        pass(
+            &core,
+            &fake,
+            &|| switch(&core, false),
+            &mut BTreeMap::new(),
+            &|_| {},
+        );
+        assert_eq!(fake.typed(), CLEAR);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

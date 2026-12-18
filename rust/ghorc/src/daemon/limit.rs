@@ -376,6 +376,10 @@ pub(super) fn step<S: Store, E: Executor>(
         if !dialog::settled(io.herdr, pane, io.pause, &menu) {
             return waits("the limit menu changed between two looks: nothing entered");
         }
+        // It may have gone off during the two looks.
+        if !lock().screen.screen_act {
+            return would("press enter");
+        }
         // Written before the key: a restart must not press again.
         if !lock().limit_set(id, hit, |l| l.pressed = true) {
             return Done::default();
@@ -406,11 +410,16 @@ pub(super) fn step<S: Store, E: Executor>(
     if let Err(e) = seen.idle() {
         return waits(e);
     }
+    // It may have gone off since this look began.
+    let screen_act = || lock().screen.screen_act;
+    if !screen_act() {
+        return would("type the continue line");
+    }
     if !lock().limit_set(id, hit, |l| l.state = LimitState::Resuming) {
         return Done::default();
     }
     let mut typed = false;
-    let sent = nudge::send(io.herdr, n, io.prompted, io.pause, &mut || {
+    let sent = nudge::send(io.herdr, n, io.prompted, io.pause, &screen_act, &mut || {
         typed = true;
         let mut core = lock();
         if let Err(e) = core.nudged(now_ms(), id, n.count) {
@@ -448,6 +457,7 @@ mod tests {
 
     use super::*;
     use crate::daemon::core::{CoreOptions, NoHost};
+    use crate::daemon::nudge::Herdr;
     use crate::daemon::nudge::tests::{Fake, Idle, row, shown};
     use crate::daemon::screen::tests::LIMIT;
     use crate::daemon::store_memory::MemoryStore;
@@ -655,6 +665,36 @@ mod tests {
         let logged = lead.logged.borrow();
         let would = logged.iter().filter(|m| m.contains("would press enter"));
         assert_eq!(would.count(), 1, "{logged:?}");
+    }
+
+    #[test]
+    fn screen_act_put_off_during_a_look_stops_the_key() {
+        // The enter on the menu: off between the two looks.
+        let lead = Lead::new(LIMIT);
+        let off = || lead.core.lock().unwrap().screen.screen_act = false;
+        nudge::pass(&lead.core, &lead.fake, &off, &mut BTreeMap::new(), &|_| {});
+        assert!(lead.fake.typed().is_empty(), "{:?}", lead.fake.typed());
+        assert_eq!(lead.limit().would.as_deref(), Some("press enter"));
+        // The continue line: off while the pane is read.
+        let lead = Lead::new(EMPTY);
+        lead.round();
+        lead.reset(EMPTY);
+        let herdr = OffOnRead(&lead);
+        nudge::pass(&lead.core, &herdr, &|| {}, &mut BTreeMap::new(), &|_| {});
+        assert!(lead.fake.typed().is_empty(), "{:?}", lead.fake.typed());
+        assert_eq!(lead.limit().state, LimitState::Waiting);
+    }
+
+    /// A pane whose read puts `screen_act` off.
+    struct OffOnRead<'a>(&'a Lead);
+
+    impl Herdr for OffOnRead<'_> {
+        fn call(&self, args: &[&str]) -> std::result::Result<String, String> {
+            if args[1] == "read" {
+                self.0.core.lock().unwrap().screen.screen_act = false;
+            }
+            self.0.fake.call(args)
+        }
     }
 
     #[test]

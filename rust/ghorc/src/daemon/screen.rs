@@ -222,6 +222,11 @@ pub(crate) mod tests {
     pub(crate) const TRUST_FOLDER: &str =
         r"C:\Users\Developer\AppData\Local\Temp\claude\s\618692649760\scratchpad\trustsnap";
 
+    /// The same question of Claude Code 2.1.353.
+    const TRUST_353: &str = include_str!("testdata/trust-cc2.1.353.txt");
+    const FOLDER_353: &str =
+        r"C:\Users\Developer\AppData\Local\Temp\claude\s\618692649760\scratchpad\live2012\proj-a";
+
     pub(crate) fn trust_on_yes() -> String {
         TRUST
             .replace("\u{276f} No, exit", "  No, exit")
@@ -257,6 +262,35 @@ pub(crate) mod tests {
             classify(&split).unwrap().folder.as_deref(),
             Some(TRUST_FOLDER)
         );
+    }
+
+    #[test]
+    fn the_real_trust_screen_of_353() {
+        let shot = classify(TRUST_353).unwrap();
+        assert_eq!((shot.name, shot.act), ("trust", Act::Trust));
+        assert_eq!(shot.cursor.as_deref(), Some("No, exit"));
+        assert_eq!((shot.on_pick, shot.on_from), (false, true));
+        assert_eq!(shot.folder.as_deref(), Some(FOLDER_353));
+    }
+
+    #[test]
+    fn a_long_folder_of_353_goes_on_over_the_next_line() {
+        let split = TRUST_353.replace(r"\live2012\proj-a", "\\live\n 2012\\proj-a");
+        assert_ne!(split, TRUST_353);
+        assert_eq!(
+            classify(&split).unwrap().folder.as_deref(),
+            Some(FOLDER_353)
+        );
+    }
+
+    #[test]
+    fn the_trust_screen_of_353_without_a_sign_is_not_one() {
+        assert_eq!(name(TRUST_353), Some("trust"));
+        for sign in ["Files here can run code", "enter to confirm"] {
+            let cut = TRUST_353.replace(sign, "-");
+            assert_ne!(cut, TRUST_353);
+            assert_eq!(name(&cut), None, "{sign}");
+        }
     }
 
     #[test]
