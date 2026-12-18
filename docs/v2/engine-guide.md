@@ -159,7 +159,32 @@ const reply = await client.submit(request); // { kind, attempts, result: { creat
 - `heartbeat {project, interval_s, ready, running, engine?, state?}` (§4.3): `interval_s` 1–3600; три пропущенных
   периода поднимают тревогу. При штатном выходе — `state: "stopping"`. `running` включает работу мимо ghorc.
 
-## 9. Чего служба не делает
+## 9. Факты проекта: красный CI и ревью
+
+Что случилось с веткой, служба узнаёт только от вас (§4.11 протокола). Шлите из своего опроса GitLab/GitHub, из
+CI-хука или из скрипта; повтор того же факта безвреден: он дополняет
+сохранённый, и пустые поля повтора его не стирают.
+
+```
+ghorc fact --project vids --branch t50 --head-sha <sha> --kind ci --state failed \
+  --check unit --url <ссылка на задание> --log-file <путь к логу> --owner-title <title сессии исполнителя>
+ghorc fact --project vids --branch t50 --head-sha <sha> --kind review --state approved
+```
+
+- `--kind ci`: `failed`, `passed`, `running`, `canceled`, `skipped`; `--kind review`: `approved`,
+  `changes_requested`. `--draft` — запрос ещё черновик: факт хранится, ничего не происходит. Без `--head-sha` — то же.
+- На `failed` служба печатает исполнителю одну короткую строку; `ghorc fact show <id>` даёт ему `check`, `url` и
+  `log_file`. Текст лога в панель не идёт — положите его в файл и назовите путь.
+- Ревью запускает служба: в `.claude/ghorc.json` проекта `"reactions": {"review_cmd": ["node",
+  "scripts/review.cjs", "{branch}", "{sha}"]}`. Команда идёт без оболочки (`.cmd`/`.bat` не запускаются), из корня
+  основного checkout; в linked worktree `reactions` читается только из него.
+- Итог ревью приносит факт `review` от движка проекта (своим опросом) или от лида. Из попытки `review_cmd` команда
+  `fact` отказана: сам скрипт итог прислать не может. Нет факта 2 ч после кода 0 — это неудача: ревью снова
+  `needs_review`, после третьей — отчёт лиду `blocked`.
+- Имя ветки — только `[A-Za-z0-9._/+@-]`, без `..` и без `-` в начале; иначе факт отклоняется.
+- Что сейчас с ветками — `status.reactions`; событие — `fact_received`.
+
+## 10. Чего служба не делает
 
 - Не ходит в GitLab и GitHub, не считает деньги и не выпускает релизы: это у движка (граница 1.7 сводного плана).
 - Не проверяет, сделала ли попытка работу, и ничего не повторяет сама (§5.3, §5.4).

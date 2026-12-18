@@ -13,6 +13,7 @@ Since 1.0.0 every key below is part of the stable surface ([stability.md](stabil
 {
   "checks": { "fast": "", "full": "" },
   "heavyCommands": [],
+  "reactions": { "review_cmd": [] },
   "readGuard": {
     "maxRepeat": 3,
     "maxImageBytes": 2097152,
@@ -128,6 +129,16 @@ the guard denies nothing. `/ghorc:setup` proposes a list from the `package.json`
 only after you confirm (`setup.cjs --apply heavy`). Every script whose name contains test, e2e, full, build, lint or
 typecheck becomes `npm run <name>` (`npm test` for `test`), unless `checks.fast` already matches that pattern, so a
 project with `test` and `test:full` gets `test:full` proposed even when `npm test` is its fast check. No new keys.
+
+### reactions
+- `review_cmd` ([]): the project's review command as an argument list, for example
+  `["node", "scripts/review.cjs", "{branch}", "{sha}"]`. The ghorc service (protocol 4.11) runs it once per branch head
+  after the branch's session has reported `done` and stayed quiet for a minute. `{branch}` and `{sha}` are replaced only
+  as whole arguments; there is no shell, so `.cmd` and `.bat` do not start. It runs in the project root. In a linked
+  worktree the service reads `reactions` only from the main checkout's `.claude/ghorc.json` and runs the command in the
+  main checkout's root, so a branch cannot change the command. An empty list means no review. The verdict comes as a
+  `ghorc fact --kind review` from the project's engine or the lead within 2 hours of exit code 0; the review run itself
+  may not send it.
 
 ### readGuard
 - `maxRepeat` (3): reads of one file allowed between edits of it, per agent. A file changed by someone else starts a

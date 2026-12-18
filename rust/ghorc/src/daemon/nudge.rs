@@ -774,6 +774,7 @@ pub mod tests {
             limit_runs: 0,
             stopped_ms: None,
             reported_ms: None,
+            done_ms: None,
             terminal: None,
         }
     }

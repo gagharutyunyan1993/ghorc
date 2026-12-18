@@ -14,7 +14,7 @@ use crate::proto::{
 use crate::transport;
 
 /// Flags that fill one field of `args`: (flag, field, is a number).
-const FIELD_FLAGS: [(&str, &str, bool); 17] = [
+const FIELD_FLAGS: [(&str, &str, bool); 24] = [
     ("--project", "project", false),
     ("--run-id", "run_id", false),
     ("--after", "after", true),
@@ -32,13 +32,22 @@ const FIELD_FLAGS: [(&str, &str, bool); 17] = [
     ("--text", "text", false),
     ("--outcome", "outcome", false),
     ("--reason", "reason", false),
+    ("--branch", "branch", false),
+    ("--head-sha", "head_sha", false),
+    ("--kind", "kind", false),
+    ("--check", "check", false),
+    ("--url", "url", false),
+    ("--log-file", "log_file", false),
+    ("--owner-title", "owner_title", false),
 ];
 
 const USAGE: &str = "usage: ghorc <cmd> [--json] [--args FILE|-] [--project P] [--run-id R] \
 [--after N] [--limit N] [--stream S] [--offset N] [--tail N] [--pane P --cwd D --title T \
 [--session-id ID] [--ttl S]]\n\
 cmd: hello submit get list cancel logs events heartbeat drain status session hold unhold limits set_limits \
-set_screen expect report reports wake_done\n\
+set_screen expect report reports wake_done fact\n\
+facts of a project: fact --project P --branch B --head-sha S --kind ci|review --state X \
+[--check C --url U --log-file F --owner-title T --draft] | fact show ID\n\
 reports of workers: report --state checkpoint|needs_input|stuck|blocked|done|waiting --text T | \
 reports [--take] | wake done --outcome silent|digest|tell|act --reason R (the pane is that of the \
 caller; else --pane, --session ID or --project P)\n\
@@ -306,12 +315,18 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
     if cmd == "config" {
         return parse_config(rest);
     }
-    // `wake done` is the command `wake_done`.
-    let joined = String::from("wake_done");
+    // `wake done` is the command `wake_done`, `fact show ID` is `fact_show`.
+    let (joined, shows) = (String::from("wake_done"), String::from("fact_show"));
+    let mut shown = None;
     let cmd = match (cmd.as_str(), rest.split_first()) {
         ("wake", Some((done, after))) if done == "done" => {
             rest = after;
             &joined
+        }
+        ("fact", Some((show, after))) if show == "show" => {
+            let (id, after) = after.split_first().ok_or("fact show needs an id")?;
+            (shown, rest) = (Some(("id", json!(id))), after);
+            &shows
         }
         _ => cmd,
     };
@@ -320,13 +335,15 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
     }
     let mut json = false;
     let mut source: Option<String> = None;
-    let mut flags: Vec<(&'static str, Value)> = Vec::new();
+    let mut flags: Vec<(&'static str, Value)> = shown.into_iter().collect();
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
         if flag == "--json" {
             json = true;
         } else if flag == "--take" {
             flags.push(("take", json!(true)));
+        } else if flag == "--draft" {
+            flags.push(("draft", json!(true)));
         } else if flag == "--args" {
             let path = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
             if source.replace(path.clone()).is_some() {

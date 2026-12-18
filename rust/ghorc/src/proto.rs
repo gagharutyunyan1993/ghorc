@@ -223,6 +223,8 @@ pub enum Command {
     Report(ReportArgs),
     Reports(ReportsArgs),
     WakeDone(WakeDoneArgs),
+    Fact(FactArgs),
+    FactShow(FactShowArgs),
 }
 
 /// Why `cmd` and `args` do not make a command of this version.
@@ -247,7 +249,7 @@ impl std::fmt::Display for CommandError {
 
 impl Command {
     /// Wire names of the commands of this version.
-    pub const NAMES: [&'static str; 20] = [
+    pub const NAMES: [&'static str; 22] = [
         "hello",
         "submit",
         "get",
@@ -268,11 +270,21 @@ impl Command {
         "report",
         "reports",
         "wake_done",
+        "fact",
+        "fact_show",
     ];
 
     /// The commands that change nothing; `reports` with `take` is not one of them.
-    pub const READS: [&str; 8] = [
-        "hello", "get", "list", "status", "logs", "events", "limits", "reports",
+    pub const READS: [&str; 9] = [
+        "hello",
+        "get",
+        "list",
+        "status",
+        "logs",
+        "events",
+        "limits",
+        "reports",
+        "fact_show",
     ];
 
     /// Wire name of the command.
@@ -298,6 +310,8 @@ impl Command {
             Command::Report(_) => "report",
             Command::Reports(_) => "reports",
             Command::WakeDone(_) => "wake_done",
+            Command::Fact(_) => "fact",
+            Command::FactShow(_) => "fact_show",
         }
     }
 
@@ -901,6 +915,14 @@ pub enum EventBody {
         project: String,
         state: ReportState,
     },
+    /// A fact of the project was stored (section 4.11).
+    FactReceived {
+        id: String,
+        project: String,
+        branch: String,
+        fact_kind: FactKind,
+        state: String,
+    },
     /// An event of a later version, met in its database.
     #[serde(other)]
     Unknown,
@@ -1151,6 +1173,9 @@ pub struct StatusResult {
     /// The reports of the workers not taken yet and the wake without an outcome (section 4.10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reports: Option<ReportsStatus>,
+    /// What the facts of the branches say and how their reviews go (section 4.11).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<ReactionInfo>,
     /// `true`: more sessions, alerts, heavy holders or nudge lines exist than are shown (the
     /// caps of section 4.4). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1194,6 +1219,8 @@ pub enum NudgeLineKind {
     Alert,
     /// The line that wakes a lead for the reports of its workers.
     Report,
+    /// The line that sends a failed CI check back to the session of the branch.
+    Ci,
 }
 
 /// A line of the service for one pane.
@@ -1346,6 +1373,85 @@ pub enum AlertKind {
     /// A kind of a later version, met in its database.
     #[serde(other)]
     Unknown,
+}
+
+// ---------------------------------------------------------------- fact, fact_show
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FactKind {
+    Ci,
+    Review,
+}
+
+/// What a project says about a branch head (section 4.11). The service asks no server itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactArgs {
+    pub project: String,
+    pub branch: String,
+    /// Without it the fact is stored and nothing follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    pub kind: FactKind,
+    /// `ci`: `failed`, `passed`, `running`, `canceled`, `skipped`; `review`: `approved`,
+    /// `changes_requested`.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_file: Option<String>,
+    /// `title` of the session that works on the branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_title: Option<String>,
+    /// A draft gets no reaction.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draft: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactResult {
+    pub id: String,
+    /// The same `(kind, branch, head_sha, check, state)` was stored already.
+    pub repeated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactShowArgs {
+    pub id: String,
+}
+
+/// A stored fact; `at` is when it arrived first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactInfo {
+    pub id: String,
+    pub at: String,
+    #[serde(flatten)]
+    pub fact: FactArgs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewState {
+    NeedsReview,
+    Running,
+    UpToDate,
+    ChangesRequested,
+}
+
+/// One branch in `status.reactions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReactionInfo {
+    pub project: String,
+    pub branch: String,
+    pub head_sha: String,
+    /// The state of the last CI fact of this head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci: Option<String>,
+    pub review: ReviewState,
+    /// Failed runs of `review_cmd` for this head; at 3 the service gives up.
+    pub attempts: u32,
 }
 
 // ---------------------------------------------------------------- report, reports, wake done

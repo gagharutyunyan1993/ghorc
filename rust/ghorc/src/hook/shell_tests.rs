@@ -114,6 +114,8 @@ fn p3_new_and_kept_forms() {
         "ghorc reports --args t.json",
         "ghorc wake done --outcome act --reason x",
         "ghorc wake_done --args w.json",
+        "ghorc fact --project p --branch b --kind ci --state failed",
+        "ghorc.exe fact --args f.json",
         "bash -c \"ghorc reports --take\"",
         "ghorc.exe config --json set trust_roots C:\\w",
         "herdr tab create --label x",
@@ -132,6 +134,8 @@ fn p3_new_and_kept_forms() {
         "ghorc.exe report --state blocked --text \"reports --take\"",
         "ghorc reports",
         "ghorc reports --project demo --json",
+        "ghorc fact show 1",
+        "ghorc.exe --json fact show 1",
         "echo ghorc submit",
         "git submit",
         // O13: the worker forms are gone with the tabs

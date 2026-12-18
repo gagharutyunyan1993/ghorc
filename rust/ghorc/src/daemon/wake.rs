@@ -176,7 +176,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         };
         let waiting = (self.notices.iter())
             .filter(|(key, n)| {
-                n.shown.kind == NudgeLineKind::Report
+                matches!(n.shown.kind, NudgeLineKind::Report | NudgeLineKind::Ci)
                     && n.shown.state == NudgeLineState::Waiting
                     && !working(&key.1)
                     && rested(n)
@@ -275,7 +275,8 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 }
 
-/// One round of the reports: the silent workers, the digest, the old reports, then the lines,
+/// One round of the reports and the facts: the silent workers, the digest, the old reports, what
+/// follows from the facts, then the lines,
 /// typed with the core unlocked. `taken`: the panes typed into in this round already.
 pub fn pass<S: Store, E: Executor>(
     core: &Mutex<Core<S, E>>,
@@ -289,6 +290,7 @@ pub fn pass<S: Store, E: Executor>(
         (c.mark_silent(now))
             .and_then(|()| c.flush_digests(now))
             .and_then(|()| c.prune_reports(now))
+            .and_then(|()| c.react(now))
             .and_then(|()| c.queue_wakes(now))
     };
     match waiting {

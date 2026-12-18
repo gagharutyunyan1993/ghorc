@@ -1,0 +1,8 @@
+{
+  "proto": 1,
+  "id": "c-0021",
+  "cmd": "fact_show",
+  "args": {
+    "id": "41"
+  }
+}

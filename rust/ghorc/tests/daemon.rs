@@ -782,10 +782,19 @@ fn a_tell_of_a_lead_goes_to_the_alarm_command() {
     assert!(log.contains("cmd=reports key=- -> ok"), "{log}");
 }
 
-const READS: [&str; 8] = [
-    "hello", "get", "list", "status", "logs", "events", "limits", "reports",
+const READS: [&str; 9] = [
+    "hello",
+    "get",
+    "list",
+    "status",
+    "logs",
+    "events",
+    "limits",
+    "reports",
+    "fact_show",
 ];
-const CONTROLS: [&str; 13] = [
+const CONTROLS: [&str; 14] = [
+    "fact",
     "heartbeat",
     "session",
     "hold",
@@ -819,6 +828,8 @@ fn client_requests(dir: &Path, name: &str) -> std::path::PathBuf {
         "report" => json!({"session_id": "s", "state": "done", "text": "r.md"}),
         "take" => json!({"project": "p", "take": true}),
         "wake_done" => json!({"project": "p", "outcome": "act", "reason": "read"}),
+        "fact" => json!({"project": "p", "branch": "b", "kind": "ci", "state": "passed"}),
+        "fact_show" => json!({"id": "1"}),
         "submit" => json!({
             "project": "p", "run_id": format!("from-{name}"), "cmd": [STUB, "sleep", "--ms", "1"],
             "cwd": dir.to_string_lossy(), "timeout_s": 30,
@@ -854,6 +865,9 @@ fn a_client_inside_an_attempt_may_only_read() {
     let home = dir("daemon-client");
     let pipe = pipe_of("daemon-client");
     let _svc = start_at(&home, &pipe, &[], &[]);
+    // The fact `fact_show` reads: the first number the service gives out.
+    let fact = json!({"project": "p", "branch": "b", "kind": "ci", "state": "passed"});
+    assert_eq!(rpc(&pipe, "fact", fact)["result"]["id"], "1");
     submit(&pipe, "victim", &home, &["sleep", "--ms", "60000"], None);
     wait_run(&pipe, "victim", "running", |r| r["state"] == "running");
     for (name, nested) in [("child", false), ("nested", true)] {

@@ -57,7 +57,7 @@ pub(super) fn wake_at(reports: &[(ReportState, u64)]) -> Option<u64> {
 }
 
 /// Stores a report and its event.
-fn add<S: Store>(s: &mut S, now: u64, info: ReportInfo) -> Result<()> {
+pub(super) fn add<S: Store>(s: &mut S, now: u64, info: ReportInfo) -> Result<()> {
     let id = format!("{:020}", s.next_order()?);
     let event = EventBody::ReportReceived {
         session_id: info.session_id.clone(),
@@ -170,6 +170,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 && now < r.at_ms.saturating_add(REPEAT_MS)
         });
         row.reported_ms = Some(now);
+        row.done_ms = (a.state == ReportState::Done).then_some(now);
         let info = ReportInfo {
             session_id: row.info.session_id.clone(),
             title: row.info.title.clone(),
@@ -371,8 +372,8 @@ pub mod tests {
         core(MemoryStore::new("e", 64), sessions)
     }
 
-    pub(crate) fn report<S: Store>(
-        c: &mut Core<S, Idle>,
+    pub(crate) fn report<S: Store, E: Executor>(
+        c: &mut Core<S, E>,
         now: u64,
         id: &str,
         state: ReportState,
