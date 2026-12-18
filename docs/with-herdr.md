@@ -47,6 +47,13 @@ herdr agent start <name> --kind claude --pane <pane_id> -- -n <name> --model son
 After `agent start` returns without `agent_not_ready`, read the screen once with `herdr pane read <pane_id> --source
 recent --lines 40`: a dialog goes to the owner, a ready, empty input prompt gets the task.
 
+With the 2.0 service, `worker.cjs spawn` also tells it which pane, folder and session are starting (`ghorc expect`),
+and the service answers a known startup dialog there by itself: the folder-trust question (only for a folder under
+`ghorc config set trust_roots`), the bypass warning (only with `accept_bypass 1`) and the resume question. For a tab
+started by hand, run `ghorc expect --pane <pane_id> --cwd <dir> --title <name>` right after `agent start`. The service
+never answers a permission request; what it leaves raises the alert `session_dialog`, and `ghorc status` shows the pane
+under `expects` (protocol 4.9, `docs/v2/protocol.md`).
+
 The tabs guard (`docs/hooks.md`) denies a start that misses the name rule, `-n <name>`, the model alias, the effort or
 the permission arguments, and a `herdr tab create` without `--cwd` inside the project, and shows the corrected form.
 The task goes in as one line that points to a file: `MSYS_NO_PATHCONV=1 herdr pane run <pane_id> "Read <brief file> and do
