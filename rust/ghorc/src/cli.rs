@@ -14,7 +14,7 @@ use crate::proto::{
 use crate::transport;
 
 /// Flags that fill one field of `args`: (flag, field, is a number).
-const FIELD_FLAGS: [(&str, &str, bool); 12] = [
+const FIELD_FLAGS: [(&str, &str, bool); 17] = [
     ("--project", "project", false),
     ("--run-id", "run_id", false),
     ("--after", "after", true),
@@ -27,13 +27,21 @@ const FIELD_FLAGS: [(&str, &str, bool); 12] = [
     ("--title", "title", false),
     ("--session-id", "session_id", false),
     ("--ttl", "ttl_s", true),
+    ("--session", "session_id", false),
+    ("--state", "state", false),
+    ("--text", "text", false),
+    ("--outcome", "outcome", false),
+    ("--reason", "reason", false),
 ];
 
 const USAGE: &str = "usage: ghorc <cmd> [--json] [--args FILE|-] [--project P] [--run-id R] \
 [--after N] [--limit N] [--stream S] [--offset N] [--tail N] [--pane P --cwd D --title T \
 [--session-id ID] [--ttl S]]\n\
 cmd: hello submit get list cancel logs events heartbeat drain status session hold unhold limits set_limits \
-set_screen expect\n\
+set_screen expect report reports wake_done\n\
+reports of workers: report --state checkpoint|needs_input|stuck|blocked|done|waiting --text T | \
+reports [--take] | wake done --outcome silent|digest|tell|act --reason R (the pane is that of the \
+caller; else --pane, --session ID or --project P)\n\
 also: config [set NAME VALUE ...] | screen classify FILE | install uninstall doctor update\n\
 config set screen_act 0: the service types nothing into any pane (limit and dialog screens, /clear, alert lines)";
 
@@ -273,11 +281,38 @@ fn parse_config(rest: &[String]) -> Result<Invocation, String> {
     })
 }
 
+/// `report`, `reports` and `wake done` are about the pane of the caller unless they name
+/// another, a session or (the last two) a project: `HERDR_PANE_ID`, else `HC_TERMINAL_ID`.
+fn fill_pane(cmd: &str, args: &mut Map<String, Value>, var: &dyn Fn(&str) -> Option<String>) {
+    if !matches!(cmd, "report" | "reports" | "wake_done") {
+        return;
+    }
+    let named = |f: &&str| args.contains_key(*f);
+    if ["pane", "session_id", "project"].iter().any(|f| named(&f)) {
+        return;
+    }
+    let pane = ["HERDR_PANE_ID", "HC_TERMINAL_ID"]
+        .iter()
+        .find_map(|n| var(n).filter(|v| !v.is_empty()));
+    if let Some(pane) = pane {
+        args.insert("pane".into(), json!(pane));
+    }
+}
+
 fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
-    let (cmd, rest) = argv.split_first().ok_or("no command")?;
+    let (cmd, mut rest) = argv.split_first().ok_or("no command")?;
     if cmd == "config" {
         return parse_config(rest);
     }
+    // `wake done` is the command `wake_done`.
+    let joined = String::from("wake_done");
+    let cmd = match (cmd.as_str(), rest.split_first()) {
+        ("wake", Some((done, after))) if done == "done" => {
+            rest = after;
+            &joined
+        }
+        _ => cmd,
+    };
     if !Command::NAMES.contains(&cmd.as_str()) {
         return Err(format!("unknown command {cmd:?}"));
     }
@@ -288,6 +323,8 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
     while let Some(flag) = it.next() {
         if flag == "--json" {
             json = true;
+        } else if flag == "--take" {
+            flags.push(("take", json!(true)));
         } else if flag == "--args" {
             let path = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
             if source.replace(path.clone()).is_some() {
@@ -338,6 +375,7 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
         }
         args.insert(field.to_string(), value);
     }
+    fill_pane(cmd, &mut args, &|name| std::env::var(name).ok());
     Ok(Invocation {
         cmd: cmd.clone(),
         json,
@@ -371,6 +409,70 @@ mod tests {
         assert_eq!(Value::Object(inv.args), json!({"after": 7, "limit": 5}));
         let inv = parse_ok(&["logs", "--tail", "100"]);
         assert_eq!(Value::Object(inv.args), json!({"tail_bytes": 100}));
+    }
+
+    #[test]
+    fn the_report_commands_read_their_flags_and_the_pane_of_the_caller() {
+        let inv = parse_ok(&[
+            "report",
+            "--state",
+            "done",
+            "--text",
+            "r.md",
+            "--session",
+            "s1",
+        ]);
+        assert_eq!(inv.cmd, "report");
+        assert_eq!(
+            Value::Object(inv.args),
+            json!({"state": "done", "text": "r.md", "session_id": "s1"})
+        );
+        let inv = parse_ok(&["reports", "--take", "--project", "demo"]);
+        assert_eq!(
+            Value::Object(inv.args),
+            json!({"take": true, "project": "demo"})
+        );
+        let inv = parse_ok(&[
+            "wake",
+            "done",
+            "--outcome",
+            "tell",
+            "--reason",
+            "x",
+            "--pane",
+            "p",
+        ]);
+        assert_eq!(inv.cmd, "wake_done");
+        assert_eq!(
+            Value::Object(inv.args),
+            json!({"outcome": "tell", "reason": "x", "pane": "p"})
+        );
+        assert!(parse_err(&["wake", "--outcome", "act"]).contains("unknown command"));
+
+        let env = |set: &'static [(&str, &str)]| {
+            move |name: &str| {
+                let found = set.iter().find(|(n, _)| *n == name);
+                found.map(|(_, v)| v.to_string())
+            }
+        };
+        let filled = |cmd: &str, args: Value, var: &dyn Fn(&str) -> Option<String>| {
+            let Value::Object(mut args) = args else {
+                panic!("an object")
+            };
+            fill_pane(cmd, &mut args, var);
+            args.get("pane").cloned()
+        };
+        let both = env(&[("HERDR_PANE_ID", "h"), ("HC_TERMINAL_ID", "c")]);
+        let hc = env(&[("HERDR_PANE_ID", ""), ("HC_TERMINAL_ID", "c")]);
+        for cmd in ["report", "reports", "wake_done"] {
+            assert_eq!(filled(cmd, json!({}), &both), Some(json!("h")), "{cmd}");
+            assert_eq!(filled(cmd, json!({}), &hc), Some(json!("c")), "{cmd}");
+            assert_eq!(filled(cmd, json!({}), &env(&[])), None);
+            for named in ["session_id", "project"] {
+                assert_eq!(filled(cmd, json!({ named: "x" }), &both), None, "{cmd}");
+            }
+        }
+        assert_eq!(filled("status", json!({}), &both), None);
     }
 
     #[test]
