@@ -134,9 +134,11 @@ project with `test` and `test:full` gets `test:full` proposed even when `npm tes
 - `review_cmd` ([]): the project's review command as an argument list, for example
   `["node", "scripts/review.cjs", "{branch}", "{sha}"]`. The ghorc service (protocol 4.11) runs it once per branch head
   after the branch's session has reported `done` and stayed quiet for a minute. `{branch}` and `{sha}` are replaced only
-  as whole arguments; there is no shell, so `.cmd` and `.bat` do not start. It runs in the project root of that
-  session, whose `ghorc.json` is the one read: a branch that edits the command changes what runs for it. An empty list
-  means no review. The project reports the result with `ghorc fact --kind review`.
+  as whole arguments; there is no shell, so `.cmd` and `.bat` do not start. It runs in the project root. In a linked
+  worktree the service reads `reactions` only from the main checkout's `.claude/ghorc.json` and runs the command in the
+  main checkout's root, so a branch cannot change the command. An empty list means no review. The verdict comes as a
+  `ghorc fact --kind review` from the project's engine or the lead within 2 hours of exit code 0; the review run itself
+  may not send it.
 
 ### readGuard
 - `maxRepeat` (3): reads of one file allowed between edits of it, per agent. A file changed by someone else starts a
