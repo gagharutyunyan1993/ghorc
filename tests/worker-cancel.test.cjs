@@ -367,6 +367,38 @@ test('scrub: tmux gets env -u for the lead\'s Claude variables on spawn and on r
   assert.equal(w.calls.find((x) => x[0] === 'spawn')[1].argv[0], 'claude');
 });
 
+test('spawn on herdr names the pane, the folder and the session to ghorc expect, also after agent_not_ready; other hosts do not', () => {
+  const root = mkRoot();
+  fs.writeFileSync(path.join(root, 'brief.md'), 'x');
+  const spawnArgs = (n) => ['spawn', '--name', n, '--model', 'sonnet', '--effort', 'low', '--cwd', root, '--brief', path.join(root, 'brief.md')];
+  const said = [];
+  const expect = (exe, args) => said.push({ exe, args });
+  // One root each: tabs.maxWorkers counts the live workers of a project.
+  const other = () => { const d = mkRoot(); fs.writeFileSync(path.join(d, 'brief.md'), 'x'); return d; };
+  let uuid;
+  const h = stub('herdr');
+  h.ad.spawn = (ctx, spec) => { uuid = spec.uuid; return { ref: 'w1:p7|w1:t2|exp-implementer', title: spec.title, pane_pid: null }; };
+  let r = run(spawnArgs('exp-implementer'), { root, hosts: h.hosts, deps: { expect } });
+  assert.equal(r.code, 0, r.err.join('\n'));
+  assert.equal(path.basename(said[0].exe), 'ghorc.exe');
+  assert.deepEqual(said[0].args, ['expect', '--pane', 'w1:p7', '--cwd', path.resolve(root), '--title', 'exp-implementer', '--session-id', uuid, '--ttl', '120']);
+  // The tab stands at a dialog: herdr gives up, the service is told all the same.
+  h.ad.spawn = () => { throw Object.assign(c.hostError('unsupported', 'agent_not_ready'), { ref: 'w1:p8|w1:t3|nr-implementer' }); };
+  r = run(spawnArgs('nr-implementer'), { root, hosts: h.hosts, deps: { expect } });
+  assert.notEqual(r.code, 0);
+  assert.equal(said.length, 2);
+  assert.equal(said[1].args[2], 'w1:p8');
+  // No service: the spawn goes on.
+  const g = stub('herdr');
+  r = run(spawnArgs('gone-implementer'), { root, hosts: g.hosts, deps: { expect: () => { throw new Error('no service'); } } });
+  assert.equal(r.code, 0, r.err.join('\n'));
+  const t = stub('tmux');
+  const last = other();
+  r = run(spawnArgs('mux-implementer').map((a) => (a.startsWith(root) ? a.replace(root, last) : a)), { root: last, hosts: t.hosts, deps: { expect, platform: 'linux' } });
+  assert.equal(r.code, 0, r.err.join('\n'));
+  assert.equal(said.length, 2);
+});
+
 // A stand-in for lib/profile.cjs: the real start check needs a passed canary on disk.
 const profStub = (over = {}) => ({
   startState: () => ({ ok: true, state: 'ok', text: '' }),

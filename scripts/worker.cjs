@@ -412,6 +412,21 @@ function profileModule(x) {
   return require('./lib/profile.cjs');
 }
 
+// The service answers the known dialogs of a starting session (the trust question above all) only in a pane this call has
+// named: `ghorc expect` (protocol 4.9). The pane id is the first part of a herdr ref. No service, no ghorc.exe beside the
+// plugin, or a refusal: the spawn goes on as it did without it.
+function expectDialogs(x, host, ref, cwd, name, uuid) {
+  if (host !== 'herdr' || !ref) return;
+  const exe = path.join(__dirname, '..', 'bin', 'ghorc.exe');
+  const args = ['expect', '--pane', String(ref).split('|')[0], '--cwd', cwd, '--title', name, '--session-id', uuid, '--ttl', '120'];
+  try {
+    if (x.deps.expect) x.deps.expect(exe, args);
+    else if (isFile(exe)) spawnSync(exe, args, { timeout: 5000, stdio: 'ignore', windowsHide: true, env: x.env });
+  } catch {
+    /* the dialog waits for the owner, as before */
+  }
+}
+
 function cmdSpawn(x, o) {
   const W = x.W;
   const cfg = x.cfg();
@@ -541,11 +556,14 @@ function cmdSpawn(x, o) {
       res = startOnHost(x, ad, reg, spec);
     } catch (e) {
       // herdr agent_not_ready: the tab exists. Keep the registration and its ref, so nothing starts it a second time.
-      if (e && e.ref && c.isHostError(e)) W.writeLead(uuid, { host: ans.host, ref: String(e.ref), title: name, pids: { claude: null, launcher: null } });
-      else undo();
+      if (e && e.ref && c.isHostError(e)) {
+        W.writeLead(uuid, { host: ans.host, ref: String(e.ref), title: name, pids: { claude: null, launcher: null } });
+        expectDialogs(x, ans.host, e.ref, cwd, name, uuid);
+      } else undo();
       throw e;
     }
     W.writeLead(uuid, { host: ans.host, ref: res.ref, title: res.title, pane_pid: Number.isInteger(res.pane_pid) ? res.pane_pid : null, pids: { claude: null, launcher: null } });
+    expectDialogs(x, ans.host, res.ref, cwd, name, uuid);
     x.out(`spawned ${name} u8=${c.u8(uuid)} host=${ans.host} mode=${ans.mode} title=${q(res.title || name)}`);
     x.out(`report: ${report}`);
     x.out(`after: ${reg.spawned_at}`);
