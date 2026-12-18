@@ -86,6 +86,14 @@ impl<S: Store, E: Executor> Core<S, E> {
         let had = facts.iter().find(|f| same(&f.info.fact, &a));
         let repeated = had.is_some();
         let head = self.head_after(now, &a, &facts)?;
+        // A shorter repeat keeps what the first one told. After the head: an old fact's owner
+        // must not take the branch back.
+        if let Some(FactRow { info, .. }) = had {
+            let kept = &info.fact;
+            a.url = a.url.take().or_else(|| kept.url.clone());
+            a.log_file = a.log_file.take().or_else(|| kept.log_file.clone());
+            a.owner_title = a.owner_title.take().or_else(|| kept.owner_title.clone());
+        }
         let mut line = had.and_then(|f| f.line);
         let failed = a.kind == FactKind::Ci && a.state == "failed" && !a.draft;
         if failed && head.is_some() && line.is_none() {
@@ -222,5 +230,42 @@ impl<S: Store, E: Executor> Core<S, E> {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::daemon::react::tests::{ci, fact, memory};
+    use crate::daemon::report::tests::T0;
+
+    const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn a_shorter_repeat_keeps_the_link_and_the_log() {
+        let core = memory();
+        let mut full = ci(SHA, "failed", "unit");
+        full.url = Some("https://ci/1".into());
+        full.log_file = Some("C:/w/unit.log".into());
+        let id = fact(&core, T0, full).id;
+        let mut short = ci(SHA, "failed", "unit");
+        short.owner_title = None;
+        assert!(fact(&core, T0 + 1, short).repeated);
+        let shown = core.lock().unwrap().fact_show(&id).unwrap();
+        assert_eq!(
+            (&shown["url"], &shown["log_file"], &shown["owner_title"]),
+            (
+                &"https://ci/1".into(),
+                &"C:/w/unit.log".into(),
+                &"a1".into()
+            )
+        );
+        let mut moved = ci(SHA, "failed", "unit");
+        moved.url = Some("https://ci/2".into());
+        assert!(fact(&core, T0 + 2, moved).repeated);
+        let shown = core.lock().unwrap().fact_show(&id).unwrap();
+        assert_eq!(
+            (&shown["url"], &shown["log_file"]),
+            (&"https://ci/2".into(), &"C:/w/unit.log".into())
+        );
     }
 }

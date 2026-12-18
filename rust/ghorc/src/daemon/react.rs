@@ -306,7 +306,7 @@ impl<S: Store, E: Executor> Core<S, E> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeSet;
     use std::sync::Mutex;
 
@@ -325,7 +325,7 @@ mod tests {
     const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     /// An executor whose runs start and then last until the test ends them.
-    struct Starts;
+    pub(in crate::daemon) struct Starts;
 
     impl Executor for Starts {
         fn start(&mut self, _: &RunRow, now: u64) -> std::result::Result<Launched, StartError> {
@@ -347,7 +347,7 @@ mod tests {
         core
     }
 
-    type Tested = Mutex<Core<MemoryStore, Starts>>;
+    pub(in crate::daemon) type Tested = Mutex<Core<MemoryStore, Starts>>;
 
     /// The worker `s1` of branch `t50` (the fake pane shows `s1`) and the lead of the project.
     fn sessions(cwd: &str) -> Vec<SessionRow> {
@@ -356,7 +356,7 @@ mod tests {
         vec![worker, session("s2", "lead-x", Some("p2"))]
     }
 
-    fn memory() -> Tested {
+    pub(in crate::daemon) fn memory() -> Tested {
         Mutex::new(core(MemoryStore::new("e", 64), &sessions("C:/w")))
     }
 
@@ -370,7 +370,7 @@ mod tests {
         wake::pass(core, fake, now, &mut BTreeSet::new(), &|_| {});
     }
 
-    fn ci(sha: &str, state: &str, check: &str) -> FactArgs {
+    pub(in crate::daemon) fn ci(sha: &str, state: &str, check: &str) -> FactArgs {
         FactArgs {
             project: "vids".into(),
             branch: "t50".into(),
@@ -385,7 +385,11 @@ mod tests {
         }
     }
 
-    fn fact<S: Store>(c: &Mutex<Core<S, Starts>>, now: u64, a: FactArgs) -> FactResult {
+    pub(in crate::daemon) fn fact<S: Store>(
+        c: &Mutex<Core<S, Starts>>,
+        now: u64,
+        a: FactArgs,
+    ) -> FactResult {
         let said = c.lock().unwrap().fact(now, a).unwrap();
         serde_json::from_value(said).unwrap()
     }

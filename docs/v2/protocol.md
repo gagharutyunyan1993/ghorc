@@ -654,7 +654,8 @@ Claude в herdr, передаёт `--pane ""`. CLI кладёт `pane` вызы�
 repeated}`.** `kind` — `ci` (`state`: `failed`, `passed`, `running`, `canceled`, `skipped`) или `review` (`approved`,
 `changes_requested`). `owner_title` — `title` сессии исполнителя ветки; факт без него берёт его у прежних фактов
 ветки. Факт с той же подписью `(project, branch, kind, head_sha, check, state)` — тот же факт: тот же `id`,
-`repeated: true`, второй строки нет. Пустая строка в необязательном поле — поля нет. Из Job попытки `fact` запрещён
+`repeated: true`, второй строки нет. Повтор дополняет сохранённый факт: пустые `url`, `log_file` и `owner_title` повтора
+его не стирают, `draft` берётся из повтора. Пустая строка в необязательном поле — поля нет. Из Job попытки `fact` запрещён
 (раздел 9), субагенту и попытке — хуком; `fact_show` — чтение.
 
 **`fact_show {id}`** → `{id, at}` и поля факта; неизвестный `id` — `not_found`. Здесь исполнитель берёт `check`,
