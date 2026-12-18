@@ -283,12 +283,14 @@ fn parse_config(rest: &[String]) -> Result<Invocation, String> {
 
 /// `report`, `reports` and `wake done` are about the pane of the caller unless they name
 /// another, a session or (the last two) a project: `HERDR_PANE_ID`, else `HC_TERMINAL_ID`.
+/// `reports --take` and `wake done` carry it always: they are refused by the pane of the caller.
 fn fill_pane(cmd: &str, args: &mut Map<String, Value>, var: &dyn Fn(&str) -> Option<String>) {
     if !matches!(cmd, "report" | "reports" | "wake_done") {
         return;
     }
+    let leads = cmd == "wake_done" || args.get("take") == Some(&json!(true));
     let named = |f: &&str| args.contains_key(*f);
-    if ["pane", "session_id", "project"].iter().any(named) {
+    if args.contains_key("pane") || !leads && ["session_id", "project"].iter().any(named) {
         return;
     }
     let pane = ["HERDR_PANE_ID", "HC_TERMINAL_ID"]
@@ -427,10 +429,11 @@ mod tests {
             Value::Object(inv.args),
             json!({"state": "done", "text": "r.md", "session_id": "s1"})
         );
-        let inv = parse_ok(&["reports", "--take", "--project", "demo"]);
+        // With `--pane`: else `take` carries the pane of whoever runs the test.
+        let inv = parse_ok(&["reports", "--take", "--project", "demo", "--pane", "p"]);
         assert_eq!(
             Value::Object(inv.args),
-            json!({"take": true, "project": "demo"})
+            json!({"take": true, "project": "demo", "pane": "p"})
         );
         let inv = parse_ok(&[
             "wake",
@@ -469,9 +472,13 @@ mod tests {
             assert_eq!(filled(cmd, json!({}), &hc), Some(json!("c")), "{cmd}");
             assert_eq!(filled(cmd, json!({}), &env(&[])), None);
             for named in ["session_id", "project"] {
-                assert_eq!(filled(cmd, json!({ named: "x" }), &both), None, "{cmd}");
+                let want = (cmd == "wake_done").then(|| json!("h"));
+                assert_eq!(filled(cmd, json!({ named: "x" }), &both), want, "{cmd}");
             }
         }
+        // `take` is the lead's: the pane of the caller goes with it, a project named or not.
+        let take = json!({"take": true, "project": "x"});
+        assert_eq!(filled("reports", take, &both), Some(json!("h")));
         assert_eq!(filled("status", json!({}), &both), None);
     }
 

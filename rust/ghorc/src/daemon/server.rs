@@ -257,7 +257,9 @@ fn log_request(log: &ServiceLog, frame: &[u8], name: Option<&str>, answer: &[u8]
         _ => word(&reply["error"]["code"]),
     };
     let (id, cmd) = (word(&req["id"]), name.unwrap_or("?"));
-    if code != "ok" || !Command::READS.contains(&cmd) {
+    // `reports` with `take` changes something.
+    let take = cmd == "reports" && args["take"] == true;
+    if code != "ok" || take || !Command::READS.contains(&cmd) {
         log.line(&format!("req id={id} cmd={cmd} key={key} -> {code}"));
     }
 }

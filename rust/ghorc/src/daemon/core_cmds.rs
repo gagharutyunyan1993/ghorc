@@ -395,6 +395,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                     limit_runs,
                     stopped_ms,
                     reported_ms,
+                    terminal: a.terminal.clone().filter(|p| !p.is_empty()),
                 })?;
             }
             if changed {

@@ -24,8 +24,13 @@ const OPEN_WARN_MS: u64 = 30 * 60_000;
 const KEPT_MS: u64 = 7 * 24 * 3600 * 1000;
 /// And no more than this many are kept: the oldest go first.
 const KEPT: usize = 1000;
-/// Sessions with these names are no workers: they do not go `silent`.
-const NOT_WORKERS: [&str; 2] = ["lead-", "talk-"];
+/// The lead and its companion are no workers: they send no report and do not go `silent`.
+const LEAD: &str = "lead-";
+const NOT_WORKERS: [&str; 2] = [LEAD, "talk-"];
+
+fn no_worker(title: &str) -> bool {
+    NOT_WORKERS.iter().any(|p| title.starts_with(p))
+}
 
 /// Whether a report waits for the next wake and does not make one.
 pub(super) fn held(state: ReportState) -> bool {
@@ -82,19 +87,42 @@ impl<S: Store, E: Executor> Core<S, E> {
             let m = "no pane (HERDR_PANE_ID, HC_TERMINAL_ID): pass --pane or --session ID";
             invalid(m, "pane")
         })?;
-        let mut rows = self.store.sessions()?;
-        rows.retain(|r| r.info.status != SessionStatus::Ended);
-        let holds = |r: &&SessionRow| r.info.pane.as_deref() == Some(pane);
-        let titled = |r: &&SessionRow| r.info.title.as_deref() == Some(pane);
-        let newest = |r: &&SessionRow| r.last_ms;
-        let found = (rows.iter().filter(holds).max_by_key(newest))
-            .or_else(|| rows.iter().filter(titled).max_by_key(newest));
-        found.cloned().ok_or_else(|| {
+        self.holder(pane)?.ok_or_else(|| {
             not_found(format!(
                 "no session in pane {}; pass --session ID",
                 clip(pane)
             ))
         })
+    }
+
+    /// The session that holds the pane now. An hc session has no pane: it goes by the id of its
+    /// terminal.
+    fn holder(&self, pane: &str) -> Result<Option<SessionRow>> {
+        let mut rows = self.store.sessions()?;
+        rows.retain(|r| r.info.status != SessionStatus::Ended);
+        let holds = |r: &&SessionRow| r.info.pane.as_deref() == Some(pane);
+        let terminal = |r: &&SessionRow| r.terminal.as_deref() == Some(pane);
+        let titled = |r: &&SessionRow| r.info.title.as_deref() == Some(pane);
+        let newest = |r: &&SessionRow| r.last_ms;
+        let found = (rows.iter().filter(holds).max_by_key(newest))
+            .or_else(|| rows.iter().filter(terminal).max_by_key(newest))
+            .or_else(|| rows.iter().filter(titled).max_by_key(newest));
+        Ok(found.cloned())
+    }
+
+    /// `reports --take` and `wake done` are the lead's: refused from the pane of another
+    /// session. No pane (the console of the owner) or no session in it: allowed.
+    pub(super) fn lead_only(&self, pane: Option<&str>) -> Reply<()> {
+        let Some(pane) = pane.filter(|p| !p.is_empty()) else {
+            return Ok(());
+        };
+        let other =
+            |r: &SessionRow| !(r.info.title.as_deref()).is_some_and(|t| t.starts_with(LEAD));
+        if self.holder(pane)?.as_ref().is_some_and(other) {
+            let m = "only the lead takes reports and closes a wake: this session is not lead-*";
+            return Err(invalid(m, "pane"));
+        }
+        Ok(())
     }
 
     /// The project a request is about; `None`: it names nothing.
@@ -127,6 +155,11 @@ impl<S: Store, E: Executor> Core<S, E> {
         }
         check_bytes("text", &a.text, defaults::REPORT_TEXT_MAX_BYTES)?;
         let mut row = self.session_of(a.pane.as_deref(), a.session_id.as_deref())?;
+        // A subagent of the lead runs in the lead's session: its report would wake the lead.
+        if row.info.title.as_deref().is_some_and(no_worker) {
+            let m = "a lead-* or talk-* session sends no report: reports are the workers'";
+            return Err(invalid(m, "session_id"));
+        }
         let Some(project) = row.info.project.clone() else {
             return Err(invalid("the session has no project", "session_id"));
         };
@@ -157,6 +190,9 @@ impl<S: Store, E: Executor> Core<S, E> {
 
     /// The reports not taken, oldest first; with `take` they are taken and a wake is open.
     pub(super) fn reports_cmd(&mut self, now: u64, a: ReportsArgs) -> Reply<Value> {
+        if a.take {
+            self.lead_only(a.pane.as_deref())?;
+        }
         let project = self.scope(
             a.project.as_deref(),
             a.pane.as_deref(),
@@ -203,8 +239,12 @@ impl<S: Store, E: Executor> Core<S, E> {
         let sessions = self.store.sessions()?;
         for row in &sessions {
             let SessionRow { info: i, .. } = row;
-            let worker =
-                (i.title.as_deref()).is_some_and(|t| !NOT_WORKERS.iter().any(|p| t.starts_with(p)));
+            // A tab without a name of its own has the id of its pane as its title: that is the
+            // owner's, not a worker.
+            let worker = i.title.as_deref().is_some_and(|t| {
+                let own = i.pane.as_deref() != Some(t) && row.terminal.as_deref() != Some(t);
+                own && !no_worker(t)
+            });
             // Another session holds the pane: this one is gone, its end was not reported.
             let taken = i.pane.is_some()
                 && (sessions.iter()).any(|o| o.info.pane == i.pane && o.last_ms > row.last_ms);
@@ -446,12 +486,26 @@ pub mod tests {
     }
 
     fn hook(c: &mut Core<MemoryStore, Idle>, now: u64, id: &str, title: &str, event: &str) {
+        let pane = format!("p-{id}");
+        hook_in(c, now, id, title, (Some(&pane), None), event);
+    }
+
+    /// As `hook`, in the herdr pane and the hc terminal named.
+    fn hook_in(
+        c: &mut Core<MemoryStore, Idle>,
+        now: u64,
+        id: &str,
+        title: &str,
+        (pane, terminal): (Option<&str>, Option<&str>),
+        event: &str,
+    ) {
         let a = SessionArgs {
             session_id: id.into(),
             cwd: "C:/w".into(),
             project: Some("vids".into()),
             title: Some(title.into()),
-            pane: Some(format!("p-{id}")),
+            pane: pane.map(str::to_string),
+            terminal: terminal.map(str::to_string),
             status: match event {
                 "UserPromptSubmit" => SessionStatus::Working,
                 _ => SessionStatus::Idle,
@@ -502,6 +556,84 @@ pub mod tests {
         hook(&mut c, T0 + 41 * MIN, "s1", "a1", "Stop");
         c.mark_silent(T0 + 51 * MIN).unwrap();
         assert_eq!(silent(&c), ["s1", "s1"]);
+    }
+
+    #[test]
+    fn a_tab_without_a_name_is_never_silent() {
+        let mut c = memory(&[]);
+        // The title of a tab without a name is its herdr pane, else its hc terminal.
+        let tabs = [
+            ("s1", "w1:p1", Some("w1:p1"), None),
+            ("s2", "t2", None, Some("t2")),
+            ("s3", "w1:p3", Some("w1:p3"), Some("t3")),
+            ("s4", "a4", None, Some("t4")),
+        ];
+        for (id, title, pane, terminal) in tabs {
+            hook_in(&mut c, T0, id, title, (pane, terminal), "UserPromptSubmit");
+            hook_in(&mut c, T0 + MIN, id, title, (pane, terminal), "Stop");
+        }
+        c.mark_silent(T0 + 11 * MIN).unwrap();
+        // Only the one with a name of its own.
+        assert_eq!(stored(&c), [("s4".to_string(), ReportState::Silent)]);
+    }
+
+    #[test]
+    fn a_lead_and_a_companion_send_no_report() {
+        let mut c = memory(&[
+            session("s1", "lead-x", Some("p1")),
+            session("s2", "talk-x", Some("p2")),
+        ]);
+        for id in ["s1", "s2"] {
+            let e = report(&mut c, T0, id, ReportState::Done, "a.md").unwrap_err();
+            assert_eq!(e.code, ErrorCode::InvalidRequest, "{id}");
+            assert!(e.message.contains("sends no report"), "{}", e.message);
+        }
+        assert!(c.store.reports().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_the_lead_takes_the_reports_and_closes_a_wake() {
+        let mut hc = session("s3", "a3", None);
+        hc.terminal = Some("t3".into());
+        let mut c = memory(&[
+            session("s1", "lead-x", Some("p1")),
+            session("s2", "a2", Some("p2")),
+            hc,
+        ]);
+        report(&mut c, T0, "s2", ReportState::Blocked, "no key").unwrap();
+        let reports = |c: &mut Core<MemoryStore, Idle>, take, pane: Option<&str>| {
+            let a = ReportsArgs {
+                take,
+                project: Some("vids".into()),
+                pane: pane.map(str::to_string),
+                session_id: None,
+            };
+            c.reports_cmd(T0, a).map_err(|e| e.code)
+        };
+        let done = |c: &mut Core<MemoryStore, Idle>, pane: Option<&str>| {
+            let a = WakeDoneArgs {
+                outcome: WakeOutcome::Act,
+                reason: "read".into(),
+                project: Some("vids".into()),
+                pane: pane.map(str::to_string),
+                session_id: None,
+            };
+            c.wake_done(T0, a).map_err(|e| e.code)
+        };
+        // A worker in a tab, of herdr or of hc: it may read, not take and not close.
+        for pane in ["p2", "t3"] {
+            let refused = Some(ErrorCode::InvalidRequest);
+            assert!(reports(&mut c, false, Some(pane)).is_ok(), "{pane}");
+            assert_eq!(reports(&mut c, true, Some(pane)).err(), refused, "{pane}");
+            assert_eq!(done(&mut c, Some(pane)).err(), refused, "{pane}");
+        }
+        assert_eq!(c.reports_status(T0).unwrap().unwrap().pending, 1);
+        // The lead, the console of the owner, and a tab no session has reported from.
+        for pane in [Some("p1"), None, Some("p9")] {
+            report(&mut c, T0, "s2", ReportState::Done, &format!("{pane:?}")).unwrap();
+            assert!(reports(&mut c, true, pane).is_ok(), "{pane:?}");
+            assert!(done(&mut c, pane).is_ok(), "{pane:?}");
+        }
     }
 
     #[test]

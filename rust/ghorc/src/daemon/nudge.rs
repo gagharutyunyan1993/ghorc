@@ -774,6 +774,7 @@ pub mod tests {
             limit_runs: 0,
             stopped_ms: None,
             reported_ms: None,
+            terminal: None,
         }
     }
 
@@ -878,6 +879,7 @@ pub mod tests {
             project: None,
             title: None,
             pane: None,
+            terminal: None,
             status,
             hook_event: Some(event.into()),
             message: None,

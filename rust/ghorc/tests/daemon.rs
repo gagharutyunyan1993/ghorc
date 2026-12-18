@@ -776,7 +776,10 @@ fn a_tell_of_a_lead_goes_to_the_alarm_command() {
         "{got}"
     );
     assert!(!got.contains(text) && !got.contains("since"), "{got}");
-    assert!(log_of(&home).contains("wake done p: tell: ReleaseToday?"));
+    let log = log_of(&home);
+    assert!(log.contains("wake done p: tell: ReleaseToday?"));
+    // `reports` is a read, with `take` it is not: it is written.
+    assert!(log.contains("cmd=reports key=- -> ok"), "{log}");
 }
 
 const READS: [&str; 8] = [

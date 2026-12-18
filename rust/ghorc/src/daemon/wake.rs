@@ -19,6 +19,8 @@ use crate::proto::{clip, *};
 /// The first part of the key of a report line; the project follows. An alert id has no such.
 const KEY: &str = "reports:";
 const LEAD: &str = "lead-";
+/// A report line that could not go is tried again this long after: each try starts herdr.
+const RETRY_MS: u64 = 60_000;
 const HEAD: &str = "[ghorc] reports: ";
 const TAIL: &str = ": ghorc reports --take";
 /// The digest goes at this many items, or this long after the oldest.
@@ -163,9 +165,21 @@ impl<S: Store, E: Executor> Core<S, E> {
                 self.notices.insert(key, notice);
             }
         }
+        // A lead that works, by what its hooks said, is not asked about at all.
+        let working = |id: &str| {
+            (sessions.iter())
+                .any(|s| s.info.session_id == id && s.info.status == SessionStatus::Working)
+        };
+        let rested = |n: &Notice| {
+            n.shown.tries == 0
+                || parse_rfc3339(&n.shown.at).is_none_or(|at| now >= at.saturating_add(RETRY_MS))
+        };
         let waiting = (self.notices.iter())
-            .filter(|(_, n)| {
-                n.shown.kind == NudgeLineKind::Report && n.shown.state == NudgeLineState::Waiting
+            .filter(|(key, n)| {
+                n.shown.kind == NudgeLineKind::Report
+                    && n.shown.state == NudgeLineState::Waiting
+                    && !working(&key.1)
+                    && rested(n)
             })
             .map(|(key, n)| {
                 let row = sessions.iter().find(|s| s.info.session_id == key.1);
@@ -193,6 +207,7 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 
     pub(super) fn wake_done(&mut self, now: u64, a: WakeDoneArgs) -> Reply<Value> {
+        self.lead_only(a.pane.as_deref())?;
         let scope = self.scope(
             a.project.as_deref(),
             a.pane.as_deref(),
@@ -377,6 +392,80 @@ mod tests {
         fake.show(shown("idle"));
         round(&core, &fake, T0 + 31 * MIN);
         assert_eq!(fake.typed(), typed(BATCH));
+    }
+
+    /// Rounds as the service makes them, each 5 s for an hour from the moment the line is due.
+    fn an_hour<S: Store>(core: &Mutex<Core<S, Idle>>, fake: &Fake) {
+        for i in 0..720 {
+            round(core, fake, T0 + 20 * SEC + i * 5 * SEC);
+        }
+    }
+
+    #[test]
+    fn a_lead_that_works_costs_no_herdr_call() {
+        let mut rows = sessions();
+        rows[0].info.status = SessionStatus::Working;
+        let core = Mutex::new(core(MemoryStore::new("e", 64), &rows));
+        let fake = pane("idle");
+        say(&core, T0, "s3", ReportState::Blocked, "no key");
+        an_hour(&core, &fake);
+        assert_eq!(fake.calls(), Vec::<String>::new());
+        assert_eq!(core.lock().unwrap().nudge_lines().0.len(), 1);
+    }
+
+    #[test]
+    fn a_line_that_cannot_go_is_tried_once_a_minute() {
+        // The hooks say idle, herdr says it works.
+        let (core, fake) = (memory(), pane("working"));
+        say(&core, T0, "s3", ReportState::Blocked, "no key");
+        an_hour(&core, &fake);
+        let gets = fake.calls();
+        assert!(gets.iter().all(|c| c.starts_with("pane get")), "{gets:?}");
+        assert_eq!(gets.len(), 60);
+    }
+
+    #[test]
+    fn the_lead_of_another_project_is_not_woken() {
+        let mut other = session("s1", "lead-y", Some("p"));
+        other.info.project = Some("other".into());
+        let rows = [other, session("s3", "a1", Some("p3"))];
+        let core = Mutex::new(core(MemoryStore::new("e", 64), &rows));
+        let fake = pane("idle");
+        say(&core, T0, "s3", ReportState::Blocked, "no key");
+        round(&core, &fake, T0 + MIN);
+        assert_eq!(fake.calls(), Vec::<String>::new());
+        assert!(core.lock().unwrap().nudge_lines().0.is_empty());
+    }
+
+    /// Looks at the store of the core at the moment the text of the line goes to the pane.
+    struct Peek<'a> {
+        fake: Fake,
+        core: &'a Mutex<Core<MemoryStore, Idle>>,
+        told: RefCell<Vec<bool>>,
+    }
+
+    impl Herdr for Peek<'_> {
+        fn call(&self, args: &[&str]) -> std::result::Result<String, String> {
+            if args[1] == "send-text" {
+                let c = self.core.lock().unwrap();
+                let wake = c.wake_row("vids").unwrap();
+                self.told.borrow_mut().push(wake.told.contains_key("s1"));
+            }
+            self.fake.call(args)
+        }
+    }
+
+    #[test]
+    fn what_the_lead_is_told_is_stored_before_the_line_is_typed() {
+        let core = memory();
+        let peek = Peek {
+            fake: pane("idle"),
+            core: &core,
+            told: RefCell::default(),
+        };
+        say(&core, T0, "s3", ReportState::Blocked, "no key");
+        pass(&core, &peek, T0 + MIN, &mut BTreeSet::new(), &|_| {});
+        assert_eq!(*peek.told.borrow(), [true]);
     }
 
     #[test]

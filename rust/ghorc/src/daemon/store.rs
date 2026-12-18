@@ -255,6 +255,9 @@ pub struct SessionRow {
     /// The last `report` of the session, or the `silent` the service wrote for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_ms: Option<u64>,
+    /// The hc terminal: an hc session has no pane, and without a name this is its title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
 }
 
 /// One report of a worker (section 4.10). `id` grows with arrival.

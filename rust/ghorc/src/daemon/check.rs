@@ -177,6 +177,7 @@ pub fn check_session(a: &SessionArgs) -> Result<(), ErrorBody> {
         ("project", &a.project, defaults::PROJECT_MAX_BYTES),
         ("title", &a.title, defaults::PROJECT_MAX_BYTES),
         ("pane", &a.pane, defaults::PROJECT_MAX_BYTES),
+        ("terminal", &a.terminal, defaults::PROJECT_MAX_BYTES),
         ("hook_event", &a.hook_event, defaults::HOOK_EVENT_MAX_BYTES),
         ("message", &a.message, defaults::SESSION_MESSAGE_MAX_BYTES),
     ] {

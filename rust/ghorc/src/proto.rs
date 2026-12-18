@@ -1481,6 +1481,9 @@ pub struct SessionArgs {
     /// The herdr pane of the session (`HERDR_PANE_ID`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pane: Option<String>,
+    /// The hc terminal of the session (`HC_TERMINAL_ID`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
     pub status: SessionStatus,
     /// Hook event that produced the report, e.g. `PermissionRequest`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
