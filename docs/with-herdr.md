@@ -52,7 +52,8 @@ and the service answers a known startup dialog there by itself: the folder-trust
 `ghorc config set trust_roots`), the bypass warning (only with `accept_bypass 1`) and the resume question. For a tab
 started by hand, run `ghorc expect --pane <pane_id> --cwd <dir> --title <name>` right after `agent start`. The service
 never answers a permission request; what it leaves raises the alert `session_dialog`, and `ghorc status` shows the pane
-under `expects` (protocol 4.9, `docs/v2/protocol.md`).
+under `expects` (protocol 4.9, `docs/v2/protocol.md`). `ghorc config set screen_act 0` stops every key and text the
+service sends to any pane.
 
 The tabs guard (`docs/hooks.md`) denies a start that misses the name rule, `-n <name>`, the model alias, the effort or
 the permission arguments, and a `herdr tab create` without `--cwd` inside the project, and shows the corrected form.
