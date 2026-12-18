@@ -202,7 +202,7 @@ impl<S: Store, E: Executor> Core<S, E> {
     pub(super) fn mark_silent(&mut self, now: u64) -> Result<()> {
         let sessions = self.store.sessions()?;
         for row in &sessions {
-            let i = &row.info;
+            let SessionRow { info: i, .. } = row;
             let worker =
                 (i.title.as_deref()).is_some_and(|t| !NOT_WORKERS.iter().any(|p| t.starts_with(p)));
             // Another session holds the pane: this one is gone, its end was not reported.
@@ -367,7 +367,8 @@ pub mod tests {
     fn the_filter_by_state_and_time() {
         use ReportState::*;
         const S: u64 = 1_000;
-        let table: [(&[(ReportState, u64)], Option<u64>); 12] = [
+        type Case = (&'static [(ReportState, u64)], Option<u64>);
+        let table: [Case; 12] = [
             (&[], None),
             (&[(NeedsInput, 0)], Some(20 * S)),
             (&[(Stuck, 0)], Some(20 * S)),

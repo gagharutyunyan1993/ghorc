@@ -288,7 +288,7 @@ fn fill_pane(cmd: &str, args: &mut Map<String, Value>, var: &dyn Fn(&str) -> Opt
         return;
     }
     let named = |f: &&str| args.contains_key(*f);
-    if ["pane", "session_id", "project"].iter().any(|f| named(&f)) {
+    if ["pane", "session_id", "project"].iter().any(named) {
         return;
     }
     let pane = ["HERDR_PANE_ID", "HC_TERMINAL_ID"]
