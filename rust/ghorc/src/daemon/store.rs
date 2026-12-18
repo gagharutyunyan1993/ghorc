@@ -245,6 +245,14 @@ pub struct SessionRow {
     /// The usage limit that stopped it (`limit`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<LimitRow>,
+    /// Lines in a row typed after a limit whose reset the screen did not name (`limit`); the end
+    /// of a turn starts it over.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub limit_runs: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Which runs `query_runs` returns: arrival order, or newest first.

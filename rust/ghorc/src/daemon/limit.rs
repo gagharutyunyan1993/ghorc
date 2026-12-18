@@ -10,6 +10,7 @@ use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime}
 
 use super::check::{now_ms, rfc3339};
 use super::core::{Core, Executor};
+use super::dialog;
 use super::nudge::{self, Herdr, Nudge, Prompted};
 use super::screen::{self, Act};
 use super::store::*;
@@ -20,6 +21,8 @@ const HOUR_MS: u64 = 60 * MIN_MS;
 const DAY_MS: u64 = 24 * HOUR_MS;
 /// A reset is waited for this long at least.
 const LEAST_MS: u64 = 15 * MIN_MS;
+/// Lines in a row after a reset the screen does not name; then the limit is only told.
+const BLIND_RUNS: u32 = 3;
 /// A later reset is only told: nothing is typed for it.
 const MOST_MS: u64 = DAY_MS;
 /// After the reset and before the line: clocks differ.
@@ -43,6 +46,9 @@ pub struct LimitRow {
     /// Enter went to the menu: never twice.
     #[serde(default)]
     pub pressed: bool,
+    /// `BLIND_RUNS` lines in a row have not ended the limit: nothing more is typed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spent: bool,
     /// The keys it would press while `screen_act` is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub would: Option<String>,
@@ -71,6 +77,9 @@ impl LimitRow {
             LimitState::Unconfirmed => Some(
                 "the line after the usage limit may not have gone: it is not typed again".into(),
             ),
+            _ if self.spent => Some(format!(
+                "a usage limit again after {BLIND_RUNS} continuations in a row with no reset time on the screen: nothing is typed"
+            )),
             _ if self.far() => Some(format!(
                 "the usage limit resets {until}, over 24 h away: nothing is typed"
             )),
@@ -158,7 +167,15 @@ fn reset_line(screen: &str) -> Option<&str> {
 }
 
 /// The record of a limit that ended a turn at `hit_ms`; `menu`: the limit screen is shown.
-pub(super) fn new_limit(screen: &str, menu: bool, hit_ms: u64, offset_ms: i64) -> LimitRow {
+/// `runs`: the lines in a row already typed after a reset the screen did not name: each doubles
+/// the next wait.
+pub(super) fn new_limit(
+    screen: &str,
+    menu: bool,
+    hit_ms: u64,
+    offset_ms: i64,
+    runs: u32,
+) -> LimitRow {
     let line = reset_line(screen);
     let about = line
         .unwrap_or(if menu { screen } else { "" })
@@ -174,7 +191,8 @@ pub(super) fn new_limit(screen: &str, menu: bool, hit_ms: u64, offset_ms: i64) -
         Some(at) => (at.max(hit_ms + LEAST_MS), ResetSource::Screen),
         None => {
             let weekly = kind == LimitKind::Weekly;
-            let wait = if weekly { 6 * HOUR_MS } else { HOUR_MS };
+            let first = if weekly { 6 * HOUR_MS } else { HOUR_MS };
+            let wait = first << runs.min(BLIND_RUNS - 1);
             let source = if menu {
                 ResetSource::Guess
             } else {
@@ -190,6 +208,7 @@ pub(super) fn new_limit(screen: &str, menu: bool, hit_ms: u64, offset_ms: i64) -
         source,
         state: LimitState::Waiting,
         pressed: false,
+        spent: source != ResetSource::Screen && runs >= BLIND_RUNS,
         would: None,
     }
 }
@@ -235,6 +254,16 @@ impl<S: Store, E: Executor> Core<S, E> {
         };
         change(limit);
         self.store.atomic(|s| s.put_session(&row)).is_ok()
+    }
+
+    /// One more line typed after a reset the screen did not name. Its own field of the session:
+    /// the report of the new turn drops the record of the limit.
+    fn limit_ran(&mut self, session_id: &str) -> Result<()> {
+        let Ok(Some(mut row)) = self.store.session(session_id) else {
+            return Ok(());
+        };
+        row.limit_runs += 1;
+        self.store.atomic(|s| s.put_session(&row))
     }
 
     fn limit_start(&mut self, session_id: &str, limit: &LimitRow) -> bool {
@@ -313,7 +342,8 @@ pub(super) fn step<S: Store, E: Executor>(
     let limit = match row.limit {
         Some(limit) => limit,
         None => {
-            let limit = new_limit(&text, menu.is_some(), row.last_ms, offset_ms);
+            let shown = menu.is_some();
+            let limit = new_limit(&text, shown, row.last_ms, offset_ms, row.limit_runs);
             if !lock().limit_start(id, &limit) {
                 return Done::default();
             }
@@ -323,7 +353,7 @@ pub(super) fn step<S: Store, E: Executor>(
         }
     };
     let hit = limit.hit_ms;
-    if limit.far() {
+    if limit.far() || limit.spent {
         return Done::default();
     }
     // `screen_act` is off: what it would do is logged once and stands in `status`.
@@ -342,6 +372,9 @@ pub(super) fn step<S: Store, E: Executor>(
         }
         if !screen_act {
             return would("press enter");
+        }
+        if !dialog::settled(io.herdr, pane, io.pause, &menu) {
+            return waits("the limit menu changed between two looks: nothing entered");
         }
         // Written before the key: a restart must not press again.
         if !lock().limit_set(id, hit, |l| l.pressed = true) {
@@ -379,7 +412,13 @@ pub(super) fn step<S: Store, E: Executor>(
     let mut typed = false;
     let sent = nudge::send(io.herdr, n, io.prompted, io.pause, &mut || {
         typed = true;
-        if let Err(e) = lock().nudged(now_ms(), id, n.count) {
+        let mut core = lock();
+        if let Err(e) = core.nudged(now_ms(), id, n.count) {
+            (io.log)(&format!("nudge: {e}"));
+        }
+        if limit.source != ResetSource::Screen
+            && let Err(e) = core.limit_ran(id)
+        {
             (io.log)(&format!("nudge: {e}"));
         }
     });
@@ -412,6 +451,7 @@ mod tests {
     use crate::daemon::nudge::tests::{Fake, Idle, row, shown};
     use crate::daemon::screen::tests::LIMIT;
     use crate::daemon::store_memory::MemoryStore;
+    use crate::daemon::store_sqlite::SqliteStore;
 
     fn at(text: &str) -> u64 {
         parse_rfc3339(&format!("{text}.000Z")).unwrap()
@@ -453,7 +493,7 @@ mod tests {
     #[test]
     fn the_wait_stays_within_its_bounds() {
         let base = at("2026-07-10T06:00:00");
-        let limit = |screen: &str, menu| new_limit(screen, menu, base, 0);
+        let limit = |screen: &str, menu| new_limit(screen, menu, base, 0, 0);
         let soon = limit("You've hit your session limit \u{b7} resets 6:05am", true);
         assert_eq!(soon.until_ms, base + LEAST_MS);
         assert_eq!(
@@ -586,7 +626,7 @@ mod tests {
     fn a_reset_over_a_day_away_gets_no_key() {
         let lead = Lead::new(LIMIT);
         let hit = lead.row().last_ms;
-        let mut far = new_limit(LIMIT, true, hit, 0);
+        let mut far = new_limit(LIMIT, true, hit, 0, 0);
         far.until_ms = hit + MOST_MS + 1;
         assert!(lead.core.lock().unwrap().limit_start("s1", &far));
         lead.round();
@@ -641,5 +681,168 @@ mod tests {
         lead.round();
         assert_eq!(lead.fake.typed().len(), 1, "the text only");
         assert_eq!(lead.limit().state, LimitState::Unconfirmed);
+    }
+
+    /// What the hooks report of the lead.
+    fn report(lead: &Lead, status: SessionStatus, event: &str, message: Option<&str>) {
+        let args = SessionArgs {
+            session_id: "s1".into(),
+            cwd: "C:\\w".into(),
+            project: None,
+            title: None,
+            pane: Some("p".into()),
+            status,
+            hook_event: Some(event.into()),
+            message: message.map(str::to_string),
+        };
+        lead.core.lock().unwrap().session(now_ms(), args).unwrap();
+    }
+
+    fn fails(lead: &Lead) {
+        let why = Some("rate_limit");
+        report(lead, SessionStatus::Error, "StopFailure", why);
+        // Quiet long enough to be looked at.
+        let mut core = lead.core.lock().unwrap();
+        let mut row = core.store.session("s1").unwrap().unwrap();
+        row.last_ms = now_ms() - 11 * MIN_MS;
+        core.store.atomic(|s| s.put_session(&row)).unwrap();
+    }
+
+    fn alarms(lead: &Lead) -> Vec<Alert> {
+        let mut core = lead.core.lock().unwrap();
+        core.watch_alerts(now_ms()).unwrap();
+        let all = core.store.alerts().unwrap().into_iter();
+        all.filter(|a| a.kind == AlertKind::SessionLimited)
+            .collect()
+    }
+
+    #[test]
+    fn a_report_keeps_or_drops_the_record_of_the_limit() {
+        let lead = Lead::new(EMPTY);
+        lead.round();
+        let why = Some("rate_limit");
+        fails(&lead);
+        report(&lead, SessionStatus::Idle, "Notification", None);
+        assert!(lead.row().limit.is_some(), "a waiting one stays");
+        let hit = lead.limit().hit_ms;
+        (lead.core.lock().unwrap()).limit_set("s1", hit, |l| l.state = LimitState::Resumed);
+        report(&lead, SessionStatus::Idle, "Notification", None);
+        assert!(lead.row().limit.is_some(), "no new turn has failed");
+        report(&lead, SessionStatus::Error, "StopFailure", why);
+        assert!(lead.row().limit.is_none(), "a new limit");
+        for (status, event, message) in [
+            (SessionStatus::Working, "UserPromptSubmit", None),
+            (SessionStatus::Error, "StopFailure", Some("server_error")),
+        ] {
+            fails(&lead);
+            lead.round();
+            assert!(lead.row().limit.is_some());
+            report(&lead, status, event, message);
+            assert!(lead.row().limit.is_none(), "{event}");
+        }
+    }
+
+    #[test]
+    fn the_alarm_burns_while_the_limit_is_not_over() {
+        let lead = Lead::new(EMPTY);
+        assert!(alarms(&lead).is_empty());
+        lead.round();
+        let got = alarms(&lead);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, "session_limited:s1");
+        assert!(got[0].message.contains("waits until"), "{}", got[0].message);
+        let hit = lead.limit().hit_ms;
+        (lead.core.lock().unwrap()).limit_set("s1", hit, |l| l.state = LimitState::Resumed);
+        assert!(alarms(&lead).is_empty());
+    }
+
+    /// The limit comes back after each line: the wait doubles, and the fourth one gets no key.
+    #[test]
+    fn without_a_reset_time_three_lines_in_a_row_then_only_the_alarm() {
+        let lead = Lead::new(EMPTY);
+        for (i, hours) in [1, 2, 4].into_iter().enumerate() {
+            lead.round();
+            let limit = lead.limit();
+            assert_eq!(limit.until_ms - limit.hit_ms, hours * HOUR_MS, "{i}");
+            lead.reset(EMPTY);
+            lead.round();
+            assert_eq!(lead.fake.typed().len(), 2 * (i + 1), "{i}");
+            report(&lead, SessionStatus::Working, "UserPromptSubmit", None);
+            fails(&lead);
+        }
+        lead.round();
+        lead.reset(LIMIT);
+        lead.round();
+        lead.reset(EMPTY);
+        lead.round();
+        assert_eq!(lead.fake.typed().len(), 6);
+        let got = alarms(&lead);
+        assert!(got[0].message.contains("3 continuations"), "{got:?}");
+        // A turn that ends well: the count starts over.
+        report(&lead, SessionStatus::Idle, "Stop", None);
+        assert_eq!(lead.row().limit_runs, 0);
+        fails(&lead);
+        lead.round();
+        let limit = lead.limit();
+        assert!(!limit.spent);
+        assert_eq!(limit.until_ms - limit.hit_ms, HOUR_MS);
+    }
+
+    #[test]
+    fn a_menu_that_changes_between_two_looks_gets_no_enter() {
+        let lead = Lead::new(LIMIT);
+        let looks = std::cell::Cell::new(0);
+        let pause = || {
+            looks.set(looks.get() + 1);
+            // Between the first and the second look of `settled`.
+            if looks.get() == 2 {
+                *lead.fake.screen.borrow_mut() = EMPTY.into();
+            }
+        };
+        nudge::pass(
+            &lead.core,
+            &lead.fake,
+            &pause,
+            &mut lead.said.borrow_mut(),
+            &|_| {},
+        );
+        assert!(lead.fake.typed().is_empty(), "{:?}", lead.fake.typed());
+        assert!(!lead.limit().pressed);
+    }
+
+    /// The record and the count go through `sessions.data` of the database.
+    #[test]
+    fn a_restart_reads_the_limit_from_the_database() {
+        let dir = std::env::temp_dir().join(format!("ghorc-limit-db-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || {
+            let store = SqliteStore::open(&dir.join("ghorc.db"), 64, now_ms()).unwrap();
+            let opts = CoreOptions::default();
+            Core::new(store, Idle, Box::new(NoHost), opts, now_ms()).unwrap()
+        };
+        let mut lead = row("s1", SessionStatus::Error, 0);
+        lead.info.pane = Some("p".into());
+        lead.info.hook_event = Some("StopFailure".into());
+        lead.info.message = Some("rate_limit".into());
+        lead.last_ms = now_ms() - 11 * MIN_MS;
+        let mut limit = new_limit("", false, lead.last_ms, 0, 2);
+        limit.state = LimitState::Resuming;
+        limit.until_ms = now_ms() - GRACE_MS;
+        (lead.limit, lead.limit_runs) = (Some(limit), 2);
+        let mut core = open();
+        core.store.atomic(|s| s.put_session(&lead)).unwrap();
+        drop(core);
+        let core = Mutex::new(open());
+        let fake = Fake::of(vec![shown("idle")]);
+        *fake.screen.borrow_mut() = EMPTY.into();
+        for _ in 0..2 {
+            nudge::pass(&core, &fake, &|| {}, &mut BTreeMap::new(), &|_| {});
+        }
+        assert!(fake.typed().is_empty(), "{:?}", fake.typed());
+        let row = core.lock().unwrap().store.session("s1").unwrap().unwrap();
+        assert_eq!(row.limit.unwrap().state, LimitState::Unconfirmed);
+        assert_eq!(row.limit_runs, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

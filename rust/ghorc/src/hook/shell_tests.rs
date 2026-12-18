@@ -106,6 +106,10 @@ fn p3_new_and_kept_forms() {
         "ghorc.exe --json cancel r1",
         "/opt/bin/ghorc drain",
         "bash -c \"ghorc daemon\"",
+        "ghorc expect --pane p --cwd C:/w --title t",
+        "ghorc.exe set_screen --args a.json",
+        "ghorc config set screen_act 0",
+        "ghorc.exe config --json set trust_roots C:\\w",
         "herdr tab create --label x",
         "tmux new-window claude",
         "start warp://action/new_tab?path=x",
@@ -115,6 +119,9 @@ fn p3_new_and_kept_forms() {
         "hc ls",
         "ghorc run --slot heavy -- npm test",
         "ghorc status",
+        "ghorc config",
+        "ghorc config --json",
+        "ghorc screen classify s.txt",
         "echo ghorc submit",
         "git submit",
         // O13: the worker forms are gone with the tabs
@@ -351,5 +358,30 @@ fn the_git_precheck() {
     }
     for c in ["npm test", "ls -la", "cargo test --release", "echo 'gi'"] {
         assert!(!may_be_git(c), "{c}");
+    }
+}
+
+/// What steers the keys of the service is the lead's: not for an attempt, not for a subagent.
+#[test]
+fn p3_the_screen_commands_are_the_leads() {
+    let c = cfg(json!({}), None);
+    let attempt = |k: &str| (k == "GHORC_RUN_ID").then(|| "r1".to_string());
+    let none = |_: &str| None;
+    let t = std::env::temp_dir();
+    let denied = |text: &str, agent: Option<&str>, var: &dyn Fn(&str) -> Option<String>| {
+        let i = json!({"tool_name": "Bash", "tool_input": {"command": text}, "agent_id": agent});
+        matches!(
+            crate::hook::rules::pre_tool_use(&i, &c, var, &t, &t),
+            Decision::Deny(3, ..)
+        )
+    };
+    for text in [
+        "ghorc expect --pane p --cwd C:/w --title t",
+        "ghorc set_screen --args a.json",
+        "ghorc config set trust_roots C:/w",
+    ] {
+        assert!(denied(text, None, &attempt), "attempt: {text}");
+        assert!(denied(text, Some("a1"), &none), "subagent: {text}");
+        assert!(!denied(text, None, &none), "lead: {text}");
     }
 }

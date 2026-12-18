@@ -232,9 +232,18 @@ fn the_service_runs_attempts_without_a_console_and_logs_no_secrets() {
     rpc(&pipe, "submit", secret);
     wait_run(&pipe, "secret", "finished", finished);
 
+    rpc(
+        &pipe,
+        "set_screen",
+        json!({"screen_act": false, "accept_bypass": false}),
+    );
+
     rpc(&pipe, "drain", json!({}));
     assert_eq!(wait_exit(&mut svc, 20), Some(0), "{}", log_of(&home));
     let log = log_of(&home);
+    assert!(log.contains("set_screen: screen_act 1 -> 0"), "{log}");
+    // Only what has changed.
+    assert!(!log.contains("set_screen: accept_bypass"), "{log}");
     assert!(log.contains("cmd=submit key=p/secret -> ok"), "{log}");
     assert!(
         log.contains("cmd=submit key=p/huge -> invalid_request"),

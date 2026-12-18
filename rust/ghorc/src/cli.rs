@@ -34,7 +34,8 @@ const USAGE: &str = "usage: ghorc <cmd> [--json] [--args FILE|-] [--project P] [
 [--session-id ID] [--ttl S]]\n\
 cmd: hello submit get list cancel logs events heartbeat drain status session hold unhold limits set_limits \
 set_screen expect\n\
-also: config [set NAME VALUE ...] | screen classify FILE | install uninstall doctor update";
+also: config [set NAME VALUE ...] | screen classify FILE | install uninstall doctor update\n\
+config set screen_act 0: the service types nothing into any pane (limit and dialog screens, /clear, alert lines)";
 
 struct Invocation {
     cmd: String,

@@ -475,6 +475,7 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
                     let checked = || may_control(&attempts, client, &log);
                     let (name, answer) = c.handle_client(clock.now(), frame, checked);
                     log_request(&log, frame, name, &answer);
+                    c.lines.drain(..).for_each(|line| log.line(&line));
                     Some(answer)
                 }
                 Incoming::TooLarge => Some(c.too_large()),

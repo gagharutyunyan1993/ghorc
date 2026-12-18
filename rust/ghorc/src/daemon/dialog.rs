@@ -209,6 +209,27 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 }
 
+fn shot(herdr: &dyn Herdr, pane: &str) -> Option<Shot> {
+    let screen = screen::read(herdr, pane).ok()?;
+    screen::classify(&screen)
+}
+
+/// Two looks in a row with the cursor on the answer of the same dialog.
+pub(super) fn settled(herdr: &dyn Herdr, pane: &str, pause: &dyn Fn(), first: &Shot) -> bool {
+    let same = || {
+        shot(herdr, pane)
+            .is_some_and(|s| s.name == first.name && s.folder == first.folder && s.on_pick)
+    };
+    for _ in 0..MOVE_TRIES {
+        pause();
+        if same() {
+            pause();
+            return same();
+        }
+    }
+    false
+}
+
 struct Look<'a, S: Store, E: Executor> {
     core: &'a Mutex<Core<S, E>>,
     herdr: &'a dyn Herdr,
@@ -219,27 +240,6 @@ struct Look<'a, S: Store, E: Executor> {
 impl<S: Store, E: Executor> Look<'_, S, E> {
     fn core(&self) -> std::sync::MutexGuard<'_, Core<S, E>> {
         self.core.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn shot(&self, pane: &str) -> Option<Shot> {
-        let screen = screen::read(self.herdr, pane).ok()?;
-        screen::classify(&screen)
-    }
-
-    /// Two looks in a row with the cursor on the answer of the same dialog.
-    fn settled(&self, pane: &str, first: &Shot) -> bool {
-        let same = || {
-            self.shot(pane)
-                .is_some_and(|s| s.name == first.name && s.folder == first.folder && s.on_pick)
-        };
-        for _ in 0..MOVE_TRIES {
-            (self.pause)();
-            if same() {
-                (self.pause)();
-                return same();
-            }
-        }
-        false
     }
 
     /// One look at an expected pane.
@@ -340,7 +340,7 @@ impl<S: Store, E: Executor> Look<'_, S, E> {
             e.raise(format!("dialog {name}: {why}"), now);
             return;
         }
-        if !self.settled(&pane, &shot) {
+        if !settled(self.herdr, &pane, self.pause, &shot) {
             e.raise(
                 format!("dialog {name}: the cursor is not on the answer, nothing entered"),
                 now,
@@ -641,5 +641,30 @@ mod tests {
             start.with(|c| assert!(c.expect(now_ms(), bad.clone()).is_err(), "{bad:?}"));
         }
         start.with(|c| assert!(c.expect(now_ms(), good.clone()).is_ok()));
+    }
+
+    #[test]
+    fn a_pane_that_changes_before_enter_gets_none() {
+        let start = Start::trust();
+        // The first look finds it asking, the one before Enter does not.
+        start.fake.play(vec![asking(), shown("working")]);
+        start.round();
+        assert_eq!(start.fake.typed(), [DOWN]);
+        let alarm = start.alarm().unwrap();
+        assert!(alarm.contains("the pane changed"), "{alarm}");
+    }
+
+    #[test]
+    fn the_alarm_of_a_dialog_reaches_the_alerts() {
+        let start = Start::new("Something new?\n");
+        start.rounds();
+        start.with(|c| {
+            c.watch_alerts(now_ms()).unwrap();
+            let alerts = c.store.alerts().unwrap();
+            let got = alerts.iter().find(|a| a.kind == AlertKind::SessionDialog);
+            let got = got.expect("session_dialog");
+            assert_eq!(got.id, "session_dialog:p");
+            assert!(got.message.contains("dialog unknown"), "{}", got.message);
+        });
     }
 }

@@ -578,6 +578,9 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 }
 
+/// Said of what `screen_act` off holds back.
+pub(super) const OFF: &str = "screen_act is off";
+
 /// One round: tries the waiting second lines, then decides over the sessions and types, all
 /// with the core unlocked. `said` keeps the last failure of each session, so that one that lasts
 /// is logged once. Returns the panes it has typed into.
@@ -594,8 +597,21 @@ pub fn pass<S: Store, E: Executor>(
         let row = lock().store.session(id).map_err(|e| e.to_string())?;
         Ok(row.and_then(|s| s.prompt_ms))
     };
+    // Off: no key and no text goes into any pane; what would go is logged once.
+    let screen_act = lock().screen.screen_act;
     let waiting = lock().waiting_lines();
     for mut f in waiting {
+        if !screen_act {
+            if f.shown.error.as_deref() != Some(OFF) {
+                let pane = f.line.pane.clone();
+                log(&format!(
+                    "nudge pane {pane}: {OFF}, would type the second line"
+                ));
+                f.shown.error = Some(OFF.to_string());
+                lock().followups.insert(pane, f);
+            }
+            continue;
+        }
         let mut done = follow_up(herdr, &mut f.line, &prompted);
         if done == Ok(Step::Waits) {
             f.waits += 1;
@@ -667,6 +683,19 @@ pub fn pass<S: Store, E: Executor>(
             }
             continue;
         }
+        if !screen_act {
+            if said
+                .insert(n.session_id.clone(), OFF.to_string())
+                .as_deref()
+                != Some(OFF)
+            {
+                log(&format!(
+                    "nudge {} pane {}: {OFF}, would type /clear and the next line",
+                    n.session_id, n.pane
+                ));
+            }
+            continue;
+        }
         let mut sent = false;
         let done = send(herdr, &n, &prompted, pause, &mut || {
             sent = true;
@@ -735,6 +764,7 @@ pub mod tests {
             nudges: 0,
             prompt_ms: Some(NOW - 10_000 * MIN),
             limit: None,
+            limit_runs: 0,
         }
     }
 
@@ -815,6 +845,7 @@ pub mod tests {
                 source: ResetSource::Hook,
                 state,
                 pressed: false,
+                spent: false,
                 would: None,
             });
             r
@@ -916,6 +947,11 @@ pub mod tests {
                 states: RefCell::new(states),
                 ..Fake::default()
             }
+        }
+
+        /// What the next `pane get` calls answer, one after another.
+        pub(crate) fn play(&self, states: Vec<Value>) {
+            *self.states.borrow_mut() = states;
         }
 
         pub(crate) fn show(&self, state: Value) {
@@ -1058,6 +1094,74 @@ pub mod tests {
         lead.last_ms = now_ms() - QUIET_MS;
         core.store.atomic(|s| s.put_session(&lead)).unwrap();
         Mutex::new(core)
+    }
+
+    fn switch(core: &Mutex<Core<MemoryStore, Idle>>, on: bool) {
+        core.lock().unwrap().screen.screen_act = on;
+    }
+
+    /// One pass; returns the log.
+    fn once(core: &Mutex<Core<MemoryStore, Idle>>, fake: &Fake) -> Vec<String> {
+        let logged = RefCell::new(Vec::new());
+        pass(core, fake, &|| {}, &mut BTreeMap::new(), &|m| {
+            logged.borrow_mut().push(m.to_string())
+        });
+        logged.into_inner()
+    }
+
+    #[test]
+    fn with_screen_act_off_no_clear_goes() {
+        let dir = std::env::temp_dir().join(format!("ghorc-nudge-off-{}", std::process::id()));
+        let core = handed_over(&dir);
+        switch(&core, false);
+        let fake = Fake::of(vec![shown("idle"), fresh("idle")]);
+        let logged = RefCell::new(Vec::<String>::new());
+        let mut said = BTreeMap::new();
+        for _ in 0..2 {
+            pass(&core, &fake, &|| {}, &mut said, &|m| {
+                logged.borrow_mut().push(m.into())
+            });
+        }
+        assert!(fake.typed().is_empty(), "{:?}", fake.typed());
+        let logged = logged.into_inner();
+        let would = logged.iter().filter(|m| m.contains("would type /clear"));
+        assert_eq!(would.count(), 1, "{logged:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The second line both ways: its text, and the Enter that is missing.
+    #[test]
+    fn with_screen_act_off_no_second_line_goes() {
+        let dir = std::env::temp_dir().join(format!("ghorc-nudge-off2-{}", std::process::id()));
+        for text_in_pane in [false, true] {
+            let core = handed_over(&dir);
+            let fake = Fake::of(vec![shown("idle"), fresh("working")]);
+            once(&core, &fake);
+            assert_eq!(fake.typed(), CLEAR);
+            fake.show(fresh("idle"));
+            if text_in_pane {
+                *fake.broken.borrow_mut() = Some("pane send-keys p");
+                once(&core, &fake);
+                *fake.broken.borrow_mut() = None;
+                *fake.screen.borrow_mut() = format!("\u{276f} {}\n", next_line());
+            }
+            let before = fake.typed();
+            switch(&core, false);
+            let logged = once(&core, &fake);
+            let again = once(&core, &fake);
+            assert_eq!(fake.typed(), before, "{text_in_pane}");
+            assert!(
+                logged
+                    .iter()
+                    .any(|m| m.contains("would type the second line")),
+                "{logged:?}"
+            );
+            assert!(!again.iter().any(|m| m.contains("would")), "{again:?}");
+            switch(&core, true);
+            once(&core, &fake);
+            assert!(fake.typed().len() > before.len(), "{text_in_pane}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

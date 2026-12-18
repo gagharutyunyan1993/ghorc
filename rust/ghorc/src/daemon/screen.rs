@@ -187,7 +187,7 @@ pub fn report(saved: &str) -> String {
         line("folder", folder);
     }
     if shot.act == Act::Limit {
-        let limit = limit::new_limit(&text, true, now_ms(), limit::utc_offset_ms());
+        let limit = limit::new_limit(&text, true, now_ms(), limit::utc_offset_ms(), 0);
         let view = limit.view();
         let of = serde_json::json!([view.kind, view.source]);
         line("resets", &format!("{} {of}", rfc3339(limit.until_ms)));

@@ -221,6 +221,8 @@ pub struct Core<S: Store, E: Executor> {
     /// Lines for the service log, written once at start (the core has no log of its own): the
     /// daemon prints them, `doctor` (D6) can show them.
     pub warnings: Vec<String>,
+    /// Lines a request has left for the service log; the daemon prints and drops them.
+    pub lines: Vec<String>,
     pub(super) draining: bool,
     /// Not drained before this: `drain` plus `DRAIN_MIN_MS`.
     drain_until: u64,
@@ -307,6 +309,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             started_ms: now_ms,
             boot,
             warnings,
+            lines: Vec::new(),
             draining: false,
             drain_until: 0,
             min_free_mib,
