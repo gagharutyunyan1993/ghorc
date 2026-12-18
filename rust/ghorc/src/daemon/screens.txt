@@ -1,0 +1,81 @@
+# The screens of Claude Code the service knows (protocol 4.9). A new wording is a change here
+# only. The texts of `limit`, `resume` and `bypass` come from other tools and are not checked on
+# the screens of the current Claude Code; `trust` is checked on 2.1.352.
+#
+# [name]   the first block that fits wins: what is never answered stands first
+# act      limit | trust | resume | bypass | alert (no key, only the alarm)
+# tail     the dialog stands in this many last lines that are not blank
+# has      every `has` line must be in them; `|` separates other wordings
+# last     the last line that is not blank holds one of these
+# pick     the option the cursor must be on for enter
+# from     the option the cursor may start on: then `down` first
+# folder   the folder of the question is under this line
+# Text is compared without regard to case.
+
+[permission]
+act alert
+tail 16
+has Do you want to proceed | Do you want to make this edit | Do you want to create
+
+[mcp_trust]
+act alert
+tail 20
+has New MCP server | MCP servers found
+
+[imports]
+act alert
+tail 20
+has external CLAUDE.md file imports | external imports
+
+[api_key]
+act alert
+tail 16
+has custom API key
+
+[theme]
+act alert
+tail 20
+has Choose the text style
+
+[feedback]
+act alert
+tail 8
+has How is Claude doing
+
+[trust]
+act trust
+tail 20
+has Quick safety check | Do you trust the files in this folder
+has No, exit
+has Yes, I trust this folder | Yes, proceed
+last enter to confirm
+pick Yes, I trust this folder | Yes, proceed
+from No, exit
+folder Accessing workspace:
+
+[bypass]
+act bypass
+tail 20
+has Bypass Permissions mode
+has No, exit
+has Yes, I accept
+last enter to confirm
+pick Yes, I accept
+from No, exit
+
+[resume]
+act resume
+tail 8
+has Resume from summary
+has Resume full session as-is
+last enter to confirm
+pick Resume from summary
+
+[limit]
+act limit
+tail 8
+has hit your session limit | You've hit your limit
+has Stop and wait
+has Upgrade
+last Upgrade | enter to confirm | esc to cancel
+pick Stop and wait

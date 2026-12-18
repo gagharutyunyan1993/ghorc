@@ -1,0 +1,11 @@
+{
+  "proto": 1,
+  "id": "c-0017",
+  "cmd": "set_screen",
+  "args": {
+    "screen_act": true,
+    "trust_roots": [
+      "D:\\work"
+    ]
+  }
+}

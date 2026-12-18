@@ -214,6 +214,7 @@ pub enum Command {
     Unhold(UnholdArgs),
     Limits(LimitsArgs),
     SetLimits(SetLimitsArgs),
+    SetScreen(SetScreenArgs),
 }
 
 /// Why `cmd` and `args` do not make a command of this version.
@@ -238,7 +239,7 @@ impl std::fmt::Display for CommandError {
 
 impl Command {
     /// Wire names of the commands of this version.
-    pub const NAMES: [&'static str; 15] = [
+    pub const NAMES: [&'static str; 16] = [
         "hello",
         "submit",
         "get",
@@ -254,6 +255,7 @@ impl Command {
         "unhold",
         "limits",
         "set_limits",
+        "set_screen",
     ];
 
     /// The commands that change nothing.
@@ -277,6 +279,7 @@ impl Command {
             Command::Unhold(_) => "unhold",
             Command::Limits(_) => "limits",
             Command::SetLimits(_) => "set_limits",
+            Command::SetScreen(_) => "set_screen",
         }
     }
 
@@ -951,6 +954,86 @@ pub struct LimitsResult {
     /// In words: a value in force that is accepted and still likely a mistake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// The settings of what the service presses on a screen (`set_screen`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<ScreenSettings>,
+}
+
+// ---------------------------------------------------------------- screen actions
+
+/// What the service may press on a screen (protocol 4.9). Kept by the service, never in the
+/// files of a project: a session can change those.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScreenSettings {
+    /// Off: the service only says what it would press.
+    pub screen_act: bool,
+    /// Answer the warning of the bypass permissions mode.
+    pub accept_bypass: bool,
+    /// Folders whose trust question is answered; empty: none.
+    pub trust_roots: Vec<String>,
+}
+
+impl Default for ScreenSettings {
+    fn default() -> Self {
+        ScreenSettings {
+            screen_act: true,
+            accept_bypass: false,
+            trust_roots: Vec::new(),
+        }
+    }
+}
+
+/// A field left out stays.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SetScreenArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_act: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_bypass: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_roots: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitKind {
+    FiveHour,
+    Weekly,
+    Unknown,
+}
+
+/// Where `LimitInfo::until` comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetSource {
+    /// Read on the screen of the pane.
+    Screen,
+    /// Nothing on the screen: a set wait from the report of the limit.
+    Hook,
+    /// The screen shows the limit and its time did not parse: a set wait.
+    Guess,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitState {
+    Waiting,
+    /// The continue line is on its way.
+    Resuming,
+    Resumed,
+    /// The line may or may not have gone; it is not sent again.
+    Unconfirmed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LimitInfo {
+    pub until: String,
+    pub kind: LimitKind,
+    pub source: ResetSource,
+    pub state: LimitState,
+    /// With `screen_act` off: what was not pressed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub would: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -1178,6 +1261,8 @@ pub enum AlertKind {
     EngineIdle,
     /// The machine has been under pressure (`Load::pressure`) for about a minute.
     MachinePressure,
+    /// A lead waits for its usage limit to reset.
+    SessionLimited,
     /// A kind of a later version, met in its database.
     #[serde(other)]
     Unknown,
@@ -1242,6 +1327,9 @@ pub struct SessionInfo {
     /// When the service last typed into the pane of this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nudged_at: Option<String>,
+    /// The usage limit this session is waiting out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<LimitInfo>,
 }
 
 // ---------------------------------------------------------------- hold, unhold

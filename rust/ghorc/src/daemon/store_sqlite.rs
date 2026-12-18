@@ -444,6 +444,18 @@ impl Store for SqliteStore {
         Ok(at.map(|at| at as u64))
     }
 
+    fn saved_screen(&self) -> Result<Option<ScreenSettings>> {
+        let sql = "SELECT value FROM meta WHERE name = 'screen'";
+        let text: Option<String> = db(self.conn.query_row(sql, [], |r| r.get(0)).optional())?;
+        text.map(|t| from_json(&t)).transpose()
+    }
+
+    fn save_screen(&mut self, screen: &ScreenSettings) -> Result<()> {
+        let sql = "INSERT OR REPLACE INTO meta(name, value) VALUES ('screen', ?1)";
+        self.guard("save_screen")?;
+        self.write(sql, [to_json(screen)?]).map(drop)
+    }
+
     fn saved_limits(&self) -> Result<BTreeMap<String, u64>> {
         let sql = "SELECT value FROM meta WHERE name = 'limits'";
         let text: Option<String> = db(self.conn.query_row(sql, [], |r| r.get(0)).optional())?;

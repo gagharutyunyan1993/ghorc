@@ -213,6 +213,22 @@ impl<S: Store, E: Executor> Core<S, E> {
                 out.extend(timed(w, self.opts.stuck_after_s));
             }
         }
+        for s in self.store.sessions()? {
+            let Some((hit_ms, message)) =
+                (s.limit.as_ref()).and_then(|l| Some((l.hit_ms, l.alarm()?)))
+            else {
+                continue;
+            };
+            out.push(Alert {
+                id: format!("{}:{}", kind_name(SessionLimited), s.info.session_id),
+                kind: SessionLimited,
+                since: rfc3339(hit_ms),
+                project: s.info.project,
+                run_id: None,
+                message,
+                notified: None,
+            });
+        }
         self.watch.seen = seen;
         Ok(out)
     }

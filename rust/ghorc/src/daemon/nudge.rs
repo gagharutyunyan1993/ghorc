@@ -15,12 +15,13 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use super::check::{now_ms, rfc3339};
 use super::core::{Core, Executor};
+use super::limit;
 use super::store::*;
 use crate::proto::*;
 
 /// No report of the session for this long before it is nudged.
 const QUIET_MS: u64 = 10 * 60_000;
-/// Between a nudge and its repeat.
+/// Between a handoff nudge and its repeat.
 const AGAIN_MS: u64 = 30 * 60_000;
 /// Nudges of one stop.
 const MAX_NUDGES: u32 = 48;
@@ -55,7 +56,7 @@ pub struct Nudge {
     pub session_id: String,
     pub pane: String,
     pub what: What,
-    /// Which nudge of this stop it is.
+    /// Which nudge of this stop it is; after a limit, the count as it was.
     pub count: u32,
 }
 
@@ -119,10 +120,14 @@ pub fn decide(rows: &[SessionRow], handoffs: &BTreeMap<String, Handoff>, now: u6
         });
         let written = handoff.map(|h| h.written);
         let limit = i.status == SessionStatus::Error && i.message.as_deref() == Some("rate_limit");
+        // The record of the limit says whether there is still anything to wait for or type.
+        let open = (s.limit.as_ref())
+            .is_none_or(|l| matches!(l.state, LimitState::Waiting | LimitState::Resuming));
         let (what, count) = if written.is_some_and(|w| nudged.is_none_or(|n| w > n)) {
             (What::Handoff, 1)
-        } else if limit && (s.nudges == 0 || again) {
-            (What::Limit, s.nudges + 1)
+        } else if limit && open {
+            // Waiting for a limit costs no nudge: the count stays.
+            (What::Limit, s.nudges)
         } else if written.is_some() && again {
             (What::Handoff, s.nudges + 1)
         } else {
@@ -624,12 +629,36 @@ pub fn pass<S: Store, E: Executor>(
             Some((s.info.session_id.clone(), handoff))
         })
         .collect();
+    let offset = limit::utc_offset_ms();
     for n in decide(&rows, &handoffs, now) {
         let waits = {
             let core = lock();
             core.line_waits(&n.pane) || core.notice_typed(&n.pane)
         };
         if waits {
+            continue;
+        }
+        if n.what == What::Limit {
+            let io = limit::Io {
+                herdr,
+                prompted: &prompted,
+                pause,
+                log,
+            };
+            let done = limit::step(core, &io, &n, offset);
+            if done.typed {
+                taken.insert(n.pane.clone());
+            }
+            match done.why {
+                Some(why) => {
+                    if said.insert(n.session_id.clone(), why.clone()).as_ref() != Some(&why) {
+                        log(&format!("limit of {} pane {}: {why}", n.session_id, n.pane));
+                    }
+                }
+                None => {
+                    said.remove(&n.session_id);
+                }
+            }
             continue;
         }
         let mut sent = false;
@@ -694,10 +723,12 @@ pub mod tests {
                 updated_at: rfc3339(NOW),
                 last_seen: rfc3339(NOW),
                 nudged_at: None,
+                limit: None,
             },
             last_ms: NOW - quiet_min * MIN,
             nudges: 0,
             prompt_ms: Some(NOW - 10_000 * MIN),
+            limit: None,
         }
     }
 
@@ -729,7 +760,7 @@ pub mod tests {
     #[test]
     fn only_a_quiet_lead_with_a_pane() {
         let base = limited(10);
-        assert_eq!(got(std::slice::from_ref(&base), None), [(What::Limit, 1)]);
+        assert_eq!(got(std::slice::from_ref(&base), None), [(What::Limit, 0)]);
         assert!(got(&[limited(9)], None).is_empty());
         for change in [
             (|r| r.info.title = Some("a1-implementer".into())) as fn(&mut SessionRow),
@@ -767,14 +798,29 @@ pub mod tests {
     }
 
     #[test]
-    fn a_limit_and_its_repeats() {
+    fn a_limit_is_waited_for_at_no_cost_of_a_nudge() {
         let one = |r: SessionRow| got(&[r], None);
-        assert!(one(nudged(limited(11), 29, 1)).is_empty());
-        assert_eq!(one(nudged(limited(29), 30, 1)), [(What::Limit, 2)]);
-        assert_eq!(one(nudged(limited(29), 30, 47)), [(What::Limit, 48)]);
-        assert!(one(nudged(limited(29), 30, 48)).is_empty());
-        // A limit after a turn that worked: no wait for the old nudge.
-        assert_eq!(one(nudged(limited(10), 12, 0)), [(What::Limit, 1)]);
+        let record = |state| {
+            let mut r = nudged(limited(11), 29, 3);
+            r.limit = Some(limit::LimitRow {
+                hit_ms: 0,
+                until_ms: 0,
+                kind: LimitKind::Unknown,
+                source: ResetSource::Hook,
+                state,
+                pressed: false,
+                would: None,
+            });
+            r
+        };
+        // No repeat and no count: the record says when the line goes.
+        assert_eq!(one(nudged(limited(11), 29, 48)), [(What::Limit, 48)]);
+        for state in [LimitState::Waiting, LimitState::Resuming] {
+            assert_eq!(one(record(state)), [(What::Limit, 3)], "{state:?}");
+        }
+        for state in [LimitState::Resumed, LimitState::Unconfirmed] {
+            assert!(one(record(state)).is_empty(), "{state:?}");
+        }
     }
 
     #[test]

@@ -733,7 +733,7 @@ fn a_silent_engine_is_told_to_the_alarm_command_and_the_token_stays_out() {
 }
 
 const READS: [&str; 7] = ["hello", "get", "list", "status", "logs", "events", "limits"];
-const CONTROLS: [&str; 8] = [
+const CONTROLS: [&str; 9] = [
     "heartbeat",
     "session",
     "hold",
@@ -741,6 +741,7 @@ const CONTROLS: [&str; 8] = [
     "submit",
     "cancel",
     "set_limits",
+    "set_screen",
     "drain",
 ];
 

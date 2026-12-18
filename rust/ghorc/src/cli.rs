@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::daemon::screen;
 use crate::proto::{
     Command, ErrorBody, ErrorCode, LIMITS, LimitSource, LimitsResult, MAX_FRAME_BYTES, PROTO, exit,
 };
@@ -25,8 +26,9 @@ const FIELD_FLAGS: [(&str, &str, bool); 7] = [
 
 const USAGE: &str = "usage: ghorc <cmd> [--json] [--args FILE|-] [--project P] [--run-id R] \
 [--after N] [--limit N] [--stream S] [--offset N] [--tail N]\n\
-cmd: hello submit get list cancel logs events heartbeat drain status session hold unhold limits set_limits\n\
-also: config [set NAME NUMBER ...] | install uninstall doctor update";
+cmd: hello submit get list cancel logs events heartbeat drain status session hold unhold limits set_limits \
+set_screen\n\
+also: config [set NAME VALUE ...] | screen classify FILE | install uninstall doctor update";
 
 struct Invocation {
     cmd: String,
@@ -47,6 +49,22 @@ pub fn run(
     ) {
         let _ = writeln!(stdout, "ghorc {} (proto {PROTO})", crate::VERSION);
         return exit::OK;
+    }
+    // Local: it reads a file and asks no service.
+    if let [screen, classify, file] = argv
+        && (screen.as_str(), classify.as_str()) == ("screen", "classify")
+    {
+        return match std::fs::read(file) {
+            Ok(bytes) => {
+                let report = screen::report(&String::from_utf8_lossy(&bytes));
+                let _ = write!(stdout, "{report}");
+                exit::OK
+            }
+            Err(e) => {
+                let _ = writeln!(stderr, "ghorc: cannot read {file}: {e}");
+                exit::FAILED
+            }
+        };
     }
     let inv = match parse(argv, stdin) {
         Ok(inv) => inv,
@@ -126,7 +144,7 @@ fn print(
         let _ = writeln!(stdout, "{raw}");
     } else if ok {
         let result = v.get("result").unwrap_or(&Value::Null);
-        let ours = inv.cmd.ends_with("limits");
+        let ours = inv.cmd.ends_with("limits") || inv.cmd == "set_screen";
         if let (true, Ok(limits)) = (ours, LimitsResult::deserialize(result)) {
             print_limits(&limits, stdout);
             return exit::OK;
@@ -173,9 +191,37 @@ fn print_limits(r: &LimitsResult, stdout: &mut dyn Write) {
         let _ = writeln!(stdout, "machine memory: {total} MiB");
     }
     let _ = (r.warning.iter()).try_for_each(|w| writeln!(stdout, "warning: {w}"));
+    if let Some(s) = &r.screen {
+        let roots = match s.trust_roots.join(";") {
+            none if none.is_empty() => "none: trust is never pressed".into(),
+            roots => roots,
+        };
+        let _ = writeln!(stdout, "screen_act = {}", u8::from(s.screen_act));
+        let _ = writeln!(stdout, "accept_bypass = {}", u8::from(s.accept_bypass));
+        let _ = writeln!(stdout, "trust_roots = {roots}");
+    }
 }
 
-/// `config [--json]` is `limits`, `config set NAME NUMBER ... [--json]` is `set_limits`.
+/// Names of `config set` that are settings of the screens, not limits.
+const SCREEN_SETTINGS: [&str; 3] = ["screen_act", "accept_bypass", "trust_roots"];
+
+/// The value of one screen setting: `0`/`1`, or folders separated by `;` (`-`: none).
+fn screen_value(name: &str, text: &str) -> Result<Value, String> {
+    if name == "trust_roots" {
+        let roots: Vec<&str> = (text.split(';').map(str::trim))
+            .filter(|r| !r.is_empty() && *r != "-")
+            .collect();
+        return Ok(json!(roots));
+    }
+    match text {
+        "0" => Ok(json!(false)),
+        "1" => Ok(json!(true)),
+        _ => Err(format!("{name}: 0 or 1, not {text}")),
+    }
+}
+
+/// `config [--json]` is `limits`; `config set NAME VALUE ... [--json]` is `set_limits`, or
+/// `set_screen` for the settings of the screens.
 fn parse_config(rest: &[String]) -> Result<Invocation, String> {
     let json = rest.iter().any(|a| a == "--json");
     let words: Vec<&str> = (rest.iter())
@@ -186,18 +232,32 @@ fn parse_config(rest: &[String]) -> Result<Invocation, String> {
     let cmd = match words.split_first() {
         None => "limits",
         Some((&"set", pairs)) if !pairs.is_empty() && pairs.len() % 2 == 0 => {
+            let screen = pairs.chunks(2).filter(|p| SCREEN_SETTINGS.contains(&p[0]));
+            let screen = screen.count();
+            if screen > 0 && screen < pairs.len() / 2 {
+                return Err("set limits and screen settings in two calls".into());
+            }
             for pair in pairs.chunks(2) {
                 let (name, text) = (pair[0], pair[1]);
-                let n: u64 = text
-                    .parse()
-                    .map_err(|_| format!("{name}: not a non-negative integer: {text}"))?;
-                if args.insert(name.to_string(), json!(n)).is_some() {
+                let value = if screen > 0 {
+                    screen_value(name, text)?
+                } else {
+                    let n: u64 = text
+                        .parse()
+                        .map_err(|_| format!("{name}: not a non-negative integer: {text}"))?;
+                    json!(n)
+                };
+                if args.insert(name.to_string(), value).is_some() {
                     return Err(format!("{name} given twice"));
                 }
             }
-            "set_limits"
+            if screen > 0 {
+                "set_screen"
+            } else {
+                "set_limits"
+            }
         }
-        _ => return Err("use `config` or `config set NAME NUMBER [NAME NUMBER ...]`".into()),
+        _ => return Err("use `config` or `config set NAME VALUE [NAME VALUE ...]`".into()),
     };
     Ok(Invocation {
         cmd: cmd.to_string(),
@@ -334,6 +394,29 @@ mod tests {
         assert!(parse_err(&["config", "set", "slots", "-1"]).contains("not a non-negative"));
         assert!(parse_err(&["config", "set", "slots", "1", "slots", "2"]).contains("twice"));
         assert!(parse_err(&["config", "get"]).contains("config set"));
+    }
+
+    #[test]
+    fn config_of_the_screens() {
+        let inv = parse_ok(&[
+            "config",
+            "set",
+            "screen_act",
+            "0",
+            "trust_roots",
+            "D:\\a; E:\\b",
+        ]);
+        assert_eq!(inv.cmd, "set_screen");
+        assert_eq!(
+            Value::Object(inv.args),
+            json!({"screen_act": false, "trust_roots": ["D:\\a", "E:\\b"]})
+        );
+        let inv = parse_ok(&["config", "set", "trust_roots", "-"]);
+        assert_eq!(Value::Object(inv.args), json!({"trust_roots": []}));
+        assert!(parse_err(&["config", "set", "accept_bypass", "yes"]).contains("0 or 1"));
+        assert!(
+            parse_err(&["config", "set", "slots", "1", "screen_act", "1"]).contains("two calls")
+        );
     }
 
     #[test]

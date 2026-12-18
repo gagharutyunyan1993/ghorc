@@ -235,6 +235,8 @@ pub struct Core<S: Store, E: Executor> {
     pub(super) followups: BTreeMap<String, super::nudge::Followup>,
     /// Alert lines, by alert and session (`notice`); a restart forgets them.
     pub(super) notices: BTreeMap<(String, String), super::notice::Notice>,
+    /// What `set_screen` has set (`limit`).
+    pub(super) screen: ScreenSettings,
     /// The process count holds new work back (`Core::load`).
     pub(super) crowded: Cell<bool>,
     /// The same for the processor and for the pools of the kernel.
@@ -259,6 +261,14 @@ impl<S: Store, E: Executor> Core<S, E> {
             BTreeMap::new()
         });
         saved.retain(|name, _| !opts.pinned.contains(&name.as_str()));
+        // Unreadable: no key is pressed, the owner may have turned that off.
+        let screen = store.saved_screen().unwrap_or_else(|e| {
+            warnings.push(format!("saved screen settings are unreadable: {e}"));
+            Some(ScreenSettings {
+                screen_act: false,
+                ..ScreenSettings::default()
+            })
+        });
         let memory = host.total_memory_mib().unwrap_or(u64::MAX);
         // In the order of `LIMITS`: `slots` first, it bounds the two counts.
         for name in LIMITS {
@@ -302,6 +312,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             watch: WatchState::default(),
             followups: BTreeMap::new(),
             notices: BTreeMap::new(),
+            screen: screen.unwrap_or_default(),
             crowded: Cell::new(false),
             busy: Cell::new(false),
             swollen: Cell::new(false),
@@ -467,6 +478,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             Command::Status(_) => self.status(now),
             Command::Limits(_) => self.limits(),
             Command::SetLimits(a) => self.set_limits(now, a),
+            Command::SetScreen(a) => self.set_screen(a),
             Command::Session(a) => self.session(now, a),
             Command::Hold(a) => self.hold(now, a),
             Command::Unhold(a) => {
