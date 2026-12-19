@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.3.0
+## 2.3.0 - 2026-12-19
 
 ### Added
 - The flow of the stages (protocol 4.16), first night in the shadow: a project describes the stages of its items and
