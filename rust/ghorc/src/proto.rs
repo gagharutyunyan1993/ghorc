@@ -948,9 +948,76 @@ pub enum EventBody {
         fact_kind: FactKind,
         state: String,
     },
+    /// The ladder of a silent worker took a step (section 4.15); no text of the line.
+    LadderStep {
+        session_id: String,
+        project: String,
+        step: u32,
+        action: LadderAction,
+    },
     /// An event of a later version, met in its database.
     #[serde(other)]
     Unknown,
+}
+
+/// What a step of the ladder did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LadderAction {
+    /// The line went into the pane.
+    Nudge,
+    /// Mode 1: the line that would have gone.
+    Would,
+    /// The `silent` report to the lead.
+    Escalate,
+    /// `ladder_max` steps are taken: no more until there is progress.
+    Exhausted,
+    /// The session made progress: the count starts over.
+    Reset,
+}
+
+/// Where the ladder of a session stands, as `status` shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LadderInfo {
+    /// Steps taken.
+    pub step: u32,
+    /// When the next step is due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_at: Option<String>,
+    pub state: LadderState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LadderState {
+    Waiting,
+    /// Held: herdr fails, a subscription limit or a limit episode stands.
+    Frozen,
+    /// `silent` has gone to the lead; the steps go on.
+    Escalated,
+    Exhausted,
+}
+
+/// The limit episode: one for the machine (section 4.12).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EpisodeInfo {
+    pub since: String,
+    pub source: EpisodeSource,
+    /// No `expect` passes before this moment; absent: the next one passes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_fresh_at: Option<String>,
+}
+
+/// What opened a limit episode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EpisodeSource {
+    /// The limit of the subscription (a screen or a guess).
+    Limit,
+    /// Two sessions refused within 10 minutes.
+    Sessions,
+    /// One session refused twice with no turn that ended between them.
+    Again,
 }
 
 // ---------------------------------------------------------------- heartbeat, drain, status
@@ -997,7 +1064,7 @@ pub struct DrainResult {
 // ---------------------------------------------------------------- limits
 
 /// The limits of the service that can be changed while it runs.
-pub const LIMITS: [&str; 7] = [
+pub const LIMITS: [&str; 9] = [
     "slots",
     "heavy_slots",
     "project_limit",
@@ -1005,6 +1072,8 @@ pub const LIMITS: [&str; 7] = [
     "max_processes",
     "max_spawn_ms",
     "orders",
+    "ladder",
+    "ladder_max",
 ];
 /// Largest `slots`.
 pub const SLOTS_MAX: u32 = 256;
@@ -1108,6 +1177,9 @@ pub struct ClearResult {
     pub limit: bool,
     pub probe: bool,
     pub storm: bool,
+    /// A limit episode was closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub episode: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1282,6 +1354,9 @@ pub struct StatusResult {
     /// The orders of the projects the service has seen (section 4.14), at most 32.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub orders: Vec<OrderInfo>,
+    /// The limit episode, while it is open (section 4.12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode: Option<EpisodeInfo>,
     /// `true`: more sessions, alerts, heavy holders or nudge lines exist than are shown (the
     /// caps of section 4.4). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1490,6 +1565,14 @@ pub enum AlertKind {
     OrderFailing,
     /// The orders of a project or their folder are not what was approved (section 4.14).
     OrdersChanged,
+    /// A silent worker has had `ladder_max` nudges and no progress (section 4.15).
+    LadderExhausted,
+    /// The same name was started more than 5 times in an hour: `expect` is refused (4.13).
+    SessionQuarantined,
+    /// A limit episode is open (section 4.12).
+    LimitEpisode,
+    /// Workers of a project start and take no work (section 4.15).
+    StartsIdle,
     /// A kind of a later version, met in its database.
     #[serde(other)]
     Unknown,
@@ -1808,6 +1891,9 @@ pub struct SessionInfo {
     /// The usage limit this session is waiting out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<LimitInfo>,
+    /// The ladder of this silent worker (section 4.15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ladder: Option<LadderInfo>,
 }
 
 // ---------------------------------------------------------------- hold, unhold

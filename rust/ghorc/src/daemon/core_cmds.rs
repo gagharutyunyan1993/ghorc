@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use super::check::*;
 use super::core::{Core, Executor, limit_range};
 use super::core_watch::MISSED_PERIODS;
+use super::ladder;
 use super::limit::LimitRow;
 use super::logs::LogState;
 use super::nudge;
@@ -399,6 +400,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                         last_seen: rfc3339(now),
                         nudged_at: known.as_ref().and_then(|k| k.info.nudged_at.clone()),
                         limit: None,
+                        ladder: None,
                     },
                     last_ms: now,
                     nudges,
@@ -410,6 +412,8 @@ impl<S: Store, E: Executor> Core<S, E> {
                     done_ms,
                     terminal: a.terminal.clone().filter(|p| !p.is_empty()),
                     lost: false,
+                    ladder: ladder::after_session(&a, known.as_ref(), now),
+                    idle_since_ms: None,
                 })?;
             }
             if changed {
@@ -592,6 +596,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 .map(|s| {
                     let mut info = s.info;
                     info.limit = s.limit.as_ref().map(LimitRow::view);
+                    info.ladder = s.ladder.as_ref().and_then(ladder::view);
                     if s.lost {
                         info.status = SessionStatus::Lost;
                     }
@@ -608,6 +613,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             limit,
             herdr: self.herdr_info(&holds.herdr),
             orders,
+            episode: None,
             truncated,
         };
         // The other parts at their caps leave a few KiB of the frame: the reactions give way.
@@ -631,6 +637,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             o.max_processes,
             o.max_spawn_ms,
             o.orders,
+            o.ladder,
+            o.ladder_max,
         ];
         let limits = LIMITS.iter().zip(values).map(|(&name, value)| {
             let source = if o.pinned.contains(&name) {
@@ -712,6 +720,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             None,
             Some(current[0]),
             Some(current[1]),
+            None,
+            None,
             None,
             None,
             None,

@@ -8,6 +8,14 @@
         "value": 1,
         "source": "default"
       },
+      "ladder": {
+        "value": 1,
+        "source": "default"
+      },
+      "ladder_max": {
+        "value": 8,
+        "source": "default"
+      },
       "max_processes": {
         "value": 1500,
         "source": "default"

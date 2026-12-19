@@ -708,6 +708,7 @@ pub mod tests {
                 last_seen: rfc3339(NOW),
                 nudged_at: None,
                 limit: None,
+                ladder: None,
             },
             last_ms: NOW - quiet_min * MIN,
             nudges: 0,
@@ -719,6 +720,8 @@ pub mod tests {
             done_ms: None,
             terminal: None,
             lost: false,
+            ladder: None,
+            idle_since_ms: None,
         }
     }
 

@@ -17,6 +17,7 @@ mod fact;
 pub mod herdr;
 mod holds;
 pub mod host;
+mod ladder;
 pub mod limit;
 pub mod logs;
 pub mod notice;
