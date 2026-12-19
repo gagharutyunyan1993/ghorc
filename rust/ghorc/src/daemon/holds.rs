@@ -343,7 +343,6 @@ impl Holds {
     }
 
     /// Why the ladder stands (protocol 4.15): the cause rings on its own.
-    #[allow(dead_code)] // the ladder is its caller
     pub(super) fn frozen(&self, now: u64) -> bool {
         self.herdr.since_ms.is_some()
             || self.limit.is_some_and(|l| now < l.until_ms)
