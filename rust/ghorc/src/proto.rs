@@ -1114,7 +1114,7 @@ pub struct SubscriptionInfo {
 /// herdr as the service sees it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HerdrInfo {
-    /// Absent: `herdr --version` has not answered yet.
+    /// Absent: the server of herdr has not told it yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     pub verified: bool,

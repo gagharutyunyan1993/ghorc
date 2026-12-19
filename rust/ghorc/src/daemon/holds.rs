@@ -26,10 +26,6 @@ pub const FAILS: u32 = 3;
 const PROBE_MS: u64 = 15_000;
 /// The longest pause before a probe.
 const PAUSE_MAX_MS: u64 = 60_000;
-/// The version probes an open breaker only when no call has gone to herdr this long after the
-/// probe was due. Longer than the minute of the nudge pass: while there is work, its own call is
-/// the probe, so a server that is stopped, where `--version` still answers, keeps the alarm.
-pub const QUIET_MS: u64 = 65_000;
 /// The first backoff; it doubles with each failed probe, up to `PAUSE_MAX_MS`.
 const BACKOFF_MS: u64 = 1_000;
 /// The alarm rings once the breaker has been open this long.
@@ -91,7 +87,7 @@ pub struct Fuse {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HerdrHold {
-    /// What `herdr --version` said last.
+    /// The version of the server of herdr, as it said last.
     pub version: Option<String>,
     /// The versions the alarm has rung for.
     pub alarmed: Vec<String>,
@@ -103,15 +99,6 @@ pub struct HerdrHold {
     pause_ms: u64,
     /// Unknown error codes that are in the log already.
     codes: Vec<String>,
-}
-
-/// How the version is asked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VersionAsk {
-    /// A call that says nothing of the server.
-    Plain,
-    /// The probe of an open breaker: its answer counts as that of any call.
-    Probe,
 }
 
 /// What a call of herdr changed.
@@ -264,30 +251,31 @@ impl<S: Store, E: Executor> Core<S, E> {
         Ok(said)
     }
 
-    /// Whether the version of herdr is to be asked now, and how: at the start and every 10
-    /// minutes. While the breaker is open, only as its probe after `QUIET_MS` with no other call.
-    /// While no version is known and herdr did not answer: on the next cycles, then, after
-    /// `FAILS` misses, every `PROBE_MS`.
-    pub(super) fn version_due(&mut self, now: u64) -> Option<VersionAsk> {
-        let herdr = self.store.holds().ok()?.herdr;
+    /// Whether the version of herdr is to be asked now: at the start and every 10 minutes. While
+    /// the breaker is open, only and as soon as its probe is due. While no version is known and
+    /// herdr did not answer: on the next cycles until the breaker opens.
+    pub(super) fn version_due(&mut self, now: u64) -> bool {
+        let Ok(holds) = self.store.holds() else {
+            return false;
+        };
+        let herdr = holds.herdr;
         let open = herdr.fails >= FAILS;
-        let ask = if open && now >= herdr.pause_ms.saturating_add(QUIET_MS) {
-            VersionAsk::Probe
+        let due = if open && now >= herdr.pause_ms {
+            true
         } else if let Some(at) = self.version_asked {
             let every = match self.version_misses {
                 0 => VERSION_EVERY_MS,
                 n if n < FAILS => 0,
                 _ => PROBE_MS,
             };
-            if open || (now >= at && now - at < every) {
-                return None;
-            }
-            VersionAsk::Plain
+            !open && (now < at || now - at >= every)
         } else {
-            VersionAsk::Plain
+            true
         };
-        self.version_asked = Some(now);
-        Some(ask)
+        if due {
+            self.version_asked = Some(now);
+        }
+        due
     }
 
     /// A clock that went back: a guessed limit and the pause of herdr reach no further from `now`
@@ -304,7 +292,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         })
     }
 
-    /// Keeps what `herdr --version` said; the version, when it is another one. `None` leaves
+    /// Keeps what the server of herdr said of its version; the version, when it is another one. `None` leaves
     /// the last one.
     pub(super) fn herdr_version(&mut self, version: Option<String>) -> Result<Option<String>> {
         let Some(version) = version else {

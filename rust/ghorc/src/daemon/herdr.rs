@@ -11,7 +11,7 @@ use serde_json::Value;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use super::core::{Core, Executor};
-use super::holds::{UNKNOWN, VersionAsk};
+use super::holds::UNKNOWN;
 use super::store::Store;
 
 /// One call of herdr.
@@ -105,7 +105,7 @@ impl<S: Store, E: Executor> Herdr for Guarded<'_, S, E> {
                     (self.log)(&format!("herdr: an unknown error code: {why}"));
                 }
                 if said.closed {
-                    check_version(self.core, self.inner, self.log);
+                    check_version(self.core, self.inner, (self.now)(), self.log);
                 }
             }
             Err(e) => (self.log)(&format!("herdr: {e}")),
@@ -114,39 +114,41 @@ impl<S: Store, E: Executor> Herdr for Guarded<'_, S, E> {
     }
 }
 
-/// The version in the answer of `herdr --version`: the first word that starts with a digit.
-fn version_of(answer: &str) -> Option<String> {
-    let mut words = answer.split_whitespace();
-    let word = words.find(|w| w.starts_with(|c: char| c.is_ascii_digit()))?;
-    Some(word.chars().take(32).collect())
+/// What asks the server of herdr, not its client, for its version: it fails or says `running:
+/// false` while the server is stopped.
+const STATUS: [&str; 3] = ["status", "server", "--json"];
+
+/// The version of the server in the answer of `STATUS`, `unknown` for a server that is not
+/// compatible with this client or names no version. An error: the server was not reached.
+fn server_version(done: Result<String, String>) -> Result<String, String> {
+    let answer = done?;
+    let said: Value = serde_json::from_str(answer.trim()).map_err(|e| format!("no JSON: {e}"))?;
+    if said["running"] != true {
+        return Err("the server is not running".to_string());
+    }
+    let compatible = said["compatible"] == true && said["endpoint_compatible"] == true;
+    let version = said["version"]
+        .as_str()
+        .filter(|v| compatible && !v.is_empty());
+    Ok(version.map_or_else(|| UNKNOWN.to_string(), |v| v.chars().take(32).collect()))
 }
 
-/// Asks `herdr` for its version, with the core unlocked; not through `Guarded`: this call says
-/// nothing of the server. No answer changes nothing; an error of herdr, or an answer with no
-/// version in it, is the version `unknown`.
+/// Asks the server of `herdr` for its version, with the core unlocked and not through `Guarded`,
+/// so that it is also the probe of an open breaker. A server that was not reached is a failure of
+/// the link and leaves the last version.
 pub fn check_version<S: Store, E: Executor>(
     core: &Mutex<Core<S, E>>,
     herdr: &dyn Herdr,
+    now: u64,
     log: &dyn Fn(&str),
 ) {
-    let done = herdr.call(&["--version"]);
-    keep_version(core, done, log);
-}
-
-/// What `herdr --version` came to, kept in the core.
-fn keep_version<S: Store, E: Executor>(
-    core: &Mutex<Core<S, E>>,
-    done: Result<String, String>,
-    log: &dyn Fn(&str),
-) {
-    let version = match &done {
-        Ok(answer) => Some(version_of(answer).unwrap_or_else(|| UNKNOWN.to_string())),
-        Err(e) => {
-            log(&format!("herdr --version: {e}"));
-            (classify(e) != Trouble::Link).then(|| UNKNOWN.to_string())
-        }
-    };
+    let version = server_version(herdr.call(&STATUS))
+        .map_err(|e| log(&format!("herdr status: {e}")))
+        .ok();
     let mut core = core.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(e) = core.herdr_called(now, version.is_none(), None) {
+        log(&format!("herdr: {e}"));
+    }
     match core.herdr_version(version) {
         Ok(Some(v)) => log(&format!("herdr: version {v}")),
         Ok(None) => {}
@@ -154,8 +156,7 @@ fn keep_version<S: Store, E: Executor>(
     }
 }
 
-/// `check_version` when it is due (`Core::version_due`). As the probe of an open breaker, the
-/// answer also closes it or puts the next probe off.
+/// `check_version` when it is due (`Core::version_due`).
 pub fn version_pass<S: Store, E: Executor>(
     core: &Mutex<Core<S, E>>,
     herdr: &dyn Herdr,
@@ -166,21 +167,8 @@ pub fn version_pass<S: Store, E: Executor>(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .version_due(now);
-    match due {
-        None => {}
-        Some(VersionAsk::Plain) => check_version(core, herdr, log),
-        Some(VersionAsk::Probe) => {
-            let done = herdr.call(&["--version"]);
-            let failed = done.as_ref().err().map(|e| classify(e)) == Some(Trouble::Link);
-            let called = core
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .herdr_called(now, failed, None);
-            if let Err(e) = called {
-                log(&format!("herdr: {e}"));
-            }
-            keep_version(core, done, log);
-        }
+    if due {
+        check_version(core, herdr, now, log);
     }
 }
 

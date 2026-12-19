@@ -27,6 +27,18 @@ const LATE: &str = "herdr did not answer in 5 s";
 const GONE: &str = r#"herdr failed: {"error":{"code":"pane_not_found"},"id":"cli:pane:get"}"#;
 const ODD: &str = r#"herdr failed: {"error":{"code":"weird_thing"},"id":"cli:pane:get"}"#;
 
+/// What `herdr status server --json` says of a running server.
+macro_rules! running {
+    ($version:literal) => {
+        concat!(
+            r#"{"status":"running","running":true,"version":""#,
+            $version,
+            r#"","compatible":true,"endpoint_compatible":true}"#
+        )
+    };
+}
+const STOPPED: &str = r#"{"status":"not_running","running":false}"#;
+
 /// A herdr that answers every call the same way and counts the calls.
 struct Says {
     answer: Cell<std::result::Result<&'static str, &'static str>>,
@@ -458,11 +470,11 @@ fn three_broken_links_open_the_breaker_and_one_probe_closes_it() {
     }
     // A probe that is answered closes it, and the version is asked at once.
     now.set(now.get() + MIN);
-    herdr.answer.set(Ok("herdr 0.9.6"));
+    herdr.answer.set(Ok(running!("0.9.6")));
     let before = herdr.calls.get();
     assert!(call().is_ok());
     assert_eq!(herdr.calls.get(), before + 2);
-    assert_eq!(*herdr.last.borrow(), "--version");
+    assert_eq!(*herdr.last.borrow(), "status server --json");
     assert!(!core.lock().unwrap().may_press(), "the new version");
     assert!(call().is_ok());
     assert_eq!(herdr.calls.get(), before + 3);
@@ -512,12 +524,12 @@ fn a_breaker_open_for_two_minutes_rings_once() {
 #[test]
 fn the_version_is_asked_every_ten_minutes_and_not_right_after_the_breaker_opens() {
     let core = Mutex::new(memory());
-    let herdr = Says::new(Ok("herdr 0.9.5"));
+    let herdr = Says::new(Ok(running!("0.9.5")));
     let pass = |now: u64| herdr::version_pass(&core, &herdr, now, &|_| {});
     pass(T0);
     pass(T0 + 10 * MIN - 1);
     assert_eq!(herdr.calls.get(), 1);
-    herdr.answer.set(Ok("herdr 0.9.6"));
+    herdr.answer.set(Ok(running!("0.9.6")));
     pass(T0 + 10 * MIN);
     assert_eq!(herdr.calls.get(), 2);
     assert!(!core.lock().unwrap().may_press());
@@ -525,7 +537,7 @@ fn the_version_is_asked_every_ten_minutes_and_not_right_after_the_breaker_opens(
         let mut c = core.lock().unwrap();
         c.herdr_called(T0 + 10 * MIN, true, None).unwrap();
     }
-    pass(T0 + 10 * MIN + 15 * SEC);
+    pass(T0 + 10 * MIN + 15 * SEC - 1);
     assert_eq!(herdr.calls.get(), 2);
 }
 
@@ -537,8 +549,8 @@ fn an_open_breaker_with_nothing_to_call_is_closed_by_the_version() {
     for _ in 0..3 {
         let _ = call();
     }
-    // A probe of the passes goes first: nothing while one may still come.
-    let due = T0 + 15 * SEC + holds::QUIET_MS;
+    // Nothing before the probe is due.
+    let due = T0 + 15 * SEC;
     core.lock().unwrap().version_asked = Some(T0);
     pass(due - 1);
     assert_eq!(herdr.calls.get(), 3);
@@ -547,11 +559,11 @@ fn an_open_breaker_with_nothing_to_call_is_closed_by_the_version() {
     pass(due + SEC);
     assert_eq!(herdr.calls.get(), 4);
     assert_eq!(core.lock().unwrap().store.holds().unwrap().herdr.fails, 4);
-    herdr.answer.set(Ok("herdr 0.9.5"));
-    let later = due + MIN + holds::QUIET_MS;
+    herdr.answer.set(Ok(running!("0.9.5")));
+    let later = due + MIN;
     pass(later);
     assert_eq!(herdr.calls.get(), 5);
-    assert_eq!(*herdr.last.borrow(), "--version");
+    assert_eq!(*herdr.last.borrow(), "status server --json");
     let mut c = core.lock().unwrap();
     c.tick(later + HOUR).unwrap();
     assert_eq!(c.store.holds().unwrap().herdr.fails, 0);
@@ -572,21 +584,59 @@ fn a_version_not_answered_at_the_start_is_asked_again_and_gets_no_key() {
     pass(T0 + 750);
     assert_eq!(herdr.calls.get(), 3);
     assert!(!core.lock().unwrap().may_press());
-    herdr.answer.set(Ok("herdr 0.9.5"));
+    herdr.answer.set(Ok(running!("0.9.5")));
     pass(T0 + 500 + 15 * SEC);
     assert_eq!(herdr.calls.get(), 4);
     assert!(core.lock().unwrap().may_press());
 }
 
 #[test]
-fn a_version_that_cannot_be_read_is_not_verified() {
-    for answer in [Err("herdr failed: unexpected argument"), Ok("herdr dev")] {
+fn a_server_that_was_not_reached_leaves_the_version() {
+    for answer in [
+        Ok(STOPPED),
+        Err("herdr failed: server is not running"),
+        Ok("herdr 0.9.6"),
+    ] {
         let core = Mutex::new(memory());
-        herdr::check_version(&core, &Says::new(Ok("herdr 0.9.5")), &|_| {});
+        let ask = |says: &Says| herdr::check_version(&core, says, T0, &|_| {});
+        ask(&Says::new(Ok(running!("0.9.5"))));
+        for _ in 0..3 {
+            ask(&Says::new(answer));
+        }
+        let c = core.lock().unwrap();
+        assert!(c.may_press(), "{answer:?}");
+        assert!(c.herdr_paused(T0).is_some(), "{answer:?}");
+    }
+}
+
+#[test]
+fn a_probe_of_a_stopped_server_keeps_the_breaker_open() {
+    let core = Mutex::new(memory());
+    let herdr = Says::new(Ok(STOPPED));
+    for step in 0..16 {
+        let now = T0 + step * 15 * SEC;
+        herdr::version_pass(&core, &herdr, now, &|_| {});
+        core.lock().unwrap().tick(now).unwrap();
+    }
+    let c = core.lock().unwrap();
+    assert!(c.store.holds().unwrap().herdr.fails > holds::FAILS);
+    assert!(burns(&c, "herdr_failing"));
+    assert_eq!(raised(&c, "herdr_failing"), 1);
+}
+
+#[test]
+fn a_version_that_cannot_be_read_is_not_verified() {
+    let incompatible =
+        r#"{"running":true,"version":"0.9.5","compatible":true,"endpoint_compatible":false}"#;
+    let old = r#"{"running":true,"version":"0.9.5","compatible":false,"endpoint_compatible":true}"#;
+    let nameless = r#"{"running":true,"compatible":true,"endpoint_compatible":true}"#;
+    for answer in [incompatible, old, nameless] {
+        let core = Mutex::new(memory());
+        herdr::check_version(&core, &Says::new(Ok(running!("0.9.5"))), T0, &|_| {});
         // No answer changes nothing.
-        herdr::check_version(&core, &Says::new(Err(LATE)), &|_| {});
+        herdr::check_version(&core, &Says::new(Err(LATE)), T0, &|_| {});
         assert!(core.lock().unwrap().may_press());
-        herdr::check_version(&core, &Says::new(answer), &|_| {});
+        herdr::check_version(&core, &Says::new(Ok(answer)), T0, &|_| {});
         let mut c = core.lock().unwrap();
         assert!(!c.may_press(), "{answer:?}");
         let list = json!({"herdr_verified": ["0.9.5", "unknown"]});
@@ -620,7 +670,12 @@ fn an_unknown_code_is_logged_once_and_is_no_failure() {
 #[test]
 fn an_unverified_version_rings_once() {
     let core = Mutex::new(memory());
-    herdr::check_version(&core, &Says::new(Ok("herdr 0.9.6\n")), &|_| {});
+    herdr::check_version(
+        &core,
+        &Says::new(Ok(concat!(running!("0.9.6"), "\n"))),
+        T0,
+        &|_| {},
+    );
     let mut c = core.lock().unwrap();
     c.tick(T0).unwrap();
     assert!(burns(&c, "herdr_unverified:0.9.6"));
@@ -700,7 +755,7 @@ fn a_restart_keeps_what_holds_and_rings_nothing_twice() {
             expect(&mut c, T0 + 4 * SEC, pane);
         }
         let core = Mutex::new(c);
-        herdr::check_version(&core, &Says::new(Ok("herdr 0.9.6")), &|_| {});
+        herdr::check_version(&core, &Says::new(Ok(running!("0.9.6"))), T0, &|_| {});
         let late = Says::new(Err(LATE));
         let guarded = Guarded {
             inner: &late,
