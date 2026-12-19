@@ -8,6 +8,7 @@ use super::check::now_ms;
 use super::core::Core;
 use super::holds::SubLimit;
 use super::ladder::{self, When};
+use super::notice::Notice;
 use super::nudge::tests::{Fake, Idle, row, shown};
 use super::nudge::{self, Herdr};
 use super::report::tests::{MIN, T0, core, report};
@@ -161,7 +162,14 @@ fn the_steps_double_up_to_an_hour_and_stop_at_the_most() {
 #[test]
 fn a_report_a_long_turn_and_a_late_prompt_are_progress() {
     // The third thing that happens after the first line, and whether the count starts over.
-    for case in ["report", "checkpoint", "long turn", "prompt", "echo"] {
+    for case in [
+        "report",
+        "checkpoint",
+        "long turn",
+        "long stop",
+        "prompt",
+        "echo",
+    ] {
         let (core, fake) = stopped(2);
         round(&core, &fake, T0 + FIRST);
         let sent = T0 + FIRST;
@@ -175,6 +183,11 @@ fn a_report_a_long_turn_and_a_late_prompt_are_progress() {
                 round(&core, &fake, sent + 11 * MIN);
                 assert_eq!(ladder_of(&core), None, "while it still works");
                 hooked(&mut core.lock().unwrap(), sent + 12 * MIN, "Stop");
+            }
+            "long stop" => {
+                let mut c = core.lock().unwrap();
+                hooked(&mut c, sent + SEC, "UserPromptSubmit");
+                hooked(&mut c, sent + 12 * MIN, "Stop");
             }
             "prompt" => hooked(
                 &mut core.lock().unwrap(),
@@ -529,6 +542,48 @@ fn no_line_into_a_pane_that_waits_for_another_line() {
     round(&core, &fake, T0 + FIRST);
     assert!(fake.calls().is_empty(), "an expected session");
     assert_eq!(ladder_of(&core).unwrap().step, 0);
+
+    // An alert line has its text in the pane and waits for Enter.
+    let (core, fake) = stopped(2);
+    let notice = Notice {
+        shown: NudgeLine {
+            kind: NudgeLineKind::Alert,
+            pane: "p".into(),
+            state: NudgeLineState::Waiting,
+            tries: 1,
+            error: None,
+            at: super::check::rfc3339(T0),
+        },
+        text: "[ghorc] x".into(),
+        count: 1,
+        queued_ms: T0,
+        upto: String::new(),
+        typed: true,
+    };
+    let key = ("engine_idle:vids".to_string(), "s9".to_string());
+    core.lock().unwrap().notices.insert(key, notice);
+    round(&core, &fake, T0 + FIRST);
+    assert!(fake.calls().is_empty(), "an alert line");
+}
+
+#[test]
+fn a_report_that_comes_while_the_line_goes_is_not_written_over() {
+    /// The worker says `done` as the Enter is pressed.
+    struct Reporting<'a>(&'a Tested, Fake);
+    impl Herdr for Reporting<'_> {
+        fn call(&self, args: &[&str]) -> std::result::Result<String, String> {
+            let said = self.1.call(args);
+            if args[1] == "send-keys" {
+                say(self.0, T0 + FIRST + SEC, ReportState::Done);
+            }
+            said
+        }
+    }
+    let (core, fake) = stopped(2);
+    round_on(&core, &Reporting(&core, fake), T0 + FIRST);
+    let l = ladder_of(&core).unwrap();
+    assert!(l.closed && l.step == 0, "{l:?}");
+    assert!(events(&core).is_empty());
 }
 
 /// A lead and a worker of one pane, both due by the real clock: the lead has handed over.
@@ -571,14 +626,25 @@ fn a_nudge_and_a_line_of_the_ladder_do_not_share_a_round_in_one_pane() {
     let mut taken = nudged(&core, &fake);
     assert!(taken.contains("p"));
     let before = fake.typed();
+    let mut worker = shown("idle");
+    worker["agent_session"]["value"] = "w1".into();
+    fake.show(worker.clone());
+    // The second line of the nudge still waits for the pane.
+    round(&core, &fake, now);
+    assert_eq!(
+        fake.typed(),
+        before,
+        "into a pane that waits for a second line"
+    );
+    core.lock().unwrap().followups.clear();
     let mut said = BTreeMap::new();
     ladder::pass(&core, &fake, now, &mut taken, &mut said, &|_| {});
-    assert_eq!(fake.typed(), before);
+    assert_eq!(fake.typed(), before, "into a pane typed into in this round");
+    round(&core, &fake, now);
+    assert_eq!(lines(&fake).last(), Some(&text(1)), "nothing else holds it");
 
     // The other way: a line of the ladder waits for its Enter.
     let (core, fake, now) = one_pane(&dir.join("second"));
-    let mut worker = shown("idle");
-    worker["agent_session"]["value"] = "w1".into();
     fake.show(worker);
     *fake.broken.borrow_mut() = Some("pane send-keys");
     round(&core, &fake, now);
