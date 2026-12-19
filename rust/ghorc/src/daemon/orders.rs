@@ -102,6 +102,9 @@ fn list_hash(root: &str, orders: &[Order], review: Option<&[String]>) -> Result<
     allow::sha256(all.to_string().as_bytes())
 }
 
+/// How `ProjectRow::differs` and the alarm name `reactions.review_cmd`.
+pub(super) const REVIEW_DIFFERS: &str = "review_cmd";
+
 /// What the core remembers between rounds; a restart forgets it.
 #[derive(Default)]
 pub(super) struct OrdersState {
@@ -582,19 +585,24 @@ impl<S: Store, E: Executor> Core<S, E> {
         if let Some(cmd) = review
             && self.allowed_review(project, root, cmd)?.is_none()
         {
-            out.push("review_cmd".to_string());
+            out.push(REVIEW_DIFFERS.to_string());
         }
         Ok(out)
     }
 
-    /// The entry of `review_cmd` of `project`, when `cmd` of `root` is what it lists and its
-    /// program has not changed.
+    /// The entry of `review_cmd` of `project`, when `cmd` of `root` is what it lists, its
+    /// program has not changed and nothing was found wrong with it: once it was, only
+    /// `orders_approve` lets it start again.
     pub(super) fn allowed_review(
         &self,
         project: &str,
         root: &str,
         cmd: &[String],
     ) -> Result<Option<AllowedRow>> {
+        let what = REVIEW_DIFFERS;
+        if (self.store.project(project)?).is_some_and(|p| p.differs.iter().any(|d| d == what)) {
+            return Ok(None);
+        }
         let row = self.entry(project, REVIEW)?;
         Ok(row.filter(|r| r.root == root && r.argv == cmd && allow::unchanged(r)))
     }

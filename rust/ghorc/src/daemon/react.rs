@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::check::rfc3339;
 use super::core::{Core, Executor};
 use super::notice::{self, LINE_CHARS, Notice};
-use super::orders::{self, not_listed};
+use super::orders::{self, REVIEW_DIFFERS, not_listed};
 use super::report;
 use super::store::*;
 use crate::hook::{config, paths};
@@ -234,7 +234,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                     && run.rec.outcome.as_ref().is_some_and(not_listed)
                 {
                     let project = head.project.clone();
-                    self.mark_differs(&project, "review_cmd")?;
+                    self.mark_differs(&project, REVIEW_DIFFERS)?;
                     self.store.atomic(|s| {
                         s.delete_run(&project, &run_id)?;
                         s.delete_key(&project, &run_id)
@@ -322,7 +322,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         // failed run: it costs the head no attempt.
         let Some(allowed) = self.allowed_review(&head.project, &found, &cmd)? else {
             head.retry_ms = now + RETRY_MS;
-            return self.mark_differs(&head.project, "review_cmd");
+            return self.mark_differs(&head.project, REVIEW_DIFFERS);
         };
         let mut cmd = match filled(&allowed.argv, head) {
             Ok(cmd) => cmd,
@@ -866,6 +866,14 @@ pub(super) mod tests {
         assert!(told(&core).is_empty());
         let said = changed_alerts(&core);
         assert!(said[0].contains("review_cmd of vids"), "{said:?}");
+        // The listed program still has its hash, and the file is read again: it still waits.
+        let file = dir.join(".claude/ghorc.json");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text + "\n").unwrap();
+        for n in 4..30 {
+            round(&core, &fake, T0 + n * MIN);
+        }
+        assert!(runs(&core).is_empty(), "no start without an approval");
         approve(&mut core.lock().unwrap(), T0 + 30 * MIN);
         round(&core, &fake, T0 + 31 * MIN);
         let again = runs(&core);
