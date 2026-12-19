@@ -75,6 +75,34 @@ pub struct Holds {
     pub idle_starts: std::collections::BTreeMap<String, IdleStarts>,
     /// The sessions of an older build have been looked at (`adopt_sessions`).
     adopted: bool,
+    /// What the flow keeps between passes (protocol 4.16).
+    pub flow: FlowHolds,
+}
+
+/// What the flow of the stages keeps in the holds: the events it has read and the red main
+/// branches of the projects.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlowHolds {
+    /// `seq` of the last event the flow has read; `None` before its first pass, which reads
+    /// nothing of the past.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<u64>,
+    /// By project: the main branch is red.
+    pub main_red: std::collections::BTreeMap<String, MainRed>,
+}
+
+/// The main branch of a project is red since `since_ms`, on `sha`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MainRed {
+    pub sha: String,
+    pub since_ms: u64,
+    /// `failed` facts on this head in a row.
+    pub fails: u32,
+    /// The last event already in `fails`: the pass level counts the facts stored before it ran,
+    /// so their events, read later, do not count again (one failure counts once).
+    #[serde(default)]
+    pub seq: u64,
 }
 
 #[cfg(test)]

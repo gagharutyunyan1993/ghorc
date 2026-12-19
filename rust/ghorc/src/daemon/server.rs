@@ -460,6 +460,9 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
                     if let Err(e) = c.run_orders(now) {
                         say(&format!("orders failed: {e}"));
                     }
+                    if let Err(e) = c.run_flow(now) {
+                        say(&format!("flow failed: {e}"));
+                    }
                     c.lines.drain(..).for_each(|line| say(&line));
                     if let Err(e) = alarm.step(&mut c, now, &say) {
                         say(&format!("alarm step failed: {e}"));

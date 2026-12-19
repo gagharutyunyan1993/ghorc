@@ -66,11 +66,12 @@ fn command_rules(
         .and_then(Value::as_str)?;
     // O16: a subagent (agent_id) or a daemon attempt (GHORC_RUN_ID); GHORC_ROLE is read below
     let sub = truthy(input.get("agent_id")) || var("GHORC_RUN_ID").is_some_and(|v| !v.is_empty());
-    // `ghorc clear` is refused to `GHORC_ROLE=worker`; approving orders to any role but the lead.
+    // `ghorc clear` is refused to `GHORC_ROLE=worker`; approving orders (and changing the flow)
+    // to any role but the lead.
     let worker = var("GHORC_ROLE").is_some_and(|v| v == "worker");
     let approving = var("GHORC_ROLE")
         .is_some_and(|r| !matches!(r.trim().to_ascii_lowercase().as_str(), "" | "lead"))
-        && (text.contains("approve") || text.contains("alarm"));
+        && (text.contains("approve") || text.contains("alarm") || text.contains("flow"));
     let git = shell::git_guard(cfg);
     let git_text = git.is_some() && shell::may_be_git(text);
     if !sub && !worker && !approving && cfg.invalid.is_none() && !git_text {
@@ -216,6 +217,9 @@ mod tests {
             "cd x && ghorc.exe orders_approve --project vids",
             "ghorc alarm test --project vids --notify",
             "ghorc.exe alarm_test --project vids",
+            "ghorc flow set vids pkg-1 --stage review",
+            "ghorc flow mode vids act",
+            "ghorc.exe --json flow_edit --args e.json",
         ] {
             assert!(call("worker", "", text), "{text}");
             assert!(call("lead", "a1", text), "a subagent: {text}");
@@ -223,6 +227,10 @@ mod tests {
             assert!(!call("", "", text), "{text}");
         }
         assert!(!call("worker", "", "ghorc orders"), "a read");
+        assert!(
+            !call("worker", "", "ghorc flow journal vids --diff"),
+            "a read"
+        );
         assert!(!call("worker", "", "git log --grep approve"));
     }
 

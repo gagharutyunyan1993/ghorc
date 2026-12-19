@@ -1,5 +1,43 @@
 # Changelog
 
+## 2.3.0 - 2026-12-19
+
+### Added
+- The flow of the stages (protocol 4.16), first night in the shadow: a project describes the stages of its items and
+  the moves between them as a formula (`flow` in `.claude/ghorc.json`), read strictly and approved with the orders
+  (`flow` joins `list_hash`; the list gets `flow:<command>` and `flow:probe:<name>`). The service moves items by facts
+  only (the result of the step, the `ci` and `review` facts of the current head, a new head, the time of a stage) and
+  starts nothing but the probes: what would start is a step `would` and a line of the journal. A step has one key
+  `<project>|<item>:<stage>:<sha>:<attempt>`, written before its run, so a restart repeats nothing.
+- Probes: project commands that bring facts and items in a result file (`GHORC_RESULT`, in the home of the service):
+  at most 16 KiB, strict JSON, unknown fields refused; nothing of it reaches a command line or a pane.
+- A red main branch (a `failed` `ci` fact on its head) holds the commands with `gate: "main_green"`; after two
+  failures in a row on the same head `on_main_red` would start. `passed` on the head of main clears it, on a newer
+  head or on the red one (a pipeline run again); each pass also reads the last `ci` of the head of main, so a missed
+  event heals. One failure counts once, whether the pass or its event saw it first. `on_main_red` and `decider` may not name a `paid` command.
+- A line whose value is not known yet (`{sha}` before a head is seen) waits for it (`wait_reason` `head`); a line
+  with `{cause}` and no cause asks for a decision (`no_cause`): the cause is set on entering the stage, never later;
+  a value that breaks its rule asks too (`bad_line`). A step that succeeded with no
+  result word fails with the cause `no_result`.
+- A probe taken out of the formula, or whose whole `flow` section went (also in a project with no item), is closed
+  when its run ends: its result file is removed unread. The result file
+  is opened first (a link itself, never followed) and the open handle is checked. `flow` replies carry at most 200
+  items (`truncated`), and `flow journal --diff` looks through the newest 5 000 lines of the project.
+- The limit of the subscription holds what uses `claude`; time held does not count for the stage.
+- `ghorc flow [P]`, `flow show|journal [--diff]|check`, `flow add|set|driver|mode` (the lead and the owner's console;
+  `mode act` is refused until 2.3.1), `status.flow`, limit `flow` 0/1 (default 1).
+- Tables `flow_items`, `flow_steps`, `flow_journal`, `flow_cards`, `flow_claims` (the schema version stays 1: 2.2.1
+  opens the database and reads none of them).
+
+### Changed
+- A fact of a probe neither opens nor closes the gate of `review_cmd`: a head it moves keeps the owner of the branch
+  but starts no review until a fact without a source tells of it, and its `ci` is kept apart from the owner's, which
+  is the one the gate reads. A probe does not change whether a head is a draft: in the shadow the probes are the only
+  processes of the flow.
+- `.claude/ghorc.json` longer than 1 MiB is not read at all (orders, flow, `review_cmd`); its length is checked on
+  the open file before the read.
+- The refusal of a command to an attempt lists every read, `flow` among them.
+
 ## 2.2.2 - 2026-12-19
 
 ### Added
@@ -8,7 +46,7 @@
   check --base REF` tells a CI job on the same machine whether a receipt counts (exit 0 and one line; 1 it does not;
   2 cannot be judged), so it need not run the tests again. `ghorc receipts` lists them. Reading needs no pipe and no
   administrator rights; only an elevated client that is not a process of an attempt writes through the pipe. Kept 14
-  days, at most 1000 commits per project (protocol 4.16, engine guide 11). A seatbelt, not a security boundary.
+  days, at most 1000 commits per project (protocol 4.17, engine guide 11). A seatbelt, not a security boundary.
 - Receipt policy: `ghorc receipt policy set|show` keeps in the service, not in the branch, the globs of the files a
   receipt never covers. A receipt does not count without a policy, when the commit touches such a file or a file the
   base changed too, when it changes nothing against the base, or without `--tests-from-diff`.

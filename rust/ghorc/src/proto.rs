@@ -21,6 +21,8 @@ pub const PROTO: u32 = 1;
 pub const PIPE_PREFIX: &str = r"\\.\pipe\ghorc-";
 /// Overrides the full pipe name (development and tests).
 pub const ENV_PIPE: &str = "GHORC_PIPE";
+/// The file a run of a flow writes its result to (section 4.16); set by the service only.
+pub const ENV_RESULT: &str = "GHORC_RESULT";
 /// Overrides the state directory (default `%LOCALAPPDATA%\ghorc\`).
 pub const ENV_HOME: &str = "GHORC_HOME";
 /// Largest frame in bytes, newline included.
@@ -236,6 +238,8 @@ pub enum Command {
     OrderRun(OrderRunArgs),
     OrdersApprove(OrdersApproveArgs),
     AlarmTest(AlarmTestArgs),
+    Flow(FlowArgs),
+    FlowEdit(FlowEditArgs),
     ReceiptPut(ReceiptPutArgs),
     ReceiptPolicy(ReceiptPolicyArgs),
 }
@@ -262,7 +266,7 @@ impl std::fmt::Display for CommandError {
 
 impl Command {
     /// Wire names of the commands of this version.
-    pub const NAMES: [&'static str; 29] = [
+    pub const NAMES: [&'static str; 31] = [
         "hello",
         "submit",
         "get",
@@ -290,12 +294,14 @@ impl Command {
         "order_run",
         "orders_approve",
         "alarm_test",
+        "flow",
+        "flow_edit",
         "receipt_put",
         "receipt_policy",
     ];
 
     /// The commands that change nothing; `reports` with `take` is not one of them.
-    pub const READS: [&str; 10] = [
+    pub const READS: [&str; 11] = [
         "hello",
         "get",
         "list",
@@ -306,6 +312,7 @@ impl Command {
         "reports",
         "fact_show",
         "orders",
+        "flow",
     ];
 
     /// Wire name of the command.
@@ -338,6 +345,8 @@ impl Command {
             Command::OrderRun(_) => "order_run",
             Command::OrdersApprove(_) => "orders_approve",
             Command::AlarmTest(_) => "alarm_test",
+            Command::Flow(_) => "flow",
+            Command::FlowEdit(_) => "flow_edit",
             Command::ReceiptPut(_) => "receipt_put",
             Command::ReceiptPolicy(_) => "receipt_policy",
         }
@@ -1082,7 +1091,7 @@ pub struct DrainResult {
 // ---------------------------------------------------------------- limits
 
 /// The limits of the service that can be changed while it runs.
-pub const LIMITS: [&str; 10] = [
+pub const LIMITS: [&str; 11] = [
     "slots",
     "heavy_slots",
     "project_limit",
@@ -1093,6 +1102,7 @@ pub const LIMITS: [&str; 10] = [
     "ladder",
     "ladder_max",
     "run_reports",
+    "flow",
 ];
 /// Largest `slots`.
 pub const SLOTS_MAX: u32 = 256;
@@ -1376,6 +1386,9 @@ pub struct StatusResult {
     /// The limit episode, while it is open (section 4.12).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episode: Option<EpisodeInfo>,
+    /// The flow of the stages, when a project has one or an item is kept (section 4.16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<FlowStatus>,
     /// `true`: more sessions, alerts, heavy holders or nudge lines exist than are shown (the
     /// caps of section 4.4). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1669,6 +1682,96 @@ pub struct OrderRunArgs {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OrderRunResult {
     pub run_id: String,
+}
+
+// ---------------------------------------------------------------- flow, flow_edit
+
+/// What `flow` shows (section 4.16); reads only.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct FlowArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    /// `items` (the default), `show`, `journal`, `diff` or `check`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    /// Lines of `journal` and `diff`: 50 when absent, at most 500.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// A change the lead or the owner makes to the flow of a project (section 4.16).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct FlowEditArgs {
+    pub project: String,
+    /// `add`, `set`, `driver` or `mode`.
+    pub op: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// Of `set`: `active`, `done` or `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// `lead` or `controller`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    /// `shadow` or `act`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+/// One item of a flow, as `status` and `flow` show it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowItemInfo {
+    pub project: String,
+    pub item: String,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha: Option<String>,
+    pub attempt: u32,
+    pub driver: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_reason: Option<String>,
+    /// When it entered its stage.
+    pub since: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowProjectInfo {
+    pub project: String,
+    /// `shadow` or `act`.
+    pub mode: String,
+    /// Since when the main branch is red.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_red: Option<String>,
+    pub cards_open: u32,
+    /// The formula is not approved as it is, or is refused: nothing of it acts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits: Option<String>,
+}
+
+/// `status.flow` (section 4.16).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowStatus {
+    /// The limit `flow`: 0 off, 1 the shadow at most.
+    pub limit: u64,
+    pub projects: Vec<FlowProjectInfo>,
+    /// At most 32.
+    pub items: Vec<FlowItemInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
 }
 
 // ---------------------------------------------------------------- alarm_test

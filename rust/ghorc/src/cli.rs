@@ -14,7 +14,7 @@ use crate::proto::{
 use crate::transport;
 
 /// Flags that fill one field of `args`: (flag, field, is a number).
-const FIELD_FLAGS: [(&str, &str, bool); 25] = [
+const FIELD_FLAGS: [(&str, &str, bool); 28] = [
     ("--expect", "expect", false),
     ("--project", "project", false),
     ("--run-id", "run_id", false),
@@ -40,6 +40,9 @@ const FIELD_FLAGS: [(&str, &str, bool); 25] = [
     ("--url", "url", false),
     ("--log-file", "log_file", false),
     ("--owner-title", "owner_title", false),
+    ("--item", "item", false),
+    ("--stage", "stage", false),
+    ("--label", "label", false),
 ];
 
 const USAGE: &str = "usage: ghorc <cmd> [--json] [--args FILE|-] [--project P] [--run-id R] \
@@ -53,6 +56,10 @@ orders of projects: orders [--project P] | order run PROJECT NAME | orders appro
 lead or the owner's console)\n\
 a test line into the panes of the lead: alarm test --project P [--notify] (the lead or the \
 owner's console)\n\
+the flow of the stages: flow [--project P] | flow show P ITEM | flow journal P [--diff] [--item I] \
+[--limit N] | flow check P | flow add P ITEM BRANCH [--stage S] [--label L] | flow set P ITEM \
+[--stage S] [--state active|done|failed] | flow driver P ITEM lead|controller | flow mode P shadow|act \
+(the changes: the lead or the owner's console)\n\
 facts of a project: fact --project P --branch B --head-sha S --kind ci|review --state X \
 [--check C --url U --log-file F --owner-title T --draft] | fact show ID\n\
 reports of workers: report --state checkpoint|needs_input|stuck|blocked|done|waiting --text T | \
@@ -187,6 +194,7 @@ fn refused_here(cmd: &str, var: &dyn Fn(&str) -> Option<String>) -> Option<Strin
     let what = match cmd {
         "orders_approve" => "orders approve",
         "alarm_test" => "alarm test",
+        "flow_edit" => "a change of the flow",
         _ => return None,
     };
     (!matches!(role.as_str(), "" | "lead"))
@@ -371,7 +379,9 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
     let (joined, shows) = (String::from("wake_done"), String::from("fact_show"));
     let (orders, approve) = (String::from("order_run"), String::from("orders_approve"));
     let alarm = String::from("alarm_test");
+    let (flow, edit) = (String::from("flow"), String::from("flow_edit"));
     let mut shown = Vec::new();
+    let mut owned: Vec<String>;
     let cmd = match (cmd.as_str(), rest.split_first()) {
         ("wake", Some((done, after))) if done == "done" => {
             rest = after;
@@ -395,6 +405,75 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
         ("alarm", Some((word, after))) if word == "test" => {
             rest = after;
             &alarm
+        }
+        ("flow", Some((word, after))) if !word.starts_with("--") => {
+            // `--diff` turns `journal` into `diff`.
+            let diff = after.iter().any(|a| a == "--diff");
+            owned = after.iter().filter(|a| *a != "--diff").cloned().collect();
+            let (cmd, fields): (&String, Vec<(&'static str, Value)>) =
+                match (word.as_str(), &owned[..]) {
+                    ("show", [p, i, ..]) => (
+                        &flow,
+                        vec![
+                            ("view", json!("show")),
+                            ("project", json!(p)),
+                            ("item", json!(i)),
+                        ],
+                    ),
+                    ("journal", [p, ..]) => {
+                        let view = if diff { "diff" } else { "journal" };
+                        (&flow, vec![("view", json!(view)), ("project", json!(p))])
+                    }
+                    ("check", [p, ..]) => {
+                        (&flow, vec![("view", json!("check")), ("project", json!(p))])
+                    }
+                    ("add", [p, i, b, ..]) => (
+                        &edit,
+                        vec![
+                            ("op", json!("add")),
+                            ("project", json!(p)),
+                            ("item", json!(i)),
+                            ("branch", json!(b)),
+                        ],
+                    ),
+                    ("set", [p, i, ..]) => (
+                        &edit,
+                        vec![
+                            ("op", json!("set")),
+                            ("project", json!(p)),
+                            ("item", json!(i)),
+                        ],
+                    ),
+                    ("driver", [p, i, d, ..]) => (
+                        &edit,
+                        vec![
+                            ("op", json!("driver")),
+                            ("project", json!(p)),
+                            ("item", json!(i)),
+                            ("driver", json!(d)),
+                        ],
+                    ),
+                    ("mode", [p, m, ..]) => (
+                        &edit,
+                        vec![
+                            ("op", json!("mode")),
+                            ("project", json!(p)),
+                            ("mode", json!(m)),
+                        ],
+                    ),
+                    _ => return Err(format!("flow {word}: see the usage of flow")),
+                };
+            let used = match word.as_str() {
+                "add" | "driver" => 3,
+                "show" | "set" | "mode" => 2,
+                _ => 1,
+            };
+            if diff && word != "journal" {
+                return Err("--diff goes with flow journal".into());
+            }
+            owned.drain(..used);
+            (shown, rest) = (fields, &owned[..]);
+            cmd
         }
         ("orders", Some((word, after))) if word == "approve" => {
             let (project, after) = after

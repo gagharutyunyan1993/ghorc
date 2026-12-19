@@ -1,0 +1,10 @@
+{
+  "proto": 1,
+  "id": "c-0031",
+  "cmd": "flow",
+  "args": {
+    "project": "demo",
+    "view": "diff",
+    "limit": 50
+  }
+}

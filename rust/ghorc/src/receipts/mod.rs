@@ -1,4 +1,4 @@
-//! Check receipts (`docs/v2/engine-guide.md` §11; protocol 4.16): the record
+//! Check receipts (`docs/v2/engine-guide.md` §11; protocol 4.17): the record
 //! of one local check of one commit. The service alone writes them (`receipt_put`, through the
 //! pipe), below its state directory, readable by Users; `ghorc receipt check` and
 //! `ghorc receipts` read the files themselves, without the pipe and without elevation.

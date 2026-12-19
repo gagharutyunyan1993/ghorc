@@ -758,6 +758,9 @@ fn an_approval_by_hash_is_dropped_at_the_first_look_and_says_so() {
         approved: Some("0".repeat(64)),
         changed: false,
         differs: Vec::new(),
+        flow_hash: None,
+        flow_mode: None,
+        flow_probes: Default::default(),
     };
     c.store.atomic(|s| s.put_project(&row)).unwrap();
     c.run_orders(T0).unwrap();
@@ -978,5 +981,25 @@ fn an_approval_with_expect_takes_only_the_orders_that_were_read() {
     let done = ask(&mut c, T0 + MIN, "orders_approve", approval(&hash));
     assert_eq!(done["ok"], true, "{done}");
     assert_eq!(c.store.allowed_rows().unwrap().len(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A `ghorc.json` past the cap is not read at all: neither its orders nor its flow.
+#[test]
+fn a_config_file_past_the_cap_is_not_read() {
+    let dir = std::env::temp_dir().join(format!("ghorc-cfgcap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("ghorc.json");
+    let pad = "x".repeat(CONFIG_MAX_BYTES as usize);
+    let text = json!({ "orders": [], "pad": pad }).to_string();
+    std::fs::write(&file, &text).unwrap();
+    let Err(why) = parse_file(&file) else {
+        panic!("a file past the cap was read");
+    };
+    assert!(why.contains("longer than"), "{why}");
+    let why = flow::parse_file(&file).expect_err("refused");
+    assert!(why.contains("longer than"), "{why}");
+    std::fs::write(&file, r#"{"orders": []}"#).unwrap();
+    assert!(parse_file(&file).is_ok());
     std::fs::remove_dir_all(&dir).unwrap();
 }

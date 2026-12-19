@@ -154,6 +154,15 @@ project with `test` and `test:full` gets `test:full` proposed even when `npm tes
   programs on the machine `PATH` (not the account's), so give a program installed in your profile by its full path. The approval fixes the command line, not
   the script it starts: whoever can edit that script changes what runs.
 
+### flow
+- `flow` (absent): the stages of the project's items and the moves between them, as a formula (protocol 4.16; how to
+  write one: `docs/v2/engine-guide.md`, section 11). Read only from the main checkout's `.claude/ghorc.json`, strictly:
+  an unknown field or word, or a number out of bounds, refuses the whole formula (`ghorc flow check <project>` says
+  why); a file with a `flow` is at most 64 KiB. It is approved with the orders (`ghorc orders approve <project>
+  --expect <list_hash>`); its commands run without a shell, from the approved list only. In 2.3.0 the flow is a shadow:
+  the service starts only the `probes` and writes every decision to the journal (`ghorc flow journal <project>
+  [--diff]`); a command with `paid: true` is never started.
+
 ### ladder, ladder_max
 Not keys of `ghorc.json`: settings of the ghorc service on this machine, set with `ghorc config set NAME VALUE` and
 shown by `ghorc config` (protocol 4.8).
@@ -170,8 +179,13 @@ Not a key of `ghorc.json`: a setting of the service, as `ladder`.
 - `run_reports` (1, 0 or 1): the service reports the end of an attempt with `uses: ["claude"]` or `submit --report` to
   the lead of the project (protocol 4.10). 0 off.
 
+### flow (setting of the service)
+Not a key of `ghorc.json`: a setting of the service, as `ladder`.
+- `flow` (1, 0 or 1): the flow of the stages (protocol 4.16). 0 off (no probe, no decision); 1 the shadow. `act` comes
+  with 2.3.1.
+
 ### Check receipts and heavy priority
-Not keys of `ghorc.json`: commands of the ghorc service (protocol 4.16, engine guide 11). No setting switches them.
+Not keys of `ghorc.json`: commands of the ghorc service (protocol 4.17, engine guide 11). No setting switches them.
 - `ghorc receipt put ... --tests-from-diff` records that a local check of a commit passed or failed;
   `ghorc receipt check ... --base REF [--repo DIR]` answers whether a receipt counts for the commit (exit 0 yes, 1 no,
   2 cannot be judged). `check` and `ghorc receipts` need neither administrator rights nor a running service; `check`
