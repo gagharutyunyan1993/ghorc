@@ -6,7 +6,9 @@
 - `ghorc install --migrate-from OLD_HOME` copies the database (after a checkpoint), `runs\` and the logs of the state
   directory of 2.1; the old one is left as it is. It prints the settings it takes on trust, carries over no unfinished
   attempt, no listed command and no `differs` mark, refuses a reparse point, and prints the line to replace in the hooks
-  of `~\.claude\settings.json` (it does not change that file).
+  of `~\.claude\settings.json` (it does not change that file). The old database is not taken as a file: a new one is
+  made and the rows are written into it; a table, index, trigger or view outside the schema refuses the whole, and
+  rows whose key is not the one of their data are left out and counted.
 - `ghorc install` registers a third task `<prefix>-window` (at logon, highest rights, `ghorc-app.exe --tray`); `ghorc
   update --relaunch-window` runs that task instead of starting the window itself.
 - `ghorc install --herdr PATH` (default: `herdr.exe` of the PATH of the administrator terminal) copies the herdr client
@@ -27,7 +29,9 @@
   writes no `Run` entry and removes the old one.
 - The window runs elevated, keeps its log and WebView2 data in the state directory, and its update button copies the
   command for an administrator terminal instead of running it. The tray item "start with Windows" is gone: the task
-  `ghorc-window` starts the window.
+  `ghorc-window` starts the window. It does not read `GHORC_PIPE`.
+- The uninstaller removes no folder of the user profile, also with "delete the application data": the window profile
+  of 2.1 stays (docs/v2/update.md says how to remove it).
 - A command of `orders` or `review_cmd` that differed stays stopped until `ghorc orders approve P`, though the file says
   the approved line again or the service restarts.
 - The service runs with the highest rights: tasks `ghorc-daemon` and `ghorc-check` have `RunLevel HighestAvailable`, their
