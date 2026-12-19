@@ -42,8 +42,14 @@ const ACK_ID_MAX: usize = 256;
 /// Answers to gates of one poll, and the taps of it that are answered back.
 const ANSWERS_MAX: usize = 20;
 const TAPS_ANSWERED_MAX: usize = 5;
-const ALLOW_BUTTON: &str = "Разрешить один раз";
-const DENY_BUTTON: &str = "Отказать";
+/// The labels of the buttons of a gate, which are not English, one `<key>=<text>` each.
+const WORDS: &str = include_str!("notify.ru.txt");
+
+fn word(key: &str) -> &'static str {
+    (WORDS.lines())
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+        .unwrap_or_default()
+}
 
 type Failure = (i32, String);
 
@@ -132,8 +138,8 @@ fn buttons(alert: &Value) -> Option<String> {
     let id = alert["id"].as_str().filter(|id| is_id(id))?;
     (alert["kind"] == "gate").then(|| {
         serde_json::json!({"inline_keyboard": [[
-            {"text": ALLOW_BUTTON, "callback_data": format!("gate:allow:{id}")},
-            {"text": DENY_BUTTON, "callback_data": format!("gate:deny:{id}")},
+            {"text": word("allow"), "callback_data": format!("gate:allow:{id}")},
+            {"text": word("deny"), "callback_data": format!("gate:deny:{id}")},
         ]]})
         .to_string()
     })
@@ -454,6 +460,13 @@ mod tests {
     }
 
     #[test]
+    fn both_buttons_have_a_label_in_the_file() {
+        for key in ["allow", "deny"] {
+            assert!(!word(key).is_empty(), "no {key} line in notify.ru.txt");
+        }
+    }
+
+    #[test]
     fn an_ask_of_a_gate_has_its_words_and_two_buttons() {
         let ask = serde_json::json!({"kind": "gate", "id": "abcde12345", "project": "p",
             "gate": "ci-retry", "subject": "job 1", "reason": "the runner died"});
@@ -465,9 +478,9 @@ mod tests {
         );
         let keys: Value = serde_json::from_str(&buttons(&ask).unwrap()).unwrap();
         let row = &keys["inline_keyboard"][0];
-        assert_eq!(row[0]["text"], "Разрешить один раз");
+        assert_eq!(row[0]["text"], word("allow"));
         assert_eq!(row[0]["callback_data"], "gate:allow:abcde12345");
-        assert_eq!(row[1]["text"], "Отказать");
+        assert_eq!(row[1]["text"], word("deny"));
         assert_eq!(row[1]["callback_data"], "gate:deny:abcde12345");
         let cfg = config("http://x", "T0KEN-1", "42", &text, buttons(&ask).as_deref());
         assert!(cfg.contains("data-urlencode = \"reply_markup={"), "{cfg}");

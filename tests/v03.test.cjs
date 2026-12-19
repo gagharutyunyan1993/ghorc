@@ -200,6 +200,7 @@ const CYRILLIC_ALLOWED = [
   /^rust\/ghorc-app\/ui\/strings\.ru\.json:/, // the string table of the window, permanent
   /^rust\/ghorc\/src\/daemon\/nudge\.ru\.txt:/, // the two lines the nudge types into a lead, permanent
   /^rust\/ghorc\/src\/daemon\/watch\.ru\.txt:/, // the line about alarms that are not delivered, permanent
+  /^rust\/ghorc\/src\/notify\.ru\.txt:/, // the labels of the two Telegram buttons of a gate, permanent
   /^docs\/release-2\.0\/README\.md:/, // the README of the release, in two languages, permanent
   /^[^:]+\.ico:\d+:/, // binary icons: their bytes can read as Cyrillic
   /^rust\/ghorc-app\/icons\/logo\.png:\d+:/, // the README picture, binary as well

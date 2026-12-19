@@ -28,7 +28,7 @@ Not released alone: shipped in 2.3.3.
 
 ### Added
 - Owner gates answered from the phone (protocol 4.19). `ghorc gate ask --project P --gate G --subject S [--reason R]`
-  sends the owner one Telegram message with the buttons «Разрешить один раз» and «Отказать»; `allow <id>` /
+  sends the owner one Telegram message with two buttons (Allow once, Refuse; the labels are Russian); `allow <id>` /
   `deny <id>` may be typed instead. Only the stored private chat, tapped or written by that user, is heard.
 - A grant opens one gate and subject of one project, once, within 30 min of the tap. `ghorc gate take` exits 0 and
   uses it, 1 when there is none, 2 when it cannot tell.
