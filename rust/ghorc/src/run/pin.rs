@@ -15,7 +15,7 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_SHARE_READ, GetFileInformationByHandle,
-    GetFinalPathNameByHandleW, VOLUME_NAME_NONE,
+    GetFinalPathNameByHandleW, VOLUME_NAME_DOS, VOLUME_NAME_NONE,
 };
 
 /// `StartError::message` of a listed program that is not the listed file any more.
@@ -87,8 +87,8 @@ fn is_exe(name: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
 }
 
-/// The name the file system gives the open file, without its volume.
-fn final_name(file: &File) -> io::Result<String> {
+/// The name the file system gives the open file, its volume said as `volume` asks.
+fn final_name(file: &File, volume: u32) -> io::Result<String> {
     let mut buf = vec![0u16; 32 * 1024];
     // SAFETY: a valid handle and a buffer given with its own length.
     let n = unsafe {
@@ -96,7 +96,7 @@ fn final_name(file: &File) -> io::Result<String> {
             file.as_raw_handle() as HANDLE,
             buf.as_mut_ptr(),
             buf.len() as u32,
-            VOLUME_NAME_NONE,
+            volume,
         )
     } as usize;
     match n {
@@ -107,7 +107,16 @@ fn final_name(file: &File) -> io::Result<String> {
 }
 
 fn named_exe(path: &Path, file: &File) -> bool {
-    plain_name(path) && final_name(file).is_ok_and(|n| is_exe(Path::new(&n)))
+    plain_name(path) && final_name(file, VOLUME_NAME_NONE).is_ok_and(|n| is_exe(Path::new(&n)))
+}
+
+/// `path` in lower case without the `\\?\` in front.
+fn bare_path(path: &str) -> String {
+    let path = path.to_lowercase();
+    match path.strip_prefix(r"\\?\unc\") {
+        Some(share) => format!(r"\\{share}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(&path).to_string(),
+    }
 }
 
 /// Whether `path` is an `.exe`, as written and as the file system names it. A file that cannot
@@ -149,13 +158,16 @@ impl Held {
         listed.then_some(Held(file))
     }
 
-    /// Whether the file at `image` is this very file.
+    /// Whether the file at `image` is this very file, under the very name it is held by: the
+    /// identity alone passes a hard link to it put at the path of the program that did start.
     pub(super) fn is(&self, image: &Path) -> bool {
         let other = OpenOptions::new().access_mode(0).open(image);
-        match (identity(&self.0), other.and_then(|f| identity(&f))) {
-            (Ok(mine), Ok(theirs)) => mine == theirs,
-            _ => false,
-        }
+        let same_file = matches!(
+            (identity(&self.0), other.and_then(|f| identity(&f))),
+            (Ok(mine), Ok(theirs)) if mine == theirs
+        );
+        let image = bare_path(&image.to_string_lossy());
+        same_file && final_name(&self.0, VOLUME_NAME_DOS).is_ok_and(|n| bare_path(&n) == image)
     }
 }
 
@@ -224,6 +236,57 @@ mod tests {
         drop(held);
         OpenOptions::new().write(true).open(&exe).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn another_path_to_the_held_file_is_not_the_held_file() {
+        let (dir, exe, hash) = tool("link");
+        let link = dir.join("link.exe");
+        std::fs::hard_link(&exe, &link).unwrap();
+        let held = Held::open(&exe, &hash).expect("the listed file");
+        assert!(held.is(&exe));
+        let upper = exe.display().to_string().to_uppercase();
+        assert!(held.is(Path::new(&upper)), "the case of letters does not count");
+        assert!(!held.is(&link), "one file, another path");
+        drop(held);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The image of a started process is compared by its path: a way through a junction or a
+    /// short name to the listed file must still start.
+    #[test]
+    fn a_listed_program_starts_by_another_way_of_writing_its_path() {
+        let (dir, exe, hash) = tool("way");
+        let real = dir.join("a folder with a long name");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::rename(&exe, real.join("tool.exe")).unwrap();
+        let junction = dir.join("junction");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&junction, &real])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let ways = [junction.join("tool.exe"), short_name(&real.join("tool.exe"))];
+        for way in ways {
+            let spec = spec(&dir, &way);
+            let run = run::start_pinned(&spec, &hash, Hooks::default())
+                .unwrap_or_else(|e| panic!("{}: {}", way.display(), e.message));
+            assert_eq!(run.wait().outcome, Some(Outcome::Succeeded));
+        }
+        std::fs::remove_dir(&junction).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `path` with its 8.3 names; itself on a volume that makes none.
+    fn short_name(path: &Path) -> PathBuf {
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let wide = crate::pipe::wide(&path.to_string_lossy());
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: a NUL-terminated name and a buffer given with its own length.
+        let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        assert!(n > 0 && (n as usize) < buf.len());
+        PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]))
     }
 
     #[test]
