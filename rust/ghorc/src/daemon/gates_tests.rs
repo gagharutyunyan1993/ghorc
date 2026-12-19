@@ -124,6 +124,14 @@ fn poll<S: Store>(c: &mut Tested<S>, now: u64, updates: &[Value]) {
     c.gate_answers(now, now, &polled.answers).unwrap();
 }
 
+/// The kinds of the events so far, in their order.
+fn kinds<S: Store>(c: &mut Tested<S>, now: u64) -> Vec<String> {
+    let events = ok(c, now, "events", json!({"after": 0}));
+    (events["events"].as_array().unwrap().iter())
+        .map(|e| e["kind"].as_str().unwrap().to_string())
+        .collect()
+}
+
 #[test]
 fn only_the_owner_in_the_owners_chat_answers() {
     let (_dir, mut c) = core();
@@ -173,6 +181,10 @@ fn a_typed_answer_counts_as_a_button_does_and_a_deny_refuses() {
         (Some(false), Some("refused"))
     );
     assert_eq!(c.outbox.len(), 2);
+    assert_eq!(
+        kinds(&mut c, T0 + 17 * SEC),
+        ["gate_asked", "gate_asked", "gate_granted", "gate_refused"]
+    );
 }
 
 #[test]
@@ -223,11 +235,10 @@ fn a_grant_lasts_30_min_from_the_earliest_moment_of_the_tap() {
     let out = ok(&mut c, until, "gate_take", triple("p", "g", "s"));
     assert_eq!(out["taken"], false, "{out}");
     assert_eq!(out["ask"]["state"], "expired", "{out}");
-    let events = ok(&mut c, until, "events", json!({"after": 0}));
-    let kinds: Vec<&str> = (events["events"].as_array().unwrap().iter())
-        .map(|e| e["kind"].as_str().unwrap())
-        .collect();
-    assert_eq!(kinds, ["gate_asked", "gate_granted", "gate_expired"]);
+    assert_eq!(
+        kinds(&mut c, until),
+        ["gate_asked", "gate_granted", "gate_expired"]
+    );
 }
 
 #[test]
@@ -250,6 +261,10 @@ fn a_grant_is_used_once() {
         &[tap(OWNER, OWNER, &format!("gate:allow:{id}"))],
     );
     assert_eq!(state(&c, &id), GateState::Used);
+    assert_eq!(
+        kinds(&mut c, T0 + 5 * SEC),
+        ["gate_asked", "gate_granted", "gate_used"]
+    );
 }
 
 #[test]
