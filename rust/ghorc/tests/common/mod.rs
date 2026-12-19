@@ -23,6 +23,8 @@ pub fn dir(name: &str) -> PathBuf {
         .join(format!("{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).expect("test dir");
+    // A service refuses a state directory that the account itself owns (plan 2.2).
+    ghorc::daemon::acl::give_to_administrators(&d).expect("owner of the test dir");
     d
 }
 

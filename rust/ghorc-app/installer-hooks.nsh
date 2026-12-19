@@ -6,20 +6,24 @@
 !include LogicLib.nsh
 !include "${__FILEDIR__}\service-hooks.nsh"
 
-; The template installs into %LOCALAPPDATA%\<productName>, and that is the data directory of the service
-; (GHORC_HOME). The window goes to %LOCALAPPDATA%\Programs\ghorc-app; a directory chosen by the owner
-; stays as chosen.
+; The service runs with the highest rights and only from a folder that administrators alone write, so
+; the installer is for all users (tauri.conf.json `perMachine`) and the directory is fixed: a choice of
+; the owner is put back (`ghorc install` refuses a program outside Program Files anyway).
 !macro GHORC_DIR
-  ${If} $INSTDIR == "$LOCALAPPDATA\ghorc"
-    StrCpy $INSTDIR "$LOCALAPPDATA\Programs\ghorc-app"
-  ${EndIf}
+  StrCpy $INSTDIR "$PROGRAMFILES64\ghorc"
+!macroend
+
+; The window is started by the task `ghorc-window` of `ghorc install`, not by the `Run` entry of an
+; older version: the entry goes.
+!macro GHORC_NO_RUN
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ghorc-app"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "ghorc-app"
 !macroend
 
 ; Everything of the window that is ours. What Windows keeps of its toasts is not: Notifications\Settings
 ; and PushNotifications\Backup stay.
 !macro GHORC_FORGET
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ghorc-app"
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "ghorc-app"
+  !insertmacro GHORC_NO_RUN
   DeleteRegValue HKCU "Software\ghorc\ghorc" ""
   DeleteRegValue HKCU "Software\ghorc\ghorc" "Installer Language"
   DeleteRegKey /ifempty HKCU "Software\ghorc\ghorc"
@@ -27,15 +31,9 @@
   DeleteRegValue HKCU "Software\ghorc\ghorc-app" ""
   DeleteRegKey /ifempty HKCU "Software\ghorc\ghorc-app"
   DeleteRegKey /ifempty HKCU "Software\ghorc"
-  ; The WebView2 processes leave a moment after the window: try for 10 s.
-  ${For} $R9 1 20
-    RMDir /r "$LOCALAPPDATA\dev.ghorc.desktop"
-    ${IfNot} ${FileExists} "$LOCALAPPDATA\dev.ghorc.desktop\*.*"
-      ${ExitFor}
-    ${EndIf}
-    Sleep 500
-  ${Next}
-  RMDir /r "$APPDATA\dev.ghorc.desktop"
+  ; The profile of the window of an older version (%LOCALAPPDATA%\dev.ghorc.desktop) stays: it is
+  ; where a process without elevation writes, and it may be a junction to anywhere, so an elevated
+  ; removal does not go into it (docs/v2/update.md).
 !macroend
 
 ; Before the pages, so that the directory page shows where the files really go.
@@ -62,7 +60,7 @@ FunctionEnd
 
 ; A silent install has no pages and no GhorcGuiInit: the same here.
 !macro NSIS_HOOK_PREINSTALL
-  ${If} $INSTDIR == "$LOCALAPPDATA\ghorc"
+  ${If} $INSTDIR != "$PROGRAMFILES64\ghorc"
     ; SetOutPath has made the default directory: leave it, and remove it only while it is empty.
     SetOutPath $TEMP
     RMDir $INSTDIR
@@ -72,44 +70,18 @@ FunctionEnd
   !insertmacro GHORC_STOP_SERVICE
 !macroend
 
-; A removal takes the tasks of the service with it, and refuses with attempts in flight.
+; A removal takes the tasks of the service with it, and refuses with attempts in flight. "Delete the
+; application data" of the template (the box, or /DELETEAPPDATA) is off: it would remove the profile
+; folders above with the rights of the uninstaller.
 !macro NSIS_HOOK_PREUNINSTALL
+  StrCpy $DeleteAppDataCheckboxState 0
   !insertmacro GHORC_STOP_SERVICE
 !macroend
 
-; The builds that were named ghorc-app have an entry, files and shortcuts of that name. They go, except
-; files in this very directory and files of such a window still running (its entry then stays too).
-Var GhorcOld
+; Nothing is read out of HKCU or the profile to decide what an elevated installer removes, and no
+; folder of the profile is removed: what older builds left there stays.
 !macro NSIS_HOOK_POSTINSTALL
-  ; An autostart entry follows the window: after an update into another directory it names the old exe, and
-  ; the application does not write it again. Without an entry none is made; StartupApproved stays as it is.
-  ReadRegStr $GhorcOld HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ghorc-app"
-  ${If} $GhorcOld != ""
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ghorc-app" '"$INSTDIR\ghorc-app.exe" --tray'
-  ${EndIf}
-
-  ReadRegStr $GhorcOld HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ghorc-app" "InstallLocation"
-  ; Written in quotes. Empty, with or without them: nothing to remove (the paths would name the root).
-  StrCpy $GhorcOld $GhorcOld -1 1
-  ${If} $GhorcOld != ""
-    ${If} $GhorcOld != $INSTDIR
-      Delete "$GhorcOld\ghorc-app.exe"
-      ; A running window keeps its exe: its uninstaller stays with it.
-      ${IfNot} ${FileExists} "$GhorcOld\ghorc-app.exe"
-        Delete "$GhorcOld\uninstall.exe"
-        RMDir "$GhorcOld"
-      ${EndIf}
-    ${EndIf}
-    ${If} $GhorcOld == $INSTDIR
-    ${OrIfNot} ${FileExists} "$GhorcOld\ghorc-app.exe"
-      DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ghorc-app"
-      Delete "$SMPROGRAMS\ghorc-app.lnk"
-      Delete "$DESKTOP\ghorc-app.lnk"
-      DeleteRegValue HKCU "Software\ghorc\ghorc-app" ""
-      DeleteRegValue HKCU "Software\ghorc\ghorc-app" "Installer Language"
-      DeleteRegKey /ifempty HKCU "Software\ghorc\ghorc-app"
-    ${EndIf}
-  ${EndIf}
+  !insertmacro GHORC_NO_RUN
 !macroend
 
 ; An update (`/UPDATE`) keeps everything. So does an uninstaller run from its own directory (`_?=`): that

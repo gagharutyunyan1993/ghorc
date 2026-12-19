@@ -4,7 +4,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { inflateSync } from 'node:zlib';
 import { pixels, SIZES, STATES } from './draw.js';
-import { createTray, view, firstRun, iconSize } from './tray.js';
+import { createTray, view, iconSize } from './tray.js';
 
 const generator = createRequire(import.meta.url)('../../../../scripts/make-app-icons.cjs');
 const strings = JSON.parse(readFileSync(new URL('../strings.ru.json', import.meta.url)));
@@ -13,13 +13,7 @@ function fakes() {
   const log = [];
   // A test may replace a step of the tray to make it slow or fail.
   const hooks = { built: 0 };
-  let on = false;
   let menu;
-  const autostart = {
-    enable: async () => { on = true; log.push('enable'); },
-    disable: async () => { on = false; log.push('disable'); },
-    isEnabled: async () => on,
-  };
   const handle = {
     setIcon: async () => { await hooks.setIcon?.(); log.push('setIcon'); },
     setTooltip: async (text) => { await hooks.setTooltip?.(); log.push(`tooltip ${text}`); },
@@ -34,10 +28,10 @@ function fakes() {
     Image: { new: async (rgba, w) => ({ w }) },
   };
   const tray = createTray({
-    api, autostart, strings, open: () => {}, quit: () => log.push('quit'), look: () => ({ dark: true, scale: 1 }),
+    api, strings, open: () => {}, quit: () => log.push('quit'), look: () => ({ dark: true, scale: 1 }),
   });
   const item = (id) => menu.find((i) => i.id?.startsWith(`${id}-`));
-  return { log, hooks, tray, autostart, item };
+  return { log, hooks, tray, item };
 }
 
 const picture = { icon: 'ok', dots: false, tooltip: 'a', now: 'n', was: null, items: [] };
@@ -58,33 +52,9 @@ test('one tray with the old icon removed first; only changes reach the plugins',
 test('a rebuilt menu has no id of the old one', async () => {
   const { tray, item } = fakes();
   await tray.update(picture);
-  const first = ['open', 'autostart', 'quit'].map((id) => item(id).id);
+  const first = ['open', 'setup', 'quit'].map((id) => item(id).id);
   await tray.update({ ...picture, now: 'm' });
-  assert.ok(['open', 'autostart', 'quit'].every((id, i) => item(id).id !== first[i]));
-});
-
-test('the autostart item switches the entry and the mark', async () => {
-  const { tray, autostart, item } = fakes();
-  await tray.update(picture);
-  assert.equal(item('autostart').checked, false);
-  item('autostart').action();
-  await new Promise((done) => setImmediate(done));
-  assert.equal(await autostart.isEnabled(), true);
-  assert.equal(item('autostart').checked, true);
-});
-
-test('a rebuild asked for while an update runs is not lost', async () => {
-  const { tray, autostart, item, hooks } = fakes();
-  await tray.update(picture);
-  let release;
-  hooks.setTooltip = () => new Promise((done) => { release = done; });
-  const running = tray.update({ ...picture, tooltip: 'b' });
-  await new Promise((done) => setImmediate(done));
-  await autostart.enable();
-  const refreshed = tray.refreshMenu();
-  release();
-  await Promise.all([running, refreshed]);
-  assert.equal(item('autostart').checked, true);
+  assert.ok(['open', 'setup', 'quit'].every((id, i) => item(id).id !== first[i]));
 });
 
 test('a menu that could not be put on the tray is closed', async () => {
@@ -100,16 +70,6 @@ test('a menu that could not be put on the tray is closed', async () => {
   hooks.setIcon = fail;
   await tray.update({ ...picture, icon: 'stall', now: 'm' });
   assert.deepEqual([hooks.built, closed()], [4, 3]);
-});
-
-test('autostart is set at the first start only', async () => {
-  const { autostart, log } = fakes();
-  const store = new Map();
-  const storage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
-  await firstRun(storage, autostart);
-  await autostart.disable();
-  await firstRun(storage, autostart);
-  assert.deepEqual(log, ['enable', 'disable']);
 });
 
 test('icons: every state at every size, distinct, also in high contrast', () => {

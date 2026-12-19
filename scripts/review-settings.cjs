@@ -9,7 +9,7 @@
 //   slug-suffix: <first 8 hex of sha256 of the normalised origin, 00000000 without one>
 //   level: <word>  source: argument|project|user|userConfig|default
 //   verify: each|p0p1  (only when the project file sets review.verify; no line means each)   then zero or more `warning: <text>`
-// The depth comes from review-level.cjs resolveLevel (argument, project, user file for this origin, plugin setting, 'high').
+// The depth comes from review-level.cjs resolveLevel (argument, project, user file for this origin, plugin setting, 'medium').
 // `/ghorc:status` calls the same function (setup.cjs reviewLines), so the status line and the skill agree.
 const crypto = require('node:crypto');
 const config = require('./lib/config.cjs');
@@ -59,7 +59,7 @@ function settings(cwd, opts = {}) {
   if (refused) warnings.push('the origin remote holds credentials or a token: it is not used and not stored');
   const up = 'up' in opts ? opts.up : userPrefs.read();
   const user = origin && up && up.state === 'ok' ? userPrefs.repoDepth(up.data, origin) : null;
-  const r = resolveLevel({ arg: opts.arg, project: rev.level, user, userConfig: opts.userConfig, fallback: 'high' });
+  const r = resolveLevel({ arg: opts.arg, project: rev.level, user, userConfig: opts.userConfig, fallback: 'medium' });
   warnings.push(...r.warnings);
   let verify = null; // unset: no line, the output stays as it was before the key existed
   if (rev.verify !== undefined) {
@@ -117,7 +117,7 @@ const HELP =
   'the raw URL is never printed), slug-suffix (the first 8 hex characters of the sha256 of the normalised origin, 00000000 without one), ' +
   'level (low, medium, high, xhigh or max) and source (argument, project, user, userConfig or default), then verify (each or p0p1, printed only when the project file sets review.verify; no line means each), then warning lines. ' +
   '--arg is the level argument of the command; --userconfig is the raw reviewLevel setting text (a placeholder that was never replaced is a warning ' +
-  'and the next layer answers). The order of the layers: argument, project file (review.level), the user file entry repos.<origin>, the setting, high. ' +
+  'and the next layer answers). The order of the layers: argument, project file (review.level), the user file entry repos.<origin>, the setting, medium. ' +
   '--remember <word> stores that depth for this origin in the user file and prints remembered: <word>, or a warning line when it cannot. ' +
   'Exit 0 whatever the settings; exit 2 with a message on stderr for bad arguments.';
 

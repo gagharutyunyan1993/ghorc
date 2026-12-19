@@ -567,7 +567,8 @@ fn the_stop_event_ends_the_accept_loop() {
         min_free_memory_mib: Some(0),
         max_processes: Some(0),
         max_spawn_ms: Some(0),
-        ..ServerOptions::from_env()
+        home_named: true,
+        ..ServerOptions::defaults()
     };
     let (stop, conns) = (Arc::new(Stop::new().unwrap()), Arc::new(Conns::default()));
     let serving = {
@@ -633,46 +634,35 @@ fn a_service_with_a_home_of_its_own_has_no_default_alarm_command() {
     drop(svc);
 }
 
-/// Without `--home` the default is `ghorc notify telegram`: it ends with 3 in a profile with no
-/// token. `GHORC_HOME` alone names a directory of its own, as `--home` does.
+/// Plan 2.2: the service and its check take their places from the token and the API, never
+/// from the environment, which the account writes without elevation. False values of every
+/// variable that once counted; `doctor` names the state directory and the pipe it would use.
 #[test]
-fn the_default_alarm_command_is_for_the_service_without_a_home_of_its_own() {
-    let profile = dir("svc-default-profile");
-    for (name, named) in [("default", false), ("envhome", true)] {
-        let local = dir(&format!("svc-{name}"));
-        let pipe = pipe_of(name);
-        let mut cmd = Command::new(GHORCD);
-        cmd.args(["--pipe", &pipe, "--min-free-memory-mib", "0"])
-            .env("USERPROFILE", &profile)
-            .env("LOCALAPPDATA", &local)
-            .env_remove("GHORC_HOME")
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if named {
-            cmd.env("GHORC_HOME", local.join("own"));
-        }
-        let svc = Svc {
-            child: cmd.spawn().expect("spawn ghorcd"),
-            pipe: pipe.clone(),
-        };
-        let end = Instant::now() + LONG;
-        while call(&pipe, "hello", json!({})).is_err() {
-            assert!(Instant::now() < end, "never answered");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        if named {
-            missed_alert(&pipe, |_| true);
-            std::thread::sleep(Duration::from_secs(2));
-            let alert = first_alert(&pipe);
-            assert_eq!(alert["kind"], "engine_heartbeat_missed", "{alert}");
-            assert_eq!(alert.get("notified"), None, "{alert}");
-        } else {
-            missed_alert(&pipe, |a| a["notified"]["last_exit_code"] == 3);
-        }
-        drop(svc);
-    }
+fn the_service_reads_no_place_from_the_environment() {
+    let evil = dir("svc-evil");
+    let out = Command::new(GHORCD)
+        .args(["doctor"])
+        .env("GHORC_HOME", evil.join("home"))
+        .env("GHORC_PIPE", r"\\.\pipe\ghorc-evil")
+        .env("LOCALAPPDATA", evil.join("local"))
+        .env("USERPROFILE", evil.join("profile"))
+        .env("USERNAME", "evil")
+        .env("SystemRoot", evil.join("root"))
+        .env("PATH", evil.join("bin"))
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .output()
+        .expect("doctor");
+    let said = String::from_utf8_lossy(&[&out.stdout[..], &out.stderr[..]].concat()).to_string();
+    assert!(!said.contains("evil"), "{said}");
+    let home = ghorc::elev::default_home().unwrap();
+    assert!(said.contains(&home.display().to_string()), "{said}");
+    assert!(said.contains(&ghorc::transport::own_pipe_name()), "{said}");
+    assert_eq!(
+        std::fs::read_dir(&evil).unwrap().count(),
+        0,
+        "nothing made in {evil:?}"
+    );
 }
 
 /// D5 on the real service: a silent engine raises `engine_heartbeat_missed` with every window
@@ -685,7 +675,11 @@ fn a_silent_engine_is_told_to_the_alarm_command_and_the_token_stays_out() {
     let home = dir("svc-alarm");
     let profile = profile("svc-alarm-profile", TOKEN, "-100555");
     let api = Receiver::start(200, Duration::ZERO);
-    let cmd = json!([GHORC, "notify", "telegram", "--api", api.url]).to_string();
+    let secrets = profile.join(".ghorc");
+    let cmd = json!([
+        GHORC, "notify", "telegram", "--api", api.url, "--home", secrets
+    ])
+    .to_string();
     let pipe = pipe_of("alarm");
     let extra = ["--alarm-cmd", &cmd, "--alarm-repeat-s", "5"];
     let env = [("USERPROFILE", profile.to_string_lossy().into_owned())];
@@ -748,7 +742,11 @@ fn a_tell_of_a_lead_goes_to_the_alarm_command() {
     let home = dir("svc-tell");
     let profile = profile("svc-tell-profile", "T0KEN-1:x", "-1");
     let api = Receiver::start(200, Duration::ZERO);
-    let cmd = json!([GHORC, "notify", "telegram", "--api", api.url]).to_string();
+    let secrets = profile.join(".ghorc");
+    let cmd = json!([
+        GHORC, "notify", "telegram", "--api", api.url, "--home", secrets
+    ])
+    .to_string();
     let pipe = pipe_of("tell");
     let env = [("USERPROFILE", profile.to_string_lossy().into_owned())];
     let _svc = start_at(&home, &pipe, &["--alarm-cmd", &cmd], &env);

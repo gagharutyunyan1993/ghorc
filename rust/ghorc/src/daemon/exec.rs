@@ -57,6 +57,8 @@ pub struct Launch {
     pub timeout_s: u64,
     /// No output for this long makes the attempt silent; 0 never does.
     pub silence_s: u64,
+    /// A listed command: the SHA-256 the program file must still have at the start.
+    pub pin: Option<String>,
 }
 
 /// A change of a watched flag of a running attempt (events and alerts are the core's).
@@ -259,8 +261,10 @@ impl Executor {
         };
         let from = std::time::Instant::now();
         // A panic of the start or of `Sink::running` must not leave the key held for good.
-        let started =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.start)(&spec, hooks)));
+        let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &a.pin {
+            Some(hash) => run::start_pinned(&spec, hash, hooks),
+            None => (self.start)(&spec, hooks),
+        }));
         let started = started.unwrap_or_else(|_| {
             Err(StartError {
                 code: StartFailure::CreateFailed,
@@ -556,6 +560,7 @@ mod tests {
             },
             timeout_s: 60,
             silence_s: 0,
+            pin: None,
         };
         let err = ex.launch(launch.clone()).unwrap_err();
         assert_eq!(err.code, StartFailure::CreateFailed);
@@ -608,6 +613,7 @@ mod tests {
             },
             timeout_s: 60,
             silence_s: 0,
+            pin: None,
         })
         .expect("start is Ok once the hook has run");
         let killed = format!(

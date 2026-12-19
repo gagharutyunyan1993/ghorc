@@ -1,5 +1,5 @@
-//! The journal of the window, `ghorc-app.log` in `GHORC_HOME`: the exe has no console. At most two
-//! files of `MAX_BYTES`, the previous one as `ghorc-app.log.1`.
+//! The journal of the window, `ghorc-app.log` in the state directory of the service: the exe has no
+//! console. At most two files of `MAX_BYTES`, the previous one as `ghorc-app.log.1`.
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -11,16 +11,17 @@ use crate::strings;
 const NAME: &str = "ghorc-app.log";
 pub const MAX_BYTES: u64 = 256 * 1024;
 
-/// The state directory of the service: `GHORC_HOME`, else `%LOCALAPPDATA%\ghorc`.
-fn home() -> PathBuf {
-    match std::env::var_os(ghorc::proto::ENV_HOME).filter(|v| !v.is_empty()) {
-        Some(home) => home.into(),
-        None => Path::new(&std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("ghorc"),
-    }
+/// The state directory of the service, `C:\ProgramData\ghorc\<account>`, by API: the window runs
+/// with the highest rights and takes no place from the environment.
+pub fn home() -> Option<PathBuf> {
+    ghorc::elev::default_home().ok()
 }
 
 pub fn write(line: &str) {
-    write_to(&home(), line);
+    // `install` makes the home; made here it would take the open access of ProgramData.
+    if let Some(home) = home().filter(|h| h.is_dir()) {
+        write_to(&home, line);
+    }
 }
 
 /// A failure to write is dropped: there is nowhere to report it.

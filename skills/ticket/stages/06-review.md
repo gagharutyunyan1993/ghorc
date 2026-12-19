@@ -34,7 +34,7 @@ verifier per report and the verdict map.
      recovery, or the size is `full` and the change alters a public interface.
    Names use the ticket's package id as `<n>` (`t07-cr-skill-reviewer`, `t07-acc-reviewer`). Every brief carries the
    output of `ticket.cjs profile` and the report grammar of engine.md.
-5. Verify and map as engine.md says: one `ghorc:finding-verifier` per report (opus, max), also for an empty one and
+5. Verify and map as engine.md says: one `ghorc:finding-verifier` per report (opus, medium), also for an empty one and
    for `sr`; run the `git status --porcelain` commands of step 2 again and pass each changed path as `--changed`;
    then `scripts/review-map.cjs ... --mode ticket --expect-verifiers <the number of finder reports>`, with the
    `simplify` runner's report given as `--simplify <file>` and every other finder report as `--finder <file>`. The

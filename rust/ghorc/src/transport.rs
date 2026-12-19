@@ -19,12 +19,21 @@ pub const REPLY_WAIT: Duration = Duration::from_secs(10);
 /// and a silent one holds a place of the bound while it waits.
 pub const REQUEST_WAIT: Duration = Duration::from_secs(1);
 
-/// Pipe of this account: `GHORC_PIPE`, else `\\.\pipe\ghorc-<USERNAME>`.
+/// Pipe of a client: `GHORC_PIPE`, else `own_pipe_name`. Only clients read the variable: a
+/// client accepts no pipe that Administrators do not own (`pipe::check_server_owner`). The
+/// window is the exception and takes `own_pipe_name`: it runs elevated, and a part of the
+/// environment of its task comes from HKCU.
 pub fn pipe_name() -> String {
     if let Some(name) = std::env::var(ENV_PIPE).ok().filter(|n| !n.is_empty()) {
         return name;
     }
-    let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_string());
+    own_pipe_name()
+}
+
+/// The default pipe of this account, `\\.\pipe\ghorc-<account>`, the account from the token
+/// (never `%USERNAME%`): what the service and the tasks use without `--pipe`.
+pub fn own_pipe_name() -> String {
+    let user = crate::elev::account().unwrap_or_else(|_| "user".to_string());
     format!("{PIPE_PREFIX}{user}")
 }
 
@@ -91,6 +100,8 @@ pub enum CallError {
     NoDaemon,
     /// No free instance within `CONNECT_WAIT`.
     Busy,
+    /// The pipe refused this client: the service takes only elevated clients.
+    Denied,
     /// Connection broke, response timed out or response was malformed or too large.
     Lost(String),
 }
@@ -100,6 +111,11 @@ impl std::fmt::Display for CallError {
         match self {
             CallError::NoDaemon => f.write_str("no daemon on the pipe"),
             CallError::Busy => f.write_str("pipe busy"),
+            CallError::Denied => write!(
+                f,
+                "access denied: the ghorc service {}",
+                crate::elev::NEED_ADMIN
+            ),
             CallError::Lost(why) => write!(f, "connection lost: {why}"),
         }
     }
@@ -119,6 +135,7 @@ pub fn call_with(
     let mut pipe = pipe::connect(pipe_name, connect_wait).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => CallError::NoDaemon,
         io::ErrorKind::TimedOut => CallError::Busy,
+        _ if e.raw_os_error() == Some(5) => CallError::Denied,
         _ => CallError::Lost(e.to_string()),
     })?;
     pipe.set_timeout(reply_wait);

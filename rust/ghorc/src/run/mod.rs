@@ -8,6 +8,7 @@
 
 mod cmd;
 mod output;
+mod pin;
 mod win;
 
 use std::fs::File;
@@ -21,6 +22,8 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::proto::{EffectiveLimits, KillLimit, Outcome, StartFailure, command_line};
 
 pub use cmd::{EnvVars, build_env, resolve_program};
+pub(crate) use pin::named;
+pub use pin::{NOT_LISTED, sha256};
 pub(crate) use win::SPAWN;
 pub use win::{creation_time, is_alive, open_running};
 
@@ -259,36 +262,49 @@ pub struct Run {
 /// Starts `spec`. Returns only once the process runs inside its job (or with the reason it
 /// could not be created); the run then lives on its own threads until its tree is gone.
 pub fn start(spec: &Spec, hooks: Hooks) -> Result<Run, StartError> {
-    start_with(spec, hooks, Child::resume)
+    start_with(spec, None, hooks, Child::resume)
+}
+
+/// [`start`] of a command of the list of allowed ones: the program must still be the file
+/// whose SHA-256 is `hash`, else the run fails to start with [`NOT_LISTED`].
+pub fn start_pinned(spec: &Spec, hash: &str, hooks: Hooks) -> Result<Run, StartError> {
+    start_with(spec, Some(hash), hooks, Child::resume)
 }
 
 /// [`start`] whose resume of the process can be replaced, to reach the path where it fails.
 #[cfg(test)]
 pub(crate) fn start_unresumable(spec: &Spec, hooks: Hooks) -> Result<Run, StartError> {
-    start_with(spec, hooks, |_| {
+    start_with(spec, None, hooks, |_| {
         Err(std::io::Error::other("resume refused"))
     })
 }
 
 fn start_with(
     spec: &Spec,
+    hash: Option<&str>,
     mut hooks: Hooks,
     resume: fn(&Child) -> std::io::Result<()>,
 ) -> Result<Run, StartError> {
     use StartFailure::*;
-    let program = resolve_program(spec.cmd.first().map_or("", String::as_str), &spec.env).map_err(
-        |code| {
-            StartError::new(
-                code,
-                match code {
-                    BatchFile => "cmd[0] is a .cmd or .bat file; call cmd.exe /c explicitly",
-                    _ => {
-                        "cmd[0] is not an existing absolute path or a name found on the run's PATH"
-                    }
-                },
-            )
-        },
-    )?;
+    let program = resolve_program(spec.cmd.first().map_or("", String::as_str), &spec.env);
+    let not_listed = || StartError::new(CreateFailed, NOT_LISTED);
+    // Held until the process exists: what was hashed is what is started.
+    let held = match hash {
+        None => None,
+        Some(hash) => {
+            let held = program.as_ref().ok().and_then(|p| pin::Held::open(p, hash));
+            Some(held.ok_or_else(not_listed)?)
+        }
+    };
+    let program = program.map_err(|code| {
+        StartError::new(
+            code,
+            match code {
+                BatchFile => "cmd[0] is not an .exe file; for .cmd or .bat call cmd.exe /c",
+                _ => "cmd[0] is not an existing absolute path or a name found on the run's PATH",
+            },
+        )
+    })?;
     if !(spec.cwd.is_absolute() && spec.cwd.is_dir()) {
         return Err(StartError::new(
             CwdNotFound,
@@ -318,6 +334,14 @@ fn start_with(
         stdio: [&stdin, &out_w, &err_w],
     };
     let child = win::create(&create, &job).map_err(fail("CreateProcess failed"))?;
+    // A folder or a link on the way may have been swapped under the path.
+    if let Some(held) = &held
+        && !child.image().is_some_and(|image| held.is(&image))
+    {
+        job.terminate(KILL_EXIT_CODE);
+        return Err(not_listed());
+    }
+    drop(held);
     // The child holds its own copies; ours would keep the pipes open after the tree is gone.
     drop((stdin, out_w, err_w));
     let started = Started {

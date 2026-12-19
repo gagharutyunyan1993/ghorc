@@ -9,9 +9,10 @@ use serde_json::Value;
 use super::check::rfc3339;
 use super::core::{Core, Executor};
 use super::notice::{self, LINE_CHARS, Notice};
+use super::orders::{self, REVIEW_DIFFERS, not_listed};
 use super::report;
 use super::store::*;
-use crate::hook::config;
+use crate::hook::{config, paths};
 use crate::proto::*;
 
 /// The first part of the key of a CI line; the id of the fact follows.
@@ -72,10 +73,24 @@ fn review_cmd(cwd: &str) -> Option<(PathBuf, Vec<String>)> {
     };
     let text = std::fs::read_to_string(&file).ok()?;
     let data: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
-    let cmd = data.pointer("/reactions/review_cmd")?.clone();
-    let cmd: Vec<String> = serde_json::from_value(cmd).ok()?;
     let root = file.parent()?.parent()?.to_path_buf();
-    (!cmd.is_empty()).then_some((root, cmd))
+    Some((root, orders::review_of(&data)?))
+}
+
+/// `argv` with the words `{branch}` and `{sha}` replaced by those of the head, whole arguments
+/// only: a branch name is never read as a command, and one that starts with `-` would be read as
+/// an option, so it is refused, as a `sha` that is not hex is.
+fn filled(argv: &[String], head: &HeadRow) -> std::result::Result<Vec<String>, &'static str> {
+    let sha_ok = !head.sha.is_empty() && head.sha.bytes().all(|c| c.is_ascii_hexdigit());
+    (argv.iter())
+        .map(|a| match a.as_str() {
+            "{branch}" if head.branch.starts_with('-') => Err("the branch name starts with -"),
+            "{branch}" => Ok(head.branch.clone()),
+            "{sha}" if !sha_ok => Err("the head is not a hex sha"),
+            "{sha}" => Ok(head.sha.clone()),
+            _ => Ok(a.clone()),
+        })
+        .collect()
 }
 
 /// Whether the branch is still at the head of this fact, and not a draft.
@@ -212,19 +227,38 @@ impl<S: Store, E: Executor> Core<S, E> {
             let mut head = was.clone();
             if let Some(run_id) = head.run_id.clone() {
                 let run = self.store.run(&head.project, &run_id)?;
+                // The program was swapped before the start: no attempt, no storm. The run goes,
+                // so that the same id may start once the command is approved again.
                 if let Some(run) = run.as_ref()
+                    && run.rec.state == RunState::Finished
+                    && run.rec.outcome.as_ref().is_some_and(not_listed)
+                {
+                    let project = head.project.clone();
+                    self.mark_differs(&project, REVIEW_DIFFERS)?;
+                    self.store.atomic(|s| {
+                        s.delete_run(&project, &run_id)?;
+                        s.delete_key(&project, &run_id)
+                    })?;
+                    self.exec.drop_logs(&project, &run_id);
+                    (head.run_id, head.review) = (None, ReviewState::NeedsReview);
+                    head.retry_ms = now + RETRY_MS;
+                } else if let Some(run) = run.as_ref()
                     && matches!(run.rec.outcome, Some(Outcome::StartFailed { .. }))
                 {
                     let (name, at) = (storm_name(&head), run.finished_ms.unwrap_or(now));
                     self.edit_holds(|h| h.storm.hit(&name, &run_id, at))?;
                 }
-                match run.map(|r| (r.rec.state, r.rec.outcome)) {
-                    Some((RunState::Finished, Some(Outcome::Succeeded))) => {
-                        head.run_id = None;
-                        head.result_by_ms = Some(now + REVIEW_RESULT_TIMEOUT_S * 1000);
+                if head.run_id.is_some() {
+                    match run.map(|r| (r.rec.state, r.rec.outcome)) {
+                        Some((RunState::Finished, Some(Outcome::Succeeded))) => {
+                            head.run_id = None;
+                            head.result_by_ms = Some(now + REVIEW_RESULT_TIMEOUT_S * 1000);
+                        }
+                        Some((RunState::Finished, _)) | None => {
+                            self.review_failed(now, &mut head)?
+                        }
+                        Some(_) => {}
                     }
-                    Some((RunState::Finished, _)) | None => self.review_failed(now, &mut head)?,
-                    Some(_) => {}
                 }
             } else if head.review == ReviewState::Running
                 && head.result_by_ms.is_some_and(|by| now >= by)
@@ -282,12 +316,32 @@ impl<S: Store, E: Executor> Core<S, E> {
         let Some((root, cmd)) = done.then(|| review_cmd(&s.info.cwd)).flatten() else {
             return Ok(());
         };
-        // Whole arguments only, and no shell: a branch name is never read as a command.
-        let cmd = cmd.into_iter().map(|a| match a.as_str() {
-            "{branch}" => head.branch.clone(),
-            "{sha}" => head.sha.clone(),
-            _ => a,
-        });
+        let found = root.display().to_string();
+        let found = paths::real(&found).ok().flatten().unwrap_or(found);
+        // What runs is the entry of the list, never the line of the file. A difference is not a
+        // failed run: it costs the head no attempt.
+        let Some(allowed) = self.allowed_review(&head.project, &found, &cmd)? else {
+            head.retry_ms = now + RETRY_MS;
+            return self.mark_differs(&head.project, REVIEW_DIFFERS);
+        };
+        let mut cmd = match filled(&allowed.argv, head) {
+            Ok(cmd) => cmd,
+            Err(why) => {
+                head.attempts = ATTEMPTS;
+                let info = ReportInfo {
+                    session_id: format!("review:{}", head.sha),
+                    title: head.owner_title.clone(),
+                    project: head.project.clone(),
+                    state: ReportState::Blocked,
+                    text: format!("review not started on {}: {why}", head.branch),
+                    at: rfc3339(now),
+                };
+                return self.store.atomic(|s| report::add(s, now, info));
+            }
+        };
+        if let Some(program) = cmd.first_mut() {
+            *program = allowed.program;
+        }
         let storm = self.store.holds()?.storm;
         if storm.blocked.contains_key(&storm_name(head)) {
             return Ok(());
@@ -297,8 +351,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             project: head.project.clone(),
             run_id: run_id.clone(),
             task: Some("review".into()),
-            cmd: cmd.collect(),
-            cwd: root.display().to_string(),
+            cmd,
+            cwd: allowed.root,
             stdin: None,
             env: None,
             limits: None,
@@ -311,7 +365,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             uses: vec![USES_CLAUDE.to_string()],
         };
         let raw = serde_json::to_value(&req)?;
-        match self.submit(now, req, &raw) {
+        match self.submit_pinned(now, req, &raw, Some(allowed.sha256)) {
             Ok(_) => (head.run_id, head.review) = (Some(run_id), ReviewState::Running),
             Err(e) => {
                 self.lines.push(format!("{run_id}: {}", e.message));
@@ -328,6 +382,7 @@ pub(super) mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::daemon::allow;
     use crate::daemon::check::RESULT_BUDGET;
     use crate::daemon::core::{CoreOptions, Launched, NoHost, StartError};
     use crate::daemon::nudge::Herdr;
@@ -613,9 +668,32 @@ pub(super) mod tests {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         let cfg = r#"{"reactions":{"review_cmd":["echo","{branch}","{sha}","x{sha}"]}}"#;
         std::fs::write(dir.join(".claude/ghorc.json"), cfg).unwrap();
+        let dir = PathBuf::from(paths::real(&dir.display().to_string()).unwrap().unwrap());
         let cwd = dir.join("src").display().to_string();
-        let core = Mutex::new(core(MemoryStore::new("e", 64), &sessions(&cwd)));
-        (dir, core)
+        let mut c = core(MemoryStore::new("e", 64), &sessions(&cwd));
+        c.orders.path = Some(allow::tools());
+        c.note_project(T0, "vids", &cwd).unwrap();
+        approve(&mut c, T0);
+        (dir, Mutex::new(c))
+    }
+
+    fn approve<S: Store, E: Executor>(c: &mut Core<S, E>, now: u64) {
+        let project = "vids".to_string();
+        c.orders_approve(
+            now,
+            OrdersApproveArgs {
+                project,
+                expect: None,
+            },
+        )
+        .unwrap();
+    }
+
+    fn echo() -> String {
+        PathBuf::from(allow::tools())
+            .join("echo.exe")
+            .display()
+            .to_string()
     }
 
     fn runs(c: &Tested) -> Vec<RunRecord> {
@@ -649,7 +727,7 @@ pub(super) mod tests {
         let got = runs(&core);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].run_id, first);
-        assert_eq!(got[0].cmd, ["echo", "t50", A, "x{sha}"]);
+        assert_eq!(got[0].cmd, [echo().as_str(), "t50", A, "x{sha}"]);
         assert_eq!(got[0].uses, [USES_CLAUDE]);
         assert_eq!(got[0].cwd, dir.display().to_string());
         assert_eq!(head(&core).review, ReviewState::Running);
@@ -725,6 +803,132 @@ pub(super) mod tests {
         let alarms = [alarms, core.lock().unwrap().store.alerts().unwrap()].concat();
         let storm = "spawn_storm:vids/review:t50";
         assert!(alarms.iter().any(|a| a.id == storm), "{alarms:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn changed_alerts(c: &Tested) -> Vec<String> {
+        c.lock().unwrap().tick(T0 + 20 * MIN).unwrap();
+        let all = c.lock().unwrap().store.alerts().unwrap();
+        all.into_iter()
+            .filter(|a| a.kind == AlertKind::OrdersChanged)
+            .map(|a| a.message)
+            .collect()
+    }
+
+    /// A `review_cmd` that is not the listed one does not run, costs no attempt and rings.
+    #[test]
+    fn a_review_that_is_not_on_the_list_does_not_run_and_takes_no_attempt() {
+        for cfg in [
+            r#"{"reactions":{"review_cmd":["echo","{branch}","{sha}","x{sha}","more"]}}"#,
+            r#"{"reactions":{"review_cmd":["x","{branch}"]}}"#,
+        ] {
+            let (dir, core) = project("unlisted");
+            let fake = pane("working");
+            std::fs::write(dir.join(".claude/ghorc.json"), cfg).unwrap();
+            fact(&core, T0, ci(A, "passed", "unit"));
+            done(&core, T0, "r.md");
+            for n in 2..8 {
+                round(&core, &fake, T0 + n * MIN);
+            }
+            assert!(runs(&core).is_empty(), "{cfg}");
+            assert_eq!(head(&core).attempts, 0);
+            assert!(told(&core).is_empty());
+            let said = changed_alerts(&core);
+            assert_eq!(said.len(), 1);
+            assert!(said[0].contains("review_cmd of vids"), "{said:?}");
+            approve(&mut core.lock().unwrap(), T0 + 9 * MIN);
+            round(&core, &fake, T0 + 10 * MIN);
+            assert_eq!(runs(&core).len(), 1, "{cfg}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The program was swapped before the start: no attempt, no storm, and the same head is
+    /// reviewed once the command is approved again.
+    #[test]
+    fn a_review_whose_program_was_swapped_at_the_start_takes_no_attempt() {
+        let (dir, core) = project("swapped");
+        let fake = pane("working");
+        fact(&core, T0, ci(A, "passed", "unit"));
+        done(&core, T0, "r.md");
+        round(&core, &fake, T0 + 2 * MIN);
+        let first = runs(&core)[0].run_id.clone();
+        let outcome = Outcome::StartFailed {
+            code: StartFailure::CreateFailed,
+            message: crate::run::NOT_LISTED.into(),
+        };
+        (core.lock().unwrap())
+            .finish("vids", &first, T0 + 2 * MIN, outcome)
+            .unwrap();
+        round(&core, &fake, T0 + 3 * MIN);
+        assert!(runs(&core).is_empty(), "the run goes");
+        assert_eq!(head(&core).attempts, 0);
+        assert!(told(&core).is_empty());
+        let said = changed_alerts(&core);
+        assert!(said[0].contains("review_cmd of vids"), "{said:?}");
+        // The listed program still has its hash, and the file is read again: it still waits.
+        let file = dir.join(".claude/ghorc.json");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text + "\n").unwrap();
+        for n in 4..30 {
+            round(&core, &fake, T0 + n * MIN);
+        }
+        assert!(runs(&core).is_empty(), "no start without an approval");
+        approve(&mut core.lock().unwrap(), T0 + 30 * MIN);
+        round(&core, &fake, T0 + 31 * MIN);
+        let again = runs(&core);
+        assert_eq!(again.len(), 1);
+        assert_eq!(
+            (again[0].run_id.clone(), again[0].state),
+            (first, RunState::Running)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_branch_that_reads_as_an_option_or_a_sha_that_is_not_hex_starts_no_review() {
+        let head_with = |branch: &str, sha: &str| HeadRow {
+            project: "vids".into(),
+            branch: branch.into(),
+            sha: sha.into(),
+            draft: false,
+            owner_title: None,
+            ci: None,
+            review: ReviewState::NeedsReview,
+            attempts: 0,
+            run_id: None,
+            result_by_ms: None,
+            retry_ms: 0,
+            at_ms: 0,
+        };
+        let argv: Vec<String> = ["g", "{branch}", "{sha}"].map(String::from).to_vec();
+        assert_eq!(
+            filled(&argv, &head_with("fix", "ab12")),
+            Ok(["g", "fix", "ab12"].map(String::from).to_vec())
+        );
+        assert!(filled(&argv, &head_with("--upload-pack=x", "ab12")).is_err());
+        assert!(filled(&argv, &head_with("-x", "ab12")).is_err());
+        assert!(filled(&argv, &head_with("fix", "ab12;x")).is_err());
+        assert!(filled(&argv, &head_with("fix", "")).is_err());
+
+        let (dir, core) = project("dash");
+        let fake = pane("working");
+        // `fact` refuses such a branch; a head already in the database is refused here.
+        let row = HeadRow {
+            owner_title: Some("a1".into()),
+            ..head_with("--upload-pack=x", A)
+        };
+        (core.lock().unwrap().store)
+            .atomic(|s| s.put_head(&row))
+            .unwrap();
+        done(&core, T0, "r.md");
+        round(&core, &fake, T0 + 2 * MIN);
+        assert!(runs(&core).is_empty());
+        let report = told(&core);
+        assert!(
+            report.iter().any(|r| r.1.contains("starts with -")),
+            "{report:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

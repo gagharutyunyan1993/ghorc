@@ -1,9 +1,11 @@
 //! Windows named pipe, synchronous API on top of overlapped I/O so that every wait has a deadline.
 //!
-//! The pipe is created for the current account only, owned by it, and refuses remote clients;
-//! the first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`. The client opens the pipe
-//! at identification level only and refuses a server whose pipe is not owned by the current
-//! account (`docs/v2/protocol.md`, section 1). Nothing here knows about frames or JSON.
+//! The pipe is owned by Administrators and open to SYSTEM and Administrators only, at high
+//! integrity (`elev::SERVICE_SDDL`): a process of the same account without elevation is refused.
+//! It refuses remote clients; the first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`.
+//! The client opens the pipe at identification level only and refuses a server whose pipe is not
+//! owned by Administrators, which a process without elevation cannot make so (plan 2.2, section
+//! 3). Nothing here knows about frames or JSON.
 
 use std::io::{self, Read, Write};
 use std::mem::zeroed;
@@ -11,13 +13,14 @@ use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA,
-    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE,
-    GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
+    ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ,
+    GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_KERNEL_OBJECT,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
     EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
@@ -34,8 +37,8 @@ use windows_sys::Win32::System::Pipes::{
     WaitNamedPipeW,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, ResetEvent, SetEvent,
-    WaitForMultipleObjects, WaitForSingleObject,
+    CreateEventW, CreateMutexW, GetCurrentProcess, INFINITE, OpenProcessToken, ResetEvent,
+    SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 
 const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
@@ -255,8 +258,10 @@ impl Drop for Pipe {
 }
 
 /// Opens the client end. A busy pipe is waited for until `wait` has passed.
-/// `NotFound` means there is no daemon on this name (also a name that is no pipe); `PermissionDenied` means the pipe is not
-/// owned by the current account (somebody else took the name) and was closed unused.
+/// `NotFound` means there is no daemon on this name (also a name that is no pipe);
+/// `PermissionDenied` with the OS code 5 means the pipe refused this client (not elevated);
+/// `InvalidData` means the pipe is not owned by Administrators (somebody else took the name) and
+/// was closed unused.
 pub fn connect(name: &str, wait: Duration) -> io::Result<Pipe> {
     let name = wide(name);
     let deadline = Instant::now() + wait;
@@ -300,7 +305,7 @@ pub fn connect(name: &str, wait: Duration) -> io::Result<Pipe> {
 }
 
 /// `TOKEN_USER` of the current process, in a buffer whose u64 elements keep it aligned.
-fn current_user() -> io::Result<Vec<u64>> {
+pub(crate) fn current_user() -> io::Result<Vec<u64>> {
     unsafe {
         let mut token: HANDLE = null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -319,14 +324,14 @@ fn current_user() -> io::Result<Vec<u64>> {
     }
 }
 
-fn user_sid(token_user: &[u64]) -> PSID {
+pub(crate) fn user_sid(token_user: &[u64]) -> PSID {
     unsafe { (*(token_user.as_ptr().cast::<TOKEN_USER>())).User.Sid }
 }
 
-/// The owner of the server end must be the current account. The server sets the owner
-/// explicitly (`O:` in its SDDL); another account cannot make its pipe owned by this one.
+/// The owner of the server end must be Administrators. The server sets the owner explicitly
+/// (`O:BA` in its SDDL); a process without elevation cannot make its pipe owned by that group.
 pub fn check_server_owner(pipe: &Pipe) -> io::Result<()> {
-    let me = current_user()?;
+    let admins = sid_of(crate::elev::ADMINISTRATORS)?;
     unsafe {
         let mut owner: PSID = null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
@@ -341,24 +346,93 @@ pub fn check_server_owner(pipe: &Pipe) -> io::Result<()> {
             &mut descriptor,
         );
         if code != 0 {
+            LocalFree(admins);
             return Err(os_error(code));
         }
-        let same = !owner.is_null() && EqualSid(owner, user_sid(&me)) != 0;
+        let same = !owner.is_null() && EqualSid(owner, admins) != 0;
         LocalFree(descriptor.cast());
+        LocalFree(admins);
         if same {
             Ok(())
         } else {
             Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "pipe server is not owned by the current account",
+                io::ErrorKind::InvalidData,
+                "pipe server is not owned by Administrators",
             ))
         }
     }
 }
 
-/// SDDL that makes the current account the owner and grants it everything, nobody else.
-fn current_account_sddl() -> io::Result<Vec<u16>> {
-    Ok(wide(&format!("O:{0}D:P(A;;GA;;;{0})", current_sid_text()?)))
+/// A SID from its text; freed with `LocalFree`.
+fn sid_of(text: &str) -> io::Result<PSID> {
+    let text = wide(text);
+    let mut sid: PSID = null_mut();
+    match unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut sid) } {
+        0 => Err(last_error()),
+        _ => Ok(sid),
+    }
+}
+
+/// A security descriptor made from SDDL, freed on drop.
+pub struct Descriptor(PSECURITY_DESCRIPTOR);
+
+unsafe impl Send for Descriptor {}
+unsafe impl Sync for Descriptor {}
+
+impl Descriptor {
+    pub fn new(sddl: &str) -> io::Result<Descriptor> {
+        let sddl = wide(sddl);
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(last_error());
+        }
+        Ok(Descriptor(descriptor))
+    }
+
+    /// Attributes that point at this descriptor; they live no longer than it.
+    pub fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
+    }
+}
+
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { LocalFree(self.0) };
+        }
+    }
+}
+
+/// A named mutex with the descriptor of the service (`elev::SERVICE_SDDL`); `None` when the name
+/// is taken (also by somebody who may not open it) or the mutex cannot be made.
+pub fn service_mutex(name: &str) -> Option<HANDLE> {
+    let descriptor = Descriptor::new(crate::elev::SERVICE_SDDL).ok()?;
+    let attributes = descriptor.attributes();
+    let name = wide(name);
+    // SAFETY: a NUL-terminated name and attributes that outlive the call.
+    unsafe {
+        let made = CreateMutexW(&attributes, 0, name.as_ptr());
+        if made.is_null() {
+            return None;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(made);
+            return None;
+        }
+        Some(made)
+    }
 }
 
 /// The SID of the current account, as text (`S-1-5-21-...`).
@@ -382,7 +456,7 @@ pub fn current_sid_text() -> io::Result<String> {
 /// Listening side: always holds a pipe instance ready for the next client.
 pub struct PipeListener {
     name: Vec<u16>,
-    descriptor: PSECURITY_DESCRIPTOR,
+    descriptor: Descriptor,
     next: Option<Pipe>,
 }
 
@@ -392,22 +466,15 @@ impl PipeListener {
     /// Creates the first instance. A second listener on the same name fails with `AddrInUse`
     /// (one daemon per account).
     pub fn bind(name: &str) -> io::Result<PipeListener> {
-        let sddl = current_account_sddl()?;
-        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-        if unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                null_mut(),
-            )
-        } == 0
-        {
-            return Err(last_error());
-        }
+        Self::bind_sddl(name, crate::elev::SERVICE_SDDL)
+    }
+
+    /// `bind` with another descriptor: tests stand in for a server that took the name.
+    #[doc(hidden)]
+    pub fn bind_sddl(name: &str, sddl: &str) -> io::Result<PipeListener> {
         let mut listener = PipeListener {
             name: wide(name),
-            descriptor,
+            descriptor: Descriptor::new(sddl)?,
             next: None,
         };
         listener.next = Some(listener.create(true)?);
@@ -415,11 +482,7 @@ impl PipeListener {
     }
 
     fn create(&self, first: bool) -> io::Result<Pipe> {
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: self.descriptor,
-            bInheritHandle: 0,
-        };
+        let attributes = self.descriptor.attributes();
         let open_mode = PIPE_ACCESS_DUPLEX
             | FILE_FLAG_OVERLAPPED
             | if first {
@@ -506,14 +569,6 @@ fn connect_instance(pipe: &mut Pipe) -> io::Result<()> {
         return Ok(());
     }
     pipe.finish(started, &mut ov).map(|_| ())
-}
-
-impl Drop for PipeListener {
-    fn drop(&mut self) {
-        if !self.descriptor.is_null() {
-            unsafe { LocalFree(self.descriptor) };
-        }
-    }
 }
 
 #[cfg(test)]

@@ -27,12 +27,14 @@ pub trait Herdr {
     fn call(&self, args: &[&str]) -> Result<String, String>;
 }
 
-/// The `herdr` of PATH, with no shell and no window.
+/// The copy of the herdr client that `ghorc install --herdr` put under Program Files, with no
+/// shell and no window. Never the `herdr` of PATH: its directory is written without elevation.
 pub struct Cli;
 
 impl Herdr for Cli {
     fn call(&self, args: &[&str]) -> Result<String, String> {
-        let mut herdr = Command::new("herdr");
+        let exe = crate::elev::herdr_copy().map_err(|e| format!("{NO_START}: {e}"))?;
+        let mut herdr = Command::new(exe);
         herdr.args(args);
         run(herdr, CALL)
     }

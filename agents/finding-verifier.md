@@ -2,7 +2,7 @@
 name: finding-verifier
 description: finding-verifier - checks each finding of a review report against the code (confirmed, refuted, severity changed, unverified) and lists what the report missed in the changed files; read-only.
 model: opus
-effort: max
+effort: medium
 maxTurns: 40
 tools: Read, Grep, Glob, Bash
 ---

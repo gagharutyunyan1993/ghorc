@@ -1,7 +1,8 @@
 //! S6-1: the service steps of the installer (`rust/ghorc-app/service-hooks.nsh`) on a stand: an
 //! installer of the test's own around the same macro (no registry, no shortcuts, its own directory
 //! and task names), run silently over a working `ghorcd.exe`. Needs makensis of the Tauri CLI,
-//! 7-Zip, node and an interactive logon, hence `--ignored`.
+//! 7-Zip, node, an interactive logon and a terminal with administrator rights (the installer is for
+//! all users, `perMachine`), hence `--ignored`.
 
 mod common;
 
@@ -21,7 +22,7 @@ struct Tasks(String);
 
 impl Drop for Tasks {
     fn drop(&mut self) {
-        for kind in ["daemon", "check"] {
+        for kind in ["daemon", "check", "window"] {
             let _ = schtasks(&["/end", "/tn", &format!("{}-{kind}", self.0)]);
             let _ = schtasks(&["/delete", "/tn", &format!("{}-{kind}", self.0), "/f"]);
         }
@@ -47,7 +48,7 @@ fn makensis() -> PathBuf {
 }
 
 #[test]
-#[ignore = "builds NSIS installers and runs real tasks of the scheduler; needs an interactive logon"]
+#[ignore = "builds NSIS installers and runs real tasks of the scheduler; needs an elevated interactive logon"]
 fn the_installer_replaces_a_working_service_and_waits_for_its_attempts() {
     let prefix = format!("ghorc-test-nsis-{}", std::process::id());
     let _tasks = Tasks(prefix.clone());
@@ -64,7 +65,7 @@ fn the_installer_replaces_a_working_service_and_waits_for_its_attempts() {
             f,
             "!define GHORC_SERVICE_PREFIX \"{prefix}\"\n\
              !include \"{hooks}\"\n\
-             Name \"ghorc-stand\"\nOutFile \"{setup}\"\nRequestExecutionLevel user\n\
+             Name \"ghorc-stand\"\nOutFile \"{setup}\"\nRequestExecutionLevel admin\n\
              SilentInstall silent\nSilentUnInstall silent\nInstallDir \"{inst}\"\n\
              Section\n  SetOutPath $INSTDIR\n  !insertmacro GHORC_STOP_SERVICE\n  \
              File \"/oname=ghorc.exe\" \"{GHORC}\"\n  File \"/oname=ghorcd.exe\" \"{GHORCD}\"\n  \
@@ -119,6 +120,7 @@ fn the_installer_replaces_a_working_service_and_waits_for_its_attempts() {
     let start = || {
         let args = [
             "install",
+            "--test-exe-anywhere",
             "--prefix",
             &prefix,
             "--home",
@@ -155,7 +157,7 @@ fn the_installer_replaces_a_working_service_and_waits_for_its_attempts() {
             .expect("run")
     };
     let tasks = || {
-        ["daemon", "check"]
+        ["daemon", "check", "window"]
             .iter()
             .filter(|k| task_exists(&format!("{prefix}-{k}")))
             .count()

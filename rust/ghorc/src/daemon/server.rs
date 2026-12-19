@@ -4,14 +4,12 @@
 //! core and the executor together, and the exit with code 0 once a `drain` has run dry.
 
 use std::path::PathBuf;
-use std::ptr::null;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 
 use super::alarm::Alarm;
 use super::awake::{KeepAwake, keep_awake, system_call};
@@ -29,7 +27,7 @@ use super::store_sqlite::SqliteStore;
 use super::svclog::ServiceLog;
 use super::wake;
 use crate::pipe::Stop;
-use crate::proto::{Command, ENV_HOME, defaults};
+use crate::proto::{Command, defaults};
 use crate::transport::{self, Conns, Handler, Incoming};
 
 /// How often the core and the executor are driven by the clock.
@@ -52,10 +50,13 @@ const REPORT_EVERY: Duration = Duration::from_secs(5);
 const EXPECT_EVERY: Duration = Duration::from_secs(1);
 const EXPECT_PAUSE: Duration = Duration::from_millis(500);
 const LOG_MAX_BYTES: u64 = 1 << 20;
-const USAGE: &str = "usage: ghorc daemon [--home DIR] [--pipe NAME] [--slots N] [--max-connections N] [--min-free-memory-mib N]\n  [--max-processes N] [--max-spawn-ms N]  [--alarm-cmd JSON_ARRAY] [--alarm-repeat-s N] [--stuck-after-s N] [--idle-after-s N]\n  --alarm-cmd defaults to `ghorc notify telegram` only without --home and GHORC_HOME; else there is none";
+const USAGE: &str = "usage: ghorc daemon [--home DIR] [--pipe NAME] [--slots N] [--max-connections N] [--min-free-memory-mib N]\n  [--max-processes N] [--max-spawn-ms N]  [--alarm-cmd JSON_ARRAY] [--alarm-repeat-s N] [--stuck-after-s N] [--idle-after-s N]\n  --alarm-cmd defaults to `ghorc notify telegram` only without --home; else there is none";
 
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
+    /// `--home` was given: the directory may be made by the service. The default one is made
+    /// by `ghorc install` alone.
+    pub home_named: bool,
     pub home: PathBuf,
     pub pipe: String,
     /// `--slots`; `None`: the saved value or the default of the core.
@@ -75,16 +76,15 @@ pub struct ServerOptions {
 }
 
 impl ServerOptions {
-    /// `GHORC_HOME`, else `%LOCALAPPDATA%\ghorc`; the pipe as for the CLI.
-    pub fn from_env() -> ServerOptions {
-        let home = (std::env::var_os(ENV_HOME)
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from))
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("ghorc")))
-        .unwrap_or_else(|| PathBuf::from("ghorc-state"));
+    /// `C:\ProgramData\ghorc\<account>` and `\\.\pipe\ghorc-<account>`, the account from the
+    /// token. The service runs with the highest rights: it reads no environment variable for
+    /// them (`GHORC_HOME`, `GHORC_PIPE`, `LOCALAPPDATA`, `USERNAME`), only `--home` and `--pipe`.
+    pub fn defaults() -> ServerOptions {
+        let home = crate::elev::default_home().unwrap_or_else(|_| PathBuf::from("ghorc-state"));
         ServerOptions {
             home,
-            pipe: transport::pipe_name(),
+            home_named: false,
+            pipe: transport::own_pipe_name(),
             slots: None,
             max_connections: MAX_CONNECTIONS,
             min_free_memory_mib: None,
@@ -98,7 +98,7 @@ impl ServerOptions {
     }
 
     pub fn parse(args: &[String]) -> Result<ServerOptions, String> {
-        let mut o = ServerOptions::from_env();
+        let mut o = ServerOptions::defaults();
         let mut it = args.iter();
         while let Some(flag) = it.next() {
             let value = it
@@ -111,7 +111,10 @@ impl ServerOptions {
                 })
             };
             match flag.as_str() {
-                "--home" => o.home = PathBuf::from(value),
+                "--home" => {
+                    o.home = PathBuf::from(value);
+                    o.home_named = true;
+                }
                 "--pipe" => o.pipe = value.clone(),
                 "--slots" => o.slots = Some(number(false)? as u32),
                 "--max-connections" => o.max_connections = number(false)? as usize,
@@ -131,9 +134,8 @@ impl ServerOptions {
                 other => return Err(format!("unknown option {other}\n{USAGE}")),
             }
         }
-        // The default takes the token from the profile: not for a `--home` or `GHORC_HOME` service.
-        let env_home = std::env::var_os(ENV_HOME).is_some_and(|h| !h.is_empty());
-        if o.alarm_cmd.is_none() && (env_home || args.iter().step_by(2).any(|a| a == "--home")) {
+        // The default takes the token from the default home: not for a `--home` service.
+        if o.alarm_cmd.is_none() && o.home_named {
             o.alarm_cmd = Some(Vec::new());
         }
         Ok(o)
@@ -203,18 +205,11 @@ impl Instance {
         let hash = (key.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
             (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
         });
-        let name: Vec<u16> = format!("Local\\ghorc-daemon-{hash:016x}\0")
-            .encode_utf16()
-            .collect();
-        // SAFETY: `name` is NUL-terminated; no security attributes.
-        let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
-        let taken = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-        // Dropped, it closes the handle.
-        let instance = Instance(handle, None);
-        if handle.is_null() || taken {
-            return Err(Self::TAKEN.into());
+        // The descriptor of the pipe: a process without elevation can neither open nor hold it.
+        match crate::pipe::service_mutex(&format!("Local\\ghorc-daemon-{hash:016x}")) {
+            Some(handle) => Ok(Instance(handle, None)),
+            None => Err(Self::TAKEN.into()),
         }
-        Ok(instance)
     }
 
     /// The file lock, taken once the directory is protected and before the database is opened.
@@ -287,6 +282,28 @@ fn may_control(
     }
 }
 
+/// Whether the client `pid` runs elevated; `Err` with why not.
+fn elevated_client(pid: Option<u32>) -> Result<(), String> {
+    let pid = pid.ok_or("no client process")?;
+    match crate::elev::pid_elevated(pid) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("process {pid} is not elevated")),
+        Err(e) => Err(format!("process {pid} cannot be checked: {e}")),
+    }
+}
+
+/// The answer to a refused client: `invalid_request`, with the `id` of its frame.
+fn refusal(frame: &[u8], why: &str) -> Vec<u8> {
+    let req: Value = serde_json::from_slice(frame).unwrap_or(Value::Null);
+    let id = req["id"].as_str().map(str::to_string);
+    let body = crate::proto::ErrorBody::new(
+        crate::proto::ErrorCode::InvalidRequest,
+        format!("{why}: the ghorc service {}", crate::elev::NEED_ADMIN),
+    );
+    let response = crate::proto::Response::<Value>::failure(id, body);
+    serde_json::to_vec(&response).unwrap_or_default()
+}
+
 type Shared = Arc<Mutex<Core<SqliteStore, RealExec>>>;
 
 fn lock(core: &Shared) -> std::sync::MutexGuard<'_, Core<SqliteStore, RealExec>> {
@@ -313,18 +330,29 @@ fn drain_over(
 /// before the first request is an `Err` with one line; the database is not opened if another
 /// instance holds the directory.
 pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Exit, String> {
-    let created = !o.home.exists();
-    std::fs::create_dir_all(&o.home)
-        .map_err(|e| format!("cannot create the state directory: {e}"))?;
-    // The lock comes first: an instance that loses writes nothing and changes no access.
+    // What the service makes (the database, the logs, the files of the alarm) is owned by
+    // Administrators: an owner may rewrite the DACL of its file.
+    crate::elev::own_or_refuse("the ghorc service")?;
+    // The default directory is made by `install` alone; here it and `C:\ProgramData\ghorc` above
+    // it must be ours (no reparse point, Administrators' own), never repaired.
+    match (o.home_named, o.home.parent()) {
+        (false, Some(root)) => super::acl::check_default_home(root, &o.home)?,
+        _ => super::acl::make_named_home(&o.home)?,
+    }
+    // The lock comes first: an instance that loses writes nothing.
     let mut instance = Instance::take(&o.home)?;
     instance.lock_file(&o.home)?;
-    super::acl::secure_dir(&o.home, created)?;
     let log = Arc::new(ServiceLog::new(o.home.join("service.log"), LOG_MAX_BYTES));
     let fail = |m: String| {
         log.line(&format!("start failed: {m}"));
         m
     };
+    // What the service takes as an instruction: the database and the token of the alarm in the
+    // state directory, the copy of herdr it runs.
+    super::acl::check_trusted_files(&o.home).map_err(&fail)?;
+    if let Ok(herdr) = crate::elev::herdr_copy() {
+        super::acl::check_trusted_program(&herdr).map_err(&fail)?;
+    }
     let clock = Arc::new(Clock::default());
     let db = o.home.join("ghorc.db");
     let store = SqliteStore::open(&db, EVENT_WINDOW, clock.now())
@@ -359,16 +387,18 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         ..CoreOptions::default()
     };
     let alarm_cmd = o.alarm_cmd.clone().unwrap_or_else(default_alarm_cmd);
+    let told_cmd = alarm_cmd.clone();
     let silent = alarm_cmd.is_empty();
     let mut alarm = Alarm::new(alarm_cmd, o.home.join("alarm"), o.alarm_repeat_s * 1000);
     let mut awake = KeepAwake::new(system_call);
     // The restart pass (plan 1.7) runs inside `Core::new`, before the pipe exists.
-    let core = Core::new(store, real, Box::new(host), opts, clock.now())
+    let mut core = Core::new(store, real, Box::new(host), opts, clock.now())
         .map_err(|e| fail(format!("start: {e}")))?;
+    core.alarm_cmd = told_cmd;
     log.line(&format!("start pid={} {:?}", std::process::id(), core.boot));
     // After the start line: `ghorc doctor` reads the warnings from the last one on.
     if silent {
-        log.line("warning: no alarm command: --home or GHORC_HOME is set and --alarm-cmd is not");
+        log.line("warning: no alarm command: --home is set and --alarm-cmd is not");
     }
     for w in &core.warnings {
         log.line(&format!("warning: {w}"));
@@ -500,6 +530,12 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
             let mut c = lock(&core);
             match incoming {
                 Incoming::Frame(frame, client) => {
+                    // The belt behind the DACL of the pipe: a client without elevation is refused
+                    // even a read.
+                    if let Err(why) = elevated_client(client.as_ref().ok().copied()) {
+                        log.line(&format!("client refused: {why}"));
+                        return Some(refusal(frame, &why));
+                    }
                     let checked = || may_control(&attempts, client, &log);
                     let (name, answer) = c.handle_client(clock.now(), frame, checked);
                     log_request(&log, frame, name, &answer);
@@ -535,6 +571,53 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plan 2.2: the service does not start on a junction in place of `C:\ProgramData\ghorc`
+    /// (where it leads stays as it was) nor on a database owned by the account; the second is
+    /// told in its log.
+    #[test]
+    fn the_service_refuses_what_is_not_ours() {
+        let base = std::env::temp_dir().join(format!("ghorc-srv-refuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (target, link) = (base.join("target"), base.join("link"));
+        std::fs::create_dir_all(&target).unwrap();
+        let cmd = crate::elev::system_root().join("System32").join("cmd.exe");
+        let made = std::process::Command::new(cmd)
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let start = |home: PathBuf, named: bool| {
+            let mut o = ServerOptions::defaults();
+            o.home = home;
+            o.home_named = named;
+            o.pipe = format!(r"\\.\pipe\ghorc-refuse-{}", std::process::id());
+            o.alarm_cmd = Some(Vec::new());
+            let stop = Arc::new(Stop::new().unwrap());
+            run(&o, &stop, &Arc::new(Conns::default()))
+                .err()
+                .unwrap_or_default()
+        };
+        let e = start(link.join("account"), false);
+        assert!(e.contains("reparse point"), "{e}");
+        assert!(!target.join("account").exists());
+        let me = crate::pipe::current_sid_text().unwrap();
+        let home = base.join("home");
+        super::super::acl::make_named_home(&home).unwrap();
+        std::fs::write(home.join("ghorc.db"), b"").unwrap();
+        super::super::acl::set_owner(&home.join("ghorc.db"), &me).unwrap();
+        let e = start(home.clone(), true);
+        assert!(
+            e.contains("ghorc.db") && e.contains("another account"),
+            "{e}"
+        );
+        let log = std::fs::read_to_string(home.join("service.log")).unwrap();
+        assert!(log.contains("start failed: "), "{log}");
+        std::fs::remove_dir(&link).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn a_client_that_cannot_be_checked_may_only_read() {

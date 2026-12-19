@@ -101,7 +101,7 @@ pub fn start_command(
 impl Alarm {
     /// `dir` holds the files of the commands in flight; `cmd` is the program and its arguments.
     pub fn new(cmd: Vec<String>, dir: PathBuf, repeat_ms: u64) -> Alarm {
-        let daemon: Vec<(String, String)> = std::env::vars().collect();
+        let daemon = crate::elev::trusted_env(&std::env::vars().collect::<Vec<_>>());
         Alarm {
             cmd,
             dir,

@@ -15,7 +15,7 @@ exception: show its report in full.
    `status: comment guard warning: ...` line when `GHORC_COMMENT_GUARD` or the user value `commentGuard` is invalid;
    then one line `status: review: <enabled|disabled> (level <word|none>, <project|user|default>)`: without a project
    file it prints `enabled` (the review is always available there); the depth is the
-   project's `review.level`, else the depth stored for this repository's origin in the user file, else `high`
+   project's `review.level`, else the depth stored for this repository's origin in the user file, else `medium`
    (the install setting `reviewLevel` is not read by the script; the review skill applies it before the default);
    a `status: review warning: ...` line follows when a value is not one of the five words and was ignored;
    then one line `status: host: <id> (<mode>, verified|weak)`, the terminal host workers would start in;
@@ -28,7 +28,7 @@ Report: role (`lead` unless `GHORC_ROLE` says otherwise), guards active (read gu
 shipped feature with its value and source on one line, for example `opted in; methods on (default)`, and the ticket
 pipeline as `ticket: on`; "not opted in: run
 `/ghorc:setup`"), comment guard (`comment guard: enforce (user)`, and the warning when a value is invalid),
-review (`review: enabled (level high, default)`, and the warning when a value was ignored; put it on the same line as the features and the comment guard when the 12-line cap would break), host (`host: herdr (full, verified)`, on the line of the role or the guards when the cap needs the room),
+review (`review: enabled (level medium, default)`, and the warning when a value was ignored; put it on the same line as the features and the comment guard when the 12-line cap would break), host (`host: herdr (full, verified)`, on the line of the role or the guards when the cap needs the room),
 context (tokens against
 `thresholds.ctxPrepare`, `ctxWarn` and `ctxHandoff`; handoff mode is on when `<tmp>/ghorc-<user>/handoff-<session_id>.json` exists), denials (last 5, counts per hook). Name what is missing and the fix
 (`/ghorc:setup`). Change nothing, except `--verdict` (see Ledger), which appends one ledger line.

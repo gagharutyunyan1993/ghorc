@@ -27,8 +27,17 @@ const MESSAGE_MAX: usize = 4000;
 type Failure = (i32, String);
 
 pub fn main(args: &[String]) -> i32 {
-    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
-    match run(args, &mut std::io::stdin(), home.as_deref()) {
+    // `--home DIR` (a test service), else the state directory of the account; never the profile.
+    let (mut rest, mut home) = (Vec::new(), None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--home" => home = it.next().map(PathBuf::from),
+            _ => rest.push(a.clone()),
+        }
+    }
+    let home = home.or_else(|| crate::elev::default_home().ok());
+    match run(&rest, &mut std::io::stdin(), home.as_deref()) {
         Ok(()) => 0,
         Err((code, message)) => {
             eprintln!("ghorc notify: {message}");
@@ -96,7 +105,7 @@ fn secret(dir: &Path, file: &str) -> Result<String, Failure> {
     let missing = || {
         (
             3,
-            format!("{file} is missing or empty (in .ghorc of the profile)"),
+            format!("{file} is missing or empty (in the state directory of the service)"),
         )
     };
     let text = std::fs::read_to_string(dir.join(file)).map_err(|_| missing())?;
@@ -117,11 +126,8 @@ fn secret(dir: &Path, file: &str) -> Result<String, Failure> {
 }
 
 fn curl_path() -> PathBuf {
-    let system =
-        std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32\\curl.exe"));
-    system
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from("curl.exe"))
+    // By API: `SystemRoot` of the environment is the account's.
+    crate::elev::system_root().join("System32\\curl.exe")
 }
 
 pub fn run(args: &[String], input: &mut dyn Read, profile: Option<&Path>) -> Result<(), Failure> {
@@ -142,11 +148,9 @@ pub fn run(args: &[String], input: &mut dyn Read, profile: Option<&Path>) -> Res
         .ok()
         .and_then(|_| serde_json::from_str(&raw).ok())
         .ok_or_else(|| (2, "stdin is not an alert as JSON".to_string()))?;
-    let dir = profile
-        .ok_or((3, "no profile directory".to_string()))?
-        .join(".ghorc");
-    let token = secret(&dir, "telegram-token.txt")?;
-    let chat = secret(&dir, "telegram-chat-id.txt")?;
+    let dir = profile.ok_or((3, "no state directory".to_string()))?;
+    let token = secret(dir, "telegram-token.txt")?;
+    let chat = secret(dir, "telegram-chat-id.txt")?;
     let cfg = config(api, &token, &chat, &text_of(&alert));
     let mut child = Command::new(curl_path())
         .args(["-q", "-K", "-"])

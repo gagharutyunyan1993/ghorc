@@ -10,7 +10,8 @@ use ghorc::VERSION;
 use ghorc::pipe::Stop;
 use ghorc::transport::{Conns, Incoming, bind, serve_until};
 use ghorc::update::{
-    BUSY, Exec, INSTALLING, Plan, Step, WAITING, check, interrupted, newer, newest, run, window,
+    BUSY, Exec, INSTALLING, Plan, Step, WAITING, check, installer, interrupted, newer, newest, run,
+    step_aside, window,
 };
 use serde_json::{Value, json};
 
@@ -120,11 +121,22 @@ fn setup(name: &str) -> PathBuf {
     file
 }
 
+/// SHA-256 of the file that stands for the installer.
+fn sum() -> String {
+    ghorc::run::sha256(&b"not an installer"[..]).unwrap()
+}
+
 fn plan(stand: &Stand, name: &str) -> Plan {
+    let setup = setup(name);
+    let home = setup.with_file_name("home");
     Plan {
+        version: VERSION.into(),
+        yes: Some(sum()),
         lock: format!(r"Local\ghorc-update-test-{}-{name}", std::process::id()),
         pipe: stand.pipe.clone(),
-        setup: setup(name),
+        setup,
+        home,
+        home_named: true,
         dir: PathBuf::from("Z:/nowhere"),
         options: Ok(vec!["--alarm-cmd".into(), "[]".into()]),
         force: false,
@@ -139,12 +151,18 @@ fn plan(stand: &Stand, name: &str) -> Plan {
 fn update(p: &Plan, stand: &mut Stand, code: i32, starts: &str) -> (i32, String, Vec<String>) {
     let (mut lines, mut steps) = (Vec::new(), Vec::new());
     let exec: &mut Exec = &mut |step| {
-        steps.push(format!("{step:?}"));
+        steps.push(match step {
+            Step::Installer(run, update) => {
+                assert_eq!(run, p.home.join("update").join("ghorc-setup.exe"));
+                format!("Installer({update})")
+            }
+            _ => format!("{step:?}"),
+        });
         if !matches!(step, Step::Window) {
             assert_eq!(interrupted(0), 1, "Ctrl+C is not ignored");
         }
         match step {
-            Step::Installer(_) => {
+            Step::Installer(..) => {
                 assert_eq!(stand.state.lock().unwrap().busy, 0, "attempts in flight");
                 stand.down();
                 return Ok(code);
@@ -214,7 +232,7 @@ fn a_service_left_drained_is_started_again() {
     let p = plan(&stand, "drained");
     let mut lines = Vec::new();
     let exec: &mut Exec = &mut |step| match step {
-        Step::Installer(_) => Err("cannot be started".into()),
+        Step::Installer(..) => Err("cannot be started".into()),
         _ => {
             stand.up("1.0.0");
             Ok(0)
@@ -238,7 +256,7 @@ fn a_second_update_leaves_at_once_and_touches_nothing() {
     };
     let mut inner = Vec::new();
     let exec: &mut Exec = &mut |step| {
-        if let Step::Installer(_) = step {
+        if let Step::Installer(..) = step {
             let asked = stand.state.lock().unwrap().asked.len();
             let none: &mut Exec = &mut |step| panic!("{step:?}");
             let code = run(&other, none, &mut |line| inner.push(line));
@@ -262,7 +280,7 @@ fn a_lost_answer_of_drain_is_asked_about() {
     let p = plan(&stand, "lost");
     stand.state.lock().unwrap().drain_lost = Some(false);
     let (code, out, steps) = update(&p, &mut stand, 0, VERSION);
-    assert!(out.starts_with("not updated: "), "{out}");
+    assert!(out.contains("\nnot updated: "), "{out}");
     assert_eq!(code, ghorc::proto::exit::LATER);
     assert!(steps.is_empty());
 
@@ -294,7 +312,7 @@ fn a_service_that_does_not_come_back_is_told_what_to_run() {
         };
         let mut lines = Vec::new();
         let exec: &mut Exec = &mut |step| {
-            if let Step::Installer(_) = step {
+            if let Step::Installer(..) = step {
                 stand.down();
                 return Ok(failed);
             }
@@ -316,6 +334,11 @@ fn the_same_version_is_left_and_a_newer_one_refused() {
     );
     assert!(steps.is_empty());
 
+    // Both of the layout of 2.2: going back there is what `--force` does.
+    let p = Plan {
+        version: "2.2.0".into(),
+        ..p
+    };
     stand.up("99.0.0");
     let (code, out, steps) = update(&p, &mut stand, 0, VERSION);
     assert_eq!(code, 1);
@@ -324,7 +347,96 @@ fn the_same_version_is_left_and_a_newer_one_refused() {
     assert!(!stand.state.lock().unwrap().asked.contains(&"drain".into()));
 
     let p = Plan { force: true, ..p };
+    assert_eq!(update(&p, &mut stand, 0, "2.2.0").0, 0);
+}
+
+#[test]
+fn force_does_not_go_back_to_the_layout_of_2_1() {
+    let mut stand = Stand::new("layout", "2.2.0-rc.1");
+    let p = Plan {
+        version: "2.1.0".into(),
+        force: true,
+        ..plan(&stand, "layout")
+    };
+    let (code, out, steps) = update(&p, &mut stand, 0, "2.1.0");
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("rollback to 2.1.0 in docs/v2/update.md"),
+        "{out}"
+    );
+    assert!(steps.is_empty());
+    assert_eq!(stand.state.lock().unwrap().asked, ["hello"]);
+}
+
+#[test]
+fn without_yes_the_installer_is_shown_and_nothing_started() {
+    let mut stand = Stand::new("shown", "1.0.0");
+    let p = Plan {
+        yes: None,
+        relaunch: true,
+        ..plan(&stand, "shown")
+    };
+    let (code, out, steps) = update(&p, &mut stand, 0, VERSION);
+    assert_eq!(code, 1, "{out}");
+    let shown = format!("installer: {} sha256 {}", p.setup.display(), sum());
+    assert!(out.starts_with(&shown), "{out}");
+    assert!(out.contains("--yes"), "{out}");
+    assert!(steps.is_empty());
+    assert_eq!(stand.state.lock().unwrap().asked, ["hello"]);
+}
+
+#[test]
+fn yes_without_the_sum_of_the_copy_drains_nothing() {
+    let mut stand = Stand::new("sum", "1.0.0");
+    let mut p = plan(&stand, "sum");
+    let other = ghorc::run::sha256(&b"another installer"[..]).unwrap();
+    for yes in [String::new(), other, sum()[..63].to_string()] {
+        p.yes = Some(yes);
+        let (code, out, steps) = update(&p, &mut stand, 0, VERSION);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("--yes <sha256>"), "{out}");
+        assert!(steps.is_empty());
+    }
+    assert_eq!(stand.state.lock().unwrap().asked, ["hello"; 3]);
+    // As `Get-FileHash` writes it.
+    p.yes = Some(sum().to_uppercase());
     assert_eq!(update(&p, &mut stand, 0, VERSION).0, 0);
+}
+
+#[test]
+fn a_source_changed_after_the_copy_does_not_change_what_runs() {
+    let mut stand = Stand::new("swapped", "1.0.0");
+    let p = plan(&stand, "swapped");
+    let mut ran = None;
+    let exec: &mut Exec = &mut |step| {
+        if let Step::Installer(run, _) = step {
+            std::fs::write(&p.setup, "swapped").unwrap();
+            ran = Some((run.to_path_buf(), std::fs::read(run).unwrap()));
+            stand.down();
+        } else {
+            stand.up(VERSION);
+        }
+        Ok(0)
+    };
+    assert_eq!(run(&p, exec, &mut |_| {}), 0);
+    let (path, bytes) = ran.expect("the installer");
+    assert_ne!(path, p.setup);
+    assert_eq!(bytes, b"not an installer");
+}
+
+#[test]
+fn an_installer_that_is_a_link_is_refused() {
+    let mut stand = Stand::new("link", "1.0.0");
+    let mut p = plan(&stand, "link");
+    let link = p.setup.with_file_name("link.exe");
+    let _ = std::fs::remove_file(&link);
+    std::os::windows::fs::symlink_file(&p.setup, &link).unwrap();
+    p.setup = link;
+    let (code, out, steps) = update(&p, &mut stand, 0, VERSION);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("is a link"), "{out}");
+    assert!(steps.is_empty());
+    assert_eq!(stand.state.lock().unwrap().asked, ["hello"]);
 }
 
 #[test]
@@ -383,6 +495,96 @@ fn the_window_holds_no_output_pipe_of_the_update() {
     assert!(out.status.success(), "{out:?}");
     let waited = started.elapsed();
     assert!(waited < Duration::from_secs(10), "{waited:?}");
+}
+
+#[test]
+fn the_installed_program_takes_only_a_newer_installer_of_the_cache() {
+    let root = std::env::temp_dir().join(format!("ghorc-update-own-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let installed = root.join("installed");
+    std::fs::create_dir_all(&installed).unwrap();
+    let exe = installed.join("ghorc.exe");
+    let put = |version: &str| {
+        let bin = root.join("plugins/cache/m/ghorc").join(version).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for file in ["ghorc.exe", "ghorc-setup.exe"] {
+            std::fs::write(bin.join(file), "x").unwrap();
+        }
+    };
+    let refused = || {
+        let e = installer(&exe, "2.2.0", &root).unwrap_err();
+        assert!(
+            e.contains("no installer newer than 2.2.0")
+                && e.contains("plugins")
+                && e.contains("update the ghorc plugin"),
+            "{e}"
+        );
+    };
+    refused();
+    // Its own version and an older one do not count.
+    put("2.1.0");
+    put("2.2.0");
+    refused();
+    put("2.2.5");
+    put("2.3.0");
+    let (version, setup) = installer(&exe, "2.2.0", &root).unwrap();
+    assert_eq!(version, "2.3.0");
+    assert!(
+        setup.ends_with(Path::new("2.3.0/bin/ghorc-setup.exe")),
+        "{setup:?}"
+    );
+    // One beside the program (the plugin's `bin`) is its own, whatever the cache holds.
+    let beside = installed.join("ghorc-setup.exe");
+    std::fs::write(&beside, "x").unwrap();
+    assert_eq!(
+        installer(&exe, "2.2.0", &root).unwrap(),
+        ("2.2.0".to_string(), beside)
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_running_program_is_moved_aside_and_its_name_can_be_written() {
+    const RUNS: &str = "GHORC_TEST_STAYS_RUNNING";
+    // The second process of this test: a copy of it that stays for a while.
+    if std::env::var_os(RUNS).is_some() {
+        std::thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ghorc-update-aside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("ghorc.exe");
+    std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+    let mut child = Command::new(&exe)
+        .args([
+            "--exact",
+            "a_running_program_is_moved_aside_and_its_name_can_be_written",
+        ])
+        .env(RUNS, "1")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let written = || std::fs::OpenOptions::new().write(true).open(&exe).is_ok();
+    let held = !written();
+    let moved = step_aside(&exe);
+    let free = written();
+    let alive = child.try_wait().unwrap().is_none();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(held, "a running program could be written");
+    moved.unwrap();
+    assert!(free && alive, "written: {free}, running: {alive}");
+    // What the earlier update left goes with the next one.
+    std::fs::rename(
+        dir.join(format!("ghorc.exe.old-{}", std::process::id())),
+        dir.join("ghorc.exe.old-1"),
+    )
+    .unwrap();
+    step_aside(&exe).unwrap();
+    assert!(!dir.join("ghorc.exe.old-1").exists());
+    assert!(exe.is_file());
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

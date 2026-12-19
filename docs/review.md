@@ -44,7 +44,7 @@ The words are `low`, `medium`, `high`, `xhigh`, `max`. The skill reads all sourc
 3. the depth stored for this repository in `~/.ghorc/user.json` (`repos.<origin>`): in a repository without a project
    file the skill asks once "Review depth for this repository?" and stores your answer there;
 4. the plugin setting `reviewLevel` (change it with `/plugin configure ghorc@ghorc`);
-5. `high`.
+5. `medium`.
 
 A word that is not one of the five is ignored with one warning line. Depth never raises a model or an effort: it is
 the level passed to `/code-review`, and at the top two depths it adds lenses.
@@ -74,8 +74,8 @@ one the verifier leaves open is listed as UNVERIFIED and never counts as confirm
 ## Verification mode
 
 `review.verify` in the project file chooses how findings are checked.
-- `each` (default): one verifier (Opus, max) per finder report, also for an empty one. The steps below describe it.
-- `p0p1`: one verifier (Opus, high) for all P0 and P1 findings of all reports together, none when there are no such
+- `each` (default): one verifier (Opus, medium) per finder report, also for an empty one. The steps below describe it.
+- `p0p1`: one verifier (Opus, medium) for all P0 and P1 findings of all reports together, none when there are no such
   findings. A verifier after every step adds much cost and little accuracy, and only P0 and P1 can require changes.
   Critical reviewer findings are confirmed already and `/simplify` findings count as P2, so neither is sent. P2 and P3
   findings stay unverified, so they give at least `ACCEPT_WITH_NOTES` with a reason line. A P0 or P1 without an answer
@@ -208,4 +208,4 @@ On GitLab the drafts are draft notes you publish in the web page. On GitHub the 
   `simplify` (four read-only reviewers), and returns reports that `review-map.cjs` reads.
 - Costs: every review runs the three skills (with their own subagents) and a verifier for each skill report;
   `/code-review` at `xhigh` and `max` starts many reviewer subagents, and those depths add lenses with a verifier each.
-- The depth for `${user_config.reviewLevel}` falls back to `high` when the plugin setting is not replaced (unreplaced).
+- The depth for `${user_config.reviewLevel}` falls back to `medium` when the plugin setting is not replaced.

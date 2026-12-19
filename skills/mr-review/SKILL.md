@@ -49,7 +49,7 @@ project file and report folder are those of `<repo>`. When `<repo>` is not the c
 Keep the single quotes. If the substituted `reviewLevel` is not one of the five depth words (`low`, `medium`,
 `high`, `xhigh`, `max`), pass `--userconfig ''` instead and say so in one line. Leave out `--arg <level>` when
 the user gave no level word. If the text `${user_config.reviewLevel}` reaches the call unreplaced, the script reports
-a warning and the depth falls through to the next layer, `high` at the end. It prints
+a warning and the depth falls through to the next layer, `medium` at the end. It prints
 `key: value` lines: `project-file`, `enabled`, `host`, `repo`, `origin`, `slug-suffix`, `level`, `source`
 (`argument`, `project`, `user`, `userConfig` or `default`) and zero or more `warning:` lines, which you show once.
 A `verify: p0p1` line (from `review.verify` of the project file) selects the second mode of step 6; with
@@ -67,8 +67,8 @@ A `verify: p0p1` line (from `review.verify` of the project file) selects the sec
 
 ## 3. Depth
 `level` and `source` of step 2 are the depth: argument, project `review.level`, the depth stored for this
-repository, the plugin setting, `high`. With no project file and `source: default`, ask once "Review depth for this
-repository? low, medium, high, xhigh, max (Enter keeps high)" and store a valid answer with
+repository, the plugin setting, `medium`. With no project file and `source: default`, ask once "Review depth for this
+repository? low, medium, high, xhigh, max (Enter keeps medium)" and store a valid answer with
 `node "${CLAUDE_PLUGIN_ROOT}/scripts/review-settings.cjs" --remember <word>`. It prints `remembered: <word>` or a
 `warning:`; a warning is shown and ignored.
 
@@ -115,7 +115,7 @@ report folder, edits no project file, and nothing is posted by a finder or a ver
 
 ## 6. Verify
 Mode `each` (the default): when every finder is done, run `ghorc:finding-verifier` once per finder report
-(opus, max) on the findings of that report, with the check of that report (correctness, security, simplification or
+(opus, medium) on the findings of that report, with the check of that report (correctness, security, simplification or
 the lens focus); every report gets
 one, `sr` included, also when it is empty. Run it in its own tab `mr<n>-<lens>-finding-verifier`
 (`mr<n>-<code>-finding-verifier` for a skill report) or as an Agent call, in batches of at most `tabs.maxWorkers`,
@@ -129,7 +129,7 @@ change the verdict is checked. In place of the paragraph above, when every finde
 findings of all finder reports,
 `[pre-existing]` ones included, without those of `ghorc:reviewer-critical` (already confirmed) and of the `simplify`
 runner (they count as P2). None: start no verifier. Otherwise run exactly one `ghorc:finding-verifier` (opus, effort
-high) with all of them in one brief, a VERIFY line for each; MISSED lines are optional. Its answer is one file with
+medium) with all of them in one brief, a VERIFY line for each; MISSED lines are optional. Its answer is one file with
 the same grammar, named `mr<n>-p0p1-finding-verifier`.
 
 In both modes, run both `git status --porcelain`

@@ -10,15 +10,15 @@ optional: a plain main session is the lead.
 |---|---|---|
 | `ghorc:implementer` | sonnet / medium (money, recovery - high; migrations, performance - opus / medium) | code, tests, documents from a brief |
 | `ghorc:reviewer` | sonnet / medium | ordinary diff review |
-| `ghorc:reviewer-critical` | opus / high (fable / medium on Opus work) | critical review, final verdict of a critical package |
+| `ghorc:reviewer-critical` | opus / medium (fable / medium on Opus work) | critical review, final verdict of a critical package |
 | `ghorc:scout` | sonnet / medium | facts with `file:line` written to a file |
 | `ghorc:integrator` | sonnet / medium | merge conflicts, red checks |
 | `ghorc:release` | sonnet / medium | release, only on the owner's word |
 | `ghorc:consult` | sonnet / low | consultations with external models |
 | `ghorc:media` | sonnet / medium | the only role for PDFs and images |
 | `ghorc:log-reader` | haiku / medium | failing cases from test output and logs |
-| `ghorc:finding-verifier` | opus / max | checks one review finding against the code at a head SHA, read-only |
-| `ghorc:skill-reviewer` | opus / high | runs one bundled review skill on a pinned range for a review, report only |
+| `ghorc:finding-verifier` | opus / medium | checks one review finding against the code at a head SHA, read-only |
+| `ghorc:skill-reviewer` | opus / medium | runs one bundled review skill on a pinned range for a review, report only |
 
 Project roles: if `.claude/agents/*.md` exist, they take precedence over the plugin roles above for the same purpose;
 the lead launches them by name with explicit `model` and `effort`. Map them here (project role | model / effort |
@@ -31,7 +31,7 @@ plugin counterpart).
 
 ### Critical areas
 `<money, contracts, policy, hooks: paths and invariants>`. Edits here go to the critical reviewer (`ghorc:reviewer-critical`, or the project's own critical reviewer role at
-opus / high; on work implemented by Opus it runs on fable / medium).
+opus / medium; on work implemented by Opus it runs on fable / medium).
 
 ### Lead rules
 - The lead is started explicitly: `--model opus --effort medium` (`fable` for a major refactor, migration or many parallel

@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, Params, params};
 use super::store::*;
 use crate::proto::*;
 
-const SCHEMA_VERSION: i64 = 1;
+pub(super) const SCHEMA_VERSION: i64 = 1;
 
 const SCHEMA: &str = "
 CREATE TABLE meta(name TEXT PRIMARY KEY, value NOT NULL) WITHOUT ROWID;
@@ -59,6 +59,29 @@ fn crash_point() {}
 
 fn db<T>(r: rusqlite::Result<T>) -> Result<T> {
     r.map_err(StoreError::from)
+}
+
+/// One line of `sqlite_master`: what an object is and the statement that made it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Object {
+    pub kind: String,
+    pub name: String,
+    pub table: String,
+    pub sql: Option<String>,
+}
+
+pub(super) fn objects(conn: &Connection) -> Result<Vec<Object>> {
+    let sql = "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY name";
+    let mut stmt = db(conn.prepare(sql))?;
+    let rows = db(stmt.query_map([], |r| {
+        Ok(Object {
+            kind: r.get(0)?,
+            name: r.get(1)?,
+            table: r.get(2)?,
+            sql: r.get(3)?,
+        })
+    }))?;
+    db(rows.collect())
 }
 
 /// Unix milliseconds as a SQLite integer.
@@ -114,6 +137,10 @@ impl SqliteStore {
         db(conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, data TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY, data TEXT NOT NULL);",
+        ))?;
+        // Added in 2.2: the commands the service may run.
+        db(conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS allowed(id TEXT PRIMARY KEY, data TEXT NOT NULL);",
         ))?;
         crash_point();
         Ok(SqliteStore {
@@ -197,6 +224,18 @@ impl SqliteStore {
         db(self
             .conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())))
+    }
+
+    /// Sets a counter of a database that is being filled (`migrate`).
+    pub(super) fn set_counter(&mut self, c: Counter, value: u64) -> Result<()> {
+        self.guard("set_counter")?;
+        let sql = "INSERT OR REPLACE INTO meta(name, value) VALUES (?1, ?2)";
+        self.write(sql, params![c.name(), int(value)]).map(drop)
+    }
+
+    /// Every table, index, trigger and view of this database.
+    pub(super) fn objects(&self) -> Result<Vec<Object>> {
+        objects(&self.conn)
     }
 
     /// `PRAGMA journal_mode` as the database reports it.

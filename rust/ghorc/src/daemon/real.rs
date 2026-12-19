@@ -159,7 +159,7 @@ impl RealExec {
         RealExec {
             exec: Arc::new(exec::Executor::new(cfg, shared.clone())),
             shared,
-            daemon_env: std::env::vars().collect(),
+            daemon_env: crate::elev::trusted_env(&std::env::vars().collect::<Vec<_>>()),
             pipe: None,
         }
     }
@@ -190,6 +190,7 @@ impl Executor for RealExec {
             limits: rec.limits.clone(),
             timeout_s: rec.timeout_s,
             silence_s: rec.silence_s,
+            pin: row.pin.clone(),
         });
         let mut st = self.shared.pending();
         let started = st.started.remove(&key);

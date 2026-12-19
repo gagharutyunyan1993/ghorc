@@ -1,5 +1,93 @@
 # Changelog
 
+## 2.2.0 - 2026-12-19
+
+### Added
+- `ghorc install --migrate-from OLD_HOME` copies the database (after a checkpoint), `runs\` and the logs of the state
+  directory of 2.1; the old one is left as it is. It prints the settings it takes on trust, carries over no unfinished
+  attempt, no listed command and no `differs` mark, refuses a reparse point, and prints the line to replace in the hooks
+  of `~\.claude\settings.json` (it does not change that file). The old database is not taken as a file: a new one is
+  made and the rows are written into it; a table, index, trigger or view outside the schema refuses the whole, and
+  rows whose key is not the one of their data are left out and counted.
+- `ghorc install` registers a third task `<prefix>-window` (at logon, highest rights, `ghorc-app.exe --tray`); `ghorc
+  update --relaunch-window` runs that task instead of starting the window itself.
+- `ghorc install --herdr PATH` (default: `herdr.exe` of the PATH of the administrator terminal) copies the herdr client
+  to `C:\Program Files\ghorc\herdr\herdr.exe` and prints its source, place and SHA-256; the service calls only that copy.
+- `ghorc doctor` checks the owner and the access of the state directory and of the program directory, the run level of
+  the tasks and the copy of herdr.
+- `ghorc alarm test --project P [--notify]` (command `alarm_test`): one test line into the panes of the `lead-*` and
+  `talk-*` sessions of the project, by the rules of an alert line; no alert is recorded.
+- `orders approve` answers with `allowed`: each command, the full path and SHA-256 of its program, and a warning when
+  the program or a file it is given can be changed without administrator rights, or when the program runs settings and
+  scripts from the project folder (`claude`, `git`, `node`, `npm`, ...).
+- `orders --project P` answers with `list_hash`; `orders approve P --expect <hash>` refuses when the file gives another.
+- `alarm test` says why it reached no session (`reason`), and `notify` is `sent`, `not_configured`, `failed` or `off`.
+
+### Changed
+- The default review depth is medium (was high).
+- Every review role runs at effort medium (reviewer-critical, finding-verifier, skill-reviewer); the models stay.
+- The installer is for all users: it asks for administrator rights and installs into `C:\Program Files\ghorc`; it
+  writes no `Run` entry and removes the old one.
+- The window runs elevated, keeps its log and WebView2 data in the state directory, and its update button copies the
+  command for an administrator terminal instead of running it. The tray item "start with Windows" is gone: the task
+  `ghorc-window` starts the window. It does not read `GHORC_PIPE`.
+- The uninstaller removes no folder of the user profile, also with "delete the application data": the window profile
+  of 2.1 stays (docs/v2/update.md says how to remove it).
+- A command of `orders` or `review_cmd` that differed stays stopped until `ghorc orders approve P`, though the file says
+  the approved line again or the service restarts.
+- The service runs with the highest rights: tasks `ghorc-daemon` and `ghorc-check` have `RunLevel HighestAvailable`, their
+  program must lie under Program Files (`install` refuses otherwise; `--test-exe-anywhere` only for a test prefix).
+- State directory `C:\ProgramData\ghorc\<account>\` (by API), owned by Administrators, `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`;
+  made by `install`, not by the service; a foreign owner refuses the start and `install`. The Telegram token and chat id
+  are read from it, not from the profile; `ghorc notify telegram --home DIR` for a test service.
+- The service takes `--home` and `--pipe` from its arguments only; it reads neither `GHORC_HOME`, `GHORC_PIPE`,
+  `LOCALAPPDATA` nor `USERNAME` (the account comes from the token). Attempts and alarm commands get the machine's `PATH`
+  and `SystemRoot` (HKLM, by API) plus the directory of ghorc, without the account's part.
+- The task XML is written into the state directory, not `%TEMP%`; the alarm of `doctor --alarm` no longer falls back to
+  `%TEMP%`.
+- An approval is per command, not of the whole `orders` array: a command that differs waits alone. Old approvals are
+  dropped at the first start, with `orders_changed`: run `ghorc orders approve P` again.
+- `reactions.review_cmd` needs `ghorc orders approve P` too; without it no review runs and `orders_changed` says so.
+- `orders approve` and `alarm test` look a bare program name up in the service's `PATH` (the machine's and the
+  directory of ghorc), never the account's: a program of the profile (`claude`, ...) is written with its full path.
+- A run starts only an `.exe` (`batch_file` for anything else, not only `.cmd` and `.bat`), judged by the name the file
+  system gives the file.
+- `ghorc update` copies the installer to `<state directory>\update`, prints the path and SHA-256, and runs that copy
+  only with `--yes <sha256>` of it; without the sum or with another one the service is left alone. `--force` no longer
+  takes a 2.2 service back to 2.1. The button of the window copies `ghorc update --relaunch-window`.
+- `ghorc update` of the installed program (Program Files) takes the installer of the newest plugin of the cache above its
+  own version, and moves its running exe to `ghorc.exe.old-N` so that the installer can replace it.
+- An existing state directory named by `--home` is taken only with the protected access or when empty.
+  One protected by a prerelease build of 2.2 is taken with what it holds: check the files below it with `icacls`, or
+  make it anew.
+- `doctor --alarm` that cannot make Administrators the owner of its files writes none and ends with 1.
+
+### Security
+- Pipe DACL `O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;HI)`; the client accepts only a pipe owned by Administrators;
+  the service also refuses a client whose token is not elevated (`TokenElevation` by PID), reads included. The named
+  mutexes of the service and of `update` get the same descriptor.
+- A client without elevation is told apart from "no service": the CLI says it needs an administrator terminal, the
+  `SessionStart` note says the service takes only administrator clients; hooks `--status-only` stay silent with code 0.
+- `install`, `uninstall` and `update` (but `--check`) without elevation refuse before any change (before `drain`), code 1.
+- The service runs only listed commands out of a project's files: `argv` word for word, the program by its full path
+  taken at approval (not looked up in `PATH`). Its file is hashed where the process is created, held against writes
+  until then, and matched with the image of the new process. A branch that starts with `-` or a `sha` that is not hex
+  starts no review. The list does not cover what a program reads and runs by itself (project config, script files, DLLs
+  in the project root, `PATH` of the child).
+- A worker session and a subagent may not run `alarm test`.
+- `install`, `uninstall`, `update` and the service first make Administrators the default owner of what they create
+  (`TokenOwner`; a terminal of Git Bash makes the account the owner otherwise); when that fails they refuse, code 1.
+- `C:\ProgramData\ghorc` and the state directory are opened without following a reparse point: a junction or link
+  there, or an existing one that is not owned by Administrators or SYSTEM with the protected DACL, refuses `install`,
+  the start of the service and `doctor` ("remove C:\ProgramData\ghorc from an administrator terminal and run install
+  again"); nothing is repaired. New ones are made by `CreateDirectoryW` with `O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`
+  at once; the access of a state directory is never changed down its tree.
+- The service refuses to start (a line in `service.log`) and `doctor` says FAIL when `ghorc.db` (and its journal), the
+  Telegram token or chat id, or the copy of herdr is owned by another account, or the copy or its directory may be
+  written by one; the task XML is checked the same way before `schtasks` reads it.
+- `update` runs `schtasks.exe` of System32, never one beside it; `install` compares the prefix without case
+  (`--prefix GHORC` is `ghorc`) and requires the directory of its program to be written by administrators only.
+
 ## 2.1.0 - 2026-12-19
 
 ### Added

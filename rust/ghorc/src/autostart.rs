@@ -1,8 +1,12 @@
-//! `ghorc install`, `ghorc uninstall`, `ghorc doctor` and `ghorcd.exe doctor --alarm` (plan 1.5).
+//! `ghorc install`, `ghorc uninstall`, `ghorc doctor` and `ghorcd.exe doctor --alarm` (plan 1.5,
+//! plan 2.2 section 4).
 //!
-//! Two tasks of the scheduler for the current user, registered with `schtasks /create /xml` (no
-//! administrator): `<prefix>-daemon` starts `ghorcd.exe` at logon and again after a failure, and
-//! `<prefix>-check` runs `ghorcd.exe doctor --alarm` every 5 minutes. Both run the program of the
+//! Tasks of the scheduler for the current user with the highest rights (`HighestAvailable`),
+//! registered with `schtasks /create /xml` from a terminal with administrator rights only:
+//! `<prefix>-daemon` starts `ghorcd.exe` at logon and again after a failure, `<prefix>-check`
+//! runs `ghorcd.exe doctor --alarm` every 5 minutes, `<prefix>-window` starts `ghorc-app.exe
+//! --tray` at logon. The programs must lie under Program Files, where only an administrator
+//! writes. Both service tasks run the program of the
 //! Windows subsystem: a console program started by the scheduler would flash a window. The
 //! check calls the alarm command when the service is dead or has crashed, at most once an
 //! hour (the moment of the last call is the file `alarm-stamp.txt` of the state directory).
@@ -18,7 +22,7 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use crate::daemon::check::{now_ms, rfc3339};
 use crate::daemon::server::{ServerOptions, default_alarm_cmd};
 use crate::daemon::{alarm, store::parse_rfc3339};
-use crate::proto::{ENV_PIPE, PROTO};
+use crate::proto::PROTO;
 use crate::run;
 use crate::transport::{self, CallError};
 
@@ -28,19 +32,42 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// A service whose log ends with its start line this young is still starting, not dead.
 const STARTING_MS: u64 = 60 * 1000;
 const CHECK_EVERY: &str = "PT5M";
-const USAGE: &str = "usage: ghorc install|uninstall|doctor [--prefix NAME] [--home DIR] [--pipe NAME] [--alarm-cmd JSON_ARRAY]\n  doctor [--alarm]; uninstall [--force]; --prefix names the tasks <NAME>-daemon and <NAME>-check (default ghorc);\n  another prefix than ghorc needs --home, --pipe and --alarm-cmd";
+const USAGE: &str = "usage: ghorc install|uninstall|doctor [--prefix NAME] [--home DIR] [--pipe NAME] [--alarm-cmd JSON_ARRAY]\n  doctor [--alarm]; uninstall [--force]; install [--herdr PATH] [--migrate-from OLD_HOME]; --prefix names the tasks <NAME>-daemon, <NAME>-check\n  and <NAME>-window (default ghorc); another prefix than ghorc needs --home, --pipe and --alarm-cmd";
+/// Tests only: `install` takes a program outside Program Files. An argument, never a variable:
+/// the environment of a task of the owner cannot turn it on, and only another prefix than
+/// `ghorc` takes it.
+pub const TEST_EXE_ANYWHERE: &str = "--test-exe-anywhere";
 
 pub fn main(args: &[String]) -> i32 {
     let Some((verb, rest)) = args.split_first() else {
         eprintln!("{USAGE}");
         return 2;
     };
+    // Before anything is read or changed: `install` and `uninstall` are for an administrator.
+    if matches!(verb.as_str(), "install" | "uninstall") && !crate::elev::elevated() {
+        eprintln!("ghorc {verb}: {}", crate::elev::NEED_ADMIN);
+        return 1;
+    }
+    // What they make (the state directory, the copy of herdr, the files of the tasks) is owned
+    // by Administrators, also from a terminal of Git Bash.
+    if matches!(verb.as_str(), "install" | "uninstall")
+        && let Err(m) = crate::elev::own_or_refuse(&format!("ghorc {verb}"))
+    {
+        eprintln!("{m}");
+        return 1;
+    }
     let (mut prefix, mut alarm, mut force) = ("ghorc".to_string(), false, false);
+    let (mut anywhere, mut herdr, mut from) = (false, None, None);
     let (mut passed, mut it) = (Vec::new(), rest.iter());
     while let Some(a) = it.next() {
         match a.as_str() {
             "--alarm" if verb == "doctor" => alarm = true,
             "--force" if verb == "uninstall" => force = true,
+            TEST_EXE_ANYWHERE if verb == "install" => anywhere = true,
+            "--herdr" if verb == "install" => herdr = Some(it.next().cloned().unwrap_or_default()),
+            "--migrate-from" if verb == "install" => {
+                from = Some(it.next().cloned().unwrap_or_default());
+            }
             "--prefix" => prefix = it.next().cloned().unwrap_or_default(),
             _ => passed.push(a.clone()),
         }
@@ -51,14 +78,21 @@ pub fn main(args: &[String]) -> i32 {
         return 2;
     };
     let result = match verb.as_str() {
-        "install" => install(&prefix, &passed).inspect(|()| {
+        "install" => install(
+            &prefix,
+            &passed,
+            &o,
+            anywhere,
+            herdr.as_deref(),
+            from.as_deref(),
+        )
+        .inspect(|()| {
             if let Some(warning) = no_alarm_warning(&o) {
                 eprintln!("ghorc install: {warning}");
             }
         }),
         "uninstall" => {
-            let named = passed.iter().any(|a| a == "--pipe")
-                || std::env::var_os(ENV_PIPE).is_some_and(|v| !v.is_empty());
+            let named = passed.iter().any(|a| a == "--pipe");
             uninstall(named.then_some(&o.pipe), &prefix, force)
         }
         "doctor" if alarm => check_alarm(&o, &prefix),
@@ -80,12 +114,23 @@ pub fn no_alarm_warning(o: &ServerOptions) -> Option<&'static str> {
     none.then_some("WARNING: NO ALARM COMMAND: a stall will be told to nobody; pass --alarm-cmd")
 }
 
-fn tasks(prefix: &str) -> [String; 2] {
-    [format!("{prefix}-daemon"), format!("{prefix}-check")]
+fn tasks(prefix: &str) -> [String; 3] {
+    [
+        format!("{prefix}-daemon"),
+        format!("{prefix}-check"),
+        format!("{prefix}-window"),
+    ]
+}
+
+/// `schtasks.exe` of the system directory, by API: never one of PATH or beside this program.
+pub(crate) fn schtasks_exe() -> PathBuf {
+    crate::elev::system_root()
+        .join("System32")
+        .join("schtasks.exe")
 }
 
 fn schtasks(args: &[&str]) -> Result<String, String> {
-    let out = Command::new("schtasks")
+    let out = Command::new(schtasks_exe())
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -164,7 +209,7 @@ fn task_xml(user: &str, trigger: &str, restart: bool, exe: &Path, args: &[String
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\
 <Triggers>{trigger}</Triggers>\
-<Principals><Principal id=\"Author\"><UserId>{u}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>\
+<Principals><Principal id=\"Author\"><UserId>{u}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\
 <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\
 <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowStartOnDemand>true</AllowStartOnDemand><StartWhenAvailable>true</StartWhenAvailable>\
 <Enabled>true</Enabled><ExecutionTimeLimit>PT0S</ExecutionTimeLimit>{restart}</Settings>\
@@ -175,11 +220,18 @@ fn task_xml(user: &str, trigger: &str, restart: bool, exe: &Path, args: &[String
     )
 }
 
-fn register(task: &str, text: &str) -> Result<(), String> {
-    let file = std::env::temp_dir().join(format!("{task}-{}.xml", std::process::id()));
+/// Registers `task` from `text`. The file is written into the state directory `home`, which only
+/// an administrator writes: in `%TEMP%` another process could swap it between write and read.
+fn register(task: &str, text: &str, home: &Path) -> Result<(), String> {
+    let file = home.join(format!("{task}-{}.xml", std::process::id()));
     let mut bytes = vec![0xff, 0xfe];
     bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
     std::fs::write(&file, bytes).map_err(|e| format!("cannot write the task file: {e}"))?;
+    // What `schtasks` reads must be the file of an administrator.
+    if let Err(e) = crate::daemon::acl::check_file_owner(&file) {
+        let _ = std::fs::remove_file(&file);
+        return Err(e);
+    }
     let made = schtasks(&[
         "/create",
         "/tn",
@@ -217,28 +269,133 @@ pub(crate) fn in_plugin_cache(exe: &Path) -> bool {
         .any(|w| w[0] == "plugins" && w[1] == "cache")
 }
 
-/// Registers both tasks; again and again without an error and without a second copy (`/f`).
-fn install(prefix: &str, passed: &[String]) -> Result<(), String> {
-    // A test prefix must not reach the real profile: its alarm command is the real Telegram one.
+/// Makes the state directory, owned by Administrators and protected from the first moment; the
+/// default one with `C:\ProgramData\ghorc` above it (`acl::make_default_home`).
+fn make_home(o: &ServerOptions) -> Result<(), String> {
+    match (o.home_named, o.home.parent()) {
+        (false, Some(root)) => crate::daemon::acl::make_default_home(root, &o.home),
+        _ => crate::daemon::acl::make_named_home(&o.home),
+    }
+}
+
+/// SHA-256 of `data`, as hex.
+fn sha256_hex(data: &[u8]) -> String {
+    use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
+    let mut out = [0u8; 32];
+    // SAFETY: the pseudo handle of SHA-256, no key, buffers of the sizes given.
+    unsafe {
+        BCryptHash(
+            BCRYPT_SHA256_ALG_HANDLE,
+            std::ptr::null(),
+            0,
+            data.as_ptr(),
+            data.len() as u32,
+            out.as_mut_ptr(),
+            out.len() as u32,
+        )
+    };
+    out.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The `herdr.exe` of the PATH of this terminal (of an administrator).
+fn herdr_in_path() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join("herdr.exe"))
+        .find(|p| p.is_file())
+}
+
+/// Copies the herdr client to `<Program Files>\ghorc\herdr\herdr.exe`, the one the service
+/// calls; prints its source, its place and its SHA-256.
+fn copy_herdr(from: Option<&str>) -> Result<(), String> {
+    let from = match from {
+        Some(p) => PathBuf::from(p),
+        None => herdr_in_path().ok_or("no herdr.exe in PATH: pass --herdr PATH")?,
+    };
+    // The copy is trusted from now on: say so when its source lies where a process without
+    // elevation writes (the usual `~\.herdr`), so that the owner compares the SHA-256.
+    let source = from.parent().unwrap_or(Path::new(""));
+    if let Err(why) = crate::daemon::acl::check_programs(source) {
+        eprintln!(
+            "ghorc install: warning: the source of herdr is not written by administrators only ({why}); compare the SHA-256 below with the release of herdr"
+        );
+    }
+    let to = crate::elev::herdr_copy().map_err(|e| format!("Program Files: {e}"))?;
+    let bytes = std::fs::read(&from).map_err(|e| format!("{}: {e}", from.display()))?;
+    std::fs::create_dir_all(to.parent().unwrap_or(&to)).map_err(|e| format!("{e}"))?;
+    std::fs::write(&to, &bytes).map_err(|e| format!("{}: {e}", to.display()))?;
+    // The service runs the copy with the highest rights: owned and written by administrators.
+    crate::daemon::acl::check_trusted_program(&to)?;
+    println!(
+        "herdr: {} -> {} sha256 {}",
+        from.display(),
+        to.display(),
+        sha256_hex(&bytes)
+    );
+    Ok(())
+}
+
+/// A test prefix must not reach the real home: its alarm command is the real Telegram one. The
+/// names of tasks are compared without case, so `GHORC` is `ghorc`.
+fn check_prefix(prefix: &str, passed: &[String], anywhere: bool) -> Result<(), String> {
+    let own = prefix.eq_ignore_ascii_case("ghorc");
     let flags = ["--home", "--pipe", "--alarm-cmd"];
-    if prefix != "ghorc" && !flags.iter().all(|f| passed.chunks(2).any(|p| p[0] == *f)) {
+    if !own && !flags.iter().all(|f| passed.chunks(2).any(|p| p[0] == *f)) {
         return Err(format!("prefix {prefix} needs {}", flags.join(", ")));
     }
+    if anywhere && own {
+        return Err(format!("{TEST_EXE_ANYWHERE} is for a test prefix only"));
+    }
+    Ok(())
+}
+
+/// Registers the tasks; again and again without an error and without a second copy (`/f`).
+/// Without elevation `main` has refused before. The programs must lie under Program Files
+/// (`anywhere`: a test prefix, by the argument `TEST_EXE_ANYWHERE`).
+fn install(
+    prefix: &str,
+    passed: &[String],
+    o: &ServerOptions,
+    anywhere: bool,
+    herdr: Option<&str>,
+    from: Option<&str>,
+) -> Result<(), String> {
+    check_prefix(prefix, passed, anywhere)?;
     let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
     // Also where a junction leads.
     let real = exe.canonicalize().unwrap_or_else(|_| exe.clone());
     if in_plugin_cache(&exe) || in_plugin_cache(&real) {
         return Err(format!(
-            "{} is in the plugin cache, which an update removes; run the ghorc installer, then %LOCALAPPDATA%\\Programs\\ghorc-app\\ghorc.exe install",
+            "{} is in the plugin cache, which an update removes; run the ghorc installer, then \"C:\\Program Files\\ghorc\\ghorc.exe\" install",
             exe.display()
         ));
+    }
+    if !anywhere && !crate::elev::under_program_files(&real) {
+        return Err(format!(
+            "{} is not under Program Files, where only an administrator writes: run the ghorc installer",
+            exe.display()
+        ));
+    }
+    // Under Program Files is not enough: a folder there may be open to writing.
+    if !anywhere && let Some(dir) = real.parent() {
+        crate::daemon::acl::check_programs(dir)?;
     }
     let exe = exe.with_file_name("ghorcd.exe");
     if !exe.exists() {
         return Err(format!("{} is not beside this program", exe.display()));
     }
-    let var = |n: &str| std::env::var(n).unwrap_or_default();
-    let user = format!("{}\\{}", var("USERDOMAIN"), var("USERNAME"));
+    make_home(o)?;
+    // Before the tasks are registered: the service does not start on a half-filled directory.
+    if let Some(from) = from {
+        crate::daemon::migrate::run(Path::new(from), &o.home)?;
+    }
+    match prefix {
+        "ghorc" => copy_herdr(herdr).unwrap_or_else(|e| {
+            eprintln!("ghorc install: warning: no copy of herdr ({e}): the service will raise herdr_unverified")
+        }),
+        _ => println!("herdr: not copied for a test prefix"),
+    }
+    let user = crate::elev::user_id().map_err(|e| format!("the account: {e}"))?;
     let logon = format!(
         "<LogonTrigger><Enabled>true</Enabled><UserId>{}</UserId></LogonTrigger>",
         xml(&user)
@@ -247,14 +404,54 @@ fn install(prefix: &str, passed: &[String]) -> Result<(), String> {
     let every = format!(
         "<TimeTrigger><Repetition><Interval>{CHECK_EVERY}</Interval></Repetition><StartBoundary>2000-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger>"
     );
-    let [daemon, check] = tasks(prefix);
-    register(&daemon, &task_xml(&user, &logon, true, &exe, passed))?;
+    let [daemon, check, window] = tasks(prefix);
+    register(
+        &daemon,
+        &task_xml(&user, &logon, true, &exe, passed),
+        &o.home,
+    )?;
     register(
         &check,
         &task_xml(&user, &every, false, &exe, &check_args(prefix, passed)),
+        &o.home,
     )?;
-    println!("installed {daemon} and {check}");
+    let app = exe.with_file_name("ghorc-app.exe");
+    if app.is_file() {
+        let tray = ["--tray".to_string()];
+        register(
+            &window,
+            &task_xml(&user, &logon, false, &app, &tray),
+            &o.home,
+        )?;
+        println!("installed {daemon}, {check} and {window}");
+    } else {
+        println!(
+            "installed {daemon} and {check}; no {} for {window}",
+            app.display()
+        );
+    }
+    if let Some(from) = from {
+        println!(
+            "{}",
+            hooks_line(Path::new(from), &exe.with_file_name("ghorc.exe"))
+        );
+    }
     Ok(())
+}
+
+/// What the owner changes in the hooks after a migration: the path of the old program (the
+/// installer of 2.1 put it beside the old state directory) for the new one, as JSON writes them.
+fn hooks_line(from: &Path, new: &Path) -> String {
+    let old = from
+        .parent()
+        .unwrap_or(from)
+        .join(r"Programs\ghorc-app\ghorc.exe");
+    let json = |p: &Path| p.display().to_string().replace('\\', r"\\");
+    format!(
+        "hooks: in %USERPROFILE%\\.claude\\settings.json replace {} with {} in every hook (ghorc does not change the file)",
+        json(&old),
+        json(new)
+    )
 }
 
 /// The program of a task and its arguments, as `register` wrote them.
@@ -279,13 +476,13 @@ pub(crate) fn task_exec(task: &str) -> Result<(String, Vec<String>), String> {
 fn task_pipe(task: &str) -> Result<String, String> {
     let mut words = task_exec(task)?.1.into_iter();
     if !words.any(|w| w == "--pipe") {
-        return Ok(transport::pipe_name());
+        return Ok(transport::own_pipe_name());
     }
     let pipe = words.next().unwrap_or_default();
     // The console code page of `schtasks` does not keep every character.
     match pipe.is_ascii() {
         true => Ok(pipe),
-        false => Err(format!("the pipe of {task} cannot be read; set {ENV_PIPE}")),
+        false => Err(format!("the pipe of {task} cannot be read; pass --pipe")),
     }
 }
 
@@ -321,7 +518,7 @@ fn drain_idle(pipe: &str) -> Result<(), String> {
 /// `pipe` is the one named by the caller; else the daemon task says where its service is.
 fn uninstall(pipe: Option<&String>, prefix: &str, force: bool) -> Result<(), String> {
     let found: Vec<String> = tasks(prefix).into_iter().filter(|t| exists(t)).collect();
-    let [daemon, _] = tasks(prefix);
+    let [daemon, _, _] = tasks(prefix);
     if found.contains(&daemon) && !force {
         drain_idle(&pipe.cloned().map_or_else(|| task_pipe(&daemon), Ok)?)?;
     }
@@ -342,6 +539,7 @@ pub(crate) fn ask(pipe: &str, cmd: &str, args: Value) -> Result<Option<Value>, S
     let wait = (Duration::from_secs(2), Duration::from_secs(5));
     let frame = match transport::call_with(pipe, req.to_string().as_bytes(), wait.0, wait.1) {
         Err(CallError::NoDaemon) => return Ok(None),
+        Err(CallError::Denied) => return Err(CallError::Denied.to_string()),
         answer => answer.map_err(|e| e.to_string())?,
     };
     let v: Value = serde_json::from_slice(&frame).map_err(|_| "answer is not JSON")?;
@@ -397,20 +595,70 @@ fn doctor(o: &ServerOptions, prefix: &str) -> Result<(), String> {
     };
     match probe(&o.pipe) {
         Ok((n, other)) => {
-            line(n == 0, format!("the service answers; {n} crashes in 24 h"));
+            line(
+                n == 0,
+                format!("the service on {} answers; {n} crashes in 24 h", o.pipe),
+            );
             if let Some(note) = other {
                 line(false, note);
             }
         }
-        Err(e) => line(false, format!("the service does not answer: {e}")),
+        Err(e) => line(
+            false,
+            format!("the service on {} does not answer: {e}", o.pipe),
+        ),
     }
     for task in tasks(prefix) {
-        line(exists(&task), format!("task {task}"));
+        match schtasks(&["/query", "/xml", "/tn", &task]) {
+            Ok(text) => line(
+                text.contains("<RunLevel>HighestAvailable</RunLevel>"),
+                format!("task {task} runs with the highest rights"),
+            ),
+            Err(_) => line(false, format!("task {task}")),
+        }
     }
-    let profile = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
-    let secrets = profile.join(".ghorc");
+    let root = o.home.parent().filter(|_| !o.home_named);
+    let home = crate::daemon::acl::check_home(root, &o.home);
+    line(
+        home.is_ok(),
+        format!(
+            "state directory {}: {}",
+            o.home.display(),
+            home.err().unwrap_or("Administrators only".into())
+        ),
+    );
+    let own = std::env::current_exe().unwrap_or_default();
+    let dir = own.parent().unwrap_or(Path::new(""));
+    let programs = crate::daemon::acl::check_programs(dir);
+    line(
+        programs.is_ok() && crate::elev::under_program_files(dir),
+        format!(
+            "programs {}: {}",
+            dir.display(),
+            programs
+                .err()
+                .unwrap_or("written by administrators only".into())
+        ),
+    );
+    let herdr = crate::elev::herdr_copy().unwrap_or_default();
+    let trusted = crate::daemon::acl::check_trusted_program(&herdr);
+    line(
+        herdr.is_file() && trusted.is_ok(),
+        format!(
+            "copy of herdr {}{}",
+            herdr.display(),
+            trusted.err().map(|e| format!(": {e}")).unwrap_or_default()
+        ),
+    );
     for file in ["telegram-token.txt", "telegram-chat-id.txt"] {
-        line(secrets.join(file).is_file(), format!("{file} is there"));
+        line(
+            o.home.join(file).is_file(),
+            format!("{file} is in the state directory"),
+        );
+    }
+    // The database and the token: owned by Administrators or SYSTEM, else the service refuses.
+    if let Err(e) = crate::daemon::acl::check_trusted_files(&o.home) {
+        line(false, e);
     }
     for w in warnings(&o.home) {
         line(false, format!("service warning: {w}"));
@@ -419,8 +667,8 @@ fn doctor(o: &ServerOptions, prefix: &str) -> Result<(), String> {
 }
 
 /// The alarm command with the alert on stdin, as the service calls it (`alarm::start_command`);
-/// its exit code, or an error. When the state directory is the broken part the alert goes from the
-/// temp directory.
+/// its exit code, or an error. The files of the command lie in the state directory only (not in
+/// `%TEMP%`, which a process without elevation writes).
 fn call_alarm(o: &ServerOptions, kind: &str, why: &str) -> Result<(), String> {
     let alert = json!({"kind": kind, "project": "", "message": why,
                        "since": rfc3339(now_ms()), "count": 1});
@@ -428,12 +676,11 @@ fn call_alarm(o: &ServerOptions, kind: &str, why: &str) -> Result<(), String> {
     if cmd.is_empty() {
         return Err("no alarm command: pass --alarm-cmd".into());
     }
-    let daemon: Vec<(String, String)> = std::env::vars().collect();
+    let daemon = crate::elev::trusted_env(&std::env::vars().collect::<Vec<_>>());
     let env = run::build_env(None, "ghorc", "doctor", &daemon);
-    let start =
-        |dir: &Path| alarm::start_command(&cmd, dir, "doctor", &alert, &env, alarm::COMMAND_S);
-    let temp = std::env::temp_dir().join(format!("ghorc-alarm-{}", std::process::id()));
-    let (ended, files) = start(&o.home.join("alarm")).or_else(|_| start(&temp))?;
+    let dir = o.home.join("alarm");
+    let (ended, files) =
+        alarm::start_command(&cmd, &dir, "doctor", &alert, &env, alarm::COMMAND_S)?;
     let end = Instant::now() + Duration::from_secs(alarm::COMMAND_S + 10);
     let done = loop {
         let s = ended.snapshot();
@@ -443,7 +690,6 @@ fn call_alarm(o: &ServerOptions, kind: &str, why: &str) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(100));
     };
     files.iter().for_each(|f| drop(std::fs::remove_file(f)));
-    let _ = std::fs::remove_dir(&temp);
     match done.exit_code {
         Some(0) => Ok(()),
         c => Err(format!("the alarm command ended with {c:?}")),
@@ -458,6 +704,8 @@ fn call_alarm(o: &ServerOptions, kind: &str, why: &str) -> Result<(), String> {
 /// not when it ends with a failure (checked on this machine), so another dead service is started
 /// again from here by running its task.
 fn check_alarm(o: &ServerOptions, prefix: &str) -> Result<(), String> {
+    // The stamp and the files of the alarm command belong to Administrators, or are not written.
+    crate::elev::own_or_refuse("ghorc doctor")?;
     let now = now_ms();
     let lines = log_lines(&o.home);
     let last = lines.last().cloned().unwrap_or_default();
@@ -498,10 +746,9 @@ fn check_alarm(o: &ServerOptions, prefix: &str) -> Result<(), String> {
     {
         return Ok(());
     }
-    // A state directory that cannot be made keeps no stamp, and the alarm is called all the same.
-    let created = !o.home.exists();
-    let home_ok = std::fs::create_dir_all(&o.home).is_ok()
-        && (!created || crate::daemon::acl::secure_dir(&o.home, true).is_ok());
+    // `install` makes the state directory, not the check: without one there is no stamp, and the
+    // alarm is called all the same.
+    let home_ok = o.home.is_dir();
     // The moment is written first: a command that hangs or fails is not called again at once.
     if home_ok {
         let _ = std::fs::remove_file(o.home.join("doctor-alarm.txt"));
@@ -555,6 +802,62 @@ mod tests {
         assert!(!is(r"D:\my-plugins\cache\ghorc.exe"));
     }
 
+    /// Plan 2.2: without elevation `install` and `uninstall` change nothing, the state directory
+    /// included, and end with 1.
+    #[test]
+    fn install_and_uninstall_without_elevation_change_nothing() {
+        let home = std::env::temp_dir().join(format!("ghorc-noadmin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let prefix = format!("ghorc-test-noadmin-{}", std::process::id());
+        crate::elev::force(Some(false));
+        for verb in ["install", "uninstall"] {
+            let mut args: Vec<String> = [
+                verb,
+                "--prefix",
+                &prefix,
+                "--pipe",
+                r"\\.\pipe\ghorc-noadmin",
+            ]
+            .map(String::from)
+            .to_vec();
+            args.extend(["--home".into(), home.to_string_lossy().into_owned()]);
+            args.extend(["--alarm-cmd".into(), r#"["x"]"#.into()]);
+            if verb == "install" {
+                args.push(TEST_EXE_ANYWHERE.into());
+            }
+            assert_eq!(main(&args), 1, "{verb}");
+        }
+        crate::elev::force(None);
+        assert!(!home.exists());
+        assert!(!exists(&format!("{prefix}-daemon")));
+    }
+
+    /// `--prefix GHORC` names the tasks of `ghorc` (their names have no case): no program
+    /// from anywhere for it.
+    #[test]
+    fn the_own_prefix_in_any_case_takes_no_program_from_anywhere() {
+        let passed: Vec<String> = ["--home", "H", "--pipe", "P", "--alarm-cmd", "[]"]
+            .map(String::from)
+            .to_vec();
+        for prefix in ["ghorc", "GHORC", "Ghorc"] {
+            assert!(check_prefix(prefix, &passed, true).is_err(), "{prefix}");
+            assert!(check_prefix(prefix, &[], false).is_ok(), "{prefix}");
+        }
+        assert!(check_prefix("ghorc-test", &passed, true).is_ok());
+        assert!(check_prefix("ghorc-test", &[], false).is_err());
+    }
+
+    #[test]
+    fn the_tasks_run_with_the_highest_rights() {
+        let text = task_xml("D\\u", "", false, Path::new("x.exe"), &[]);
+        assert!(
+            text.contains("<RunLevel>HighestAvailable</RunLevel>"),
+            "{text}"
+        );
+        assert!(!text.contains("LeastPrivilege"));
+        assert_eq!(tasks("t")[2], "t-window");
+    }
+
     #[test]
     fn the_check_task_gets_only_what_it_uses() {
         let passed: Vec<String> = ["--home", "H", "--slots", "2", "--pipe", "P"]
@@ -566,5 +869,31 @@ mod tests {
                 "doctor", "--alarm", "--prefix", "x", "--home", "H", "--pipe", "P"
             ]
         );
+    }
+
+    /// The stamp and the files of the alarm are written as Administrators or not at all.
+    #[test]
+    fn an_alarm_check_that_cannot_own_its_files_writes_none() {
+        let home = std::env::temp_dir().join(format!("ghorc-noowner-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let args: Vec<String> = [
+            "--home",
+            &home.to_string_lossy(),
+            "--pipe",
+            r"\\.\pipe\ghorc-noowner",
+        ]
+        .map(String::from)
+        .to_vec();
+        let o = ServerOptions::parse(&args).unwrap();
+        crate::elev::force(Some(false));
+        let r = check_alarm(&o, "ghorc-test-noowner");
+        crate::elev::force(None);
+        let e = r.unwrap_err();
+        assert!(
+            e.contains("Administrators the owner") && !e.contains('\n'),
+            "{e}"
+        );
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

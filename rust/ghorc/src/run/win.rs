@@ -8,12 +8,12 @@
 //!   suspended, so no code of it runs outside the job or before the owner resumes it;
 //! - the process inherits only its three standard handles (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`).
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{
@@ -44,8 +44,9 @@ use windows_sys::Win32::System::Threading::{
     GetActiveProcessorCount, GetExitCodeProcess, GetProcessTimes,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 
 /// Completion key of the job's own messages on its port.
@@ -375,6 +376,17 @@ pub(super) struct Child {
 }
 
 impl Child {
+    /// The file the process was made of.
+    pub fn image(&self) -> Option<PathBuf> {
+        let mut buf = vec![0u16; 32 * 1024];
+        let mut len = buf.len() as u32;
+        // SAFETY: valid process handle; the buffer is given with its own length.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(raw(&self.process), 0, buf.as_mut_ptr(), &mut len)
+        };
+        (ok != 0).then(|| PathBuf::from(OsString::from_wide(&buf[..len as usize])))
+    }
+
     pub fn resume(&self) -> io::Result<()> {
         // SAFETY: valid thread handle.
         if unsafe { ResumeThread(raw(&self.thread)) } == u32::MAX {
