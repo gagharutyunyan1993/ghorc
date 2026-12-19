@@ -414,17 +414,23 @@ function profileModule(x) {
 
 // The service answers the known dialogs of a starting session (the trust question above all) only in a pane this call has
 // named: `ghorc expect` (protocol 4.9). The herdr adapter calls it between `tab create` and `agent start`, so that the
-// question is answered while herdr waits for the agent. No service, no ghorc.exe beside the plugin, or a refusal: the spawn
-// goes on as it did without it.
+// question is answered while herdr waits for the agent. A `conflict` (a storm, a quarantine or the limit episode: protocol
+// 4.12, 4.13) holds the start. No service, no ghorc.exe beside the plugin, or any other error: the spawn goes on as it did
+// without it.
 function expectDialogs(x, pane, cwd, name, uuid) {
   const exe = path.join(__dirname, '..', 'bin', 'ghorc.exe');
-  const args = ['expect', '--pane', pane, '--cwd', cwd, '--title', name, '--session-id', uuid, '--ttl', '120'];
+  const args = ['expect', '--pane', pane, '--cwd', cwd, '--title', name, '--session-id', uuid, '--ttl', '120', '--json'];
+  let held = null;
   try {
-    if (x.deps.expect) x.deps.expect(exe, args);
-    else if (isFile(exe)) spawnSync(exe, args, { timeout: 5000, stdio: 'ignore', windowsHide: true, env: x.env });
+    let said = null;
+    if (x.deps.expect) said = x.deps.expect(exe, args);
+    else if (isFile(exe)) said = spawnSync(exe, args, { timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', windowsHide: true, env: x.env });
+    const answer = JSON.parse(said.stdout);
+    if (answer.ok === false && answer.error.code === 'conflict') held = String(answer.error.message);
   } catch {
-    /* the dialog waits for the owner, as before */
+    /* no answer to read: the dialog waits for the owner, as before */
   }
+  if (held !== null) throw fail('held', held);
 }
 
 function cmdSpawn(x, o) {

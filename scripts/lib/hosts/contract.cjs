@@ -293,6 +293,7 @@ const ERRORS = {
   'not-mine': 'the registration belongs to another lead (adopt it first)',
   capacity: 'tabs.maxWorkers or capacity.agents has no room',
   'start-failures': 'two spawns in a row never reached a hook (B-19)',
+  held: 'the service holds this start: a storm, a quarantine or the limit episode (protocol 4.9)',
   'claude-not-found': 'no claude program, or an npm shim that cannot be read (H4 fallback)',
   'profile-required': 'isolation.workerProfile is on: a worker spawn needs --profile',
   'profile-off': '--profile or --clone given while isolation.workerProfile is off',
