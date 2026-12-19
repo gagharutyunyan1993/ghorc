@@ -1260,7 +1260,7 @@ dependencies = [
 
 [[package]]
 name = "ghorc"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "fancy-regex",
  "regex",
@@ -1274,7 +1274,7 @@ dependencies = [
 
 [[package]]
 name = "ghorc-app"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "ghorc",
  "serde_json",
