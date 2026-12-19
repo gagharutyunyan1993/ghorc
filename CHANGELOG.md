@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.6 - 2026-12-19
+
+### Changed
+- The default review depth is medium (was high).
+
 ## 1.1.5 - 2026-12-18
 
 ### Added

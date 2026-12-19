@@ -180,8 +180,8 @@ test('the depth precedence: argument, project, user, userConfig, default; the so
   assert.deepEqual(resolveLevel({ ...all, arg: undefined }), { level: 'medium', source: 'project', warnings: [] });
   assert.deepEqual(resolveLevel({ ...all, arg: '', project: '' }), { level: 'high', source: 'user', warnings: [] });
   assert.deepEqual(resolveLevel({ userConfig: 'max' }), { level: 'max', source: 'userConfig', warnings: [] });
-  assert.deepEqual(resolveLevel({}), { level: 'high', source: 'default', warnings: [] });
-  assert.deepEqual(resolveLevel(), { level: 'high', source: 'default', warnings: [] });
+  assert.deepEqual(resolveLevel({}), { level: 'medium', source: 'default', warnings: [] });
+  assert.deepEqual(resolveLevel(), { level: 'medium', source: 'default', warnings: [] });
   assert.deepEqual(resolveLevel({ fallback: null }), { level: null, source: 'default', warnings: [] });
   assert.deepEqual(resolveLevel({ fallback: 'low' }), { level: 'low', source: 'default', warnings: [] });
 });
@@ -194,7 +194,7 @@ test('the depth precedence: an unknown word at any layer is ignored with one war
   assert.match(r.warnings[0], /level argument/);
   assert.match(r.warnings[1], /review\.level/);
   const placeholder = resolveLevel({ userConfig: '${user_config.reviewLevel}' });
-  assert.equal(placeholder.level, 'high');
+  assert.equal(placeholder.level, 'medium');
   assert.equal(placeholder.source, 'default');
   assert.equal(placeholder.warnings.length, 1);
   assert.equal(resolveLevel({ arg: 5, user: {} }).warnings.length, 2, 'wrong types are unknown words too');

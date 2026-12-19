@@ -399,7 +399,7 @@ re-review. P0/P1 still open after the last round: the package is blocked and the
 it (an unset key means on since 1.1.0), and without a project file it is always available. `level` (`""`): the review
 depth, one of `low`, `medium`, `high`, `xhigh`, `max`; empty falls through to the next source. The depth is an
 argument to the finders and never a tab's `--effort`. Precedence, first match wins: the `[level]` argument of the
-command; `review.level`; the user key `repos.<origin>`; the plugin option `reviewLevel`; then `high`. The review skill
+command; `review.level`; the user key `repos.<origin>`; the plugin option `reviewLevel`; then `medium`. The review skill
 reads all of them with one call of `scripts/review-settings.cjs`. An unknown word at any layer is ignored with one
 warning. `verify` (`each`): how `/ghorc:mr-review` checks findings; `each` runs one verifier per finder report,
 `p0p1` runs one verifier for all P0 and P1 findings together, or none without such findings, which costs less

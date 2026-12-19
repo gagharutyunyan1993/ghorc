@@ -131,7 +131,7 @@ test('status: exactly one review line; default source with no keys', () => {
   const home = mk('ghorc-sr-home-');
   const proj = tmpProject();
   try {
-    assert.deepEqual(reviewLines(home, proj), ['status: review: enabled (level high, default)']);
+    assert.deepEqual(reviewLines(home, proj), ['status: review: enabled (level medium, default)']);
     assert.equal(setup(home, proj, ['--check', '--status']).out.includes('status: feature review'), false, 'no second line for the box');
   } finally {
     rm(home, proj);
@@ -163,11 +163,11 @@ test('status: the user layer by origin, below the project layer, and a repositor
     addOrigin(other, 'https://example.test/team/elsewhere.git');
     addOrigin(both, 'git@example.test:team/project.git');
     assert.deepEqual(reviewLines(home, proj, env), ['status: review: enabled (level low, user)']);
-    assert.deepEqual(reviewLines(home, other, env), ['status: review: enabled (level high, default)']);
+    assert.deepEqual(reviewLines(home, other, env), ['status: review: enabled (level medium, default)']);
     assert.deepEqual(reviewLines(home, both, env), ['status: review: disabled (level max, project)'], 'the project layer wins');
     // an origin that holds credentials is refused: the user layer is not asked, and nothing of the URL is printed
     const refused = reviewLines(home, cred, env);
-    assert.equal(refused[0], 'status: review: enabled (level high, default)');
+    assert.equal(refused[0], 'status: review: enabled (level medium, default)');
     assert.match(refused[1], /^status: review warning: the origin remote holds credentials/);
     assert.equal(refused.join('').includes('pw'), false);
   } finally {
