@@ -75,6 +75,28 @@ pub struct Holds {
     pub idle_starts: std::collections::BTreeMap<String, IdleStarts>,
     /// The sessions of an older build have been looked at (`adopt_sessions`).
     adopted: bool,
+    /// What the flow keeps between passes (protocol 4.16).
+    pub flow: FlowHolds,
+}
+
+/// What the flow of the stages keeps in the holds: the events it has read and the red main
+/// branches of the projects.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlowHolds {
+    /// `seq` of the last event the flow has read.
+    pub cursor: u64,
+    /// By project: the main branch is red.
+    pub main_red: std::collections::BTreeMap<String, MainRed>,
+}
+
+/// The main branch of a project is red since `since_ms`, on `sha`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MainRed {
+    pub sha: String,
+    pub since_ms: u64,
+    /// `failed` facts on this head in a row.
+    pub fails: u32,
 }
 
 #[cfg(test)]

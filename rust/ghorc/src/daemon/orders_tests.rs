@@ -758,6 +758,9 @@ fn an_approval_by_hash_is_dropped_at_the_first_look_and_says_so() {
         approved: Some("0".repeat(64)),
         changed: false,
         differs: Vec::new(),
+        flow_hash: None,
+        flow_mode: None,
+        flow_probes: Default::default(),
     };
     c.store.atomic(|s| s.put_project(&row)).unwrap();
     c.run_orders(T0).unwrap();

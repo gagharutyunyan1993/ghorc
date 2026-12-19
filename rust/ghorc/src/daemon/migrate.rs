@@ -330,6 +330,9 @@ fn transfer(
         p.changed |= p.approved.take().is_some();
         *marks += p.differs.len();
         p.differs.clear();
+        // No approval of a flow goes over, nor a probe that was going.
+        p.changed |= p.flow_hash.take().is_some();
+        p.flow_probes.clear();
     });
     if has.contains("allowed") {
         let n: i64 = old.query_row("SELECT COUNT(*) FROM allowed", [], |r| r.get(0))?;
@@ -546,6 +549,9 @@ mod tests {
                 approved: None,
                 changed: false,
                 differs: vec!["review_cmd".into()],
+                flow_hash: None,
+                flow_mode: None,
+                flow_probes: Default::default(),
             })?;
             s.save_screen(&ScreenSettings {
                 trust_roots: vec![r"C:\work".into()],

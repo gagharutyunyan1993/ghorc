@@ -95,7 +95,7 @@ pub(super) fn add<S: Store>(s: &mut S, now: u64, info: ReportInfo) -> Result<()>
 pub(super) fn of_run<S: Store>(s: &mut S, now: u64, row: &RunRow) -> Result<()> {
     let rec = &row.rec;
     let asked = row.report || rec.uses.iter().any(|u| u == USES_CLAUDE);
-    let own = [super::orders::KEY, REVIEW_KEY];
+    let own = [super::orders::KEY, REVIEW_KEY, super::flow_core::KEY];
     let off = || (s.saved_limits().ok()).is_some_and(|l| l.get("run_reports") == Some(&0));
     if !asked || own.iter().any(|k| rec.run_id.starts_with(k)) || off() {
         return Ok(());

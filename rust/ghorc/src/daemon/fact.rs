@@ -80,8 +80,22 @@ fn same(a: &FactArgs, b: &FactArgs) -> bool {
 }
 
 impl<S: Store, E: Executor> Core<S, E> {
-    pub(super) fn fact(&mut self, now: u64, mut a: FactArgs) -> Reply<Value> {
+    pub(super) fn fact(&mut self, now: u64, a: FactArgs) -> Reply<Value> {
+        self.fact_from(now, a, None)
+    }
+
+    /// `fact`, brought by `source` (`probe:<name>` of a flow): such a fact owes no line to a
+    /// pane, and keeps no address of the file it came from.
+    pub(super) fn fact_from(
+        &mut self,
+        now: u64,
+        mut a: FactArgs,
+        source: Option<String>,
+    ) -> Reply<Value> {
         check(&mut a)?;
+        if source.is_some() {
+            (a.url, a.log_file, a.owner_title) = (None, None, None);
+        }
         let facts = self.store.facts()?;
         let had = facts.iter().find(|f| same(&f.info.fact, &a));
         let repeated = had.is_some();
@@ -95,7 +109,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             a.owner_title = a.owner_title.take().or_else(|| kept.owner_title.clone());
         }
         let mut line = had.and_then(|f| f.line);
-        let failed = a.kind == FactKind::Ci && a.state == "failed" && !a.draft;
+        let failed = a.kind == FactKind::Ci && a.state == "failed" && !a.draft && source.is_none();
         if failed && head.is_some() && line.is_none() {
             let lines = facts.iter().filter(|f| {
                 same_branch(&f.info.fact, &a)
@@ -125,6 +139,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 },
                 at_ms,
                 line,
+                source,
             })?;
             if let Some(head) = &head {
                 s.put_head(head)?;

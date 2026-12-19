@@ -76,6 +76,19 @@ impl<S: Store, E: Executor> Core<S, E> {
         raw: &Value,
         pin: Option<String>,
     ) -> Reply<Value> {
+        self.submit_marked(now, req, raw, pin, None)
+    }
+
+    /// `submit_pinned` of a command of a flow: `result_file` is given to its process as
+    /// `GHORC_RESULT` (protocol 4.16).
+    pub(super) fn submit_marked(
+        &mut self,
+        now: u64,
+        req: RunRequest,
+        raw: &Value,
+        pin: Option<String>,
+        result_file: Option<String>,
+    ) -> Reply<Value> {
         let fingerprint = fingerprint(raw);
         if let Some(key) = self.store.key(&req.project, &req.run_id)? {
             return self.answer_taken(&req.project, &req.run_id, &fingerprint, &key);
@@ -158,8 +171,9 @@ impl<S: Store, E: Executor> Core<S, E> {
         let report = req.report == Some(true);
         let done = self.store.atomic(|s| {
             let done = s.submit_run(rec, env, stdin)?;
-            if matches!(done, Submit::Created) && (pin.is_some() || report) {
-                s.set_marks(&project, &run_id, pin, report)?;
+            let marked = pin.is_some() || report || result_file.is_some();
+            if matches!(done, Submit::Created) && marked {
+                s.set_marks(&project, &run_id, pin, report, result_file)?;
             }
             Ok(done)
         })?;
@@ -600,6 +614,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         let (orders, cut_orders) = self.order_infos(now, None)?;
         let cut = cut_holders || cut_sessions || cut_lines || cut_reactions || cut_orders;
         let truncated = cut.then_some(true);
+        let flow = self.flow_status()?;
         let mut status = StatusResult {
             daemon: DaemonInfo {
                 version: crate::VERSION.to_string(),
@@ -671,6 +686,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             herdr: self.herdr_info(&holds.herdr),
             orders,
             episode: holds.episode.as_ref().map(|e| e.view(now)),
+            flow,
             truncated,
         };
         // The other parts at their caps leave a few KiB of the frame: the reactions give way.
