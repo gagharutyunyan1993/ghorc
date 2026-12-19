@@ -192,6 +192,16 @@ impl<S: Store, E: Executor> Core<S, E> {
     /// The session that holds the pane now. An hc session has no pane: it goes by the id of its
     /// terminal.
     pub(super) fn holder(&self, pane: &str) -> Result<Option<SessionRow>> {
+        self.holder_by(pane, true)
+    }
+
+    /// As `holder`, by the pane or the terminal only, never a title: the caller of a claim
+    /// (protocol 4.16).
+    pub(super) fn pane_holder(&self, pane: &str) -> Result<Option<SessionRow>> {
+        self.holder_by(pane, false)
+    }
+
+    fn holder_by(&self, pane: &str, titles: bool) -> Result<Option<SessionRow>> {
         let mut rows = self.store.sessions()?;
         rows.retain(|r| r.info.status != SessionStatus::Ended);
         let holds = |r: &&SessionRow| r.info.pane.as_deref() == Some(pane);
@@ -200,7 +210,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         let newest = |r: &&SessionRow| r.last_ms;
         let found = (rows.iter().filter(holds).max_by_key(newest))
             .or_else(|| rows.iter().filter(terminal).max_by_key(newest))
-            .or_else(|| rows.iter().filter(titled).max_by_key(newest));
+            .or_else(|| titles.then(|| rows.iter().filter(titled).max_by_key(newest))?);
         Ok(found.cloned())
     }
 

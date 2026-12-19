@@ -323,6 +323,13 @@ impl<S: Store, E: Executor> Core<S, E> {
         };
         let red = self.store.holds()?.flow.main_red.get(project).cloned();
         let state = match (head.ci.as_deref(), red) {
+            (Some("failed"), Some(r)) if r.sha == head.sha => {
+                // Red as it was: `on_main_red` taken back starts again in act.
+                if red_cmd.is_some() && r.fails >= RED_FAILS {
+                    return self.main_again(now, project, &head.sha);
+                }
+                return Ok(());
+            }
             (Some("failed"), None) => "failed",
             (Some("failed"), Some(r)) if r.sha != head.sha => "failed",
             (Some("passed"), Some(_)) => "passed",

@@ -18,7 +18,8 @@
 - Claims with a generation: a `claim` stage keeps one pool run per waiting item, and hands the oldest ready item to a
   run when it starts, in the same write as `starting` (`GHORC_CLAIM` names the claim file). A worker session takes
   one with `ghorc flow claim P` and reports with `ghorc flow done P ITEM --generation N --outcome W [--head-sha S]`;
-  the holder is the session in the caller's pane (the CLI always sends it; no session is named), one live claim per
+  the holder is the live session in the caller's pane or terminal as the client reports it, never a session title
+  (the CLI always sends it; no session is named; the same trust as the role by environment), one live claim per
   session. A pool run's line is made at its start from the command as approved then (edited since: no hand-out,
   step `not_listed`), and a pool keeps no more queued runs than ready items without a live claim. A second worker
   gets `conflict`, a result of an old generation `stale_generation`. Claims expire (the run's
@@ -27,7 +28,10 @@
   A result naming the head its step started on pushed nothing: it asks `head_unchanged`.
 - Rollback in three steps (item `driver lead`, project `mode shadow`, machine `flow 0`): a running step lives on, and
   its result moves nothing (step `void`); a run still queued (behind a slot or the subscription limit) is taken back
-  (`rolled_back`) and never starts, and in act again the item takes its next attempt.
+  (`rolled_back`) and never starts, and in act again the item takes its next attempt. `on_main_red` taken back
+  closes, and in act again it starts once more on the same red head.
+- A queued step run starts only with the line the command approved at its start gives (program, hash, arguments):
+  edited and approved again, it is taken back (`rolled_back`, no retry spent) and the next attempt takes the new line.
 - A step `not_listed`, once the formula is approved again, takes the next attempt; an `intended` step whose key is
   no longer the item's closes `gone`.
 

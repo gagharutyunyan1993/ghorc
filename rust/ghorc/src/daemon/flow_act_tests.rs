@@ -1485,3 +1485,127 @@ fn a_session_acts_for_itself_and_holds_one_claim() {
     assert_eq!(got["item"].as_str(), Some("y"));
     done(&dir);
 }
+
+// ---------------------------------------------------------------- fix round 2
+
+/// N1: the holder of a claim goes by the pane (or terminal) of the caller, never a session
+/// title: a title given as the pane is refused for `done`.
+#[test]
+fn a_title_used_as_the_pane_is_refused_for_done() {
+    let (dir, mut c) = claimed_by_session("title");
+    let mut s1 = c.store.session("s1").unwrap().unwrap();
+    s1.info.title = Some("worker-x".into());
+    c.store.atomic(|t| t.put_session(&s1)).unwrap();
+    let e = edit(&mut c, T0 + 3 * SEC, "done", |a| {
+        a.pane = Some("worker-x".into());
+        a.item = Some("x".into());
+        a.generation = Some(1);
+        a.outcome = Some("done".into());
+        a.head_sha = Some(B.into());
+    })
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::NotFound, "{}", e.message);
+    let held = c.store.flow_claim(&item_id("p", "x")).unwrap().unwrap();
+    assert_eq!(held.holder, "session:s1");
+    // Its pane is still the way.
+    finish_claim(&mut c, T0 + 4 * SEC, "s1", "x", 1, "done", Some(B)).unwrap();
+    assert!(c.store.flow_claim(&item_id("p", "x")).unwrap().is_none());
+    done(&dir);
+}
+
+/// N2: a queued merge whose arguments were edited and approved again is taken back at its
+/// start (no retry spent) and the next attempt starts with the new line.
+#[test]
+fn a_queued_merge_whose_arguments_were_re_approved_starts_with_the_new_line_next() {
+    let (dir, mut c) = memory("reapproved", &quiet());
+    busy(&mut c, &dir);
+    add(&mut c, T0, "x", "merge", Some(A));
+    c.run_flow(T0 + SEC).unwrap();
+    let id = format!("flow:p|x:merge:{A}:1");
+    assert_eq!(
+        c.store.run("p", &id).unwrap().unwrap().rec.state,
+        RunState::Queued
+    );
+    let file = dir.join(".claude/ghorc.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let from = r#""merge","{item}","{branch}","{sha}""#;
+    assert!(text.contains(from));
+    let edited = text.replace(from, r#""merge","{item}","{branch}","{sha}","--squash""#);
+    std::fs::write(&file, edited).unwrap();
+    let a = OrdersApproveArgs {
+        project: "p".into(),
+        expect: None,
+    };
+    c.orders_approve(T0 + 2 * SEC, a).unwrap();
+    end_busy(&mut c, T0 + 3 * SEC);
+    let run = c.store.run("p", &id).unwrap().unwrap();
+    assert!(rolled_back(&run), "{:?}", run.rec.outcome);
+    assert!(run.rec.pid.is_none(), "the old line never ran");
+    let s = step(&c, &format!("x:merge:{A}:1"));
+    assert_eq!(
+        (s.state.as_str(), s.outcome.as_deref()),
+        (WOULD, Some("rolled_back"))
+    );
+    assert!(said(&c, "not the one approved now"));
+    c.run_flow(T0 + 4 * SEC).unwrap();
+    let next = c
+        .store
+        .run("p", &format!("flow:p|x:merge:{A}:2"))
+        .unwrap()
+        .expect("the next attempt");
+    assert_eq!(next.rec.cmd.last().map(String::as_str), Some("--squash"));
+    assert!(!rolled_back(&next), "{:?}", next.rec.outcome);
+    assert_eq!(item(&c, "x").failures, 0, "no retry spent");
+    done(&dir);
+}
+
+/// N3: `on_main_red` taken back (the project out of act) starts again on the same red head
+/// once the project is in act again.
+#[test]
+fn on_main_red_taken_back_then_act_again_runs_on_the_same_red_head() {
+    let (dir, mut c) = memory("red-again", &quiet());
+    busy(&mut c, &dir);
+    for n in 0..3 {
+        fact(
+            &mut c,
+            T0 + n * 10 * SEC,
+            "main",
+            M1,
+            FactKind::Ci,
+            "failed",
+        );
+        c.run_flow(T0 + n * 10 * SEC + SEC).unwrap();
+    }
+    let id = format!("flow:p|main:{M1}");
+    assert_eq!(
+        c.store.run("p", &id).unwrap().unwrap().rec.state,
+        RunState::Queued
+    );
+    mode(&mut c, T0 + MIN, "shadow").unwrap();
+    c.run_flow(T0 + MIN + SEC).unwrap();
+    assert!(rolled_back(&c.store.run("p", &id).unwrap().unwrap()));
+    let s = step(&c, &format!("main:{M1}"));
+    assert_eq!(
+        (s.state.as_str(), s.outcome.as_deref()),
+        (FINISHED, Some("rolled_back"))
+    );
+    // Shadow passes start nothing.
+    c.run_flow(T0 + 2 * MIN).unwrap();
+    assert_eq!(flow_runs(&c).len(), 1);
+    mode(&mut c, T0 + 3 * MIN, "act").unwrap();
+    c.run_flow(T0 + 3 * MIN + SEC).unwrap();
+    let again = format!("flow:p|main:{M1}:2");
+    let run = c.store.run("p", &again).unwrap().expect("started again");
+    assert_eq!(run.rec.cmd[1..], ["scripts/wf/flow.mjs", "revert-main", M1]);
+    let s = step(&c, &format!("main:{M1}"));
+    assert_eq!(
+        (s.state.as_str(), s.run_id.as_deref()),
+        (SUBMITTED, Some(again.as_str()))
+    );
+    // Once per red head: more passes start nothing else.
+    c.run_flow(T0 + 4 * MIN).unwrap();
+    end_busy(&mut c, T0 + 4 * MIN + SEC);
+    c.run_flow(T0 + 5 * MIN).unwrap();
+    assert_eq!(flow_runs(&c).len(), 2);
+    done(&dir);
+}

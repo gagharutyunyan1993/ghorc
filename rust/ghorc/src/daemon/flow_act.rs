@@ -278,6 +278,33 @@ impl<S: Store, E: Executor> Core<S, E> {
         }
     }
 
+    /// `on_main_red` taken back before it started on the red head `sha` (closed `rolled_back`)
+    /// starts again while the project is acted on and the head is still red: a new run id, the
+    /// line approved now.
+    pub(super) fn main_again(&mut self, now: u64, project: &str, sha: &str) -> Result<()> {
+        let key = format!("{project}|main:{sha}");
+        let Some(mut step) = self.store.flow_step(&key)? else {
+            return Ok(());
+        };
+        let taken_back = step.state == FINISHED && step.outcome.as_deref() == Some("rolled_back");
+        if !taken_back || self.draining || !self.project_acts(project)? {
+            return Ok(());
+        }
+        // The run id of the key is spent by the run taken back: the next free one.
+        let mut n = 2u32;
+        let run_id = loop {
+            let id = run_id_of(&format!("{key}:{n}"));
+            if self.store.run(project, &id)?.is_none() || n >= 1000 {
+                break id;
+            }
+            n += 1;
+        };
+        (step.state, step.outcome, step.at_ms) = (INTENDED.into(), None, now);
+        step.run_id = Some(run_id);
+        self.store.atomic(|s| s.put_flow_step(&step))?;
+        self.submit_main(now, project, sha, &mut step)
+    }
+
     /// Submits the run of `on_main_red` on the red head `sha` (its step written `intended`).
     pub(super) fn submit_main(
         &mut self,
@@ -681,8 +708,10 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 
     /// A run of a step of an item or of `on_main_red` about to start: taken back when the flow
-    /// stepped back since it was submitted (any of the three switches). A probe starts in the
-    /// shadow too.
+    /// stepped back since it was submitted (any of the three switches), or when its line is no
+    /// longer the one the command approved now gives (edited and approved again, or not
+    /// approved as it is): in act again it starts anew with the line approved then. A probe
+    /// starts in the shadow too.
     fn step_begin(&mut self, project: &str, run_id: &str, now: u64) -> Result<Begin> {
         if !run_id.starts_with(super::flow_core::KEY) {
             return Ok(Begin::Plain);
@@ -692,35 +721,94 @@ impl<S: Store, E: Executor> Core<S, E> {
         };
         match step.item.clone() {
             Some(name) => match self.store.flow_item(&item_id(project, &name))? {
-                Some(item) if self.item_acts(&item)? => Ok(Begin::Plain),
+                Some(item) if self.item_acts(&item)? => {
+                    // A run of an older key of the item keeps its line (its values are not the
+                    // item's now).
+                    if step.key != step_key(project, &item)
+                        || self.line_holds(project, run_id, &step.command, &item_vars(&item))?
+                    {
+                        return Ok(Begin::Plain);
+                    }
+                    let stage = item.stage.clone();
+                    let names = (name.as_str(), stage.as_str());
+                    self.take_back(now, project, &mut step, run_id, names, None, LINE_CHANGED)?;
+                    Ok(Begin::Withdrawn)
+                }
                 Some(item) => {
                     let stage = item.stage.clone();
-                    self.take_back(
-                        now,
-                        project,
-                        &mut step,
-                        run_id,
-                        (name.as_str(), stage.as_str()),
-                        false,
-                    )?;
+                    let names = (name.as_str(), stage.as_str());
+                    self.take_back(now, project, &mut step, run_id, names, None, STEPPED_BACK)?;
                     Ok(Begin::Withdrawn)
                 }
                 None => {
-                    self.take_back(now, project, &mut step, run_id, (name.as_str(), "-"), true)?;
+                    let names = (name.as_str(), "-");
+                    let gone = Some("gone");
+                    self.take_back(now, project, &mut step, run_id, names, gone, STEPPED_BACK)?;
                     Ok(Begin::Withdrawn)
                 }
             },
-            None if main_key(&step.key) && !self.project_acts(project)? => {
-                self.take_back(now, project, &mut step, run_id, ("main", "red"), false)?;
+            None if main_key(&step.key) => {
+                let sha = main_sha(&step.key).unwrap_or_default().to_string();
+                let why = if !self.project_acts(project)? {
+                    STEPPED_BACK
+                } else {
+                    let vars = Vars {
+                        sha: Some(&sha),
+                        ..Vars::default()
+                    };
+                    if self.line_holds(project, run_id, &step.command, &vars)? {
+                        return Ok(Begin::Plain);
+                    }
+                    LINE_CHANGED
+                };
+                let closed = Some("rolled_back");
+                self.take_back(
+                    now,
+                    project,
+                    &mut step,
+                    run_id,
+                    ("main", "red"),
+                    closed,
+                    why,
+                )?;
                 Ok(Begin::Withdrawn)
             }
             None => Ok(Begin::Plain),
         }
     }
 
-    /// Takes back the queued run of `step`: the flow stepped back before it started. It never
-    /// ran: no retry is spent, and the step is again what would have run (`rolled_back`; in act
-    /// again its item takes the next attempt). `gone`: its item went, the step closes.
+    /// Whether the queued run `run_id` holds the line the command `command` approved now gives
+    /// with `vars`: the same program, pin and arguments. Not approved as it is: no, and the
+    /// flow is marked as differing.
+    fn line_holds(
+        &mut self,
+        project: &str,
+        run_id: &str,
+        command: &str,
+        vars: &Vars<'_>,
+    ) -> Result<bool> {
+        let Some(row) = self.store.run(project, run_id)? else {
+            return Ok(true);
+        };
+        let Some((allowed, cmd)) = self.approved_cmd(project, command)? else {
+            self.mark_differs(project, FLOW_DIFFERS)?;
+            self.lines.push(format!(
+                "{project}: flow command {command} is not approved as it is: ghorc orders approve"
+            ));
+            return Ok(false);
+        };
+        let Ok(mut line) = substitute(&cmd.cmd, vars) else {
+            return Ok(false);
+        };
+        line[0] = allowed.program.clone();
+        Ok(row.rec.cmd == line && row.pin.as_deref() == Some(allowed.sha256.as_str()))
+    }
+
+    /// Takes back the queued run of `step` before it started (`why`). It never ran: no retry is
+    /// spent, and the step is again what would have run (`rolled_back`; in act again its item
+    /// takes the next attempt). `close`: the step closes with that word instead (`gone`: its
+    /// item went; `rolled_back` for `on_main_red`, started again on the same red head in act).
+    #[allow(clippy::too_many_arguments)]
     fn take_back(
         &mut self,
         now: u64,
@@ -728,19 +816,20 @@ impl<S: Store, E: Executor> Core<S, E> {
         step: &mut StepRow,
         run_id: &str,
         (name, stage): (&str, &str),
-        gone: bool,
+        close: Option<&str>,
+        why: &str,
     ) -> Result<()> {
         let outcome = Outcome::Cancelled {
             reason: Some("rolled_back".into()),
         };
         self.store.finish_run(project, run_id, now, outcome)?;
         let _ = std::fs::remove_file(self.result_file(run_id));
-        (step.state, step.outcome, step.at_ms) = match gone {
-            true => (FINISHED.into(), Some("gone".into()), now),
-            false => (WOULD.into(), Some("rolled_back".into()), now),
+        (step.state, step.outcome, step.at_ms) = match close {
+            Some(word) => (FINISHED.into(), Some(word.into()), now),
+            None => (WOULD.into(), Some("rolled_back".into()), now),
         };
         self.store.atomic(|s| s.put_flow_step(step))?;
-        let text = format!("{run_id} taken back before it started: the flow stepped back");
+        let text = format!("{run_id} taken back before it started: {why}");
         self.journal(now, project, name, stage, stage, "rolled_back", &text)
     }
 
@@ -809,7 +898,8 @@ impl<S: Store, E: Executor> Core<S, E> {
                         &mut step,
                         &run_id,
                         (name.as_str(), stage.as_str()),
-                        false,
+                        None,
+                        STEPPED_BACK,
                     )?;
                     continue;
                 }
@@ -1053,10 +1143,7 @@ impl<S: Store, E: Executor> Core<S, E> {
 
     /// A run of `on_main_red`: submitted again after a restart, closed once it ended.
     fn judge_main(&mut self, now: u64, project: &str, step: &mut StepRow) -> Result<()> {
-        let Some(sha) = (step.key.split_once('|'))
-            .and_then(|(_, k)| k.strip_prefix("main:"))
-            .map(str::to_string)
-        else {
+        let Some(sha) = main_sha(&step.key).map(str::to_string) else {
             return Ok(());
         };
         if step.state == INTENDED {
@@ -1072,7 +1159,9 @@ impl<S: Store, E: Executor> Core<S, E> {
             .as_ref()
             .is_some_and(|r| r.rec.state == RunState::Queued);
         if queued && !self.project_acts(project)? {
-            return self.take_back(now, project, step, &run_id, ("main", "red"), false);
+            let closed = Some("rolled_back");
+            let names = ("main", "red");
+            return self.take_back(now, project, step, &run_id, names, closed, STEPPED_BACK);
         }
         if run
             .as_ref()
@@ -1211,8 +1300,9 @@ impl<S: Store, E: Executor> Core<S, E> {
         }
     }
 
-    /// The session of the caller: the one live in its pane. A claim is never taken, renewed or
-    /// given back in the name of another session.
+    /// The session of the caller: the one live in its pane (or hc terminal) as the client reports
+    /// it, never a session title. A claim is never taken, renewed or given back in the name of
+    /// another session's pane.
     fn caller(&self, a: &FlowEditArgs) -> Reply<String> {
         let pane = a.pane.as_deref().filter(|p| !p.is_empty()).ok_or_else(|| {
             invalid(
@@ -1220,7 +1310,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 "pane",
             )
         })?;
-        let found = self.holder(pane)?;
+        let found = self.pane_holder(pane)?;
         found.map(|s| s.info.session_id).ok_or_else(|| {
             ErrorBody::new(
                 ErrorCode::NotFound,
@@ -1448,9 +1538,17 @@ fn item_vars(item: &ItemRow) -> Vars<'_> {
 
 /// A key of a run of `on_main_red` (`<project>|main:<sha>`).
 fn main_key(key: &str) -> bool {
-    key.split_once('|')
-        .is_some_and(|(_, k)| k.starts_with("main:"))
+    main_sha(key).is_some()
 }
+
+/// The red head of a key of `on_main_red`.
+pub(super) fn main_sha(key: &str) -> Option<&str> {
+    key.split_once('|')?.1.strip_prefix("main:")
+}
+
+/// Why a queued run of a step is taken back (the journal).
+const STEPPED_BACK: &str = "the flow stepped back";
+const LINE_CHANGED: &str = "its line is not the one approved now";
 
 fn clip(text: &str) -> String {
     crate::proto::clip(text).to_string()
