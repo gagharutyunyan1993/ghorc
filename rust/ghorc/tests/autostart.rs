@@ -26,7 +26,7 @@ struct Tasks(String);
 
 impl Drop for Tasks {
     fn drop(&mut self) {
-        for kind in ["daemon", "check"] {
+        for kind in ["daemon", "check", "window"] {
             let _ = schtasks(&["/end", "/tn", &format!("{}-{kind}", self.0)]);
             let _ = schtasks(&["/delete", "/tn", &format!("{}-{kind}", self.0), "/f"]);
         }
@@ -328,7 +328,12 @@ fn install_twice_leaves_two_tasks_and_uninstall_leaves_the_data() {
     }
     let listed = schtasks(&["/query", "/fo", "csv", "/nh"]);
     let listed = String::from_utf8_lossy(&listed.stdout).to_string();
-    assert_eq!(listed.matches(&prefix).count(), 2, "{listed}");
+    // The window task is registered when the window was built beside the service.
+    let window = std::path::Path::new(GHORC)
+        .with_file_name("ghorc-app.exe")
+        .is_file();
+    let tasks = 2 + usize::from(window);
+    assert_eq!(listed.matches(&prefix).count(), tasks, "{listed}");
     let xml = |kind: &str| {
         let out = schtasks(&["/query", "/xml", "/tn", &format!("{prefix}-{kind}")]);
         String::from_utf8_lossy(&out.stdout).to_string()
@@ -385,7 +390,9 @@ fn install_twice_leaves_two_tasks_and_uninstall_leaves_the_data() {
             "{out:?}"
         );
     }
-    assert!(!task_exists(&format!("{prefix}-daemon")) && !task_exists(&format!("{prefix}-check")));
+    for kind in ["daemon", "check", "window"] {
+        assert!(!task_exists(&format!("{prefix}-{kind}")), "{kind}");
+    }
     assert!(home.join("keep.txt").exists());
 }
 
