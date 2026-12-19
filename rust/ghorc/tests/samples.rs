@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-const COMMANDS: [&str; 27] = Command::NAMES;
+const COMMANDS: [&str; 29] = Command::NAMES;
 
 const ERRORS: [ErrorCode; 8] = [
     ErrorCode::VersionMismatch,
@@ -80,6 +80,8 @@ fn response_for(cmd: &str, name: &str, value: &Value) {
         "orders" | "orders_approve" => check::<Response<OrdersResult>>(name, value),
         "order_run" => check::<Response<OrderRunResult>>(name, value),
         "alarm_test" => check::<Response<AlarmTestResult>>(name, value),
+        "receipt_put" => check::<Response<ReceiptPutResult>>(name, value),
+        "receipt_policy" => check::<Response<ReceiptPolicyResult>>(name, value),
         other => panic!("no result type for {other}"),
     }
 }
@@ -373,6 +375,7 @@ fn defaults_match_the_contract() {
         ENV_BASE,
         [
             "SystemRoot",
+            "SystemDrive",
             "USERPROFILE",
             "HOMEDRIVE",
             "HOMEPATH",

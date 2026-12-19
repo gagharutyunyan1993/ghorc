@@ -10,6 +10,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use crate::receipts::{
+    ReceiptPolicyArgs, ReceiptPolicyResult, ReceiptPutArgs, ReceiptPutResult,
+};
+
 /// Protocol version spoken by this build.
 pub const PROTO: u32 = 1;
 
@@ -105,8 +109,10 @@ pub mod defaults {
 }
 
 /// Environment names every run gets from the daemon, whatever `env` says (base E3).
-pub const ENV_BASE: [&str; 9] = [
+pub const ENV_BASE: [&str; 10] = [
     "SystemRoot",
+    // The known folder of ProgramData is `%SystemDrive%\ProgramData`: without it a lookup fails.
+    "SystemDrive",
     "USERPROFILE",
     "HOMEDRIVE",
     "HOMEPATH",
@@ -230,6 +236,8 @@ pub enum Command {
     OrderRun(OrderRunArgs),
     OrdersApprove(OrdersApproveArgs),
     AlarmTest(AlarmTestArgs),
+    ReceiptPut(ReceiptPutArgs),
+    ReceiptPolicy(ReceiptPolicyArgs),
 }
 
 /// Why `cmd` and `args` do not make a command of this version.
@@ -254,7 +262,7 @@ impl std::fmt::Display for CommandError {
 
 impl Command {
     /// Wire names of the commands of this version.
-    pub const NAMES: [&'static str; 27] = [
+    pub const NAMES: [&'static str; 29] = [
         "hello",
         "submit",
         "get",
@@ -282,6 +290,8 @@ impl Command {
         "order_run",
         "orders_approve",
         "alarm_test",
+        "receipt_put",
+        "receipt_policy",
     ];
 
     /// The commands that change nothing; `reports` with `take` is not one of them.
@@ -328,6 +338,8 @@ impl Command {
             Command::OrderRun(_) => "order_run",
             Command::OrdersApprove(_) => "orders_approve",
             Command::AlarmTest(_) => "alarm_test",
+            Command::ReceiptPut(_) => "receipt_put",
+            Command::ReceiptPolicy(_) => "receipt_policy",
         }
     }
 
