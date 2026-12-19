@@ -28,7 +28,7 @@ Report: role (`lead` unless `GHORC_ROLE` says otherwise), guards active (read gu
 shipped feature with its value and source on one line, for example `opted in; methods on (default)`, and the ticket
 pipeline as `ticket: on`; "not opted in: run
 `/ghorc:setup`"), comment guard (`comment guard: enforce (user)`, and the warning when a value is invalid),
-review (`review: enabled (level high, default)`, and the warning when a value was ignored; put it on the same line as the features and the comment guard when the 12-line cap would break), host (`host: herdr (full, verified)`, on the line of the role or the guards when the cap needs the room),
+review (`review: enabled (level medium, default)`, and the warning when a value was ignored; put it on the same line as the features and the comment guard when the 12-line cap would break), host (`host: herdr (full, verified)`, on the line of the role or the guards when the cap needs the room),
 context (tokens against
 `thresholds.ctxPrepare`, `ctxWarn` and `ctxHandoff`; handoff mode is on when `<tmp>/ghorc-<user>/handoff-<session_id>.json` exists), denials (last 5, counts per hook). Name what is missing and the fix
 (`/ghorc:setup`). Change nothing, except `--verdict` (see Ledger), which appends one ledger line.

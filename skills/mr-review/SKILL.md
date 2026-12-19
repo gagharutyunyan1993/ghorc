@@ -49,7 +49,7 @@ project file and report folder are those of `<repo>`. When `<repo>` is not the c
 Keep the single quotes. If the substituted `reviewLevel` is not one of the five depth words (`low`, `medium`,
 `high`, `xhigh`, `max`), pass `--userconfig ''` instead and say so in one line. Leave out `--arg <level>` when
 the user gave no level word. If the text `${user_config.reviewLevel}` reaches the call unreplaced, the script reports
-a warning and the depth falls through to the next layer, `high` at the end. It prints
+a warning and the depth falls through to the next layer, `medium` at the end. It prints
 `key: value` lines: `project-file`, `enabled`, `host`, `repo`, `origin`, `slug-suffix`, `level`, `source`
 (`argument`, `project`, `user`, `userConfig` or `default`) and zero or more `warning:` lines, which you show once.
 A `verify: p0p1` line (from `review.verify` of the project file) selects the second mode of step 6; with
@@ -67,8 +67,8 @@ A `verify: p0p1` line (from `review.verify` of the project file) selects the sec
 
 ## 3. Depth
 `level` and `source` of step 2 are the depth: argument, project `review.level`, the depth stored for this
-repository, the plugin setting, `high`. With no project file and `source: default`, ask once "Review depth for this
-repository? low, medium, high, xhigh, max (Enter keeps high)" and store a valid answer with
+repository, the plugin setting, `medium`. With no project file and `source: default`, ask once "Review depth for this
+repository? low, medium, high, xhigh, max (Enter keeps medium)" and store a valid answer with
 `node "${CLAUDE_PLUGIN_ROOT}/scripts/review-settings.cjs" --remember <word>`. It prints `remembered: <word>` or a
 `warning:`; a warning is shown and ignored.
 

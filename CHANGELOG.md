@@ -18,6 +18,7 @@
 - `alarm test` says why it reached no session (`reason`), and `notify` is `sent`, `not_configured`, `failed` or `off`.
 
 ### Changed
+- The default review depth is medium (was high).
 - The service runs with the highest rights: tasks `ghorc-daemon` and `ghorc-check` have `RunLevel HighestAvailable`, their
   program must lie under Program Files (`install` refuses otherwise; `--test-exe-anywhere` only for a test prefix).
 - State directory `C:\ProgramData\ghorc\<account>\` (by API), owned by Administrators, `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`;

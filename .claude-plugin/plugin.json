@@ -7,7 +7,7 @@
   "repository": "https://github.com/gagharutyunyan1993/ghorc",
   "homepage": "https://github.com/gagharutyunyan1993/ghorc#readme",
   "userConfig": {
-    "reviewLevel": { "type": "string", "title": "Default review depth", "description": "low, medium, high, xhigh or max", "default": "high" },
+    "reviewLevel": { "type": "string", "title": "Default review depth", "description": "low, medium, high, xhigh or max", "default": "medium" },
     "language": { "type": "string", "title": "Report language", "description": "Language code for review reports and ticket artifacts; empty means the language of the conversation", "default": "" }
   },
   "keywords": ["orchestration", "subagents", "delegation", "hooks", "handoff", "herdr", "decision-methods", "red-team"]

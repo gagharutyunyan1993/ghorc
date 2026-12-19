@@ -71,7 +71,7 @@ test('no project file and no origin: enabled is true, the origin is none, the su
   assert.equal(first(o, 'repo'), '');
   assert.equal(first(o, 'origin'), 'none');
   assert.equal(first(o, 'slug-suffix'), '00000000');
-  assert.equal(first(o, 'level'), 'high');
+  assert.equal(first(o, 'level'), 'medium');
   assert.equal(first(o, 'source'), 'default');
 });
 
@@ -103,11 +103,17 @@ test('an origin with credentials is refused: nothing of it is printed, the suffi
     const o = parse(r.out);
     assert.equal(first(o, 'origin'), 'refused', url);
     assert.equal(first(o, 'slug-suffix'), '00000000');
-    assert.equal(first(o, 'level'), 'high');
+    assert.equal(first(o, 'level'), 'medium');
     assert.equal(first(o, 'source'), 'default');
     for (const secret of ['tok3n', 'ghp_', 'user:', 'example.test']) assert.ok(!r.out.includes(secret) && !r.err.includes(secret), `${secret} is not printed`);
     assert.match(first(o, 'warning'), /credentials or a token/);
   }
+});
+
+test('no argument, project file, user file or setting: the depth is medium from the default', () => {
+  const o = parse(run(repo(), []).out);
+  assert.equal(first(o, 'level'), 'medium');
+  assert.equal(first(o, 'source'), 'default');
 });
 
 test('the layers: argument over project over user over setting over default, and the source says which', () => {
@@ -124,8 +130,8 @@ test('the layers: argument over project over user over setting over default, and
   assert.equal(lv(withProject, ['--userconfig', 'xhigh'], user), 'medium/project');
   assert.equal(lv(noLevel, ['--userconfig', 'xhigh'], user), 'low/user');
   assert.equal(lv(other, ['--userconfig', 'xhigh'], user), 'xhigh/userConfig');
-  assert.equal(lv(other, [], user), 'high/default');
-  assert.equal(lv(other, ['--arg', '', '--userconfig', ''], user), 'high/default', 'empty values are not given');
+  assert.equal(lv(other, [], user), 'medium/default');
+  assert.equal(lv(other, ['--arg', '', '--userconfig', ''], user), 'medium/default', 'empty values are not given');
 });
 
 test('an unreplaced ${user_config.reviewLevel} placeholder is a warning and the next layer answers', () => {
@@ -141,7 +147,7 @@ test('an unreplaced ${user_config.reviewLevel} placeholder is a warning and the 
   const r = run(repo(), ['--userconfig', placeholder]);
   assert.equal(r.code, 0, r.err);
   const none = parse(r.out);
-  assert.equal(first(none, 'level'), 'high');
+  assert.equal(first(none, 'level'), 'medium');
   assert.equal(first(none, 'source'), 'default');
   assert.equal(none.warning.length, 1);
   assert.match(none.warning[0], /reviewLevel setting is not one of low, medium, high, xhigh, max/);
@@ -237,7 +243,7 @@ test('S4: the documented settings line, run through bash with the placeholder si
   });
   assert.equal(r.status, 0, r.stderr);
   const o = parse(r.stdout);
-  assert.equal(first(o, 'level'), 'high');
+  assert.equal(first(o, 'level'), 'medium');
   assert.equal(first(o, 'source'), 'default');
   assert.match(first(o, 'warning'), /reviewLevel setting is not one of low, medium, high, xhigh, max/);
   // the same line with the placeholder unquoted would be a shell expansion error: the quotes are what make it work
