@@ -766,8 +766,9 @@ command to run, with a `--reason` to fill in. The owner taps the allow-once butt
 same restart again: one permission, one restart, 30 minutes. `guards.ciRetry.mode` and the escape do not apply.
 - `<P>` is the folder name of the main git checkout (also from a worktree), the name the service knows the project by.
 - `<S>` is `job <id>`, `pipeline <id>` or `run <id>` (a GitHub run) when the call names exactly one id, else `any` (always
-  `any` for a tool that starts a new pipeline). A call that names a project (`-R`/`--repo`, an MCP `project_id`) adds
-  ` in <project>`: `job 5 in grp/other`.
+  `any` for a tool that starts a new pipeline). A call that names a project (`-R`/`--repo`, the `projects/<id>` or
+  `repos/<owner>/<repo>` path of an `api` call, an MCP `project_id` or `owner`/`repo`) adds ` in <project>`:
+  `job 5 in grp/other`.
 - The permission is used only for a restart that is the only command on the line and starts with `glab` or `gh`
   (a trailing `2>&1` and a pipe into `head`, `tail` or `cat` are allowed), or for an MCP call.
   A leading `cd`, a chain, loop, variable or wrapper, and a `play_pipeline_jobs` call without exactly one job id, is denied without a

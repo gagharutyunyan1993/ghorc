@@ -59,7 +59,8 @@ if (process.argv.includes('--help')) {
       '(what failed, the error signature, why a retry and not a fix); from ciRetry.hardCap (3, never more) restarts every restart is denied ' +
       '(report to the owner) unless `ghorc gate take --project <main checkout folder> --gate ci-retry --subject <job|pipeline|run ' +
       'id, or any>` exits 0: the owner\'s one-time permission from Telegram, asked with `ghorc gate ask`, for one restart ' +
-      'that is the only command on the line, with no leading cd. A call that names a project (-R/--repo, an MCP project_id) ' +
+      'that is the only command on the line, with no leading cd. A call that names a project (-R/--repo, an api endpoint path, ' +
+      'an MCP project_id or owner/repo) ' +
       'adds `in <project>` to the subject. On Windows the program is %ProgramW6432% (else %ProgramFiles%)\\ghorc\\ghorc.exe ' +
       'and PATH is not searched; elsewhere the first ghorc on PATH. ' +
       'A restart of an infrastructure failure is not counted: the fresh reason file has a line `infra: <signature> job <id>` or ' +
@@ -253,15 +254,36 @@ function soleRestart(input) {
   return words && /^(?:\S*[\\/])?(?:glab|gh)(?:\.exe)?$/i.test(words[0]) ? words : null;
 }
 
-// The project a call names itself (-R/--repo of glab and gh, the last one wins; project_id of an MCP call), or null.
+// The project in the path of a REST endpoint: GitLab projects/<id|group%2Fname>/..., GitHub repos/<owner>/<repo>/...
+const API_PROJECT = /(?:^|\/)(?:projects\/([^/?]+)\/(?:pipelines|jobs)|repos\/([^/?]+\/[^/?]+)\/actions)\//i;
+const decoded = (s) => {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+};
+
+// The projects a call names itself, or null: -R/--repo of glab and gh (the last one wins), the endpoint of `glab api` /
+// `gh api`, project_id or owner and repo of an MCP call. A `:id` placeholder of glab is the current project and names none.
+// All different names are kept, so a second path in an option value cannot hide the first.
 function namedProject(input, words) {
-  let named = null;
-  if (/^mcp__/.test(String(input.tool_name))) named = (input.tool_input || {}).project_id;
+  const names = [];
+  if (/^mcp__/.test(String(input.tool_name))) {
+    const a = input.tool_input || {};
+    names.push(a.project_id ?? (a.owner && a.repo ? `${a.owner}/${a.repo}` : null));
+  }
+  const api = words.includes('api');
+  let flag = null;
   for (let i = 1; i < words.length; i++) {
     const m = /^(?:-R=?|--repo(?:=|$))(.*)$/.exec(words[i]);
-    if (m) named = m[1] || words[++i];
+    const path = api && !m ? API_PROJECT.exec(words[i]) : null;
+    if (m) flag = m[1] || words[++i];
+    else if (path && !(path[1] || path[2]).startsWith(':')) names.push(decoded(path[1] || path[2]));
   }
-  return String(named ?? '').replace(/\s+/g, ' ').trim() || null;
+  names.push(flag);
+  const clean = names.map((v) => String(v ?? '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+  return clean.length ? [...new Set(clean)].join(', ') : null;
 }
 
 // The subject of the owner gate: the one thing the call restarts (`job <id>`, `pipeline <id>`, `run <id>` of GitHub), else

@@ -407,9 +407,9 @@ test('gate: the subject names the one id, else any', () => {
   const cases = [
     ['glab ci retry 5', 'job 5'],
     ['glab ci retry 5 2>&1 | tail -n 3', 'job 5'],
-    ['glab api -X POST projects/1/pipelines/7/retry', 'pipeline 7'],
+    ['glab api -X POST projects/1/pipelines/7/retry', 'pipeline 7 in 1'],
     ['gh run rerun 9 --failed', 'run 9'],
-    ['gh api -X POST repos/o/r/actions/runs/9/rerun', 'run 9'],
+    ['gh api -X POST repos/o/r/actions/runs/9/rerun', 'run 9 in o/r'],
     ['gh run rerun --job 4', 'job 4'],
     ['gh workflow run ci.yml', 'any'],
     ['glab ci retry build', 'any'],
@@ -493,6 +493,11 @@ test('gate: a restart that names a project carries it in the subject of the take
     ['glab ci retry 5 -R grp/a -R=grp/other', 'job 5 in grp/other'],
     ['gh run rerun 9 -R own/other', 'run 9 in own/other'],
     ['gh workflow run ci.yml --repo "own/other"', 'any in own/other'],
+    ['glab api -X POST projects/grp%2Fother/jobs/5/retry', 'job 5 in grp/other'],
+    ['glab api -X POST "https://gitlab.example.com/api/v4/projects/77/pipelines/5/retry"', 'pipeline 5 in 77'],
+    ['gh api -X POST repos/own/other/actions/runs/9/rerun-failed-jobs', 'run 9 in own/other'],
+    ['glab api -X POST projects/:id/jobs/5/retry', 'job 5'],
+    ['glab api -X POST projects/9/jobs/5/retry -f note=/projects/1/jobs/', 'job 5 in 9, 1'],
   ];
   for (const [command, subject] of cases) {
     const cwd = capped();
@@ -504,6 +509,9 @@ test('gate: a restart that names a project carries it in the subject of the take
   const env = { GHORC_FAKE_GATE: 'yes', GHORC_FAKE_GATE_LOG: gateLog(cwd) };
   assert.equal(isDeny(guard(tool(cwd, 'mcp__gitlab__retry_pipeline_job', { project_id: 'grp/other', job_id: '5' }), env)), false);
   assert.deepEqual(argvs(cwd), [takeArgs(path.basename(cwd), 'job 5 in grp/other')]);
+  const gh = capped();
+  assert.equal(isDeny(guard(tool(gh, 'mcp__github__rerun_workflow_run', { owner: 'own', repo: 'other', run_id: 8 }), { GHORC_FAKE_GATE: 'yes', GHORC_FAKE_GATE_LOG: gateLog(gh) })), false);
+  assert.deepEqual(argvs(gh), [takeArgs(path.basename(gh), 'run 8 in own/other')]);
 });
 
 test('gate: a leading cd is denied at the cap without a take; below the cap it counts as before', () => {

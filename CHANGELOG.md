@@ -11,8 +11,8 @@
   cap a batch of several jobs never uses the owner's permission.
 - `ci-retry-guard` counts the MCP tools `trigger_pipeline`, `create_pipeline` and `play_pipeline_schedule` (subject
   `any`): they start CI and were not seen.
-- At the hard cap, a restart that names a project (`-R`/`--repo`, an MCP `project_id`) carries it in the gate subject
-  (`job 5 in grp/other`), and a restart line with a leading `cd` is denied without a `gate take`.
+- At the hard cap, a restart that names a project (`-R`/`--repo`, an `api` endpoint path, an MCP `project_id` or
+  `owner`/`repo`) carries it in the gate subject (`job 5 in grp/other`), and a restart line with a leading `cd` is denied without a `gate take`.
 
 ### Changed
 - The `ci-retry-guard` hook timeout is 20 s (was 5 s), above the 8 s the `gate take` call may take.
