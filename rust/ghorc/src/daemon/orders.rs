@@ -433,7 +433,14 @@ impl<S: Store, E: Executor> Core<S, E> {
                             self.store.atomic(|s| s.remove_order_row(&id))?;
                         }
                     }
-                    let differs = self.differing(&name, &p.root, &orders, review.as_deref())?;
+                    // A mark stays until `orders_approve`: a file that says the listed line
+                    // again, or a restart, does not take it away.
+                    let mut differs = p.differs.clone();
+                    for what in self.differing(&name, &p.root, &orders, review.as_deref())? {
+                        if !differs.contains(&what) {
+                            differs.push(what);
+                        }
+                    }
                     let changed = p.changed && !self.listed(&name)?;
                     if differs != p.differs || changed != p.changed {
                         let row = ProjectRow {

@@ -936,6 +936,19 @@ fn a_program_swapped_before_the_start_is_orders_changed_and_no_failure() {
     assert_eq!(ids(&c).len(), 1, "nothing more starts");
     assert_eq!(alerts(&c), ["orders_changed:p"]);
     assert_eq!(c.order_infos(T0 + MIN, None).unwrap().0[0].failures, 0);
+
+    // The file is read again, then the service restarts: the order still waits for approve.
+    write(&dir, json!([every("sweep", 60), every("other", 3600)]));
+    write(&dir, json!([every("sweep", 60)]));
+    c.run_orders(T0 + MIN * 3).unwrap();
+    assert_eq!(ids(&c).len(), 1, "read again");
+    let mut c = start(c.store, T0 + MIN * 5);
+    c.run_orders(T0 + MIN * 5).unwrap();
+    assert_eq!(ids(&c).len(), 1, "after a restart");
+    assert!(!c.order_infos(T0 + MIN * 5, None).unwrap().0[0].approved);
+    approve(&mut c, T0 + MIN * 6);
+    c.run_orders(T0 + MIN * 6).unwrap();
+    assert_eq!(ids(&c).len(), 2);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
