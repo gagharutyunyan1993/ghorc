@@ -5,22 +5,30 @@
 // after the last restart); from ciRetry.hardCap restarts every restart is denied. A restart of a failed runner or other
 // CI infrastructure (an `infra:` line in the reason file, see infraTarget/infraSignature) is not counted, once per id and at
 // most ciRetry.infraMax per window.
+// At the hard cap only the owner's one-time permission lets a restart through: `ghorc gate take` of the ghorc service
+// (protocol 4.19), which only the owner's answer in Telegram can grant. Anything but exit 0 of that call denies.
 // Modes (lib/guard.cjs): the hard cap is hard (paid CI minutes); the needs-a-reason refusal is soft and follows
 // guards.ciRetry.mode with the escape. A restart that is let through that way is recorded in the ledger like any other.
 // The ledger is a plain file: nothing protects it from being edited or deleted (docs/hooks.md).
 const fs = require('node:fs');
 const path = require('node:path');
+const cp = require('node:child_process'); // called as cp.execFileSync so tests can stub it
 const { deny, run } = require('./lib/hook-io.cjs');
 const { load, optedIn } = require('./lib/config.cjs');
 const { matches } = require('./lib/cmd.cjs');
-const { projectRoot } = require('./lib/root.cjs');
+const { projectRoot, gitCommonRoot } = require('./lib/root.cjs');
 const { refuse } = require('./lib/guard.cjs');
 
 const LEDGER_REL = path.join('.claude', 'ghorc-out', 'ci-retry-ledger.jsonl');
 const REASON_REL = path.join('.claude', 'ghorc-out', 'ci-retry-reason.md');
 const REASON_FRESH_MS = 30 * 60 * 1000;
 const INFRA_CEILING = 6; // ciRetry.infraMax may lower it, never raise it
-const DEFAULTS = { freeRetries: 1, hardCap: 3, windowHours: 24, infraMax: INFRA_CEILING };
+const HARD_CAP_CEILING = 3; // ciRetry.hardCap may lower it, never raise it
+const GATE = 'ci-retry';
+const GATE_TIMEOUT_MS = 8000; // below the hook timeout in hooks.json: a hook killed by its timeout denies nothing
+// the label of the service's Telegram button, escaped: tracked files carry no Cyrillic
+const ALLOW_BUTTON = '\u00ab\u0420\u0430\u0437\u0440\u0435\u0448\u0438\u0442\u044c \u043e\u0434\u0438\u043d \u0440\u0430\u0437\u00bb';
+const DEFAULTS = { freeRetries: 1, hardCap: HARD_CAP_CEILING, windowHours: 24, infraMax: INFRA_CEILING };
 // GitLab failure_reason words of an infrastructure failure; script_failure is a code failure and never one of them.
 const INFRA_REASONS = new Set([
   'runner_system_failure',
@@ -40,15 +48,21 @@ const INFRA_LOG = [
 
 if (process.argv.includes('--help')) {
   console.log(
-    'ci-retry-guard.cjs: PreToolUse hook on Bash|PowerShell and on MCP tools named mcp__*retry_pipeline|retry_job|play_job|rerun|retry*, ' +
+    'ci-retry-guard.cjs: PreToolUse hook on Bash|PowerShell and on MCP tools named mcp__*retry_pipeline|retry_job|play_job|play_pipeline_job|rerun|retry* ' +
+      'or ending in trigger_pipeline|create_pipeline|play_pipeline_schedule, ' +
       'opt-in (ciRetry.enabled, default false; silent in a project without .claude/ghorc.json). Commands that restart CI: ' +
       'glab ci|pipe|pipeline retry|run|trigger, gh run rerun, gh workflow run, and glab api / gh api calls to a ' +
       '.../pipelines|jobs|runs/<id>/retry|play|rerun|rerun-failed-jobs endpoint (--help or -h right after the verb passes). Every allowed restart is appended to ' +
       '<project root>/.claude/ghorc-out/ci-retry-ledger.jsonl ({ts, command, session, tool}). Within ciRetry.windowHours (24): ' +
       'the first ciRetry.freeRetries (1) restarts are allowed; after that a restart is allowed only when ' +
       '<project root>/.claude/ghorc-out/ci-retry-reason.md was written within the last 30 minutes and after the last restart ' +
-      '(what failed, the error signature, why a retry and not a fix); from ciRetry.hardCap (3) restarts every restart is denied ' +
-      '(report to the owner). ' +
+      '(what failed, the error signature, why a retry and not a fix); from ciRetry.hardCap (3, never more) restarts every restart is denied ' +
+      '(report to the owner) unless `ghorc gate take --project <main checkout folder> --gate ci-retry --subject <job|pipeline|run ' +
+      'id, or any>` exits 0: the owner\'s one-time permission from Telegram, asked with `ghorc gate ask`, for one restart ' +
+      'that is the only command on the line, with no leading cd. A call that names a project (-R/--repo, an api endpoint path, ' +
+      'an MCP project_id or owner/repo) ' +
+      'adds `in <project>` to the subject. On Windows the program is %ProgramW6432% (else %ProgramFiles%)\\ghorc\\ghorc.exe ' +
+      'and PATH is not searched; elsewhere the first ghorc on PATH. ' +
       'A restart of an infrastructure failure is not counted: the fresh reason file has a line `infra: <signature> job <id>` or ' +
       '`infra: <signature> pipeline <id>` with the id the command restarts, where the signature is a GitLab failure_reason (' +
       [...INFRA_REASONS].join(', ') +
@@ -73,7 +87,9 @@ const RESTART = [
   // the REST endpoints behind them: GitLab pipelines/:id/retry, jobs/:id/retry|play; GitHub actions runs/:id/rerun(-failed-jobs)
   new RegExp(String.raw`^(?:glab|gh)${OPTS}\s+api\s.*?\/(?:pipelines|jobs|runs)\/\S+?\/(?:retry|play|rerun|rerun-failed-jobs)(?=[\s?]|$)`, 'i'),
 ];
-const MCP_RESTART = /^mcp__.*(?:retry_pipeline|retry_job|play_job|rerun|retry)/i;
+// MCP tools that start new CI, as `glab ci run` does. Anchored at the end: create_pipeline_schedule and _trigger start nothing.
+const MCP_STARTS = /(?:trigger_pipeline|create_pipeline|play_pipeline_schedule)$/i;
+const MCP_RESTART = /^mcp__.*(?:retry_pipeline|retry_job|play_job|play_pipeline_job|rerun|retry)/i;
 
 function isRestart(input) {
   const name = String(input.tool_name || '');
@@ -81,7 +97,7 @@ function isRestart(input) {
     const command = input.tool_input && input.tool_input.command;
     return typeof command === 'string' && matches(command, RESTART, { powershell: name === 'PowerShell' });
   }
-  return MCP_RESTART.test(name);
+  return /^mcp__/.test(name) && (MCP_RESTART.test(name) || MCP_STARTS.test(name));
 }
 
 const whole = (v, d, min) => (typeof v === 'number' && Number.isInteger(v) && v >= min ? v : d);
@@ -92,7 +108,7 @@ function limits(cfg) {
   return {
     enabled: c.enabled === true,
     freeRetries: whole(c.freeRetries, DEFAULTS.freeRetries, 0),
-    hardCap: whole(c.hardCap, DEFAULTS.hardCap, 1),
+    hardCap: Math.min(whole(c.hardCap, DEFAULTS.hardCap, 1), HARD_CAP_CEILING),
     windowHours: hours,
     infraMax: Math.min(whole(c.infraMax, DEFAULTS.infraMax, 0), INFRA_CEILING),
   };
@@ -156,13 +172,22 @@ function verbArgs(words) {
   return { ids, job };
 }
 
+// The job ids of an MCP batch call (play_pipeline_jobs takes job_ids), or null for a call that is not one. In a batch call
+// job_ids alone says what runs: a job_id put next to it names nothing.
+const batch = (name, args) => (/play_pipeline_jobs/i.test(name) || args.job_ids !== undefined ? [].concat(args.job_ids ?? []) : null);
+
 // {target: 'job'|'pipeline', id} of the one thing a call restarts, or null (no id, or more than one restart): a null call
 // is never an infrastructure restart. A GitHub run counts as a pipeline.
 function infraTarget(input) {
   const of = (target, v) => (digits(v) === null ? null : { target, id: digits(v) });
   const name = String(input.tool_name || '');
   const args = input.tool_input || {};
-  if (name !== 'Bash' && name !== 'PowerShell') return /job/i.test(name) ? of('job', args.job_id) : of('pipeline', args.pipeline_id);
+  if (name !== 'Bash' && name !== 'PowerShell') {
+    if (MCP_STARTS.test(name)) return null; // a new pipeline restarts no id
+    const ids = batch(name, args);
+    if (ids) return ids.length === 1 ? of('job', ids[0]) : null;
+    return /job/i.test(name) ? of('job', args.job_id) : of('pipeline', args.pipeline_id);
+  }
   const words = soleWords(args.command);
   if (!words) return null;
   const program = /^(?:\S*[\\/])?(glab|gh)(?:\.exe)?$/i.exec(words[0]);
@@ -214,13 +239,111 @@ function infraExempt(input, entries, reasonFile, now, infraMax) {
   return signature === null ? null : { infra: true, kind: 'infra', signature: signature.slice(0, 200), target: target.target, id: target.id };
 }
 
-function record(file, input, reason, infra) {
+// The words of a shell call that is one glab or gh command alone, or null. One permission of the owner covers one restart,
+// so a chain, a loop or a wrapper never takes it, nor an MCP batch call unless it holds one job id. Neither does a leading
+// `cd`: the permission is asked for the project of the session.
+function soleRestart(input) {
+  const name = String(input.tool_name);
+  if (!/^(?:Bash|PowerShell)$/.test(name)) {
+    const ids = batch(name, input.tool_input || {});
+    return ids && ids.length !== 1 ? null : [];
+  }
+  const command = String((input.tool_input || {}).command);
+  if (/^\s*cd\s/.test(command)) return null;
+  const words = soleWords(command);
+  return words && /^(?:\S*[\\/])?(?:glab|gh)(?:\.exe)?$/i.test(words[0]) ? words : null;
+}
+
+// The project in the path of a REST endpoint: GitLab projects/<id|group%2Fname>/..., GitHub repos/<owner>/<repo>/...
+const API_PROJECT = /(?:^|\/)(?:projects\/([^/?]+)\/(?:pipelines|jobs)|repos\/([^/?]+\/[^/?]+)\/actions)\//i;
+const decoded = (s) => {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+};
+
+// The projects a call names itself, or null: -R/--repo of glab and gh (the last one wins), the endpoint of `glab api` /
+// `gh api`, project_id or owner and repo of an MCP call. A `:id` placeholder of glab is the current project and names none.
+// All different names are kept, so a second path in an option value cannot hide the first.
+function namedProject(input, words) {
+  const names = [];
+  if (/^mcp__/.test(String(input.tool_name))) {
+    const a = input.tool_input || {};
+    names.push(a.project_id ?? (a.owner && a.repo ? `${a.owner}/${a.repo}` : null));
+  }
+  const api = words.includes('api');
+  let flag = null;
+  for (let i = 1; i < words.length; i++) {
+    const m = /^(?:-R=?|--repo(?:=|$))(.*)$/.exec(words[i]);
+    const path = api && !m ? API_PROJECT.exec(words[i]) : null;
+    if (m) flag = m[1] || words[++i];
+    else if (path && !(path[1] || path[2]).startsWith(':')) names.push(decoded(path[1] || path[2]));
+  }
+  names.push(flag);
+  const clean = names.map((v) => String(v ?? '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+  return clean.length ? [...new Set(clean)].join(', ') : null;
+}
+
+// The subject of the owner gate: the one thing the call restarts (`job <id>`, `pipeline <id>`, `run <id>` of GitHub), else
+// `any`, plus ` in <project>` when the call names one. The same text goes to `gate take` and into the `gate ask` command of
+// the refusal.
+function gateSubject(input, words) {
+  const t = infraTarget(input);
+  let what = 'any';
+  if (t) what = `${t.target === 'pipeline' && /gh(?:\.exe)?$/i.test(words[0] || '') ? 'run' : t.target} ${t.id}`;
+  else if (/^mcp__/.test(String(input.tool_name)) && !MCP_STARTS.test(input.tool_name)) {
+    const run = digits((input.tool_input || {}).run_id);
+    if (run !== null) what = `run ${run}`;
+  }
+  const project = namedProject(input, words);
+  return project === null ? what : `${what} in ${project}`;
+}
+
+// The ghorc program. Windows: only the installed one in the admin-only folder, never PATH (a user can write into PATH
+// folders). Elsewhere the first one on PATH; relative entries are skipped, so a file planted in the current directory is
+// never run. No project key changes it.
+function gateProgram() {
+  const isFile = (f) => fs.existsSync(f) && fs.statSync(f).isFile();
+  if (process.platform === 'win32') {
+    // ProgramW6432: the 64-bit folder also for a 32-bit node, whose ProgramFiles is "Program Files (x86)"
+    const files = process.env.ProgramW6432 || process.env.ProgramFiles;
+    const installed = files ? path.join(files, 'ghorc', 'ghorc.exe') : '';
+    return path.isAbsolute(installed) && isFile(installed) ? installed : null;
+  }
+  const dirs = String(process.env.PATH || '')
+    .split(path.delimiter)
+    .map((d) => d.replace(/^"(.*)"$/, '$1'))
+    .filter((d) => path.isAbsolute(d));
+  return dirs.map((d) => path.join(d, 'ghorc')).find(isFile) || null;
+}
+
+// Uses the owner's permission. ok only on exit 0; answered: the service said no (exit 1); else it could not be judged.
+function gateTake(project, subject) {
+  const short = (v) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+  try {
+    const program = gateProgram();
+    if (!program) return { ok: false, answered: false, line: 'no ghorc program found' };
+    const args = ['gate', 'take', '--project', project, '--gate', GATE, '--subject', subject];
+    cp.execFileSync(program, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: GATE_TIMEOUT_MS, windowsHide: true });
+    return { ok: true };
+  } catch (e) {
+    const answered = e.status === 1;
+    return { ok: false, answered, line: short(answered ? e.stdout : e.stderr || e.stdout || e.code || e.message) };
+  }
+}
+
+// One argument of the printed command, literal in the shell of the call.
+const quoted = (s, powershell) => (/^[\w.-]+$/.test(s) ? s : `'${s.replace(/'/g, powershell ? "''" : "'\\''")}'`);
+
+function record(file, input, reason, extra) {
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const command = input.tool_input && typeof input.tool_input.command === 'string' ? input.tool_input.command : input.tool_name;
     const line = { ts: new Date().toISOString(), command: String(command).replace(/\s+/g, ' ').slice(0, 300), session: input.session_id || null, tool: input.tool_name };
     if (reason) line.reason = true;
-    fs.appendFileSync(file, JSON.stringify({ ...line, ...(infra || {}) }) + '\n');
+    fs.appendFileSync(file, JSON.stringify({ ...line, ...(extra || {}) }) + '\n');
   } catch {
     /* fail open: the restart is allowed even when it cannot be recorded */
   }
@@ -263,9 +386,29 @@ if (require.main === module) {
 
     if (n >= lim.hardCap) {
       const frees = new Date(times[n - lim.hardCap] + windowMs).toISOString();
+      const capped =
+        `${head} The hard cap is reached: do not restart again without the owner's permission. Report to the owner what failed ` +
+        `and the error signature, and fix the cause instead. The window frees a restart at ${frees}. ${exception}`;
+      const words = soleRestart(input);
+      if (!words) {
+        return deny(
+          `${capped} A permission of the owner covers one restart and is used only when the restart is the only command on ` +
+            'the line, starting with glab or gh (no leading cd, chain, loop, variable or wrapper), or an MCP call for one job: run it that ' +
+            'way to see how to ask.',
+        );
+      }
+      const project = path.basename(gitCommonRoot(root) || root); // the service's name of a project, also from a worktree
+      const subject = gateSubject(input, words);
+      const take = gateTake(project, subject);
+      if (take.ok) return record(ledger, input, false, { gate: GATE, subject });
+      const ps = input.tool_name === 'PowerShell';
+      const ask = `ghorc gate ask --project ${quoted(project, ps)} --gate ${GATE} --subject ${quoted(subject, ps)} --reason "<what failed, error signature>"`;
+      const why = take.answered
+        ? `Not allowed now: ${take.line}`
+        : `The service could not answer (it needs the ghorc service and an elevated terminal): ${take.line}`;
       return deny(
-        `${head} The hard cap is reached: do not restart again. Report to the owner what failed and the error signature, and fix ` +
-          `the cause instead. The window frees a restart at ${frees}. ${exception}`,
+        `${capped} The owner can allow one restart from the phone: run \`${ask}\`; the owner taps ${ALLOW_BUTTON} in ` +
+          `Telegram; then run the same restart again; one restart, 30 minutes; you cannot grant it yourself. ${why}`,
       );
     }
     if (n < lim.freeRetries) return record(ledger, input, false);
@@ -282,4 +425,4 @@ if (require.main === module) {
   }, 'ci-retry-guard');
 }
 
-module.exports = { isRestart, limits, recent, infraTarget, infraSignature };
+module.exports = { isRestart, limits, recent, infraTarget, infraSignature, gateProgram };

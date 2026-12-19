@@ -512,14 +512,18 @@ compared without case; each a non-empty string; `[]` protects none (the other ru
 ### ciRetry
 The CI retry guard (`scripts/ci-retry-guard.cjs`, [hooks.md](hooks.md#ci-retry-guardcjs)). Off by default;
 `/ghorc:setup` item `ciRetry` switches it on. `enabled` (false): count CI restarts (`glab ci retry|run|trigger`,
-`gh run rerun`, `gh workflow run`, the REST retry endpoints and MCP retry tools) in
+`gh run rerun`, `gh workflow run`, the REST retry endpoints, MCP retry tools and the MCP tools that start a pipeline) in
 `<project root>/.claude/ghorc-out/ci-retry-ledger.jsonl`. `freeRetries` (1, 0..100): restarts in the window allowed
-without a reason. `hardCap` (3, 1..100, not below `freeRetries`): from this many restarts in the window every restart
-is denied (report to the owner). `windowHours` (24, above 0 and at most 720): the rolling window. Between the two a
+without a reason. `hardCap` (3; it can be lowered, not raised: a value above 3 counts as 3, and the validator accepts
+1..100, not below `freeRetries`): from this many restarts in the window every restart is denied (report to the owner).
+`windowHours` (24, above 0 and at most 720): the rolling window. Between the two a
 restart needs `<project root>/.claude/ghorc-out/ci-retry-reason.md` written within 30 minutes and after the last
 restart. `infraMax` (6, 0..6: it can be lowered, not raised): restarts of an infrastructure failure in the window that
 are not counted (an `infra:` line in the reason file, once per job or pipeline id; [hooks.md](hooks.md#ci-retry-guardcjs)).
-The ledger is not protected from edits.
+At the hard cap the owner can allow one restart from the phone through the ghorc service (`ghorc gate ask`, then the
+allow-once button in Telegram; the guard uses it with `ghorc gate take`); no key here changes which program runs
+([hooks.md](hooks.md#ci-retry-guardcjs)). The guard is opt-in: `enabled: false` switches it off, hard cap included,
+and that is the project's choice. The ledger is not protected from edits.
 
 ### methods
 The decision methods and the red-team critic that ship with ghorc: the skill `ghorc:methodology-driven-thinking`, `/ghorc:method`,

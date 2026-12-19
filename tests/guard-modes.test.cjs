@@ -308,11 +308,14 @@ test('setup denyRules: proposed by --check, written only when named with a scope
   assert.equal(found.ok, false);
   assert.equal(found.warn, true);
   assert.equal(found.owner, true);
-  for (const rule of ['Read(data/**)', 'Bash(git commit *--no-verify*)', 'Bash(git push *--no-verify*)', 'PowerShell(git commit -n *)', 'Edit(~/.claude/plugins/**)', 'Write(~/.claude/plugins/**)', 'Bash(claude -p *)','PowerShell(git push *--force*)', 'Bash(git push * main)', 'Bash(git push * *:master)', 'Edit(.claude/settings.json)']) {
+  for (const rule of ['Read(data/**)', 'Bash(git commit *--no-verify*)', 'Bash(git push *--no-verify*)', 'PowerShell(git commit -n *)', 'Edit(~/.claude/plugins/**)', 'Bash(claude -p *)','PowerShell(git push *--force*)', 'Bash(git push * main)', 'Bash(git push * *:master)', 'Edit(.claude/settings.json)']) {
     assert.ok(found.proposed.includes(rule), rule);
   }
   assert.ok(!found.proposed.includes('Read(.env*)'), 'present already');
-  assert.match(setup(home, proj, ['--check']).out, /proposed permissions\.deny rules/);
+  assert.ok(!found.proposed.some((r) => r.startsWith('Write(')), 'a Write rule matches no call');
+  const shown = setup(home, proj, ['--check']).out;
+  assert.match(shown, /proposed permissions\.deny rules/);
+  assert.match(shown, /also blocks the owner's own work on a local plugin/);
 
   assert.equal(setup(home, proj, ['--apply', 'all']).code, 0);
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), before, 'all never writes deny rules');
@@ -325,10 +328,19 @@ test('setup denyRules: proposed by --check, written only when named with a scope
   const done = setup(home, proj, ['--apply', 'denyRules', '--scope', 'project']);
   assert.equal(done.code, 0, done.out);
   assert.match(done.out, /backup: /);
+  assert.match(done.out, /^warning: .*a path of this machine/m);
   const after = JSON.parse(fs.readFileSync(file, 'utf8'));
   assert.deepEqual(after.permissions.allow, ['Bash(ls)']);
   assert.deepEqual(after.permissions.deny, [...before.permissions.deny, ...found.proposed]);
   assert.equal(denyItem(home, proj).ok, true);
+});
+
+test('setup denyRules: only the project scope warns about machine paths', () => {
+  const home = freshTmp();
+  const proj = tmpProject();
+  const r = setup(home, proj, ['--apply', 'denyRules', '--scope', 'local']);
+  assert.equal(r.code, 0, r.out);
+  assert.doesNotMatch(r.out, /a path of this machine/);
 });
 
 test('setup denyRules: absolute forms of the project root next to the bare ones, Windows and POSIX', () => {
@@ -338,7 +350,7 @@ test('setup denyRules: absolute forms of the project root next to the bare ones,
     for (const rule of [
       'Read(.env*)', 'Read(data/**)', 'Edit(.claude/settings.json)', 'Edit(.claude/hooks/**)',
       `Read(${abs}/**/.env*)`, `Read(${abs}/**/data/**)`, `Edit(${abs}/.claude/settings.json)`, `Edit(${abs}/.claude/hooks/**)`,
-      `Edit(${abs}/.git/config)`, 'Edit(~/.claude/settings.json)', 'Edit(~/.claude/plugins/**)', 'Write(~/.claude/plugins/**)',
+      `Edit(${abs}/.git/config)`, 'Edit(~/.claude/settings.json)', 'Edit(~/.claude/plugins/**)',
     ]) assert.ok(rules.includes(rule), `${root}: ${rule}`);
   }
 });
@@ -374,4 +386,34 @@ test('tabs guard: a raw worker spawn never escapes and ignores the mode; a soft 
   assert.ok(isDeny(run(cwd, s, soft)));
   assert.equal(run(cwd, s, soft).out, '');
   assert.equal(run(tmpProject({ guards: { tabs: { mode: 'off' } } }), sid(), soft).out, '');
+});
+
+// Hardness is decided per violation: the same text once soft and once hard makes the refusal hard.
+test('tabs guard: two agent starts without a name on one line never escape with worker clones on', () => {
+  const t = freshTmp();
+  const run = (cwd, s, command) =>
+    hook('tabs-guard.cjs', cwd, t, bash(s, command), { env: { GHORC_CAPACITY_HERDR_JSON: JSON.stringify({ result: { agents: [] } }), GHORC_CAPACITY_HC_JSON: JSON.stringify({ terminals: [] }), HERDR_ENV: '', HC_TERMINAL_ID: '' } });
+  const two = 'herdr agent start --pane w1:p1; herdr agent start --pane w1:p2';
+  const clones = tmpProject({ isolation: { workerProfile: true, clone: true } });
+  const s = sid();
+  for (let i = 1; i <= 4; i++) assert.ok(isDeny(run(clones, s, two)), `try ${i}`);
+  const plain = tmpProject();
+  const p = sid();
+  assert.ok(isDeny(run(plain, p, two)));
+  assert.ok(isDeny(run(plain, p, two)));
+  assert.equal(run(plain, p, two).out, '', 'two soft violations still escape');
+});
+
+test('tabs.isSoft: one text, soft for the first start and hard for the second, is a hard refusal', () => {
+  const tabs = require('../scripts/lib/tabs.cjs');
+  const root = tmpProject();
+  const check = (clone) =>
+    tabs.checkCommand('herdr agent start --pane w1:p1; herdr agent start --pane w1:p2', { s: Object.defineProperty({ ...tabs.settings({}) }, 'clone', { get: clone }), list: () => [], root, cwd: root });
+  const soft = check(() => false);
+  assert.equal(tabs.isSoft(soft), true);
+  // the config cannot differ between two commands, so the getter does: the first command reads `clone` twice
+  let reads = 0;
+  const mixed = check(() => ++reads > 2);
+  assert.equal(mixed, soft, 'the two refusals read alike');
+  assert.equal(tabs.isSoft(mixed), false);
 });

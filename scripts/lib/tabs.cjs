@@ -1309,18 +1309,28 @@ function roleRow(name, leadPrefix, talkPrefix) {
 
 // Refusals that guards.tabs.mode and the escape may let through (lib/guard.cjs). Each is marked where it is written; every
 // other one is hard (a missing GHORC_ROLE, the worker profile and clones, an unreadable shape, a blocked dialog, a raw spawn),
-// so a rule added later stays hard until someone marks it. Cleared at the start of each check.
-const SOFT = new Set();
-const soft = (text) => {
-  SOFT.add(text);
-  return text;
-};
-// Whether a refusal of checkCommand or checkWorkerCommand holds soft violations only (its "- " lines).
-function isSoft(reason) {
-  const items = String(reason)
-    .split('\n')
-    .filter((l) => l.startsWith('- '));
-  return items.length > 0 && items.every((l) => SOFT.has(l.slice(2)));
+// so a rule added later stays hard until someone marks it. Hardness belongs to each violation, never to its text: a soft one is
+// {soft, text}, a hard one a plain string.
+const soft = (text) => ({ soft: true, text });
+// The last refusal that held soft violations only; cleared at the start of each check.
+let softReason = null;
+// Whether a refusal of checkCommand or checkWorkerCommand holds soft violations only.
+const isSoft = (reason) => softReason !== null && reason === softReason;
+// The "- " lines of one refusal. Every violation goes through line(); done() keeps the verdict for isSoft.
+function refusal() {
+  softReason = null;
+  let hard = false;
+  return {
+    line(x) {
+      if (typeof x !== 'string') return `- ${x.text}`;
+      hard = true;
+      return `- ${x}`;
+    },
+    done(reason) {
+      softReason = hard ? null : reason;
+      return reason;
+    },
+  };
 }
 
 function checkClaudeArgs(args, name, permArgs, v, leadPrefix = 'lead-', talkPrefix = 'talk-') {
@@ -3010,7 +3020,7 @@ const UNREADABLE = 'the guard could not parse this command (nesting too deep or 
 // workspace: the own herdr workspace id, or a function that returns it (asked once, only when a herdr command is judged).
 // registered: the registered worker rows (readRegistered): their live names count as used names and as held slots (B-13).
 function checkCommand(command, { powershell = false, s, list, root, cwd, self, session, workspace = '', envWorkspace = '', clones = [], registered = [] }) {
-  SOFT.clear();
+  const { line, done } = refusal();
   try {
     // K-4: the lead's command that names a clone (the hook calls cloneTouch itself for every command; here for direct callers)
     const touched = clones.length ? cloneTouch(command, { clones, powershell, starts: true, cwd, root }) : null;
@@ -3043,12 +3053,13 @@ function checkCommand(command, { powershell = false, s, list, root, cwd, self, s
       if (!r.violations.length) continue;
       const head = p.type === 'tab-create' ? 'herdr tab create' : p.type === 'agent-start' ? 'herdr agent start' : p.type === 'herdr-other' ? `herdr ${p.noun} ${p.verb}` : 'hc run';
       lines.push(`${head}:`);
-      for (const x of r.violations) lines.push(`- ${x}`);
+      for (const x of r.violations) lines.push(line(x));
       if (r.fixed) lines.push(`Corrected form: ${r.fixed}`);
     }
     try {
-      const extra = rawRunReasons(command, powershell, cmds).filter((x) => !lines.includes(`- ${x}`));
-      if (extra.length) lines.push('hc run:', ...[...new Set(extra)].map((x) => `- ${x}`));
+      const before = new Set(lines);
+      const extra = [...new Set(rawRunReasons(command, powershell, cmds).map(line))].filter((x) => !before.has(x));
+      if (extra.length) lines.push('hc run:', ...extra);
     } catch {
       /* the blanked reading above stands */
     }
@@ -3057,7 +3068,7 @@ function checkCommand(command, { powershell = false, s, list, root, cwd, self, s
       const v = tabCreateLines(command, ctx, lines.some((l) => l.startsWith('- --cwd is missing')));
       if (v.length) {
         lines.push('herdr tab create --cwd:');
-        for (const t of v) lines.push(`- ${t}`);
+        lines.push(...new Set(v.map(line)));
       }
     }
     for (const x of sends) {
@@ -3069,22 +3080,22 @@ function checkCommand(command, { powershell = false, s, list, root, cwd, self, s
       }
       if (!v.length) continue;
       lines.push(`herdr pane ${x.verb}:`);
-      for (const t of v) lines.push(`- ${t}`);
+      for (const t of v) lines.push(line(t));
     }
     // d9 (N-3): with the profile on, a text that starts claude in a pane (herdr pane run|send-text|send-keys, hc keys) is a start that
     // no profile word and no recorded tab stands behind, whatever pane or name it addresses: D-9, the text that says how a worker starts
     if (s.profile) {
       const plugin = profileLib().pluginRoot();
       // d10 (V-4): a word in front of a start that is no wrapper the guard knows: D-11 names it (the start behind it is not read)
-      if (strange.length) lines.push('hc run / herdr start:', ...strange.map((n) => `- ${D11(n, plugin)}`));
+      if (strange.length) lines.push('hc run / herdr start:', ...strange.map((n) => line(D11(n, plugin))));
       const typed = [...sends.map((x) => ({ head: `herdr pane ${x.verb}`, target: x.target, text: x.payload.join(' '), words: x.verb === 'send-keys' ? x.payload : null })), ...keys.map((x) => ({ head: 'hc keys', target: x.target, text: x.text, words: x.words }))];
       for (const x of typed) {
         if (!startsClaudeText(x.text, powershell) && !(x.words && startsClaudeKeys(x.words, powershell))) continue;
-        lines.push(`${x.head}:`, `- ${D9(x.target && !unknownValue(x.target) ? x.target : '<name>', plugin)}`);
+        lines.push(`${x.head}:`, line(D9(x.target && !unknownValue(x.target) ? x.target : '<name>', plugin)));
       }
     }
     if (!lines.length) return null;
-    return `tabs-guard: tab command refused (config tabs, docs/hooks.md#tabs-guardcjs; tabs.enabled=false turns the guard off).\n${lines.join('\n')}`;
+    return done(`tabs-guard: tab command refused (config tabs, docs/hooks.md#tabs-guardcjs; tabs.enabled=false turns the guard off).\n${lines.join('\n')}`);
   } catch {
     return `tabs-guard: tab command refused (config tabs, docs/hooks.md#tabs-guardcjs; tabs.enabled=false turns the guard off).\n- ${UNREADABLE}`;
   }
@@ -3149,7 +3160,7 @@ function workerSpawnLines(words, s) {
 
 // -> reason string, or null. Never throws (a parse problem is "no objection"): the hook only calls it for the lead.
 function checkWorkerCommand(command, { powershell = false, s } = {}) {
-  SOFT.clear();
+  const { line, done } = refusal();
   try {
     if (!WORKER_WORD.test(command)) return null;
     const lines = [];
@@ -3158,17 +3169,17 @@ function checkWorkerCommand(command, { powershell = false, s } = {}) {
         const m = WORKER_SPAWN.exec(form);
         if (!m) continue;
         const bad = workerSpawnLines(m[1].trim().split(/\s+/).filter(Boolean), s);
-        for (const x of bad) if (!lines.includes(`- ${x}`)) lines.push(`- ${x}`);
+        for (const x of bad.map(line)) if (!lines.includes(x)) lines.push(x);
         break;
       }
     }
     const head = lines.length ? ['worker.cjs spawn:', ...lines] : [];
     const hit = RAW_SPAWN.find(([, re]) => matches(command, [re], { powershell }));
     if (hit && (hit[0] === 'warp' || STARTS_CLAUDE.test(command))) {
-      head.push(`${hit[0]}:`, `- a worker is started through worker.cjs, never by a raw ${hit[0]} command (the status files, the registration and the launcher come with it): ${WORKER_SPAWN_FORM}`);
+      head.push(`${hit[0]}:`, line(`a worker is started through worker.cjs, never by a raw ${hit[0]} command (the status files, the registration and the launcher come with it): ${WORKER_SPAWN_FORM}`));
     }
     if (!head.length) return null;
-    return `tabs-guard: worker command refused (config tabs, docs/hooks.md#tabs-guardcjs; tabs.enabled=false turns the guard off).\n${head.join('\n')}`;
+    return done(`tabs-guard: worker command refused (config tabs, docs/hooks.md#tabs-guardcjs; tabs.enabled=false turns the guard off).\n${head.join('\n')}`);
   } catch {
     return null;
   }

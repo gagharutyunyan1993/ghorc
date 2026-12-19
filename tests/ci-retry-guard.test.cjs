@@ -8,7 +8,29 @@ const { runScript, isDeny, tmpProject, bareProject, sid } = require('./helpers.c
 const bash = (cwd, command, tool = 'Bash') => ({ hook_event_name: 'PreToolUse', session_id: sid(), cwd, tool_name: tool, tool_input: { command } });
 const mcp = (cwd, tool_name) => ({ hook_event_name: 'PreToolUse', session_id: sid(), cwd, tool_name, tool_input: { project_id: '1', pipeline_id: 2 } });
 const ON = { ciRetry: { enabled: true } };
-const guard = (input, env) => runScript('ci-retry-guard.cjs', input, { env: { CLAUDE_PROJECT_DIR: input.cwd, ...(env || {}) } });
+// Every run of the guard gets a stand-in ghorc: a dummy program file (Windows: in a stand-in Program Files, with a second
+// one first on PATH that must never run; elsewhere first on PATH), the calls answered by tests/fakes.
+const envName = (name) => Object.keys(process.env).find((k) => k.toUpperCase() === name.toUpperCase()) || name;
+const WIN = process.platform === 'win32';
+const PROGRAM = WIN ? 'ghorc.exe' : 'ghorc';
+const programIn = (dir) => {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, PROGRAM), '', { mode: 0o755 });
+  return dir;
+};
+const INSTALL = bareProject();
+const BIN = programIn(path.join(INSTALL, WIN ? 'ghorc' : 'bin')); // the program the guard must run
+const ON_PATH = WIN ? programIn(path.join(bareProject(), 'bin')) : BIN;
+const NO_PROGRAMS = bareProject();
+const PRELOAD = path.join(__dirname, 'fakes', 'ghorc-preload.cjs').split(path.sep).join('/');
+// Windows rebuilds ProgramFiles of a 64-bit child from ProgramW6432, so both are set
+const programFiles = (dir) => ({ [envName('ProgramFiles')]: dir, [envName('ProgramW6432')]: dir });
+const gateEnv = () => ({
+  NODE_OPTIONS: `--require "${PRELOAD}"`,
+  [envName('PATH')]: `${ON_PATH}${path.delimiter}${process.env[envName('PATH')]}`,
+  ...programFiles(INSTALL),
+});
+const guard = (input, env) => runScript('ci-retry-guard.cjs', input, { env: { CLAUDE_PROJECT_DIR: input.cwd, ...gateEnv(), ...(env || {}) } });
 const reason = (r) => JSON.parse(r.out).hookSpecificOutput.permissionDecisionReason;
 const ledgerOf = (cwd) => path.join(cwd, '.claude', 'ghorc-out', 'ci-retry-ledger.jsonl');
 const reasonOf = (cwd) => path.join(cwd, '.claude', 'ghorc-out', 'ci-retry-reason.md');
@@ -143,10 +165,14 @@ test('hooks.json registers ci-retry-guard on Bash|PowerShell and the MCP retry m
   const matchers = pre.map((g) => g.matcher);
   assert.ok(matchers.includes('Bash|PowerShell'));
   const m = matchers.find((x) => x !== 'Bash|PowerShell');
-  for (const name of ['mcp__gitlab__retry_pipeline', 'mcp__gitlab__retry_job', 'mcp__gitlab__play_job', 'mcp__github__rerun_workflow_run']) {
-    assert.ok(new RegExp(`^(?:${m})$`).test(name), name);
+  for (const name of ['mcp__gitlab__retry_pipeline', 'mcp__gitlab__retry_job', 'mcp__gitlab__play_job', 'mcp__gitlab__play_pipeline_job', 'mcp__gitlab__play_pipeline_jobs', 'mcp__github__rerun_workflow_run', 'mcp__gitlab__trigger_pipeline', 'mcp__gitlab__create_pipeline', 'mcp__gitlab__play_pipeline_schedule']) {
+    assert.ok(new RegExp(m).test(name), name);
   }
-  for (const g of pre) assert.equal(g.hooks[0].timeout, 5);
+  for (const name of ['mcp__gitlab__create_pipeline_schedule', 'mcp__gitlab__create_pipeline_trigger', 'mcp__gitlab__create_pipeline_schedule_variable', 'mcp__gitlab__list_pipeline_triggers', 'mcp__gitlab__get_pipeline']) {
+    assert.equal(new RegExp(m).test(name), false, name);
+  }
+  // above the 8 s of `gate take`: a hook killed by its timeout would let the restart through
+  for (const g of pre) assert.equal(g.hooks[0].timeout, 20);
   const r = runScript('ci-retry-guard.cjs', '', { args: ['--help'] });
   assert.equal(r.code, 0);
   assert.match(r.out, /ci-retry-guard\.cjs: PreToolUse/);
@@ -297,4 +323,262 @@ test('infraTarget: one restart alone has an id; chains, loops and unknown forms 
   for (const c of ['glab ci retry 5 && glab ci retry 6', 'glab ci retry 5; glab ci retry 5', 'glab ci retry 5\nglab ci retry 6', 'for i in 1 2; do glab ci retry 5; done', 'glab ci retry $(cat id)', 'glab ci retry build', 'glab ci retry', 'glab ci retry 5 6', 'glab ci run', 'glab ci trigger 5', 'gh workflow run 5', 'bash -c "glab ci retry 5"']) {
     assert.equal(of(c), null, c);
   }
+});
+
+// The owner gate at the hard cap: a capped project whose stand-in ghorc logs what it receives.
+const gateLog = (cwd) => path.join(cwd, 'gate.log');
+const gateCalls = (cwd) => (fs.existsSync(gateLog(cwd)) ? fs.readFileSync(gateLog(cwd), 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+const argvs = (cwd) => gateCalls(cwd).filter((c) => c.argv).map((c) => c.argv);
+const capped = (config = ON, dir = tmpProject(config)) => {
+  writeLedger(dir, [3, 2, 1]);
+  return dir;
+};
+const gated = (cwd, command, answer, { tool: name = 'Bash', env } = {}) =>
+  guard(bash(cwd, command, name), { GHORC_FAKE_GATE: answer, GHORC_FAKE_GATE_LOG: gateLog(cwd), ...(env || {}) });
+const takeArgs = (project, subject) => ['gate', 'take', '--project', project, '--gate', 'ci-retry', '--subject', subject];
+const BUTTON = '\u00ab\u0420\u0430\u0437\u0440\u0435\u0448\u0438\u0442\u044c \u043e\u0434\u0438\u043d \u0440\u0430\u0437\u00bb';
+
+test('gate: exit 1 denies and prints the ask command with the subject of the take, and the line of the take', () => {
+  const cwd = capped();
+  const r = gated(cwd, 'glab ci retry 5', 'no');
+  assert.ok(isDeny(r));
+  const text = reason(r);
+  assert.ok(text.includes(`ghorc gate ask --project ${path.basename(cwd)} --gate ci-retry --subject 'job 5' --reason "<what failed, error signature>"`), text);
+  assert.ok(text.includes(BUTTON), text);
+  for (const part of [/hard cap/, /one restart, 30 minutes/, /you cannot grant it yourself/, /Not allowed now: no: no ask and no grant/]) assert.match(text, part);
+  assert.doesNotMatch(text, /could not answer/);
+  assert.deepEqual(argvs(cwd), [takeArgs(path.basename(cwd), 'job 5')]);
+  assert.equal(lines(cwd).length, 3);
+});
+
+test('gate: exit 0 allows exactly one restart, recorded with the gate; the next one calls take again and is denied', () => {
+  const cwd = capped();
+  assert.equal(isDeny(gated(cwd, 'glab ci retry 5', 'once')), false);
+  assert.equal(lines(cwd).length, 4);
+  assert.deepEqual([lines(cwd)[3].gate, lines(cwd)[3].subject, lines(cwd)[3].infra], ['ci-retry', 'job 5', undefined]);
+  assert.ok(isDeny(gated(cwd, 'glab ci retry 5', 'once')));
+  assert.equal(argvs(cwd).length, 2);
+  assert.equal(lines(cwd).length, 4);
+});
+
+test('gate: no ghorc.json key, mode, repeat or ask alone passes the cap; exit 1 and 2, a hang and no program deny', () => {
+  const tricks = [
+    { ciRetry: { enabled: true, gate: false, gateProgram: process.execPath, ghorc: process.execPath, ownerAllow: true } },
+    { ...ON, guards: { ciRetry: { mode: 'off' } } },
+    { ...ON, guards: { ciRetry: { mode: 'observe' } } },
+  ];
+  for (const config of tricks) {
+    const cwd = capped(config);
+    const call = bash(cwd, 'glab ci retry 5'); // one session: the escape after two denials never applies
+    for (const answer of ['no', 'down', 'no']) {
+      const r = guard(call, { GHORC_FAKE_GATE: answer, GHORC_FAKE_GATE_LOG: gateLog(cwd) });
+      assert.ok(isDeny(r), `${JSON.stringify(config)} ${answer}`);
+    }
+    for (const c of gateCalls(cwd).filter((x) => x.file)) assert.equal(c.file, path.join(BIN, PROGRAM));
+    assert.equal(lines(cwd).length, 3);
+  }
+  // `gate ask` by the agent only opens a question: the take still says no (the stand-in's default)
+  const asked = capped();
+  assert.equal(guard(bash(asked, 'ghorc gate ask --project p --gate ci-retry --subject "job 5"')).out, '');
+  assert.ok(isDeny(gated(asked, 'glab ci retry 5', 'no')));
+  const down = capped();
+  assert.match(reason(gated(down, 'glab ci retry 5', 'down')), /could not answer \(it needs the ghorc service and an elevated terminal\): error not_running/);
+  const hang = capped();
+  const r = gated(hang, 'glab ci retry 5', 'hang');
+  assert.ok(isDeny(r), 'a take that hangs is cut off and denied');
+  assert.match(reason(r), /could not answer/);
+  const none = capped();
+  const bare = gated(none, 'glab ci retry 5', 'yes', { env: WIN ? programFiles(NO_PROGRAMS) : { [envName('PATH')]: NO_PROGRAMS } });
+  assert.match(reason(bare), /could not answer .*no ghorc program found/);
+  assert.deepEqual(argvs(none), []);
+});
+
+test('gate: a chain, a loop, a variable or a wrapper never uses the permission', () => {
+  for (const command of ['glab ci retry 5 && glab ci retry 6', 'glab ci retry 5; glab ci retry 6', 'for i in 5 6; do glab ci retry $i; done', 'glab ci retry $ID', 'bash -c "glab ci retry 5"', 'glab ci retry 5 &']) {
+    const cwd = capped();
+    const r = gated(cwd, command, 'yes');
+    assert.ok(isDeny(r), command);
+    assert.match(reason(r), /the only command on the line/, command);
+    assert.deepEqual(argvs(cwd), [], command);
+  }
+});
+
+test('gate: the subject names the one id, else any', () => {
+  const cases = [
+    ['glab ci retry 5', 'job 5'],
+    ['glab ci retry 5 2>&1 | tail -n 3', 'job 5'],
+    ['glab api -X POST projects/1/pipelines/7/retry', 'pipeline 7 in 1'],
+    ['gh run rerun 9 --failed', 'run 9'],
+    ['gh api -X POST repos/o/r/actions/runs/9/rerun', 'run 9 in o/r'],
+    ['gh run rerun --job 4', 'job 4'],
+    ['gh workflow run ci.yml', 'any'],
+    ['glab ci retry build', 'any'],
+    ['glab ci run -b main', 'any'],
+  ];
+  for (const [command, subject] of cases) {
+    const cwd = capped();
+    assert.equal(isDeny(gated(cwd, command, 'yes')), false, command);
+    assert.deepEqual(argvs(cwd), [takeArgs(path.basename(cwd), subject)], command);
+  }
+  for (const [name, input, subject] of [
+    ['mcp__gitlab__retry_pipeline', { project_id: '1', pipeline_id: 2 }, 'pipeline 2 in 1'],
+    ['mcp__gitlab__retry_pipeline_job', { job_id: '3' }, 'job 3'],
+    ['mcp__github__rerun_workflow_run', { run_id: 8 }, 'run 8'],
+  ]) {
+    const cwd = capped();
+    assert.equal(isDeny(guard(tool(cwd, name, input), { GHORC_FAKE_GATE: 'yes', GHORC_FAKE_GATE_LOG: gateLog(cwd) })), false, name);
+    assert.deepEqual(argvs(cwd), [takeArgs(path.basename(cwd), subject)], name);
+  }
+});
+
+test('gate: arguments reach the program as one array, without a shell; a worktree asks for the main checkout name', () => {
+  const name = "my app & co; $(x) 'q' %PATH%";
+  const main = path.join(bareProject(), name);
+  fs.mkdirSync(path.join(main, '.git', 'worktrees', 'w1'), { recursive: true });
+  fs.writeFileSync(path.join(main, '.git', 'worktrees', 'w1', 'commondir'), '../..\n');
+  const wt = path.join(bareProject(), 'wt-other-name');
+  fs.mkdirSync(path.join(wt, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${path.join(main, '.git', 'worktrees', 'w1')}\n`);
+  fs.writeFileSync(path.join(wt, '.claude', 'ghorc.json'), JSON.stringify(ON));
+  capped(ON, wt);
+  const r = gated(wt, 'glab ci retry 5', 'no', { tool: 'PowerShell' });
+  const [seen, received] = gateCalls(wt);
+  assert.deepEqual(received.argv, takeArgs(name, 'job 5'));
+  assert.deepEqual(seen, { file: path.join(BIN, PROGRAM), array: true, timeout: 8000, windowsHide: true, shell: null });
+  assert.ok(reason(r).includes(`--project 'my app & co; $(x) ''q'' %PATH%' --gate`), reason(r));
+  assert.ok(reason(gated(wt, 'glab ci retry 5', 'no')).includes(`--project 'my app & co; $(x) '\\''q'\\'' %PATH%' --gate`));
+});
+
+test('gate: Windows runs only the installed program, ProgramW6432 first, and never searches PATH', { skip: !WIN }, () => {
+  const { gateProgram } = require('../scripts/ci-retry-guard.cjs');
+  const other = bareProject();
+  programIn(path.join(other, 'ghorc'));
+  const names = ['ProgramW6432', 'ProgramFiles', 'PATH'].map(envName);
+  const saved = names.map((n) => process.env[n]);
+  try {
+    const [w6432, files, search] = names;
+    process.env[search] = ON_PATH;
+    process.env[w6432] = INSTALL;
+    process.env[files] = other; // a 32-bit node: "Program Files (x86)"
+    assert.equal(gateProgram(), path.join(BIN, PROGRAM));
+    delete process.env[w6432];
+    assert.equal(gateProgram(), path.join(other, 'ghorc', PROGRAM));
+    process.env[files] = NO_PROGRAMS;
+    assert.equal(gateProgram(), null, 'a ghorc.exe on PATH is not run');
+  } finally {
+    names.forEach((n, i) => {
+      if (saved[i] === undefined) delete process.env[n];
+      else process.env[n] = saved[i];
+    });
+  }
+});
+
+test('hardCap only lowers the ceiling of 3; enabled:false stays the project\'s opt-out', () => {
+  const { limits } = require('../scripts/ci-retry-guard.cjs');
+  assert.deepEqual([99, 4, 3, 2, 1].map((hardCap) => limits({ ciRetry: { hardCap } }).hardCap), [3, 3, 3, 2, 1]);
+  const cwd = capped({ ciRetry: { enabled: true, hardCap: 99, freeRetries: 50 } });
+  const r = gated(cwd, 'glab ci retry 5', 'no');
+  assert.ok(isDeny(r));
+  assert.match(reason(r), /hard cap 3\)/);
+  assert.equal(lines(cwd).length, 3);
+  assert.equal(guard(bash(capped({ ciRetry: { enabled: false } }), 'glab ci retry 5')).out, '');
+});
+
+test('gate: a restart that names a project carries it in the subject of the take and of the ask', () => {
+  const cases = [
+    ['glab -R grp/other ci retry 5', 'job 5 in grp/other'],
+    ['glab ci retry 5 --repo=grp/other', 'job 5 in grp/other'],
+    ['glab ci retry 5 --repo grp/other 2>&1 | tail -n 3', 'job 5 in grp/other'],
+    ['glab ci retry 5 -Rgrp/other', 'any in grp/other'],
+    ['glab ci retry 5 -R grp/a -R=grp/other', 'job 5 in grp/other'],
+    ['gh run rerun 9 -R own/other', 'run 9 in own/other'],
+    ['gh workflow run ci.yml --repo "own/other"', 'any in own/other'],
+    ['glab api -X POST projects/grp%2Fother/jobs/5/retry', 'job 5 in grp/other'],
+    ['glab api -X POST "https://gitlab.example.com/api/v4/projects/77/pipelines/5/retry"', 'pipeline 5 in 77'],
+    ['gh api -X POST repos/own/other/actions/runs/9/rerun-failed-jobs', 'run 9 in own/other'],
+    ['glab api -X POST projects/:id/jobs/5/retry', 'job 5'],
+    ['glab api -X POST projects/9/jobs/5/retry -f note=/projects/1/jobs/', 'job 5 in 9, 1'],
+  ];
+  for (const [command, subject] of cases) {
+    const cwd = capped();
+    const r = gated(cwd, command, 'no');
+    assert.ok(reason(r).includes(`--subject '${subject}' --reason`), reason(r));
+    assert.deepEqual(argvs(cwd), [takeArgs(path.basename(cwd), subject)], command);
+  }
+  const cwd = capped();
+  const env = { GHORC_FAKE_GATE: 'yes', GHORC_FAKE_GATE_LOG: gateLog(cwd) };
+  assert.equal(isDeny(guard(tool(cwd, 'mcp__gitlab__retry_pipeline_job', { project_id: 'grp/other', job_id: '5' }), env)), false);
+  assert.deepEqual(argvs(cwd), [takeArgs(path.basename(cwd), 'job 5 in grp/other')]);
+  const gh = capped();
+  assert.equal(isDeny(guard(tool(gh, 'mcp__github__rerun_workflow_run', { owner: 'own', repo: 'other', run_id: 8 }), { GHORC_FAKE_GATE: 'yes', GHORC_FAKE_GATE_LOG: gateLog(gh) })), false);
+  assert.deepEqual(argvs(gh), [takeArgs(path.basename(gh), 'run 8 in own/other')]);
+});
+
+test('gate: a leading cd is denied at the cap without a take; below the cap it counts as before', () => {
+  for (const command of ['cd ../other && glab ci retry 5', 'cd "../other dir"; gh run rerun 9', '  cd app && glab ci retry 5 2>&1']) {
+    const cwd = capped();
+    const r = gated(cwd, command, 'yes');
+    assert.ok(isDeny(r), command);
+    assert.match(reason(r), /no leading cd/, command);
+    assert.deepEqual(argvs(cwd), [], command);
+    assert.equal(lines(cwd).length, 3, command);
+  }
+  const free = tmpProject(ON);
+  assert.equal(isDeny(guard(bash(free, 'cd app && glab ci retry 5'))), false);
+  assert.equal(lines(free).length, 1);
+});
+
+test('MCP tools that start a pipeline count as restarts, subject any; schedule and trigger setup does not', () => {
+  for (const name of ['trigger_pipeline', 'create_pipeline', 'play_pipeline_schedule']) {
+    const call = (cwd, args) => tool(cwd, `mcp__gitlab__${name}`, args);
+    const free = tmpProject(ON);
+    assert.equal(isDeny(guard(call(free, { project_id: '1' }))), false, name);
+    assert.equal(lines(free).length, 1, name);
+    assert.equal(isDeny(guard(call(free, { project_id: '1' }))), true, name);
+    for (const [args, subject] of [[{ project_id: '1', pipeline_id: 2, run_id: 3 }, 'any in 1'], [{}, 'any']]) {
+      const cwd = capped();
+      assert.equal(isDeny(guard(call(cwd, args), { GHORC_FAKE_GATE: 'yes', GHORC_FAKE_GATE_LOG: gateLog(cwd) })), false, name);
+      assert.deepEqual(argvs(cwd), [takeArgs(path.basename(cwd), subject)], name);
+    }
+    const noted = capped();
+    assert.equal(restart(noted, call(noted, { pipeline_id: 2 }), note(2, 'pipeline')), false, 'no infra exemption for a new pipeline');
+  }
+  const cwd = capped();
+  for (const name of ['create_pipeline_schedule', 'create_pipeline_trigger', 'create_pipeline_schedule_variable']) {
+    assert.equal(guard(tool(cwd, `mcp__gitlab__${name}`, { project_id: '1' })).out, '', name);
+  }
+  assert.equal(lines(cwd).length, 3);
+});
+
+test('MCP play_pipeline_job(s): the same ceiling, ledger and gate; the subject is the one job id', () => {
+  const free = tmpProject(ON);
+  const play = (cwd, name, args) => tool(cwd, `mcp__gitlab__${name}`, { project_id: '1', ...args });
+  assert.equal(isDeny(guard(play(free, 'play_pipeline_job', { job_id: '5' }))), false);
+  assert.equal(lines(free)[0].command, 'mcp__gitlab__play_pipeline_job');
+  assert.equal(isDeny(guard(play(free, 'play_pipeline_jobs', { job_ids: ['6', '7'] }))), true, 'the second restart needs a reason');
+  writeReason(free);
+  assert.equal(isDeny(guard(play(free, 'play_pipeline_jobs', { job_ids: ['6', '7'] }))), false);
+  assert.equal(lines(free).length, 2, 'a batch is one ledger line');
+
+  for (const [name, args] of [['play_pipeline_job', { job_id: '5' }], ['play_pipeline_jobs', { job_ids: ['5'] }], ['play_pipeline_jobs', { job_ids: [5], job_id: '9' }]]) {
+    const cwd = capped();
+    const env = { GHORC_FAKE_GATE: 'once', GHORC_FAKE_GATE_LOG: gateLog(cwd) };
+    assert.equal(isDeny(guard(play(cwd, name, args), env)), false, name);
+    assert.deepEqual([lines(cwd)[3].gate, lines(cwd)[3].subject], ['ci-retry', 'job 5 in 1'], name);
+    const again = guard(play(cwd, name, args), env);
+    assert.ok(reason(again).includes("--subject 'job 5 in 1' --reason"), reason(again));
+    assert.deepEqual(argvs(cwd), [takeArgs(path.basename(cwd), 'job 5 in 1'), takeArgs(path.basename(cwd), 'job 5 in 1')], name);
+  }
+  for (const args of [{ job_ids: ['5', '6'] }, { job_ids: ['5', '6'], job_id: '5' }, { job_ids: [] }, { job_id: '5' }, {}]) {
+    const cwd = capped();
+    const r = guard(play(cwd, 'play_pipeline_jobs', args), { GHORC_FAKE_GATE: 'yes', GHORC_FAKE_GATE_LOG: gateLog(cwd) });
+    assert.ok(isDeny(r), JSON.stringify(args));
+    assert.match(reason(r), /or an MCP call for one job/);
+    assert.deepEqual(argvs(cwd), [], JSON.stringify(args));
+    assert.equal(lines(cwd).length, 3);
+  }
+  // the infra exemption reads the same id
+  const infraCase = capped();
+  assert.equal(restart(infraCase, play(infraCase, 'play_pipeline_jobs', { job_ids: ['41'] }), note(41)), true);
+  assert.equal(infra(infraCase).length, 1);
 });
