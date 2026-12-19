@@ -1,9 +1,11 @@
-//! Check receipts (`docs/v2/engine-guide.md`, «Квитанции проверок»; protocol 4.16): the record
+//! Check receipts (`docs/v2/engine-guide.md` §11; protocol 4.16): the record
 //! of one local check of one commit. The service alone writes them (`receipt_put`, through the
 //! pipe), below its state directory, readable by Users; `ghorc receipt check` and
 //! `ghorc receipts` read the files themselves, without the pipe and without elevation.
 
 pub mod cli;
+pub mod git;
+pub mod policy;
 pub mod store;
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +33,26 @@ pub struct ReceiptPutArgs {
     /// Where its log is: kept as text, never opened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<String>,
+    /// The set of tests was chosen from the diff, not by whoever ran it: without this the
+    /// receipt never counts in `check`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tests_from_diff: bool,
+}
+
+/// `receipt_policy.args`: the whole list, in place of the one before.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReceiptPolicyArgs {
+    pub project: String,
+    /// Globs of the files a receipt never covers ([`policy`]).
+    pub never: Vec<String>,
+}
+
+/// `receipt_policy.result`: the policy as it was stored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReceiptPolicyResult {
+    pub project: String,
+    pub never: Vec<String>,
+    pub received_at: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,7 +71,8 @@ impl Verdict {
     }
 }
 
-/// `receipt_put.result`: the key as it was stored.
+/// `receipt_put.result`: the record the key holds now; the one of the request, unless a newer
+/// one was there already.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReceiptPutResult {
     pub project: String,
@@ -60,9 +83,11 @@ pub struct ReceiptPutResult {
     pub at: String,
     /// The clock of the service: what the age of the receipt is counted from.
     pub received_at: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tests_from_diff: bool,
 }
 
-/// One stored receipt: the newest of its `(sha, profile, tests_hash)`.
+/// One stored receipt: the newest of its `(sha, profile, tests_hash)` by `at`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Receipt {
     pub profile: String,
@@ -74,6 +99,43 @@ pub struct Receipt {
     pub client: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<String>,
+    #[serde(default)]
+    pub tests_from_diff: bool,
+}
+
+/// When the check of `r` ended, by its `at`, never later than the service got it (a clock ahead
+/// must not make a record that nothing replaces); 0 for a time before 1970.
+pub fn ended_ms(r: &Receipt) -> u64 {
+    at_ms(&r.at).unwrap_or(0).min(r.received_ms)
+}
+
+/// The moment of a text that [`rfc3339_ok`] takes, ms since 1970.
+fn at_ms(text: &str) -> Option<u64> {
+    if !rfc3339_ok(text) {
+        return None;
+    }
+    let (time, zone) = match text.find(['Z', 'z', '+']) {
+        Some(at) => text.split_at(at),
+        None => text.split_at(text.len() - 6),
+    };
+    let fraction = time.get(20..).unwrap_or_default();
+    let ms = format!("{fraction}000");
+    // A leap second is read as the one before it.
+    let second = time[17..19].replace("60", "59");
+    let plain = format!("{}T{}{second}.{}Z", &time[..10], &time[11..17], &ms[..3]);
+    let local = crate::daemon::store::parse_rfc3339(&plain)?;
+    let offset = match zone.as_bytes() {
+        [sign @ (b'+' | b'-'), ..] => {
+            let minutes: u64 =
+                zone[1..3].parse::<u64>().ok()? * 60 + zone[4..].parse::<u64>().ok()?;
+            (*sign, minutes * 60_000)
+        }
+        _ => (b'+', 0),
+    };
+    match offset {
+        (b'+', ms) => Some(local.saturating_sub(ms)),
+        (_, ms) => Some(local + ms),
+    }
 }
 
 /// The line `receipt check` and `receipts` print.
@@ -218,7 +280,19 @@ mod tests {
             result: "passed".into(),
             at: "2026-12-19T16:47:00Z".into(),
             log: None,
+            tests_from_diff: false,
         }
+    }
+
+    #[test]
+    fn the_moment_of_a_time_with_a_fraction_and_an_offset() {
+        let base = at_ms("2026-12-19T16:47:00Z").unwrap();
+        assert_eq!(at_ms("2026-12-19t20:47:00+04:00"), Some(base));
+        assert_eq!(at_ms("2026-12-19T15:17:00-01:30"), Some(base));
+        assert_eq!(at_ms("2026-12-19T16:47:00.5z"), Some(base + 500));
+        assert_eq!(at_ms("2026-12-19T16:47:00.123456Z"), Some(base + 123));
+        assert_eq!(at_ms("2026-12-19T16:47:60Z"), Some(base + 59_000));
+        assert_eq!(at_ms("yesterday"), None);
     }
 
     #[test]

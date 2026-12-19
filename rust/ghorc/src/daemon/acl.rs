@@ -164,12 +164,23 @@ fn writes(rights: &str) -> bool {
     .any(|r| rights.contains(r))
 }
 
-/// The first account of `dacl` that may write and is none of `WRITERS`.
+/// The first account of `dacl` that may write and is none of `WRITERS`. Strict: what this code
+/// does not read counts as a foreign writer, namely a DACL with no entries (a NULL DACL lets
+/// everybody write) and an entry other than a plain allow or deny (conditional, of an object).
 fn foreign_writer(dacl: &str) -> Option<&str> {
-    entries(dacl).into_iter().find_map(|entry| {
+    let found = entries(dacl);
+    if found.is_empty() {
+        return Some("everybody (a DACL with no entries)");
+    }
+    found.into_iter().find_map(|entry| {
         let f: Vec<&str> = entry.split(';').collect();
-        let grants = f.len() >= 6 && f[0] == "A" && writes(f[2]);
-        (grants && !WRITERS.iter().any(|w| same_sid(f[5], w))).then(|| f[5])
+        match f[0] {
+            "D" => None,
+            "A" if f.len() >= 6 => {
+                (writes(f[2]) && !WRITERS.iter().any(|w| same_sid(f[5], w))).then(|| f[5])
+            }
+            _ => Some("an entry of another kind"),
+        }
     })
 }
 
@@ -637,6 +648,23 @@ mod tests {
     /// (Administrators made the default owner first, no `give_to_administrators`), is owned by
     /// Administrators with two entries from the first moment, and so is a file made in it,
     /// also when the process runs under Git Bash, whose default owner is the account.
+    #[test]
+    fn what_the_reader_does_not_know_is_a_foreign_writer() {
+        let ours = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+        assert_eq!(foreign_writer(ours), None);
+        assert_eq!(foreign_writer("D:P(D;;FA;;;BU)(A;;FA;;;BA)"), None);
+        assert_eq!(foreign_writer("D:P(A;;FA;;;BA)(A;;FW;;;BU)"), Some("BU"));
+        for dacl in [
+            "D:NO_ACCESS_CONTROL",
+            "D:P",
+            "D:P(A;;FA;;;BA)(XA;;FW;;;BU;(Member_of {SID(BA)}))",
+            "D:P(OA;;CC;bf967aba-0de6-11d0-a285-00aa003049e2;;BU)",
+            "D:P(A;;FA)",
+        ] {
+            assert!(foreign_writer(dacl).is_some(), "{dacl}");
+        }
+    }
+
     #[test]
     fn a_fresh_default_home_and_its_files_belong_to_administrators() {
         crate::elev::own_as_administrators().unwrap();

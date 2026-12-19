@@ -672,7 +672,8 @@ fn doctor(o: &ServerOptions, prefix: &str) -> Result<(), String> {
 fn call_alarm(o: &ServerOptions, kind: &str, why: &str) -> Result<(), String> {
     let alert = json!({"kind": kind, "project": "", "message": why,
                        "since": rfc3339(now_ms()), "count": 1});
-    let cmd = o.alarm_cmd.clone().unwrap_or_else(default_alarm_cmd);
+    let cmd = o.alarm_cmd.clone();
+    let cmd = cmd.unwrap_or_else(|| default_alarm_cmd(&o.home));
     if cmd.is_empty() {
         return Err("no alarm command: pass --alarm-cmd".into());
     }

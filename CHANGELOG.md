@@ -4,12 +4,24 @@
 
 ### Added
 - Check receipts: `ghorc receipt put` records through the service that a local check of a commit passed or failed
-  (profile, hash of the test set, time); `ghorc receipt check` tells a CI job on the same machine whether a green
-  receipt exists (exit 0 and one line; 1 none; 2 cannot be read), so it need not run the tests again. `ghorc receipts`
-  lists them. Reading needs no pipe and no administrator rights; only an elevated client that is not a process of an
-  attempt writes. Kept 14 days, at most 1000 commits per project (protocol 4.16, engine guide 11).
-- `ghorc submit --wait`: waits for the attempt and exits with its exit code (fixed codes 120-125 for the other ends).
+  (profile, hash of the test set, time; `--tests-from-diff` when the set was chosen from the diff); `ghorc receipt
+  check --base REF` tells a CI job on the same machine whether a receipt counts (exit 0 and one line; 1 it does not;
+  2 cannot be judged), so it need not run the tests again. `ghorc receipts` lists them. Reading needs no pipe and no
+  administrator rights; only an elevated client that is not a process of an attempt writes through the pipe. Kept 14
+  days, at most 1000 commits per project (protocol 4.16, engine guide 11). A seatbelt, not a security boundary.
+- Receipt policy: `ghorc receipt policy set|show` keeps in the service, not in the branch, the globs of the files a
+  receipt never covers. A receipt does not count without a policy, when the commit touches such a file or a file the
+  base changed too, when it changes nothing against the base, or without `--tests-from-diff`.
+- `ghorc submit --wait`: waits for the attempt and exits with its exit code (fixed codes 120-125 for the other ends;
+  a failed program's own 75 or 120-125 is reported as 1).
 - Heavy places: a check before a merge takes `priority: 10`, background work 0 (engine guide 3).
+
+### Fixed
+- The alarm command finds the state directory: the default one is given `--home`, and attempts get `SystemDrive`, without
+  which the folder of ProgramData was not found (since 2.2.0 no alarm reached Telegram).
+- The alarm command runs at normal priority with no CPU ceiling and has 90 s: on a loaded machine it timed out.
+- `doctor` and the receipts count a DACL with no entries, or with an entry that is not a plain allow or deny, as open
+  to a foreign writer.
 
 ## 2.2.1 - 2026-12-19
 

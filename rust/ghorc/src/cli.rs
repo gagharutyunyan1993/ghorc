@@ -64,7 +64,7 @@ config set run_reports 0: the outcome of an attempt makes no report\n\
 config set ladder 0|1|2: the ladder of silent workers: off, events only (default), lines in their panes\n\
 config set screen_act 0: the service types nothing into any pane (limit and dialog screens, /clear, alert lines)\n\
 submit --wait: until the attempt ends, with its exit code\n\
-checks of commits: receipt put|check, receipts (run `ghorc receipt` for their flags)";
+checks of commits: receipt put|check|policy, receipts (run `ghorc receipt` for their flags)";
 
 struct Invocation {
     cmd: String,

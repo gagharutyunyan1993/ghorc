@@ -28,14 +28,29 @@ pub mod code {
 const PAUSE_MIN: Duration = Duration::from_millis(200);
 const PAUSE_MAX: Duration = Duration::from_secs(2);
 /// A service that does not answer is waited for this long (an update restarts it).
+#[cfg(not(test))]
 const LOST_AFTER: Duration = Duration::from_secs(120);
+#[cfg(test)]
+const LOST_AFTER: Duration = Duration::from_secs(1);
+
+/// The codes of `submit --wait` itself: `exit::LATER` and those of [`code`].
+const OWN_CODES: [i32; 7] = [
+    exit::LATER,
+    code::INTERRUPTED,
+    code::KILLED,
+    code::EXPIRED,
+    code::CANCELLED,
+    code::TIMED_OUT,
+    code::START_FAILED,
+];
 
 pub fn exit_of(outcome: &Outcome) -> i32 {
     match outcome {
         Outcome::Succeeded => exit::OK,
-        // Windows codes are 32 bits. A shell that keeps 8 of them must not see a 0.
+        // Windows codes are 32 bits. A shell that keeps 8 of them must not see a 0, and a code
+        // of the program must not read as one of this command's own.
         Outcome::Failed { exit_code } => match *exit_code as i32 {
-            n if n & 0xff == 0 => exit::FAILED,
+            n if n & 0xff == 0 || OWN_CODES.contains(&n) => exit::FAILED,
             n => n,
         },
         Outcome::StartFailed { .. } => code::START_FAILED,
@@ -51,6 +66,9 @@ pub fn exit_of(outcome: &Outcome) -> i32 {
 pub fn asked(argv: &[String]) -> bool {
     argv.first().is_some_and(|a| a == "submit") && argv.iter().any(|a| a == "--wait")
 }
+
+/// How one command is asked: the service through the CLI; a test stands in for it.
+type Ask<'a> = dyn FnMut(&[String], &mut dyn Read, &mut dyn Write) -> (i32, String, Value) + 'a;
 
 /// One command with `--json`: its exit code and its answer.
 fn ask(argv: &[String], stdin: &mut dyn Read, stderr: &mut dyn Write) -> (i32, String, Value) {
@@ -74,6 +92,16 @@ fn refused(json: bool, text: &str, answer: &Value, stdout: &mut dyn Write, stder
 }
 
 pub fn run(
+    argv: &[String],
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    follow(&mut ask, argv, stdin, stdout, stderr)
+}
+
+fn follow(
+    ask: &mut Ask,
     argv: &[String],
     stdin: &mut dyn Read,
     stdout: &mut dyn Write,
@@ -137,12 +165,48 @@ mod tests {
     use super::*;
     use crate::proto::{InterruptReason, KillLimit, StartFailure};
 
+    /// The attempt is accepted and then the service answers no more.
+    #[test]
+    fn a_service_that_stays_down_is_given_up_with_75() {
+        let mut asked = 0;
+        let mut service = |argv: &[String], _: &mut dyn Read, _: &mut dyn Write| {
+            asked += 1;
+            if argv[0] == "submit" {
+                let run = serde_json::json!({"project": "p", "run_id": "r", "state": "running"});
+                let answer = serde_json::json!({"result": {"created": true, "run": run}});
+                (exit::OK, answer.to_string(), answer)
+            } else {
+                (exit::LATER, String::new(), Value::Null)
+            }
+        };
+        let argv = ["submit", "--args", "x", "--wait"].map(String::from);
+        let (mut out, mut said) = (Vec::new(), Vec::new());
+        let from = Instant::now();
+        let got = follow(
+            &mut service,
+            &argv,
+            &mut std::io::empty(),
+            &mut out,
+            &mut said,
+        );
+        let said = String::from_utf8_lossy(&said);
+        assert_eq!(got, exit::LATER, "{said}");
+        assert!(from.elapsed() >= LOST_AFTER);
+        assert!(asked > 2, "it asked again before it gave up: {asked}");
+        assert!(out.is_empty());
+        assert!(said.contains("lost sight of p/r"), "{said}");
+    }
+
     #[test]
     fn every_outcome_has_its_code() {
         let failed = |exit_code| exit_of(&Outcome::Failed { exit_code });
         assert_eq!(failed(3), 3);
         assert_eq!(failed(0xC000_0005), 0xC000_0005_u32 as i32);
         assert_eq!(failed(256), 1);
+        for own in [75, 120, 121, 122, 123, 124, 125] {
+            assert_eq!(failed(own), 1, "{own}");
+        }
+        assert_eq!((failed(74), failed(119), failed(126)), (74, 119, 126));
         assert_eq!(exit_of(&Outcome::Succeeded), 0);
         let start = Outcome::StartFailed {
             code: StartFailure::ProgramNotFound,

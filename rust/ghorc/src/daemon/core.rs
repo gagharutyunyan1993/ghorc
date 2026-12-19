@@ -513,6 +513,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             Command::OrdersApprove(a) => self.orders_approve(now, a),
             Command::AlarmTest(a) => self.alarm_test(now, a),
             Command::ReceiptPut(a) => self.receipt_put(now, a),
+            Command::ReceiptPolicy(a) => self.receipt_policy(now, a),
             Command::Get(r) => {
                 check_key(&r.project, &r.run_id)?;
                 let row = self.find(&r.project, &r.run_id)?;

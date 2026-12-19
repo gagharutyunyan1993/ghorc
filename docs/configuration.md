@@ -172,9 +172,12 @@ Not a key of `ghorc.json`: a setting of the service, as `ladder`.
 
 ### Check receipts and heavy priority
 Not keys of `ghorc.json`: commands of the ghorc service (protocol 4.16, engine guide 11). No setting switches them.
-- `ghorc receipt put ...` records that a local check of a commit passed or failed; `ghorc receipt check ...` answers
-  whether a green receipt exists (exit 0 yes, 1 no, 2 cannot be read). `check` and `ghorc receipts` need neither
-  administrator rights nor a running service.
+- `ghorc receipt put ... --tests-from-diff` records that a local check of a commit passed or failed;
+  `ghorc receipt check ... --base REF [--repo DIR]` answers whether a receipt counts for the commit (exit 0 yes, 1 no,
+  2 cannot be judged). `check` and `ghorc receipts` need neither administrator rights nor a running service; `check`
+  needs `git` on `PATH`.
+- `ghorc receipt policy set --project P --never GLOB ...` names the files a receipt never covers (money, contracts,
+  CI, `wf-*`); it is kept by the service, not in the repository, and without it nothing counts.
 - Kept 14 days and at most 1000 commits per project, in `<home>\receipts\` (Users may read, only administrators
   write). The home of a reader: `--home`, else `GHORC_HOME`, else `C:\ProgramData\ghorc\<account>`; a CI runner
   under another account passes `--home`.

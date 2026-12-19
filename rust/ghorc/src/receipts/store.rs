@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Receipt, Verdict};
+use super::{Receipt, Verdict, ended_ms, policy};
 use crate::daemon::acl;
 
 /// A receipt lives this long, by the clock of the service.
@@ -57,7 +57,8 @@ pub fn load(home: &Path, project: &str, sha: &str) -> Result<Option<Vec<Receipt>
 }
 
 /// The receipt that lets a check be skipped: the newest of those of `(sha, profile)` that are
-/// `passed`, each key by its newest record; with `tests_hash`, of that key alone.
+/// `passed` on a set of tests taken from the diff, each key by its newest record; with
+/// `tests_hash`, of that key alone.
 pub fn green(
     receipts: &[Receipt],
     profile: &str,
@@ -66,6 +67,7 @@ pub fn green(
 ) -> Option<Receipt> {
     (receipts.iter())
         .filter(|r| r.profile == profile && r.result == Verdict::Passed && fresh(r, now_ms))
+        .filter(|r| r.tests_from_diff)
         .filter(|r| tests_hash.is_none_or(|h| r.tests_hash == h))
         .max_by_key(|r| r.received_ms)
         .cloned()
@@ -91,9 +93,10 @@ pub fn commits(home: &Path, project: &str) -> Result<Vec<String>, String> {
     Ok(shas)
 }
 
-/// The service: `receipt` takes the place of the one of its key, newer by the clock of the
-/// service; `project` and `sha` are checked already.
-pub fn save(home: &Path, project: &str, sha: &str, receipt: Receipt) -> Result<(), String> {
+/// The service: `receipt` takes the place of the one of its key, unless that one ended later
+/// (`at`; a tie goes to the one the service got last), so the order in which two puts arrive
+/// does not count. `project` and `sha` are checked already. The record the key holds now.
+pub fn save(home: &Path, project: &str, sha: &str, receipt: Receipt) -> Result<Receipt, String> {
     let root = root(home);
     let dir = root.join(project);
     acl::make_readable_dir(&root)?;
@@ -101,13 +104,20 @@ pub fn save(home: &Path, project: &str, sha: &str, receipt: Receipt) -> Result<(
     let now = receipt.received_ms;
     // A file that cannot be read is written anew: what it held counts for nothing.
     let mut receipts = load(home, project, sha).ok().flatten().unwrap_or_default();
-    receipts.retain(|r| {
-        fresh(r, now) && (&r.profile, &r.tests_hash) != (&receipt.profile, &receipt.tests_hash)
-    });
+    receipts.retain(|r| fresh(r, now));
+    let same = |r: &Receipt| (&r.profile, &r.tests_hash) == (&receipt.profile, &receipt.tests_hash);
+    let order = |r: &Receipt| (ended_ms(r), r.received_ms);
+    let newer = receipts
+        .iter()
+        .find(|r| same(r) && order(r) > order(&receipt));
+    if let Some(newer) = newer {
+        return Ok(newer.clone());
+    }
+    receipts.retain(|r| !same(r));
     receipts.sort_by_key(|r| r.received_ms);
     let over = receipts.len().saturating_sub(MAX_PER_COMMIT - 1);
     receipts.drain(..over);
-    receipts.push(receipt);
+    receipts.push(receipt.clone());
     let file = CommitFile {
         project: project.to_string(),
         sha: sha.to_string(),
@@ -117,11 +127,11 @@ pub fn save(home: &Path, project: &str, sha: &str, receipt: Receipt) -> Result<(
     let path = file_of(home, project, sha);
     replace(&path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     sweep_project(&dir, now, MAX_FILES);
-    Ok(())
+    Ok(receipt)
 }
 
 /// `bytes` in place of `path` in one step: a reader sees the old file or the new one.
-fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     // The token of an elevated Git Bash owns as the account: a reader would refuse the file.
@@ -161,6 +171,8 @@ fn sweep_project(dir: &Path, now_ms: u64, max_files: usize) {
     let mut files: Vec<(SystemTime, PathBuf)> = read
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        // The policy of the project stays until it is set anew.
+        .filter(|e| e.file_name() != policy::FILE)
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     let now = UNIX_EPOCH + Duration::from_millis(now_ms);
@@ -196,7 +208,55 @@ mod tests {
             received_ms: at_ms,
             client: "c".into(),
             log: None,
+            tests_from_diff: true,
         }
+    }
+
+    #[test]
+    fn a_later_end_wins_whatever_order_the_puts_arrive_in() {
+        let home = home("order");
+        let now = now_ms();
+        let ended = |at: &str, result: Verdict, got: u64| Receipt {
+            at: at.into(),
+            ..receipt("fast", 'a', result, got)
+        };
+        let green_now = |sha: &str| {
+            let held = load(&home, "p", sha).unwrap().unwrap();
+            assert_eq!(held.len(), 1);
+            green(&held, "fast", None, now).is_some()
+        };
+        let passed = |got| ended("2026-01-02T17:00:00Z", Verdict::Passed, got);
+        // 17:05 by another zone: later than the passed run.
+        let failed = |got| ended("2026-01-02T21:05:00+04:00", Verdict::Failed, got);
+        save(&home, "p", SHA, passed(now - 2)).unwrap();
+        save(&home, "p", SHA, failed(now - 1)).unwrap();
+        assert!(!green_now(SHA));
+        let other = "f".repeat(40);
+        save(&home, "p", &other, failed(now - 2)).unwrap();
+        let kept = save(&home, "p", &other, passed(now - 1)).unwrap();
+        assert_eq!(kept.result, Verdict::Failed);
+        assert!(!green_now(&other));
+        // The same end: the one the service got last.
+        let tie = ended("2026-01-02T17:05:00Z", Verdict::Passed, now);
+        save(&home, "p", &other, tie).unwrap();
+        assert!(green_now(&other));
+        // A time ahead of the service counts as the time it was got: a later run replaces it.
+        let third = "e".repeat(40);
+        let ahead = ended("2099-01-01T00:00:00Z", Verdict::Passed, now - 5);
+        save(&home, "p", &third, ahead).unwrap();
+        let after = ended("2098-01-01T00:00:00Z", Verdict::Failed, now);
+        save(&home, "p", &third, after).unwrap();
+        assert!(!green_now(&third));
+        // A receipt whose set was not taken from the diff never counts.
+        let chosen = Receipt {
+            tests_from_diff: false,
+            ..receipt("fast", 'a', Verdict::Passed, now)
+        };
+        assert_eq!(
+            green(std::slice::from_ref(&chosen), "fast", None, now),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     const SHA: &str = "0123456789012345678901234567890123456789";
@@ -265,6 +325,13 @@ mod tests {
             file.set_modified(written).unwrap();
         }
         let left = || commits(&home, "p").unwrap();
+        let kept = policy::Policy {
+            project: "p".into(),
+            never: vec!["x".into()],
+            received_ms: 0,
+            client: "c".into(),
+        };
+        policy::save(&home, &kept).unwrap();
         sweep(&home, now);
         assert_eq!(left().len(), 5);
         sweep_project(&root(&home).join("p"), now, 3);
@@ -275,6 +342,9 @@ mod tests {
         assert_eq!(left(), ["4".repeat(40)]);
         sweep(&home, now + KEEP_MS);
         assert!(left().is_empty());
+        sweep(&home, now + 3 * KEEP_MS);
+        sweep_project(&root(&home).join("p"), now + 3 * KEEP_MS, 0);
+        assert_eq!(policy::load(&home, "p"), Ok(Some(kept)));
         let _ = std::fs::remove_dir_all(&home);
     }
 

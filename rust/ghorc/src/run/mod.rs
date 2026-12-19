@@ -262,19 +262,25 @@ pub struct Run {
 /// Starts `spec`. Returns only once the process runs inside its job (or with the reason it
 /// could not be created); the run then lives on its own threads until its tree is gone.
 pub fn start(spec: &Spec, hooks: Hooks) -> Result<Run, StartError> {
-    start_with(spec, None, hooks, Child::resume)
+    start_with(spec, None, false, hooks, Child::resume)
+}
+
+/// [`start`] at normal priority and with no CPU ceiling (`limits.cpu_max_percent` is not
+/// applied): the alarm command only. Everything else of the run holds.
+pub fn start_urgent(spec: &Spec, hooks: Hooks) -> Result<Run, StartError> {
+    start_with(spec, None, true, hooks, Child::resume)
 }
 
 /// [`start`] of a command of the list of allowed ones: the program must still be the file
 /// whose SHA-256 is `hash`, else the run fails to start with [`NOT_LISTED`].
 pub fn start_pinned(spec: &Spec, hash: &str, hooks: Hooks) -> Result<Run, StartError> {
-    start_with(spec, Some(hash), hooks, Child::resume)
+    start_with(spec, Some(hash), false, hooks, Child::resume)
 }
 
 /// [`start`] whose resume of the process can be replaced, to reach the path where it fails.
 #[cfg(test)]
 pub(crate) fn start_unresumable(spec: &Spec, hooks: Hooks) -> Result<Run, StartError> {
-    start_with(spec, None, hooks, |_| {
+    start_with(spec, None, false, hooks, |_| {
         Err(std::io::Error::other("resume refused"))
     })
 }
@@ -282,6 +288,7 @@ pub(crate) fn start_unresumable(spec: &Spec, hooks: Hooks) -> Result<Run, StartE
 fn start_with(
     spec: &Spec,
     hash: Option<&str>,
+    urgent: bool,
     mut hooks: Hooks,
     resume: fn(&Child) -> std::io::Result<()>,
 ) -> Result<Run, StartError> {
@@ -320,7 +327,8 @@ fn start_with(
     };
     let fail = |what: &'static str| move |e: std::io::Error| StartError::os(CreateFailed, what, &e);
     let l = &spec.limits;
-    let job = Job::create(l.memory_mib, l.processes_max, l.cpu_max_percent)
+    let cpu_max = (!urgent).then_some(l.cpu_max_percent);
+    let job = Job::create(l.memory_mib, l.processes_max, cpu_max)
         .map_err(fail("cannot create the job"))?;
     let (out_r, out_w) = std::io::pipe().map_err(fail("cannot create a pipe"))?;
     let (err_r, err_w) = std::io::pipe().map_err(fail("cannot create a pipe"))?;
@@ -422,6 +430,12 @@ impl Run {
     /// Whether `process` ([`open_running`]) is in the job of this run, nested jobs included.
     pub fn contains(&self, process: &OwnedHandle) -> std::io::Result<bool> {
         self.shared.job.contains(process)
+    }
+
+    /// Tests: whether the job of the tree has a CPU ceiling.
+    #[doc(hidden)]
+    pub fn cpu_capped(&self) -> bool {
+        self.shared.job.cpu_capped()
     }
 
     /// Changes the hard CPU ceiling of the tree, percent of the machine.

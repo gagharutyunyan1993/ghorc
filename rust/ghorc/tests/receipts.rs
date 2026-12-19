@@ -1,7 +1,8 @@
-//! Receipts and `submit --wait` on the real service (`ghorcd.exe`) and the real `ghorc.exe`:
-//! who may write, who reads without the pipe and without elevation, the exit codes, and the
-//! order of the heavy places. Every test has its own directory and pipe. The tests run
-//! elevated (the pipe of the service takes nobody else).
+//! Receipts and `submit --wait` on the real service (`ghorcd.exe`), the real `ghorc.exe` and a
+//! real repository of git: who may write, who reads without the pipe and without elevation, what
+//! a receipt never counts for, the exit codes, and the order of the heavy places. Every test has
+//! its own directory and pipe. The tests run elevated (the pipe of the service takes nobody
+//! else) and need `git` on `PATH`.
 
 mod common;
 
@@ -14,10 +15,78 @@ use serde_json::{Value, json};
 
 const GHORC: &str = env!("CARGO_BIN_EXE_ghorc");
 const GHORCD: &str = env!("CARGO_BIN_EXE_ghorcd");
-const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+const MONEY: &str = "src/money/pay.rs";
+/// The policy the tests set.
+const NEVER: [&str; 3] = ["wf-*", ".gitlab-ci.yml", "src/money"];
 const HASH: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 const AT: &str = "2026-12-19T16:47:00Z";
 const LONG: Duration = Duration::from_secs(30);
+
+/// `git` in `dir`, without the config of the account and of the system.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let done = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "NUL")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(Stdio::null())
+        .output()
+        .expect("git on PATH");
+    assert!(done.status.success(), "git {args:?}: {}", err(&done));
+    out(&done)
+}
+
+/// A checkout on the branch `work`, one commit off `main`.
+struct Repo {
+    dir: PathBuf,
+    /// The head of `work`: the commit that is checked.
+    sha: String,
+}
+
+impl Repo {
+    fn new(name: &str) -> Repo {
+        let dir = dir(&format!("{name}-repo"));
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let mut repo = Repo {
+            dir,
+            sha: String::new(),
+        };
+        repo.commit(&[("base.txt", "1"), (MONEY, "1"), ("src/lib.rs", "1")]);
+        git(&repo.dir, &["checkout", "-q", "-b", "work"]);
+        repo.sha = repo.commit(&[("src/lib.rs", "2")]);
+        repo
+    }
+
+    /// The new head of the branch that is checked out, with `files` written.
+    fn commit(&self, files: &[(&str, &str)]) -> String {
+        for (path, text) in files {
+            let file = self.dir.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        git(&self.dir, &["add", "-A"]);
+        git(&self.dir, &["commit", "-q", "-m", "c"]);
+        git(&self.dir, &["rev-parse", "HEAD"])
+    }
+
+    /// The account as the owner: git refuses a checkout of Administrators to a process
+    /// without elevation.
+    fn own(&self) {
+        let me = format!("*{}", ghorc::pipe::current_sid_text().unwrap());
+        let dir = self.dir.to_string_lossy();
+        let icacls = ghorc::elev::system_root().join(r"System32\icacls.exe");
+        let done = tool(
+            &icacls.to_string_lossy(),
+            &[&dir, "/setowner", &me, "/T", "/Q"],
+            &[],
+        );
+        assert!(done.status.success(), "{}", err(&done));
+    }
+}
 
 struct Svc {
     child: Child,
@@ -62,8 +131,13 @@ impl Svc {
         )
     }
 
+    /// A receipt on a set of tests taken from the diff.
     fn put(&self, sha: &str, result: &str) -> Output {
-        self.ghorc(&[
+        self.put_as(sha, result, &["--tests-from-diff"])
+    }
+
+    fn put_as(&self, sha: &str, result: &str, extra: &[&str]) -> Output {
+        let mut args = vec![
             "receipt",
             "put",
             "--project",
@@ -78,11 +152,23 @@ impl Svc {
             result,
             "--at",
             AT,
-        ])
+        ];
+        args.extend_from_slice(extra);
+        self.ghorc(&args)
     }
 
-    fn check(&self, sha: &str, extra: &[&str]) -> Output {
+    fn set_policy(&self, never: &[&str]) -> Output {
+        let mut args = vec!["receipt", "policy", "set", "--project", "vids"];
+        for glob in never {
+            args.extend(["--never", glob]);
+        }
+        self.ghorc(&args)
+    }
+
+    /// `check` of `sha` against `main` of `repo`.
+    fn check(&self, repo: &Repo, sha: &str, extra: &[&str]) -> Output {
         let home = self.home();
+        let dir = repo.dir.to_string_lossy().into_owned();
         let mut args = vec![
             "receipt",
             "check",
@@ -94,6 +180,10 @@ impl Svc {
             "fast",
             "--home",
             &home,
+            "--base",
+            "main",
+            "--repo",
+            &dir,
         ];
         args.extend_from_slice(extra);
         self.ghorc(&args)
@@ -166,30 +256,59 @@ fn finished(pipe: &str, run_id: &str) -> Value {
 #[test]
 fn a_receipt_is_written_by_the_service_and_read_without_the_pipe() {
     let mut svc = Svc::start("rcpt-cycle");
-    let none = svc.check(SHA, &[]);
+    let repo = Repo::new("rcpt-cycle");
+    let sha = repo.sha.as_str();
+    // No policy of the project: nothing counts, a green receipt neither.
+    assert_eq!(code(&svc.put(sha, "passed")), 0);
+    let none = svc.check(&repo, sha, &[]);
     assert_eq!(code(&none), 1, "{}", err(&none));
-    assert_eq!(out(&none), "");
+    assert!(err(&none).contains("no receipt policy"), "{}", err(&none));
+    let set = svc.set_policy(&NEVER);
+    assert_eq!(code(&set), 0, "{}", err(&set));
+    assert_eq!(out(&set).lines().count(), 3, "{}", out(&set));
+    let bad = svc.set_policy(&["../x"]);
+    assert_eq!(code(&bad), 1, "{}", err(&bad));
+    assert!(err(&bad).contains("policy not stored"), "{}", err(&bad));
+    assert_eq!(code(&svc.set_policy(&[])), 2);
+    let home = svc.home();
+    let shown = svc.ghorc(&[
+        "receipt",
+        "policy",
+        "show",
+        "--project",
+        "vids",
+        "--home",
+        &home,
+    ]);
+    assert_eq!(
+        (code(&shown), out(&shown).replace('\r', "")),
+        (
+            0,
+            "never wf-*\nnever .gitlab-ci.yml\nnever src/money".into()
+        )
+    );
 
-    let put = svc.put(&SHA.to_uppercase(), "passed");
+    let put = svc.put(&sha.to_uppercase(), "passed");
     assert_eq!(code(&put), 0, "{}", err(&put));
-    assert_eq!(out(&put), green_line(SHA));
-    let green = svc.check(SHA, &[]);
+    assert_eq!(out(&put), green_line(sha));
+    let green = svc.check(&repo, sha, &[]);
     assert_eq!(
         (code(&green), out(&green)),
-        (0, green_line(SHA)),
+        (0, green_line(sha)),
         "{}",
         err(&green)
     );
-    assert_eq!(code(&svc.check(SHA, &["--tests-hash", HASH])), 0);
+    assert_eq!(code(&svc.check(&repo, sha, &["--tests-hash", HASH])), 0);
     let other = "a".repeat(64);
-    assert_eq!(code(&svc.check(SHA, &["--tests-hash", &other])), 1);
-    assert_eq!(code(&svc.check(&"a".repeat(40), &[])), 1);
+    assert_eq!(code(&svc.check(&repo, sha, &["--tests-hash", &other])), 1);
     let log = std::fs::read_to_string(svc.home.join("service.log")).unwrap();
-    let audit = log.lines().find(|l| l.contains("receipt project=vids"));
-    assert!(
-        audit.is_some_and(|l| l.contains("result=passed") && l.ends_with("ghorc.exe")),
-        "{log}"
-    );
+    for audit in [
+        "receipt project=vids",
+        "receipt policy project=vids globs=3",
+    ] {
+        let line = log.lines().find(|l| l.contains(audit));
+        assert!(line.is_some_and(|l| l.ends_with("ghorc.exe")), "{log}");
+    }
 
     // A refused field, a bad command line, a folder that is not there.
     let bad = svc.put("short", "passed");
@@ -199,43 +318,62 @@ fn a_receipt_is_written_by_the_service_and_read_without_the_pipe() {
         "{}",
         err(&bad)
     );
-    assert_eq!(code(&svc.ghorc(&["receipt", "check", "--sha", SHA])), 2);
-    let lost = svc.ghorc(&[
+    assert_eq!(code(&svc.ghorc(&["receipt", "check", "--sha", sha])), 2);
+    let dir = repo.dir.to_string_lossy().into_owned();
+    let asked = [
         "receipt",
         "check",
         "--project",
         "vids",
         "--sha",
-        SHA,
+        sha,
         "--profile",
         "fast",
-    ]);
+        "--repo",
+        &dir,
+        "--base",
+        "main",
+    ];
+    let no_base = svc.ghorc(&asked[..10]);
+    assert_eq!(code(&no_base), 2);
+    assert!(
+        err(&no_base).contains("--base is needed"),
+        "{}",
+        err(&no_base)
+    );
+    let lost = svc.ghorc(&asked);
     assert_eq!(code(&lost), 2, "GHORC_HOME names nothing: {}", err(&lost));
     assert!(err(&lost).contains("cannot be read"), "{}", err(&lost));
 
-    // Without elevation: the files are read, nothing is written, the rest stays closed.
-    let home = svc.home();
+    // Without elevation: the files and the policy are read, nothing is written, the rest
+    // stays closed.
+    repo.own();
     let line = format!(
-        "\"{GHORC}\" receipt check --project vids --sha {SHA} --profile fast --home \"{home}\""
+        "\"{GHORC}\" receipt check --project vids --sha {sha} --profile fast --base main \
+         --repo \"{dir}\" --home \"{home}\""
     );
     assert_eq!(ghorc::elev::run_restricted(&line, &svc.home).unwrap(), 0);
-    let line = format!("\"{GHORC}\" receipts --project vids --home \"{home}\"");
-    assert_eq!(ghorc::elev::run_restricted(&line, &svc.home).unwrap(), 0);
-    let file = svc.home.join(format!(r"receipts\vids\{SHA}.json"));
+    for words in ["receipts", "receipt policy show"] {
+        let line = format!("\"{GHORC}\" {words} --project vids --home \"{home}\"");
+        assert_eq!(ghorc::elev::run_restricted(&line, &svc.home).unwrap(), 0);
+    }
+    let file = svc.home.join(format!(r"receipts\vids\{sha}.json"));
+    let policy = svc.home.join(r"receipts\vids\policy.json");
     let denied = ghorc::elev::as_restricted(|| {
-        let write = std::fs::OpenOptions::new().append(true).open(&file);
+        let open = |f: &Path| std::fs::OpenOptions::new().append(true).open(f).is_err();
         let forge = std::fs::write(file.with_file_name("f.json"), b"{}");
-        let remove = std::fs::remove_file(&file);
+        let remove = [std::fs::remove_file(&file), std::fs::remove_file(&policy)];
         let database = std::fs::read(svc.home.join("ghorc.db"));
         [
-            write.is_err(),
+            open(&file),
+            open(&policy),
             forge.is_err(),
-            remove.is_err(),
+            remove.iter().all(Result::is_err),
             database.is_err(),
         ]
     })
     .unwrap();
-    assert_eq!(denied, [true; 4]);
+    assert_eq!(denied, [true; 5]);
     let request = json!({"proto": 1, "id": "t", "cmd": "receipt_put", "args": {}});
     let request = serde_json::to_vec(&request).unwrap();
     let refused =
@@ -243,16 +381,164 @@ fn a_receipt_is_written_by_the_service_and_read_without_the_pipe() {
     assert!(refused.unwrap());
 
     // A red run of the same set hides the green one.
-    assert_eq!(code(&svc.put(SHA, "failed")), 0);
-    assert_eq!(code(&svc.check(SHA, &[])), 1);
-    assert_eq!(code(&svc.put(SHA, "passed")), 0);
+    assert_eq!(code(&svc.put(sha, "failed")), 0);
+    assert_eq!(code(&svc.check(&repo, sha, &[])), 1);
+    assert_eq!(code(&svc.put(sha, "passed")), 0);
     let list = svc.ghorc(&["receipts", "--project", "vids", "--home", &home]);
-    assert_eq!((code(&list), out(&list)), (0, green_line(SHA)));
+    assert_eq!((code(&list), out(&list)), (0, green_line(sha)));
 
     // No service: the receipt is still read, a new one is not written, and that is told fast.
     svc.stop();
-    assert_eq!(code(&svc.check(SHA, &[])), 0);
-    let from_env = tool(
+    assert_eq!(code(&svc.check(&repo, sha, &[])), 0);
+    let from_env = asked;
+    let from_env = tool(GHORC, &from_env, &[("GHORC_HOME", &svc.home)]);
+    assert_eq!(code(&from_env), 0, "{}", err(&from_env));
+    let asked = Instant::now();
+    let down = svc.put(sha, "passed");
+    assert_eq!(code(&down), 3, "{}", err(&down));
+    assert!(asked.elapsed() < Duration::from_secs(5));
+    assert_eq!(err(&down).lines().count(), 1, "{}", err(&down));
+
+    // What cannot be trusted or read is never green and never "none".
+    std::fs::write(&file, b"not json").unwrap();
+    let broken = svc.check(&repo, sha, &[]);
+    assert_eq!(code(&broken), 2, "{}", err(&broken));
+    let list = svc.ghorc(&["receipts", "--project", "vids", "--home", &home]);
+    assert_eq!(code(&list), 2);
+    std::fs::write(&policy, b"not json").unwrap();
+    let broken = svc.check(&repo, sha, &[]);
+    assert_eq!(code(&broken), 2, "{}", err(&broken));
+    assert!(
+        err(&broken).contains("not a policy file"),
+        "{}",
+        err(&broken)
+    );
+}
+
+#[test]
+fn what_the_change_touches_decides_whether_a_receipt_counts() {
+    let svc = Svc::start("rcpt-change");
+    let repo = Repo::new("rcpt-change");
+    let sha = repo.sha.clone();
+    assert_eq!(code(&svc.set_policy(&NEVER)), 0);
+    let refused = |sha: &str, why: &str| {
+        let got = svc.check(&repo, sha, &[]);
+        assert_eq!((code(&got), out(&got)), (1, String::new()), "{}", err(&got));
+        assert_eq!(err(&got).lines().count(), 1, "{}", err(&got));
+        assert!(err(&got).contains(why), "{why}: {}", err(&got));
+    };
+    let counted = |sha: &str| {
+        let got = svc.check(&repo, sha, &[]);
+        assert_eq!(code(&got), 0, "{}", err(&got));
+    };
+
+    // A set of tests the executor chose: listed, never counted.
+    assert_eq!(code(&svc.put_as(&sha, "passed", &[])), 0);
+    refused(&sha, "no green receipt");
+    let home = svc.home();
+    let list = svc.ghorc(&["receipts", "--project", "vids", "--home", &home]);
+    assert_eq!(out(&list), green_line(&sha));
+    assert_eq!(code(&svc.put(&sha, "passed")), 0);
+    counted(&sha);
+
+    // The base went on in other files: it counts; in a file of the change: it does not.
+    git(&repo.dir, &["checkout", "-q", "main"]);
+    let merged = repo.commit(&[("docs.md", "1")]);
+    counted(&sha);
+    repo.commit(&[("src/lib.rs", "3")]);
+    refused(&sha, "src/lib.rs was changed in the base too");
+    // A commit that is in the base changes nothing against it.
+    assert_eq!(code(&svc.put(&merged, "passed")), 0);
+    refused(&merged, "changes nothing against the base");
+
+    // A file of the never list, also when it is deleted or renamed away from there.
+    git(&repo.dir, &["checkout", "-q", "-b", "paid", &sha]);
+    let paid = repo.commit(&[(MONEY, "2")]);
+    assert_eq!(code(&svc.put(&paid, "passed")), 0);
+    refused(&paid, "src/money/pay.rs matches the never glob src/money");
+    git(&repo.dir, &["checkout", "-q", "-b", "moved", &sha]);
+    git(&repo.dir, &["mv", MONEY, "src/pay.rs"]);
+    let moved = repo.commit(&[]);
+    assert_eq!(code(&svc.put(&moved, "passed")), 0);
+    refused(&moved, "src/money/pay.rs matches");
+    git(&repo.dir, &["checkout", "-q", "-b", "ci", &sha]);
+    let ci = repo.commit(&[("sub/wf-build.yml", "1")]);
+    assert_eq!(code(&svc.put(&ci, "passed")), 0);
+    refused(&ci, "sub/wf-build.yml matches the never glob wf-*");
+
+    // A replace ref that shows the money commit as the harmless one changes nothing.
+    git(&repo.dir, &["replace", &paid, &sha]);
+    refused(&paid, "src/money/pay.rs matches");
+
+    // What git cannot answer is 2, never 1 and never 0.
+    let unknown = svc.check(&repo, &"a".repeat(40), &[]);
+    assert_eq!(code(&unknown), 2, "{}", err(&unknown));
+    let no_ref = svc.ghorc(&[
+        "receipt",
+        "check",
+        "--project",
+        "vids",
+        "--sha",
+        &sha,
+        "--profile",
+        "fast",
+        "--home",
+        &home,
+        "--repo",
+        &repo.dir.to_string_lossy(),
+        "--base",
+        "--output=x",
+    ]);
+    assert_eq!(code(&no_ref), 2, "{}", err(&no_ref));
+    assert!(
+        err(&no_ref).contains("cannot be judged"),
+        "{}",
+        err(&no_ref)
+    );
+}
+
+/// What a checkout may carry to have git run a program: none of it runs, and a `git.exe` of
+/// the checkout is refused.
+#[test]
+fn a_check_runs_nothing_of_the_checkout() {
+    let svc = Svc::start("rcpt-harden");
+    let repo = Repo::new("rcpt-harden");
+    let sha = repo.sha.clone();
+    assert_eq!(code(&svc.set_policy(&NEVER)), 0);
+    assert_eq!(code(&svc.put(&sha, "passed")), 0);
+    let marks = dir("rcpt-harden-marks");
+    let mark = |name: &str| marks.join(name).to_string_lossy().replace('\\', "/");
+    for (key, name) in [
+        ("core.fsmonitor", "fsmonitor"),
+        ("diff.external", "external"),
+        ("diff.probe.textconv", "textconv"),
+    ] {
+        let program = format!("echo ran >> \"{}\" #", mark(name));
+        git(&repo.dir, &["config", key, &program]);
+    }
+    std::fs::write(repo.dir.join(".gitattributes"), "* diff=probe\n").unwrap();
+    let ran = || std::fs::read_dir(&marks).unwrap().count();
+    // The settings are live: the porcelain of git runs them.
+    git(&repo.dir, &["status"]);
+    git(&repo.dir, &["diff", "main", "HEAD"]);
+    git(
+        &repo.dir,
+        &["log", "-p", "--textconv", "--no-ext-diff", "-1"],
+    );
+    assert_eq!(ran(), 3, "the probe itself is broken");
+    for name in ["fsmonitor", "external", "textconv"] {
+        std::fs::remove_file(marks.join(name)).unwrap();
+    }
+    let got = svc.check(&repo, &sha, &[]);
+    assert_eq!(code(&got), 0, "{}", err(&got));
+    assert_eq!(ran(), 0);
+
+    let tools = repo.dir.join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    std::fs::write(tools.join("git.exe"), b"MZ").unwrap();
+    let home = svc.home();
+    let checkout = repo.dir.to_string_lossy().into_owned();
+    let got = tool(
         GHORC,
         &[
             "receipt",
@@ -260,39 +546,33 @@ fn a_receipt_is_written_by_the_service_and_read_without_the_pipe() {
             "--project",
             "vids",
             "--sha",
-            SHA,
+            &sha,
             "--profile",
             "fast",
+            "--base",
+            "main",
+            "--repo",
+            &checkout,
+            "--home",
+            &home,
         ],
-        &[("GHORC_HOME", &svc.home)],
+        &[("PATH", &tools)],
     );
-    assert_eq!(code(&from_env), 0, "{}", err(&from_env));
-    let asked = Instant::now();
-    let down = svc.put(SHA, "passed");
-    assert_eq!(code(&down), 3, "{}", err(&down));
-    assert!(asked.elapsed() < Duration::from_secs(5));
-    assert_eq!(err(&down).lines().count(), 1, "{}", err(&down));
-
-    // What cannot be trusted or read is never green and never "none".
-    std::fs::write(&file, b"not json").unwrap();
-    let broken = svc.check(SHA, &[]);
-    assert_eq!(code(&broken), 2, "{}", err(&broken));
-    let list = svc.ghorc(&["receipts", "--project", "vids", "--home", &home]);
-    assert_eq!(code(&list), 2);
+    assert_eq!(code(&got), 2, "{}", err(&got));
+    assert!(err(&got).contains("inside the checkout"), "{}", err(&got));
 }
 
 #[test]
-fn a_process_of_an_attempt_may_not_write_a_receipt() {
+fn a_process_of_an_attempt_may_write_neither_a_receipt_nor_a_policy() {
     let svc = Svc::start("rcpt-attempt");
-    let mut request = attempt("forge", &svc.home, &[]);
-    request["cmd"] = json!([
+    let put: &[&str] = &[
         GHORC,
         "receipt",
         "put",
         "--project",
         "vids",
         "--sha",
-        SHA,
+        "0123456789abcdef0123456789abcdef01234567",
         "--profile",
         "fast",
         "--tests-hash",
@@ -300,18 +580,32 @@ fn a_process_of_an_attempt_may_not_write_a_receipt() {
         "--result",
         "passed",
         "--at",
-        AT
-    ]);
-    assert_eq!(rpc(&svc.pipe, "submit", request)["ok"], true);
-    let run = finished(&svc.pipe, "forge");
-    assert_eq!(run["outcome"], json!({"kind": "failed", "exit_code": 3}));
-    let logs = rpc(
-        &svc.pipe,
-        "logs",
-        json!({"project": "p", "run_id": "forge", "stream": "stderr"}),
-    );
-    assert!(logs.to_string().contains("may only read"), "{logs}");
-    assert_eq!(code(&svc.check(SHA, &[])), 1);
+        AT,
+    ];
+    let policy: &[&str] = &[
+        GHORC,
+        "receipt",
+        "policy",
+        "set",
+        "--project",
+        "vids",
+        "--never",
+        "nothing",
+    ];
+    for (run_id, cmd) in [("forge", put), ("loosen", policy)] {
+        let mut request = attempt(run_id, &svc.home, &[]);
+        request["cmd"] = json!(cmd);
+        assert_eq!(rpc(&svc.pipe, "submit", request)["ok"], true);
+        let run = finished(&svc.pipe, run_id);
+        assert_eq!(run["outcome"], json!({"kind": "failed", "exit_code": 3}));
+        let logs = rpc(
+            &svc.pipe,
+            "logs",
+            json!({"project": "p", "run_id": run_id, "stream": "stderr"}),
+        );
+        assert!(logs.to_string().contains("may only read"), "{logs}");
+    }
+    assert!(!svc.home.join("receipts").join("vids").exists());
 }
 
 #[test]
