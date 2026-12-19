@@ -152,6 +152,13 @@ project with `test` and `test:full` gets `test:full` proposed even when `npm tes
   folder for the project stops the orders again (alarm `orders_changed`). The approval fixes the command line, not
   the script it starts: whoever can edit that script changes what runs.
 
+### ladder, ladder_max
+Not keys of `ghorc.json`: settings of the ghorc service on this machine, set with `ghorc config set NAME VALUE` and
+shown by `ghorc config` (protocol 4.8).
+- `ladder` (1, 0 to 2): the ladder of silent workers: 0 off, 1 events only, 2 the service types a line into the pane.
+  Not acted on yet; the value is stored.
+- `ladder_max` (8, 1 to 24): steps of the ladder for one session.
+
 ### readGuard
 - `maxRepeat` (3): reads of one file allowed between edits of it, per agent. A file changed by someone else starts a
   new count.

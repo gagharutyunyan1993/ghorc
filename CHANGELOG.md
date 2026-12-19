@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Quarantine of a name: more than 5 starts in an hour (`expect`, or the first `session` of a worker that had none) refuse
+  its `expect` with `conflict` until the hour has room again; alarm `session_quarantined:<name>`. `ghorc clear --storm
+  NAME` lifts it.
+- Limit episode: a subscription limit, two sessions refused within 10 minutes or one refused again opens it; one
+  continue line and one `expect` in 30 minutes, alarm `limit_episode`, `status.episode`. A good turn after the continue
+  line, `ghorc clear --limit` or 70 quiet minutes close it.
+- Alarm `starts_idle:<project>`: 3 new workers in 30 minutes that took no work in 5 minutes. The service only tells.
+- `session_quarantined` and `starts_idle` also go as one line into the panes of `lead-*` and `talk-*`.
+- Shared types of the ladder of silent workers (event `ladder_step`, `status.sessions[].ladder`, alarm
+  `ladder_exhausted`, limits `ladder` (default 1) and `ladder_max` (default 8)); the ladder itself is not in yet.
+
+### Changed
+- After a guessed or screen limit, `expect` passes once in 30 minutes while the episode is open.
+- Rollback to 2.0.16 is safe: it skips the new fields of the `holds` and session records and the saved `ladder` limits,
+  and reads the new alarm kinds and the event `ladder_step` as `unknown`.
+
 ## 2.0.16 - 2026-12-19
 
 ### Added
