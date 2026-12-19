@@ -265,3 +265,16 @@ test('a repeat and a new stall in one tick: the summary names the new project', 
   assert.ok(toast.body.startsWith('docs: '), toast.body);
   assert.equal(toast.fresh, undefined);
 });
+
+test('two items of one project are two stalls; an alert of the watch clears with no engine', () => {
+  const stalled = (item) => ({
+    id: `flow_stalled:vids:${item}`, kind: 'flow_stalled', project: 'vids', since: ago(600), message: 'm',
+  });
+  const { step } = setup();
+  step(0, {});
+  step(2, { alerts: [stalled('t1'), stalled('t2')] });
+  const told = step(6, { alerts: [stalled('t1'), stalled('t2')] });
+  assert.deepEqual(told.map((n) => n.title), [fill(t['toast.sum.stallTitle'], { count: 2 })]);
+  assert.deepEqual(step(20, { alerts: [stalled('t2')] }), [], 'the other one still stands');
+  assert.deepEqual(step(32, { alerts: [] }).map((n) => n.title), [t['toast.cleared.title']]);
+});

@@ -29,7 +29,8 @@ export function actionTypes(t) {
 }
 
 const sessionName = (s) => s.project || String(s.cwd).split(/[\\/]/).filter(Boolean).pop() || s.session_id;
-const keyOf = (p) => `${p.kind} ${p.project}`;
+// An alert of the watch has an id of its own: two items of one project are two stalls.
+const keyOf = (p) => p.id ?? `${p.kind} ${p.project}`;
 
 /** No toast while the owner looks at the window. */
 export async function deliver(toasts, window, send) {
@@ -101,13 +102,13 @@ export function createToaster(t) {
       const key = keyOf(p);
       live.add(key);
       let known = stalls.get(key);
-      if (!known) stalls.set(key, (known = { at, told: false, count: 0, project: p.project }));
+      if (!known) stalls.set(key, (known = { at, told: false, count: 0, project: p.project, own: p.id !== undefined }));
       const count = p.sent ?? 0;
       known.last = { problem: p, at };
       if (known.told && count > known.count && count > 1) {
         const values = { project: name(p.project), time: span(now - p.from, t) };
         const lines = [
-          fill(t[p.project ? 'toast.again.body' : 'toast.again.noProject'], values),
+          p.id === undefined ? fill(t[p.project ? 'toast.again.body' : 'toast.again.noProject'], values) : stallLine(p),
           alarmLine(p.notified, t, true),
         ];
         add('stall', t['toast.again.title'], lines, 'open');
@@ -117,7 +118,12 @@ export function createToaster(t) {
     for (const [key, known] of stalls) {
       if (live.has(key) || seen.closing) continue;
       stalls.delete(key);
-      if (!known.told || key.startsWith('restarts ') || !goesOn(known.project, seen, engines)) continue;
+      // An alert of the watch is gone when the watch says so, engine or no engine; while another stall
+      // of the project burns, work is not said to run.
+      const free = known.own
+        ? !red.some((p) => p.project === known.project)
+        : goesOn(known.project, seen, engines);
+      if (!known.told || key.startsWith('restarts ') || !free) continue;
       add('cleared', t['toast.cleared.title'], [fill(t['toast.cleared.body'], { time: clock(now) })], 'open');
     }
   }

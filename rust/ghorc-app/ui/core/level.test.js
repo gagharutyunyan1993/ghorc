@@ -183,3 +183,24 @@ test('the tray says what became of the alarm command; a failed one keeps all its
     assert.ok(text.includes(project.slice(0, 3)), text);
   }
 });
+
+const killed = (more = {}) => ({ id: 'lead_missing:vids', kind: 'lead_missing', project: 'vids', since: ago(3), message: 'm', ...more });
+
+test('an alert of the watch is a stall with its own id and subject; an old pass is one too', () => {
+  const stuck = { id: 'flow_stalled:vids:t1', kind: 'flow_stalled', project: 'vids', since: ago(12), message: 'm' };
+  const { l } = at(snapshot({ alerts: [killed(), stuck] }));
+  assert.equal(l.level, 'stall');
+  assert.deepEqual(l.seen.problems.map((p) => [p.id, p.subject]), [['lead_missing:vids', ''], ['flow_stalled:vids:t1', 't1']]);
+  const lost = { id: 'alarm_undelivered:3', kind: 'alarm_undelivered', since: ago(1), message: 'm' };
+  assert.equal(at(snapshot({ alerts: [lost] })).l.seen.problems[0].subject, '3');
+
+  const watched = (passed, started) => {
+    const snap = snapshot();
+    snap.daemon.started_at = ago(started);
+    snap.watch = { last_pass_at: ago(passed) };
+    return at(snap).l.seen.problems.map((p) => p.kind);
+  };
+  assert.deepEqual(watched(3, 60), []);
+  assert.deepEqual(watched(4, 60), ['watch_stale']);
+  assert.deepEqual(watched(40, 2), [], 'the service has only just started');
+});

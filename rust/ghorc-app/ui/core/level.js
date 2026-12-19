@@ -10,6 +10,13 @@ const HEARTBEAT_RED_MS = 240_000;
 const OVERDUE_MS = 10_000;
 // The service raises these only after they held this long (core_watch.rs, `timed`; its defaults).
 const RAISED_AFTER_MS = { engine_idle: 600_000, queue_stuck: 60_000, machine_pressure: 62_000 };
+/** The alerts of the watch (protocol 4.17): all red, told apart by their ids. */
+const WATCH_KINDS = new Set([
+  'lead_missing', 'talk_missing', 'flow_stalled', 'main_red', 'merge_waiting', 'order_missed', 'slo',
+  'alarm_undelivered',
+]);
+/** The service passes every minute: a last pass older than this means the watch has stopped. */
+const WATCH_STALE_MS = 180_000;
 
 /** How long after `since` the alert was raised: the service does not say when it was. */
 function raisedAfter({ kind, message }) {
@@ -51,6 +58,20 @@ function problem(alert, snapshot, tasks, now) {
     run: alert.run_id,
     raised: since + raisedAfter(alert),
   };
+  if (WATCH_KINDS.has(alert.kind)) {
+    // `<kind>:<project>:<subject>`; the undelivered alarm is `alarm_undelivered:<exit code>`.
+    const skip = alert.project ? 2 : 1;
+    return {
+      ...base,
+      red: true,
+      from: since,
+      minutes: minutes(now - since),
+      id: alert.id,
+      subject: String(alert.id).split(':').slice(skip).join(':'),
+      message: alert.message,
+      acked: alert.acked ?? null,
+    };
+  }
   switch (alert.kind) {
     // `since` of the service is when the condition began, not when the alert was raised.
     case 'engine_idle':
@@ -79,6 +100,15 @@ function read(state, now) {
   const { snapshot, tasks, drainingSince } = state;
   const sessions = (snapshot.sessions ?? []).filter((s) => s.status !== 'ended' && s.status !== 'lost');
   const problems = (snapshot.alerts ?? []).map((a) => problem(a, snapshot, tasks, now));
+  // Judged by when the snapshot was taken, and not before the service had time for a pass.
+  const taken = state.okAt ?? now;
+  const passed = time(snapshot.watch?.last_pass_at);
+  if (taken - passed > WATCH_STALE_MS && !(taken - time(snapshot.daemon.started_at) <= WATCH_STALE_MS)) {
+    problems.push({
+      kind: 'watch_stale', id: 'watch_stale', project: '', red: true,
+      from: passed, minutes: minutes(now - passed), sent: 0, notified: null,
+    });
+  }
   const restarts = snapshot.daemon.restarts_24h;
   if (restarts > 0) problems.push({ kind: 'restarts', red: restarts >= 2, count: restarts });
   problems.sort((a, b) => Number(b.red) - Number(a.red));

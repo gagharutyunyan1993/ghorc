@@ -366,3 +366,26 @@ test('a session with a title is named by it in the row and in the panel', () => 
   assert.equal(sessionDetail(sessions[0], null, NOW, t).title, 'vids · e984-implementer');
   assert.equal(sessionDetail(sessions[2], null, NOW, t).title, `vids · ${t['session.task']}`);
 });
+
+test('the watch of a project is a line with every rule, its state and value', () => {
+  const state = poll();
+  state.snapshot.watch = {
+    last_pass_at: ago(30),
+    projects: [{
+      project: 'vids',
+      rules: [
+        { id: 'lead_missing:vids', state: 'firing', value: 300 },
+        { id: 'talk_missing:vids', state: 'ok' },
+        { id: 'slo_queue:vids', state: 'pending', value: 9 },
+      ],
+    }],
+  };
+  const [line] = screen(state, NOW, t).projects;
+  const rules = [
+    `${t['watch.lead_missing']}: ${fill(t['watch.state.firing'], { value: span(300_000, t) })}`,
+    `${t['watch.talk_missing']}: ${t['watch.state.ok']}`,
+    `queue: ${fill(t['watch.state.pending'], { value: '9' })}`,
+  ].join(' · ');
+  assert.equal(line.note, fill(t['watch.line'], { rules }));
+  assert.equal(line.chip.label, t['watch.chip']);
+});
