@@ -1,0 +1,20 @@
+{
+  "proto": 1,
+  "id": "c-0033",
+  "ok": true,
+  "result": {
+    "taken": true,
+    "ask": {
+      "id": "k3v9q0ab7m",
+      "project": "demo",
+      "gate": "ci-retry",
+      "subject": "job 1",
+      "reason": "the runner lost its network twice",
+      "state": "used",
+      "asked_at": "2026-12-19T19:50:00.000Z",
+      "answered_at": "2026-12-19T19:52:04.000Z",
+      "until": "2026-12-19T20:21:50.000Z",
+      "used_at": "2026-12-19T19:53:00.000Z"
+    }
+  }
+}

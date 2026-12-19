@@ -18,6 +18,7 @@ mod fact;
 mod flow;
 mod flow_core;
 mod flow_decide;
+pub mod gates;
 pub mod herdr;
 mod holds;
 pub mod host;

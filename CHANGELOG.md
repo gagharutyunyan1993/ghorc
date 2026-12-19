@@ -1,5 +1,49 @@
 # Changelog
 
+## 2.3.3 - 2026-12-19
+
+### Added
+- Priority classes for one queue of runs and leases: K0 30 (red main, merge), K1 20 (merge request CI, steward), K2 10
+  (final check), K3 0 (work, the default), K4 -10 (background). `hold` takes `priority` (-10 to 30), and
+  `ghorc hold --priority N`.
+- Aging: a wait of 45 min raises the rank by one class, again every 45 min, up to K1. It changes the order and the
+  reserve, not the stored priority.
+- `heavy_reserve` (default 1, 0 = off, up to `heavy_slots - 1`): the free heavy slots kept for K2 and above; the rest
+  waits with `heavy_reserved`. With one heavy slot (the default) nothing is kept.
+- `status.slots.heavy.waiting` lists the waiting leases with their class and rank; the window shows them.
+
+### Changed
+- With something of the service running, K2 and above waits for the processor only from 85 %; work (0 to 9) from 70 %
+  as before. Background (below 0) does not start at 70 % or above even when nothing runs.
+
+### Fixed
+- A `submit` priority outside -10 to 30 is clamped to it (not refused), so no value outranks K0.
+- The window shows the processor limit that applies to the waiting run (85 % from priority 10, else 70 %);
+  `load` has `max_cpu_urgent_percent`.
+- `limits` lists `flow`, and `set_limits` checks its range.
+
+## 2.3.2 - 2026-12-19
+
+Not released alone: shipped in 2.3.3.
+
+### Added
+- Owner gates answered from the phone (protocol 4.19). `ghorc gate ask --project P --gate G --subject S [--reason R]`
+  sends the owner one Telegram message with two buttons (Allow once, Refuse; the labels are Russian); `allow <id>` /
+  `deny <id>` may be typed instead. Only the stored private chat, tapped or written by that user, is heard.
+- A grant opens one gate and subject of one project, once, within 30 min of the tap. `ghorc gate take` exits 0 and
+  uses it, 1 when there is none, 2 when it cannot tell.
+- No pipe command, CLI option, file, environment variable or config key creates a grant; only the poll of Telegram
+  does. This is no boundary against an elevated process, which can read the token and write the database.
+- `ghorc gates`, `status.gates_open`, events `gate_asked`, `gate_granted`, `gate_refused`, `gate_used`,
+  `gate_expired`. An ask lives 2 h; at most 10 per project and 20 over all projects per hour. An attempt may ask and
+  take.
+- Only a project the service knows (from a session or a `submit` in its folder) may ask; another name is `not_found`
+  and nothing is sent.
+- At most 20 answers of one poll are read; the count of the dropped ones is written to `service.log`.
+
+### Changed
+- While an ask is open, Telegram is polled every 15 s (otherwise once a minute, as before).
+
 ## 2.3.1 - 2026-12-19
 
 ### Added

@@ -1,0 +1,11 @@
+{
+  "proto": 1,
+  "id": "c-0032",
+  "cmd": "gate_ask",
+  "args": {
+    "project": "demo",
+    "gate": "ci-retry",
+    "subject": "job 1",
+    "reason": "the runner lost its network twice"
+  }
+}

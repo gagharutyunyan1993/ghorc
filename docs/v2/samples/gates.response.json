@@ -1,0 +1,27 @@
+{
+  "proto": 1,
+  "id": "c-0034",
+  "ok": true,
+  "result": {
+    "gates": [
+      {
+        "id": "k3v9q0ab7m",
+        "project": "demo",
+        "gate": "ci-retry",
+        "subject": "job 1",
+        "reason": "the runner lost its network twice",
+        "state": "open",
+        "asked_at": "2026-12-19T19:50:00.000Z"
+      },
+      {
+        "id": "p0f2m8c1xz",
+        "project": "demo",
+        "gate": "ci-retry",
+        "subject": "job 2",
+        "state": "refused",
+        "asked_at": "2026-12-19T18:00:00.000Z",
+        "answered_at": "2026-12-19T18:01:30.000Z"
+      }
+    ]
+  }
+}

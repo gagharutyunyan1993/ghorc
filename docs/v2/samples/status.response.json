@@ -29,6 +29,19 @@
             "pid": 22100,
             "since": "2026-12-11T09:31:40.000Z"
           }
+        ],
+        "waiting": [
+          {
+            "key": "heavy-23100-1",
+            "class": "heavy",
+            "label": "cargo clippy",
+            "priority": 0,
+            "priority_class": "K3",
+            "rank": 10,
+            "rank_class": "K2",
+            "wait_reason": "heavy_slot",
+            "requested_at": "2026-12-11T08:51:40.000Z"
+          }
         ]
       }
     },
@@ -133,6 +146,7 @@
       "cpu_percent": 23,
       "pool_mib": 2150,
       "max_cpu_percent": 70,
+      "max_cpu_urgent_percent": 85,
       "max_pool_mib": 14336,
       "max_processes": 1500,
       "max_spawn_ms": 1000,
@@ -192,6 +206,7 @@
         }
       ]
     },
+    "gates_open": 1,
     "latest_seq": 1210,
     "epoch": "db-7f3a91c2",
     "limit": {

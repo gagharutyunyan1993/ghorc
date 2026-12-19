@@ -117,10 +117,11 @@ jobs:
           # rust/ghorc-app/ui/strings.ru.json: the Russian string table of the window, a permanent exception (not translated away)
           # rust/ghorc/src/daemon/nudge.ru.txt: the two lines the nudge types into a lead, a permanent exception
           # rust/ghorc/src/daemon/watch.ru.txt: the line about alarms that are not delivered, a permanent exception
+          # rust/ghorc/src/notify.ru.txt: the labels of the two Telegram buttons of a gate, a permanent exception
           # docs/release-2.0/README.md: the README of the release is in two languages, a permanent exception
           # *.ico and the README picture logo.png: binary, their bytes can read as Cyrillic
           set +e
-          hits=$(git grep -nP '[\x{0400}-\x{04FF}]' -- . ':!.github' ':(exclude,glob)evals/**/prompt.md' ':(exclude)docs/v2/' ':(exclude)xp/' ':(exclude)rust/ghorc-app/ui/strings.ru.json' ':(exclude)rust/ghorc/src/daemon/nudge.ru.txt' ':(exclude)rust/ghorc/src/daemon/watch.ru.txt' ':(exclude)docs/release-2.0/README.md' ':(exclude,glob)**/*.ico' ':(exclude)rust/ghorc-app/icons/logo.png')
+          hits=$(git grep -nP '[\x{0400}-\x{04FF}]' -- . ':!.github' ':(exclude,glob)evals/**/prompt.md' ':(exclude)docs/v2/' ':(exclude)xp/' ':(exclude)rust/ghorc-app/ui/strings.ru.json' ':(exclude)rust/ghorc/src/daemon/nudge.ru.txt' ':(exclude)rust/ghorc/src/daemon/watch.ru.txt' ':(exclude)rust/ghorc/src/notify.ru.txt' ':(exclude)docs/release-2.0/README.md' ':(exclude,glob)**/*.ico' ':(exclude)rust/ghorc-app/icons/logo.png')
           status=$?
           set -e
           if [ "$status" -gt 1 ]; then

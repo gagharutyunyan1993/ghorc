@@ -89,6 +89,9 @@ pub mod defaults {
     pub const ENGINES_MAX: usize = 64;
     pub const STATUS_ALERTS_MAX: usize = 32;
     pub const STATUS_HOLDERS_MAX: usize = 16;
+    pub const STATUS_WAITING_MAX: usize = 16;
+    /// Heavy slots kept for priority 10 and above (`heavy_reserve`).
+    pub const HEAVY_RESERVE: u32 = 1;
     /// A `lost` session is removed after this long in `lost` (`session_ttl` + this without a
     /// report).
     pub const SESSION_LOST_KEEP_S: u64 = 24 * 3600;
@@ -244,6 +247,9 @@ pub enum Command {
     ReceiptPolicy(ReceiptPolicyArgs),
     Ack(AckArgs),
     Watch(WatchArgs),
+    GateAsk(GateAskArgs),
+    GateTake(GateTakeArgs),
+    Gates(GatesArgs),
 }
 
 /// Why `cmd` and `args` do not make a command of this version.
@@ -268,7 +274,7 @@ impl std::fmt::Display for CommandError {
 
 impl Command {
     /// Wire names of the commands of this version.
-    pub const NAMES: [&'static str; 33] = [
+    pub const NAMES: [&'static str; 36] = [
         "hello",
         "submit",
         "get",
@@ -302,10 +308,13 @@ impl Command {
         "receipt_policy",
         "ack",
         "watch",
+        "gate_ask",
+        "gate_take",
+        "gates",
     ];
 
     /// The commands that change nothing; `reports` with `take` is not one of them.
-    pub const READS: [&str; 12] = [
+    pub const READS: [&str; 13] = [
         "hello",
         "get",
         "list",
@@ -318,7 +327,12 @@ impl Command {
         "orders",
         "flow",
         "watch",
+        "gates",
     ];
+
+    /// Commands that change something and that a process of an attempt may send all the same
+    /// (protocol 4.19): neither of them answers a gate.
+    pub const FOR_ATTEMPTS: [&str; 2] = ["gate_ask", "gate_take"];
 
     /// Wire name of the command.
     pub fn name(&self) -> &'static str {
@@ -356,6 +370,9 @@ impl Command {
             Command::ReceiptPolicy(_) => "receipt_policy",
             Command::Ack(_) => "ack",
             Command::Watch(_) => "watch",
+            Command::GateAsk(_) => "gate_ask",
+            Command::GateTake(_) => "gate_take",
+            Command::Gates(_) => "gates",
         }
     }
 
@@ -552,7 +569,8 @@ pub struct RunRequest {
     pub silence_s: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<SlotClass>,
-    /// Higher starts first; equal priority keeps submit order. Default 0.
+    /// Higher starts first; equal priority keeps submit order. Default 0. A value outside
+    /// `priority::K4` to `priority::K0` is taken as the nearer of the two.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
     /// What the attempt needs of the machine; `claude`: the subscription, so it waits while
@@ -637,6 +655,33 @@ pub struct SubmitResult {
     /// False when the same key with the same request already existed.
     pub created: bool,
     pub run: RunRecord,
+}
+
+// ---------------------------------------------------------------- priority classes
+
+/// The classes of the queue (engine-guide section 3): one key for runs and leases.
+pub mod priority {
+    /// Fix or revert a red main, merge ready work.
+    pub const K0: i32 = 30;
+    /// CI of a merge request on an approved commit, steward.
+    pub const K1: i32 = 20;
+    /// The final check of a head under review.
+    pub const K2: i32 = 10;
+    /// Work: the default.
+    pub const K3: i32 = 0;
+    /// Background.
+    pub const K4: i32 = -10;
+
+    /// The class a priority falls into: a value between two classes belongs to the lower one.
+    pub fn class(priority: i32) -> &'static str {
+        match priority {
+            K0.. => "K0",
+            K1.. => "K1",
+            K2.. => "K2",
+            K3.. => "K3",
+            _ => "K4",
+        }
+    }
 }
 
 // ---------------------------------------------------------------- run record
@@ -727,6 +772,8 @@ pub enum WaitReason {
     Draining,
     /// The run uses the subscription, and that is at its limit (section 4.12).
     SubscriptionLimit,
+    /// The free heavy slots are reserved for priority 10 and above (`heavy_reserve`).
+    HeavyReserved,
     /// A reason of a later version, met in its database.
     #[serde(other)]
     Unknown,
@@ -989,6 +1036,38 @@ pub enum EventBody {
         step: u32,
         action: LadderAction,
     },
+    /// The owner gates (section 4.19). The reason of an ask is not in the events.
+    GateAsked {
+        id: String,
+        project: String,
+        gate: String,
+        subject: String,
+    },
+    GateGranted {
+        id: String,
+        project: String,
+        gate: String,
+        subject: String,
+    },
+    GateRefused {
+        id: String,
+        project: String,
+        gate: String,
+        subject: String,
+    },
+    GateUsed {
+        id: String,
+        project: String,
+        gate: String,
+        subject: String,
+    },
+    /// An ask without an answer, or a grant without a take, whose time is over.
+    GateExpired {
+        id: String,
+        project: String,
+        gate: String,
+        subject: String,
+    },
     /// An event of a later version, met in its database.
     #[serde(other)]
     Unknown,
@@ -1098,9 +1177,10 @@ pub struct DrainResult {
 // ---------------------------------------------------------------- limits
 
 /// The limits of the service that can be changed while it runs.
-pub const LIMITS: [&str; 11] = [
+pub const LIMITS: [&str; 12] = [
     "slots",
     "heavy_slots",
+    "heavy_reserve",
     "project_limit",
     "min_free_memory_mib",
     "max_processes",
@@ -1400,6 +1480,9 @@ pub struct StatusResult {
     /// (section 4.18).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<WatchResult>,
+    /// Asks of the owner gates without an answer (section 4.19); absent: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gates_open: Option<u32>,
     /// `true`: more sessions, alerts, heavy holders or nudge lines exist than are shown (the
     /// caps of section 4.4). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1485,6 +1568,9 @@ pub struct Load {
     pub pool_mib: u64,
     #[serde(default)]
     pub max_cpu_percent: u64,
+    /// The processor limit of priority 10 and above; `max_cpu_percent` is that of the rest.
+    #[serde(default)]
+    pub max_cpu_urgent_percent: u64,
     #[serde(default)]
     pub max_pool_mib: u64,
     /// The limits in force; 0: not checked.
@@ -1507,6 +1593,9 @@ pub struct HeavySlot {
     pub total: u32,
     /// Who holds it now; at most `total` entries, empty when free.
     pub holders: Vec<HeavyHolder>,
+    /// The leases that wait for a slot, heavy or not, in the order they start in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<WaitingLease>,
 }
 
 /// A heavy slot holder: a run (`project` + `run_id`) or a lease of `hold` (`label` + `key`).
@@ -1699,6 +1788,92 @@ pub struct SloBound {
     pub max: Option<f64>,
     #[serde(default)]
     pub for_s: u64,
+}
+
+// ---------------------------------------------------------------- owner gates
+
+pub const GATE_MAX_BYTES: usize = 32;
+pub const GATE_SUBJECT_MAX_BYTES: usize = 200;
+pub const GATE_REASON_MAX_BYTES: usize = 300;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GateAskArgs {
+    pub project: String,
+    pub gate: String,
+    pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GateTakeArgs {
+    pub project: String,
+    pub gate: String,
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GatesArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateState {
+    /// Asked, not answered.
+    Open,
+    /// The owner allowed it; good until `until`, once.
+    Granted,
+    Refused,
+    /// The grant was taken.
+    Used,
+    /// No answer in 2 h, or no take in 30 min.
+    Expired,
+    /// The message to the owner did not go.
+    Unsent,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateInfo {
+    pub id: String,
+    pub project: String,
+    pub gate: String,
+    pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub state: GateState,
+    pub asked_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateAskResult {
+    pub ask: GateInfo,
+    /// `false`: an ask or a grant of the same gate and subject stood already; nothing was sent.
+    pub created: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateTakeResult {
+    /// `true`: there was a grant and it is used now.
+    pub taken: bool,
+    /// The record used or the one that says why not; absent: none of this gate and subject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<GateInfo>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GatesResult {
+    /// The open asks first, then the newest; records of the last 24 h.
+    pub gates: Vec<GateInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2250,6 +2425,9 @@ pub struct HoldArgs {
     pub pid_created_at: Option<u64>,
     /// Idempotency key of the lease, chosen by the wrapper.
     pub key: String,
+    /// The class of the queue, `priority::K4` to `priority::K0`. Default 0 (`priority::K3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2265,6 +2443,9 @@ pub struct Lease {
     pub pid: u32,
     /// Unix milliseconds, as sent or as read by the daemon.
     pub pid_created_at: u64,
+    /// As asked; absent is 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub priority: i32,
     pub state: LeaseState,
     /// Present only while `waiting`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2272,6 +2453,27 @@ pub struct Lease {
     pub requested_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub granted_at: Option<String>,
+}
+
+fn is_zero(n: &i32) -> bool {
+    *n == 0
+}
+
+/// A lease that waits, as `status` shows it (section 4.6).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WaitingLease {
+    pub key: String,
+    pub class: SlotClass,
+    pub label: String,
+    /// As asked, and its class (`priority::class`).
+    pub priority: i32,
+    pub priority_class: String,
+    /// What it ranks as now: `priority`, raised by its wait; and the class of that.
+    pub rank: i32,
+    pub rank_class: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_reason: Option<WaitReason>,
+    pub requested_at: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
