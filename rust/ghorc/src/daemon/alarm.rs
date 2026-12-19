@@ -1,6 +1,8 @@
 //! The alarm command (plan 1.4): what is done about an alert that burns. It is an attempt outside
-//! the queue: its own Job Object, no window, 60 s to live (`run::start` enforces all three), the
-//! alert as JSON on its stdin. The command is polled, never waited for, so the core is not locked
+//! the queue: its own Job Object, no window, 90 s to live, the alert as JSON on its stdin. Unlike
+//! an attempt it runs at normal priority with no CPU ceiling (`run::start_urgent`): it is small
+//! and rare, it is how the owner hears of a stall, and a loaded machine is when it is needed.
+//! The command is polled, never waited for, so the core is not locked
 //! while it works. One command per alert at a time; while the alert burns the command is called
 //! again every `repeat_ms` (0: once). `notified` in the alert record is the memory of it, so a
 //! restart of the daemon neither raises the alert again nor calls the command at once. An alert
@@ -20,7 +22,7 @@ use crate::proto::{Alert, EffectiveLimits, Notified};
 use crate::run::{self, EnvVars, Hooks, Run, Spec};
 
 /// Time an alarm command has; then its tree is killed.
-pub const COMMAND_S: u64 = 60;
+pub const COMMAND_S: u64 = 90;
 
 struct Flight {
     run: Run,
@@ -60,7 +62,8 @@ fn stem(id: &str) -> String {
 }
 
 /// Writes `body` to `<dir>/<stem>.in` and starts `cmd` on it as an alarm command: logs in `.out`
-/// and `.err`, no window, its own Job, `timeout_s` to live (`COMMAND_S`; a test shortens it).
+/// and `.err`, no window, its own Job, normal priority, `timeout_s` to live (`COMMAND_S`; a test
+/// shortens it).
 /// The input is taken away again when the command does not start.
 pub fn start_command(
     cmd: &[String],
@@ -80,7 +83,8 @@ pub fn start_command(
         env: env.clone(),
         limits: EffectiveLimits {
             memory_mib: 256,
-            cpu_max_percent: 20,
+            // Not applied: `start_urgent` sets no ceiling.
+            cpu_max_percent: 100,
             processes_warn: 16,
             processes_max: 32,
             log_max_bytes: 16 * 1024,
@@ -89,7 +93,7 @@ pub fn start_command(
         stdout_log: files[1].clone(),
         stderr_log: files[2].clone(),
     };
-    match run::start(&spec, Hooks::default()) {
+    match run::start_urgent(&spec, Hooks::default()) {
         Ok(run) => Ok((run, files)),
         Err(e) => {
             let _ = std::fs::remove_file(&files[0]);

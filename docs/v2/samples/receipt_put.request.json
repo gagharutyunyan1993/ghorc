@@ -1,0 +1,15 @@
+{
+  "proto": 1,
+  "id": "receipt-1",
+  "cmd": "receipt_put",
+  "args": {
+    "project": "demo",
+    "sha": "b71ab08f3c2d4e5f60718293a4b5c6d7e8f90123",
+    "profile": "fast",
+    "tests_hash": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    "result": "passed",
+    "at": "2026-12-19T16:47:00Z",
+    "log": "D:/work/demo/check.log",
+    "tests_from_diff": true
+  }
+}

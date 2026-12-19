@@ -249,6 +249,8 @@ pub struct Core<S: Store, E: Executor> {
     pub warnings: Vec<String>,
     /// Lines a request has left for the service log; the daemon prints and drops them.
     pub lines: Vec<String>,
+    /// The process behind the request being handled, when the transport knows it.
+    pub client: Option<u32>,
     pub(super) draining: bool,
     /// Not drained before this: `drain` plus `DRAIN_MIN_MS`.
     drain_until: u64,
@@ -350,6 +352,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             boot,
             warnings,
             lines: Vec::new(),
+            client: None,
             draining: false,
             drain_until: 0,
             min_free_mib,
@@ -519,6 +522,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             Command::AlarmTest(a) => self.alarm_test(now, a),
             Command::Flow(a) => self.flow_cmd(now, a),
             Command::FlowEdit(a) => self.flow_edit(now, a),
+            Command::ReceiptPut(a) => self.receipt_put(now, a),
+            Command::ReceiptPolicy(a) => self.receipt_policy(now, a),
             Command::Get(r) => {
                 check_key(&r.project, &r.run_id)?;
                 let row = self.find(&r.project, &r.run_id)?;

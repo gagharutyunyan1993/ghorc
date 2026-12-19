@@ -1,0 +1,9 @@
+{
+  "proto": 1,
+  "id": "receipt-2",
+  "cmd": "receipt_policy",
+  "args": {
+    "project": "demo",
+    "never": [".gitlab-ci.yml", "wf-*", "src/money/**"]
+  }
+}

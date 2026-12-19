@@ -151,3 +151,25 @@ fn only_a_2xx_answer_is_a_delivery() {
     assert!(said(&out).contains("302"), "{}", said(&out));
     assert!(!said(&out).contains("T0KEN"), "{}", said(&out));
 }
+
+/// The environment the service gives the alarm command finds the state directory of the
+/// account: the known folder of ProgramData is written as `%SystemDrive%\ProgramData`. Asked
+/// through `receipts`, which looks the folder up as `notify` does and reads no token there.
+#[test]
+fn the_environment_of_an_attempt_finds_the_state_directory() {
+    let daemon = ghorc::elev::trusted_env(&std::env::vars().collect::<Vec<_>>());
+    let env = ghorc::run::build_env(None, "ghorc", "alarm", &daemon);
+    let out = Command::new(GHORC)
+        .args(["receipts", "--project", "ghorc-no-such-project"])
+        .env_clear()
+        .envs(env)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .expect("spawn ghorc");
+    // Found: listed (nothing), or the folder is named as not there. Not found: the reason.
+    assert!(
+        !said(&out).contains("no state directory: "),
+        "{}",
+        said(&out)
+    );
+}

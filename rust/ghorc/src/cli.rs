@@ -69,7 +69,9 @@ also: config [set NAME VALUE ...] | screen classify FILE | install uninstall doc
 config set orders 0: no order runs\n\
 config set run_reports 0: the outcome of an attempt makes no report\n\
 config set ladder 0|1|2: the ladder of silent workers: off, events only (default), lines in their panes\n\
-config set screen_act 0: the service types nothing into any pane (limit and dialog screens, /clear, alert lines)";
+config set screen_act 0: the service types nothing into any pane (limit and dialog screens, /clear, alert lines)\n\
+submit --wait: until the attempt ends, with its exit code\n\
+checks of commits: receipt put|check|policy, receipts (run `ghorc receipt` for their flags)";
 
 struct Invocation {
     cmd: String,
@@ -90,6 +92,12 @@ pub fn run(
     ) {
         let _ = writeln!(stdout, "ghorc {} (proto {PROTO})", crate::VERSION);
         return exit::OK;
+    }
+    if let Some(code) = crate::receipts::cli::run(argv, stdout, stderr) {
+        return code;
+    }
+    if crate::wait::asked(argv) {
+        return crate::wait::run(argv, stdin, stdout, stderr);
     }
     // Local: it reads a file and asks no service.
     if let [screen, classify, file] = argv
