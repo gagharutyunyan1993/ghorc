@@ -21,6 +21,7 @@ use super::dialog;
 use super::exec;
 use super::herdr;
 use super::host::{PROBE_EVERY, SystemHost, metrics, probe_if_due, sample_cpu, session_start_ms};
+use super::ladder;
 use super::notice;
 use super::nudge;
 use super::real::{self, RealExec};
@@ -483,6 +484,7 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
                     let pause = || std::thread::sleep(nudge::PAUSE);
                     let nudged = nudge::pass(&core, &guarded, &pause, &mut said, &say);
                     taken = notice::pass(&core, &guarded, repeat_ms, nudged, &say);
+                    ladder::pass(&core, &guarded, now_ms(), &mut taken, &mut said, &say);
                 }
                 // The filter counts in seconds; with the nudges, so that one pane gets one line.
                 if due || reported.elapsed() >= REPORT_EVERY {

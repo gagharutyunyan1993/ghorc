@@ -260,6 +260,8 @@ pub struct Core<S: Store, E: Executor> {
     pub(super) followups: BTreeMap<String, super::nudge::Followup>,
     /// Alert lines, by alert and session (`notice`); a restart forgets them.
     pub(super) notices: BTreeMap<(String, String), super::notice::Notice>,
+    /// Panes that hold a ladder line with its Enter missing, with the session (`ladder`).
+    pub(super) ladder_typed: BTreeMap<String, String>,
     /// Messages of the leads to the owner that the alarm command has not been started on.
     pub(super) outbox: Vec<Value>,
     /// What `set_screen` has set (`limit`, `dialog`).
@@ -345,6 +347,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             version_misses: 0,
             followups: BTreeMap::new(),
             notices: BTreeMap::new(),
+            ladder_typed: BTreeMap::new(),
             outbox: Vec::new(),
             screen: screen.unwrap_or_default(),
             expects: BTreeMap::new(),

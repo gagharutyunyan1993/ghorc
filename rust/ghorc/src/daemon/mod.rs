@@ -41,4 +41,6 @@ mod core_tests;
 #[cfg(test)]
 mod holds_tests;
 #[cfg(test)]
+mod ladder_tests;
+#[cfg(test)]
 mod store_tests;

@@ -293,6 +293,12 @@ pub struct LadderRow {
     pub exhausted: bool,
     /// The turn it belongs to.
     pub prompt_ms: Option<u64>,
+    /// The worker has reported in the turn: no step.
+    pub closed: bool,
+    /// The steps stand: herdr fails, a limit or a quarantine.
+    pub frozen: bool,
+    /// The last step typed nothing (mode 1).
+    pub would: bool,
 }
 
 /// One report of a worker (section 4.10). `id` grows with arrival.

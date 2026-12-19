@@ -1,2 +1,3 @@
 продолжай
 прочитай STATE.md и HANDOFF.md и продолжай
+[ghorc] ladder {n}: продолжай задачу, итог — ghorc report

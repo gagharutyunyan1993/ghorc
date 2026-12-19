@@ -4,6 +4,7 @@
 
 use super::check::{Reply, capped, check_bytes, invalid, rfc3339, to_value};
 use super::core::{Core, Executor};
+use super::ladder;
 use super::store::*;
 use crate::proto::{clip, *};
 use serde_json::Value;
@@ -85,11 +86,13 @@ pub(super) fn add<S: Store>(s: &mut S, now: u64, info: ReportInfo) -> Result<()>
 }
 
 /// The `silent` report that is due for `row`: a worker that stopped `SILENT_MS` ago and has said
-/// nothing in that turn.
+/// nothing in that turn. `ladder_types`: the ladder types lines, and it tells the lead of a
+/// worker it can reach, not this rule.
 pub(super) fn silent_report(
     row: &SessionRow,
     sessions: &[SessionRow],
     now: u64,
+    ladder_types: bool,
 ) -> Option<ReportInfo> {
     let SessionRow { info: i, .. } = row;
     let worker = worker_name(
@@ -106,7 +109,8 @@ pub(super) fn silent_report(
         .is_some_and(|at| now >= at.saturating_add(SILENT_MS));
     let said = (row.reported_ms).is_some_and(|at| at >= row.prompt_ms.unwrap_or(0));
     let project = i.project.as_ref()?;
-    if !worker || taken || !quiet || said || i.status != SessionStatus::Idle {
+    let laddered = ladder_types && row.ladder.is_some() && i.pane.is_some();
+    if !worker || taken || !quiet || said || laddered || i.status != SessionStatus::Idle {
         return None;
     }
     Some(ReportInfo {
@@ -217,6 +221,13 @@ impl<S: Store, E: Executor> Core<S, E> {
         });
         row.reported_ms = Some(now);
         row.done_ms = (a.state == ReportState::Done).then_some(now);
+        let ladder = (self.opts.ladder > 0)
+            .then(|| ladder::after_report(&row, a.state))
+            .flatten();
+        let reset = ladder::reset_of(row.ladder.as_ref(), ladder.as_ref());
+        row.ladder = ladder;
+        let session_id = row.info.session_id.clone();
+        let reset = reset.map(|n| ladder::event(&session_id, &project, n, LadderAction::Reset));
         let info = ReportInfo {
             session_id: row.info.session_id.clone(),
             title: row.info.title.clone(),
@@ -227,6 +238,9 @@ impl<S: Store, E: Executor> Core<S, E> {
         };
         self.store.atomic(|s| {
             s.put_session(&row)?;
+            if let Some(body) = reset {
+                s.emit(now, body)?;
+            }
             if repeated {
                 return Ok(());
             }

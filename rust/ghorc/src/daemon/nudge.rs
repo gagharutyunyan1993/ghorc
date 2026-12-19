@@ -447,6 +447,11 @@ impl<S: Store, E: Executor> Core<S, E> {
     /// Whether an alert line has its text in the pane and waits for Enter: a nudge would add its
     /// own text to it, and Enter would send both as one request.
     pub(super) fn notice_typed(&self, pane: &str) -> bool {
+        self.ladder_typed.contains_key(pane) || self.notice_line_typed(pane)
+    }
+
+    /// Of `notice_typed`, the alert lines alone: the ladder finishes its own.
+    pub(super) fn notice_line_typed(&self, pane: &str) -> bool {
         (self.notices.values())
             .any(|n| n.shown.pane == pane && n.shown.state == NudgeLineState::Waiting && n.typed)
     }

@@ -382,6 +382,14 @@ impl<S: Store, E: Executor> Core<S, E> {
                 .map(|_| now),
         };
         let ended_well = a.hook_event.as_deref() == Some("Stop");
+        let turn = ladder::Turn {
+            prompt_ms,
+            ended: ended_well || stop_failed,
+            on: self.opts.ladder > 0,
+        };
+        let ladder = ladder::after_session(&a, known.as_ref(), turn, now);
+        let was = known.as_ref().and_then(|k| k.ladder.as_ref());
+        let reset = ladder::reset_of(was, ladder.as_ref());
         self.edit_holds(|h| {
             if let Some(project) = new_worker
                 && let Some(title) = &a.title
@@ -436,9 +444,13 @@ impl<S: Store, E: Executor> Core<S, E> {
                     done_ms,
                     terminal: a.terminal.clone().filter(|p| !p.is_empty()),
                     lost: false,
-                    ladder: ladder::after_session(&a, known.as_ref(), now),
+                    ladder,
                     idle_since_ms,
                 })?;
+                if let (Some(steps), Some(project)) = (reset, &a.project) {
+                    let body = ladder::event(&a.session_id, project, steps, LadderAction::Reset);
+                    s.emit(now, body)?;
+                }
             }
             if changed {
                 let body = EventBody::SessionStatus {

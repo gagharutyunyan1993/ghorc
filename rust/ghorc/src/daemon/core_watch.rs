@@ -103,6 +103,7 @@ impl<S: Store, E: Executor> Core<S, E> {
     pub(super) fn observe(&mut self, now: u64, apply: bool) -> Result<()> {
         let sessions = self.store.sessions()?;
         let limited = self.subscription(now)?.is_some();
+        let ladder_types = self.ladder_mode() == 2;
         let ttl_ms = defaults::SESSION_TTL_S * 1000;
         let keep_ms = ttl_ms + defaults::SESSION_LOST_KEEP_S * 1000;
         let (mut lost, mut gone, mut silent) = (Vec::new(), Vec::new(), Vec::new());
@@ -119,7 +120,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             if goes {
                 lost.push(row);
             }
-            let report = report::silent_report(row, &sessions, now);
+            let report = report::silent_report(row, &sessions, now, ladder_types);
             marked += usize::from(goes || report.is_some());
             silent.extend(report.map(|info| (row.info.session_id.clone(), info)));
         }
@@ -304,6 +305,20 @@ impl<S: Store, E: Executor> Core<S, E> {
             }
         }
         for s in self.store.sessions()? {
+            // Only a ladder that typed its lines rings.
+            let spent = s.ladder.as_ref().filter(|l| l.exhausted && !l.would);
+            if let Some(l) = spent {
+                let name = s.info.title.as_deref().unwrap_or(&s.info.session_id);
+                out.push(Alert {
+                    id: format!("{}:{}", kind_name(LadderExhausted), s.info.session_id),
+                    kind: LadderExhausted,
+                    since: rfc3339(l.last_ms.unwrap_or(now)),
+                    project: s.info.project.clone(),
+                    run_id: None,
+                    message: format!("{name}: {} ladder lines and no report", l.step),
+                    notified: None,
+                });
+            }
             let Some((hit_ms, message)) =
                 (s.limit.as_ref()).and_then(|l| Some((l.hit_ms, l.alarm()?)))
             else {
