@@ -31,6 +31,8 @@ const ALARM_EVERY_MS: u64 = 60 * 60 * 1000;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// A service whose log ends with its start line this young is still starting, not dead.
 const STARTING_MS: u64 = 60 * 1000;
+/// The watch passes every minute: an older last pass means it has stopped.
+const PASS_STALE_MS: u64 = 3 * 60 * 1000;
 const CHECK_EVERY: &str = "PT5M";
 const USAGE: &str = "usage: ghorc install|uninstall|doctor [--prefix NAME] [--home DIR] [--pipe NAME] [--alarm-cmd JSON_ARRAY]\n  doctor [--alarm]; uninstall [--force]; install [--herdr PATH] [--migrate-from OLD_HOME]; --prefix names the tasks <NAME>-daemon, <NAME>-check\n  and <NAME>-window (default ghorc); another prefix than ghorc needs --home, --pipe and --alarm-cmd";
 /// Tests only: `install` takes a program outside Program Files. An argument, never a variable:
@@ -551,11 +553,33 @@ pub(crate) fn ask(pipe: &str, cmd: &str, args: Value) -> Result<Option<Value>, S
 
 /// `hello` and `status` of the service: its crashes in 24 hours and, for a service of another
 /// build, what to say of it.
-fn probe(pipe: &str) -> Result<(u64, Option<String>), String> {
+fn probe(pipe: &str) -> Result<Probed, String> {
     let get = |cmd| ask(pipe, cmd, json!({}))?.ok_or_else(|| CallError::NoDaemon.to_string());
     let other = crate::version_note(&get("hello")?);
-    let crashes = &get("status")?["daemon"]["restarts_24h"];
-    Ok((crashes.as_u64().unwrap_or(0), other))
+    let status = get("status")?;
+    Ok(Probed {
+        crashes: status["daemon"]["restarts_24h"].as_u64().unwrap_or(0),
+        other,
+        last_pass_ms: status["watch"]["last_pass_at"]
+            .as_str()
+            .and_then(parse_rfc3339),
+    })
+}
+
+/// What `probe` asks the service.
+struct Probed {
+    crashes: u64,
+    /// The service is of another build.
+    other: Option<String>,
+    /// The last watch pass (protocol 4.17).
+    last_pass_ms: Option<u64>,
+}
+
+/// Whether the watch of a service that started at `started_ms` is not passing any more. One that
+/// has just started has had no time for a pass.
+fn pass_stale(now: u64, last_pass_ms: Option<u64>, started_ms: Option<u64>) -> bool {
+    let late = |at: u64| now.saturating_sub(at) > PASS_STALE_MS;
+    last_pass_ms.is_none_or(late) && started_ms.is_some_and(late)
 }
 
 /// The lines of the log of the service (it holds no secrets), the cut-off part (`service.log.1`)
@@ -594,7 +618,9 @@ fn doctor(o: &ServerOptions, prefix: &str) -> Result<(), String> {
         }
     };
     match probe(&o.pipe) {
-        Ok((n, other)) => {
+        Ok(Probed {
+            crashes: n, other, ..
+        }) => {
             line(
                 n == 0,
                 format!("the service on {} answers; {n} crashes in 24 h", o.pipe),
@@ -709,11 +735,12 @@ fn check_alarm(o: &ServerOptions, prefix: &str) -> Result<(), String> {
     let now = now_ms();
     let lines = log_lines(&o.home);
     let last = lines.last().cloned().unwrap_or_default();
+    let started = last_start(&lines)
+        .and_then(|i| lines[i].split_once(' '))
+        .and_then(|(t, _)| parse_rfc3339(t));
     let (kind, why, starts) = match probe(&o.pipe) {
         Err(e) => {
-            let young = last_start(&lines)
-                .and_then(|i| lines[i].split_once(' '))
-                .and_then(|(t, _)| parse_rfc3339(t));
+            let young = started;
             if last.ends_with(" stop Drained")
                 || young.is_some_and(|t| now.saturating_sub(t) < STARTING_MS)
             {
@@ -726,10 +753,23 @@ fn check_alarm(o: &ServerOptions, prefix: &str) -> Result<(), String> {
                 0,
             )
         }
-        Ok((n, _)) if n > 0 => (
+        // The service answers, and nothing watches: that comes before the crashes.
+        Ok(p) if pass_stale(now, p.last_pass_ms, started) => (
+            "watch_stale",
+            format!(
+                "the ghorc service has made no watch pass for {} min",
+                PASS_STALE_MS / 60_000
+            ),
+            // Not a number of crashes that was told: those are still to say.
+            0,
+        ),
+        Ok(p) if p.crashes > 0 => (
             "daemon_restarts",
-            format!("the ghorc service crashed {n} time(s) in 24 hours"),
-            n,
+            format!(
+                "the ghorc service crashed {} time(s) in 24 hours",
+                p.crashes
+            ),
+            p.crashes,
         ),
         Ok(_) => return Ok(()),
     };
@@ -764,6 +804,19 @@ fn check_alarm(o: &ServerOptions, prefix: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_watch_pass_older_than_3_min_is_stale_unless_the_service_is_young() {
+        let now = 1_000_000_000;
+        let ago = |s: u64| Some(now - s * 1000);
+        assert!(!pass_stale(now, ago(180), ago(3600)));
+        assert!(pass_stale(now, ago(181), ago(3600)));
+        assert!(pass_stale(now, None, ago(181)));
+        assert!(!pass_stale(now, None, ago(100)));
+        assert!(!pass_stale(now, ago(9000), ago(10)));
+        // No start line: nothing says how long the service has had.
+        assert!(!pass_stale(now, None, None));
+    }
 
     #[test]
     fn arguments_are_quoted_for_the_command_line() {

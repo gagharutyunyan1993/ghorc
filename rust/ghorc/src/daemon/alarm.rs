@@ -6,6 +6,10 @@
 //! restart of the daemon neither raises the alert again nor calls the command at once. An alert
 //! that goes and comes back (a heartbeat that is late every other time) has no `notified` again:
 //! the moment of the last call of each `id` is kept here, and a new burn waits for `repeat_ms` too.
+//! An alert of the watch is told every `repeat_s` of its `watch` instead, and none is told again
+//! once somebody has acked it (protocol 4.17). A command that fails is an alarm of its own
+//! (`alarm_undelivered`). While an alert waits for an ack, `notify telegram --poll` runs the same
+//! way and brings what the owner answered: the service itself has no network code.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -16,11 +20,16 @@ use super::check::rfc3339;
 use super::core::{Core, Executor};
 use super::core_watch::kind_name;
 use super::store::*;
+use super::watch::{EVERY_MS, PolledAck, waits_for_ack};
 use crate::proto::{Alert, EffectiveLimits, Notified};
 use crate::run::{self, EnvVars, Hooks, Run, Spec};
 
 /// Time an alarm command has; then its tree is killed.
 pub const COMMAND_S: u64 = 60;
+/// The flight of the poll of Telegram: no alert has this id.
+const POLL: &str = "poll";
+/// The longest repeat of any alert: a call is remembered at least this long.
+const CALLED_MS: u64 = 24 * 3600 * 1000;
 
 struct Flight {
     run: Run,
@@ -40,6 +49,22 @@ pub struct Alarm {
     called: HashMap<String, u64>,
     /// Messages of the leads launched so far: each has its own files.
     sent: u64,
+    /// `notify telegram --poll`; `None`: the alarm command is another one, nothing is asked.
+    poll: Option<(Vec<String>, Option<PathBuf>)>,
+    /// When the last poll was started.
+    polled_ms: u64,
+}
+
+/// What the poll prints: the next update to ask for and the `ack`s it found.
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct Polled {
+    pub offset: u64,
+    pub acks: Vec<PolledAck>,
+}
+
+/// Whether `cmd` is `ghorc notify telegram`, whose exit codes and token are known.
+fn is_telegram(cmd: &[String]) -> bool {
+    matches!(cmd, [_, a, b, ..] if a == "notify" && b == "telegram")
 }
 
 /// Whether the command is to be called for `a` at `now`; `last` is the last call of its `id` that
@@ -111,7 +136,26 @@ impl Alarm {
             flights: HashMap::new(),
             called: HashMap::new(),
             sent: 0,
+            poll: None,
+            polled_ms: 0,
         }
+    }
+
+    /// Asks Telegram for the owner's `ack` with `notify telegram --poll`, when the alarm command
+    /// is that one.
+    pub fn with_poll(mut self) -> Alarm {
+        if is_telegram(&self.cmd) {
+            // Where the token is: as the command reads it, else the state directory, beside the
+            // directory of the alarm files.
+            let named = (self.cmd.windows(2))
+                .find(|w| w[0] == "--home")
+                .map(|w| PathBuf::from(&w[1]));
+            let home = named.or_else(|| self.dir.parent().map(Path::to_path_buf));
+            let mut poll = self.cmd.clone();
+            poll.push("--poll".into());
+            self.poll = Some((poll, home));
+        }
+        self
     }
 
     pub fn in_flight(&self) -> usize {
@@ -119,8 +163,12 @@ impl Alarm {
     }
 
     fn launch(&self, a: &Alert, count: u32) -> std::result::Result<Flight, String> {
-        let body = json!({"kind": kind_name(a.kind), "project": a.project, "message": a.message,
-                          "since": a.since, "count": count});
+        let mut body = json!({"kind": kind_name(a.kind), "project": a.project,
+                              "message": a.message, "since": a.since, "count": count});
+        // The id the owner answers with: `ack <id>`.
+        if waits_for_ack(a.kind) {
+            body["id"] = a.id.clone().into();
+        }
         let (run, files) = start_command(
             &self.cmd,
             &self.dir,
@@ -155,6 +203,7 @@ impl Alarm {
     fn reap<S: Store, E: Executor>(
         &mut self,
         core: &mut Core<S, E>,
+        now: u64,
         log: &dyn Fn(&str),
     ) -> Result<()> {
         let done: Vec<String> = (self.flights.iter())
@@ -174,9 +223,21 @@ impl Alarm {
                     line.collect::<String>()
                 ));
             }
+            let said = (id == POLL && code == 0)
+                .then(|| std::fs::read_to_string(&f.files[1]).ok())
+                .flatten();
             for file in &f.files {
                 let _ = std::fs::remove_file(file);
             }
+            if id == POLL {
+                match said.map(|t| serde_json::from_str::<Polled>(t.trim())) {
+                    Some(Ok(p)) => core.polled(now, p.offset, &p.acks)?,
+                    Some(Err(e)) => log(&format!("alarm poll: not an answer: {e}")),
+                    None => {}
+                }
+                continue;
+            }
+            core.delivery(now, code, is_telegram(&self.cmd))?;
             if let Some(mut a) = core.store.alert(&id)? {
                 if let Some(n) = a.notified.as_mut() {
                     n.last_exit_code = Some(code);
@@ -194,7 +255,7 @@ impl Alarm {
         now: u64,
         log: &dyn Fn(&str),
     ) -> Result<()> {
-        self.reap(core, log)?;
+        self.reap(core, now, log)?;
         // The messages of the leads (`wake done`, the digest): once each, no repeat.
         for body in std::mem::take(&mut core.outbox) {
             self.tell(&body, log);
@@ -202,11 +263,13 @@ impl Alarm {
         if self.cmd.is_empty() {
             return Ok(()); // no command: nothing is noted on the alert
         }
-        self.called
-            .retain(|_, at| now < at.saturating_add(self.repeat_ms));
+        let keep = self.repeat_ms.max(CALLED_MS);
+        self.called.retain(|_, at| now < at.saturating_add(keep));
         for mut a in core.store.alerts()? {
             let last = self.called.get(&a.id).copied();
-            if self.flights.contains_key(&a.id) || !due(&a, now, self.repeat_ms, last) {
+            let repeat = core.repeat_of(&a, self.repeat_ms)?;
+            if self.flights.contains_key(&a.id) || a.acked.is_some() || !due(&a, now, repeat, last)
+            {
                 continue;
             }
             self.called.insert(a.id.clone(), now);
@@ -214,6 +277,7 @@ impl Alarm {
             let started = self.launch(&a, count);
             if let Err(m) = &started {
                 log(&format!("alarm {}: cannot start: {m}", a.id));
+                core.delivery(now, -1, is_telegram(&self.cmd))?;
             }
             a.notified = Some(Notified {
                 count,
@@ -224,6 +288,44 @@ impl Alarm {
             if let Ok(f) = started {
                 self.flights.insert(a.id, f);
             }
+        }
+        self.ask(core, now, log)
+    }
+
+    /// Starts the poll, once a minute, while an alert waits for an ack and there is a token.
+    fn ask<S: Store, E: Executor>(
+        &mut self,
+        core: &mut Core<S, E>,
+        now: u64,
+        log: &dyn Fn(&str),
+    ) -> Result<()> {
+        let Some((poll, home)) = &self.poll else {
+            return Ok(());
+        };
+        let early = self.polled_ms <= now && now < self.polled_ms.saturating_add(EVERY_MS);
+        if early || self.flights.contains_key(POLL) || !core.awaits_ack()? {
+            return Ok(());
+        }
+        let token = home.as_ref().map(|h| h.join("telegram-token.txt"));
+        if !token.is_some_and(|t| t.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)) {
+            return Ok(());
+        }
+        self.polled_ms = now;
+        let mut cmd = poll.clone();
+        cmd.extend(["--offset".into(), core.poll_offset()?.to_string()]);
+        let body = json!({});
+        match start_command(
+            &cmd,
+            &self.dir,
+            &stem(POLL),
+            &body,
+            &self.env,
+            self.timeout_s,
+        ) {
+            Ok((run, files)) => {
+                self.flights.insert(POLL.into(), Flight { run, files });
+            }
+            Err(e) => log(&format!("alarm poll: cannot start: {e}")),
         }
         Ok(())
     }

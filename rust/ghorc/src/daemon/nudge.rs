@@ -219,12 +219,15 @@ impl Seen {
     }
 }
 
+/// What `look` says of a pane where Claude has ended.
+pub(super) const NOT_CLAUDE: &str = "the pane does not run claude";
+
 pub(super) fn look(herdr: &dyn Herdr, pane: &str) -> std::result::Result<Seen, String> {
     let text = herdr.call(&["pane", "get", pane])?;
     let answer: Value = serde_json::from_str(&text).map_err(|e| format!("pane get: {e}"))?;
     let shown = &answer["result"]["pane"];
     if shown["agent"].as_str() != Some("claude") {
-        return Err("the pane does not run claude".to_string());
+        return Err(NOT_CLAUDE.to_string());
     }
     let text_of = |v: &Value| v.as_str().map(str::to_string);
     Ok(Seen {

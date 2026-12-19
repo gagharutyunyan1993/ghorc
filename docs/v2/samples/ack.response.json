@@ -1,0 +1,23 @@
+{
+  "proto": 1,
+  "id": "c-0031",
+  "ok": true,
+  "result": {
+    "alert": {
+      "id": "lead_missing:demo",
+      "kind": "lead_missing",
+      "since": "2026-12-19T09:00:00.000Z",
+      "project": "demo",
+      "message": "no live lead-* session for 3 min",
+      "notified": {
+        "count": 1,
+        "last_at": "2026-12-19T09:03:00.200Z",
+        "last_exit_code": 0
+      },
+      "acked": {
+        "by": "owner",
+        "at": "2026-12-19T09:05:00.000Z"
+      }
+    }
+  }
+}

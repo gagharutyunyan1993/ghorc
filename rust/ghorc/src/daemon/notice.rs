@@ -1,4 +1,5 @@
-//! A `queue_stuck`, `engine_idle`, `session_quarantined` or `starts_idle` alert as one line in the panes of the lead (`lead-*`) and of
+//! A `queue_stuck`, `engine_idle`, `session_quarantined` or `starts_idle` alert, an alert of the
+//! watch and `alarm_undelivered` (protocol 4.17) as one line in the panes of the lead (`lead-*`) and of
 //! the companion (`talk-*`) of its project (protocol 4.5). The line goes by the rules of a nudge,
 //! and only into an empty input: a draft of the owner is not touched. The memory of what was said
 //! is per alert and session, repeats as the alarm command does, and is lost with a restart.
@@ -18,6 +19,7 @@ use super::nudge::{
     Herdr, OFF, PANE_GONE, Step, handoff_written, look, read_input, short, type_line,
 };
 use super::store::*;
+use super::watch::waits_for_ack;
 use crate::proto::*;
 
 /// Passes a line may fail to go before it is given up.
@@ -61,10 +63,11 @@ pub(super) struct Waiting {
 /// could not act on them.
 fn told_in_panes(kind: AlertKind) -> bool {
     use AlertKind::*;
-    matches!(
-        kind,
-        QueueStuck | EngineIdle | SessionQuarantined | StartsIdle
-    )
+    waits_for_ack(kind)
+        || matches!(
+            kind,
+            QueueStuck | EngineIdle | SessionQuarantined | StartsIdle | AlarmUndelivered
+        )
 }
 
 /// The projects an alert is about. `queue_stuck` names none: those of the queued runs that
@@ -106,9 +109,12 @@ pub(super) fn live_pane<'a>(s: &'a SessionRow, rows: &[SessionRow]) -> Option<&'
 fn line_of(a: &Alert, count: u32) -> String {
     let body = json!({"kind": kind_name(a.kind), "project": a.project, "message": a.message,
                       "since": a.since, "count": count});
-    let text: Vec<char> = (crate::notify::text_of(&body).chars())
-        .filter(|c| !c.is_control())
-        .collect();
+    cut_line(&crate::notify::text_of(&body))
+}
+
+/// `text` as one line of at most `LINE_CHARS`.
+fn cut_line(text: &str) -> String {
+    let text: Vec<char> = text.chars().filter(|c| !c.is_control()).collect();
     if text.len() <= LINE_CHARS {
         return text.into_iter().collect();
     }
@@ -163,8 +169,27 @@ impl<S: Store, E: Executor> Core<S, E> {
         let busy = self.store.count_runs(RunState::Starting)?
             + self.store.count_runs(RunState::Running)?
             > 0;
-        for a in &alerts {
-            let projects = projects(a, &queued, now, busy);
+        // An acked alert is not told again; a line still waiting is left to go.
+        for a in alerts.iter().filter(|a| a.acked.is_none()) {
+            let undelivered = a.kind == AlertKind::AlarmUndelivered;
+            // It is about the alarm channel: every project is told, once an hour for a reason.
+            let projects = match undelivered {
+                true => (sessions.iter())
+                    .filter_map(|s| s.info.project.clone())
+                    .collect(),
+                false => projects(a, &queued, now, busy),
+            };
+            let mut said = None;
+            if undelivered {
+                if !(sessions.iter()).any(|s| pane_of(s, &sessions, &projects).is_some()) {
+                    continue;
+                }
+                said = self.undelivered_line(now, &a.id)?;
+                if said.is_none() {
+                    continue;
+                }
+            }
+            let repeat_ms = self.repeat_of(a, repeat_ms)?;
             for s in &sessions {
                 let Some(pane) = pane_of(s, &sessions, &projects) else {
                     continue;
@@ -197,7 +222,8 @@ impl<S: Store, E: Executor> Core<S, E> {
                     notified,
                     ..a.clone()
                 };
-                if !due(&told, now, repeat_ms, None) {
+                // `undelivered_line` has judged that one already.
+                if said.is_none() && !due(&told, now, repeat_ms, None) {
                     continue;
                 }
                 let count = had.map_or(0, |n| n.count) + 1;
@@ -210,7 +236,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                         error: None,
                         at: rfc3339(now),
                     },
-                    text: line_of(a, count),
+                    text: said.as_deref().map_or_else(|| line_of(a, count), cut_line),
                     count,
                     queued_ms: now,
                     upto: String::new(),
@@ -482,6 +508,7 @@ mod tests {
             run_id: None,
             message: "vids reports 2 ready and nothing runs".into(),
             notified: None,
+            acked: None,
         }
     }
 
@@ -524,6 +551,54 @@ mod tests {
             format!("pane send-text p {}", line_of(&idle_alert(), count)),
             "pane send-keys p enter".into(),
         ]
+    }
+
+    #[test]
+    fn a_watch_alert_is_typed_for_the_one_left_until_it_is_acked() {
+        let (core, fake) = one();
+        {
+            let mut c = core.lock().unwrap();
+            c.store.clear_alert("engine_idle:vids", now_ms()).unwrap();
+            let alert = Alert {
+                id: "talk_missing:vids".into(),
+                kind: AlertKind::TalkMissing,
+                message: "no live talk-* session for 3 min".into(),
+                ..idle_alert()
+            };
+            c.store.raise_alert(&alert, now_ms()).unwrap();
+        }
+        round(&core, &fake, HOUR);
+        let start = "pane send-text p [ghorc] talk_missing vids: no live talk-*";
+        assert!(fake.typed()[0].starts_with(start), "{:?}", fake.typed());
+        let mut c = core.lock().unwrap();
+        let mut alert = c.store.alerts().unwrap().remove(0);
+        alert.acked = Some(Acked {
+            by: "cli".into(),
+            at: rfc3339(now_ms()),
+        });
+        c.store.atomic(|s| s.put_alert(&alert)).unwrap();
+        c.notices.clear();
+        let waiting = c.queue_notices(now_ms(), HOUR, &mut Vec::new()).unwrap();
+        assert!(waiting.is_empty(), "an acked alert is not told again");
+    }
+
+    #[test]
+    fn an_undelivered_alarm_is_typed_once_an_hour() {
+        let (core, _) = one();
+        let mut c = core.lock().unwrap();
+        c.store.clear_alert("engine_idle:vids", now_ms()).unwrap();
+        c.delivery(now_ms(), 3, true).unwrap();
+        c.watch_alerts(now_ms()).unwrap();
+        let waiting = c.queue_notices(now_ms(), HOUR, &mut Vec::new()).unwrap();
+        let text = &waiting[0].notice.text;
+        use super::super::watch::{reason_of, word};
+        let line = word("undelivered").replace("{}", &reason_of(3, true));
+        assert!(!line.is_empty());
+        assert_eq!(*text, line);
+        // The line is gone from the queue, the hour is not over: none again.
+        c.notices.clear();
+        let waiting = c.queue_notices(now_ms(), HOUR, &mut Vec::new()).unwrap();
+        assert!(waiting.is_empty());
     }
 
     #[test]

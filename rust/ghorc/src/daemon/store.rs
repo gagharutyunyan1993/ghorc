@@ -393,6 +393,9 @@ pub struct ProjectRow {
     /// The probes of the flow: when each was started last, and its step that has not ended.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub flow_probes: BTreeMap<String, ProbeRow>,
+    /// The `watch` `orders_approve` recorded (protocol 4.17); `None`: nothing is watched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<super::watch::Approved>,
 }
 
 /// One probe of a flow, as the service remembers it.
@@ -531,6 +534,7 @@ pub enum Doc {
     FlowJournal,
     FlowCards,
     FlowClaims,
+    Watch,
 }
 
 impl Doc {
@@ -554,6 +558,7 @@ impl Doc {
             Doc::FlowJournal => "flow_journal",
             Doc::FlowCards => "flow_cards",
             Doc::FlowClaims => "flow_claims",
+            Doc::Watch => "watch",
         }
     }
 }
@@ -718,6 +723,16 @@ pub trait Store: Sized {
 
     fn put_holds(&mut self, holds: &Holds) -> Result<()> {
         self.doc_put(Doc::Holds, "holds", &to_json(holds)?)
+    }
+
+    /// What the watch keeps (protocol 4.17): one document.
+    fn watch(&self) -> Result<super::watch::WatchRow> {
+        let text = self.doc_get(Doc::Watch, "watch")?;
+        Ok(text.and_then(|t| from_json(&t).ok()).unwrap_or_default())
+    }
+
+    fn put_watch(&mut self, row: &super::watch::WatchRow) -> Result<()> {
+        self.doc_put(Doc::Watch, "watch", &to_json(row)?)
     }
 
     typed_docs!(

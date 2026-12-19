@@ -1,0 +1,51 @@
+{
+  "proto": 1,
+  "id": "c-0032",
+  "ok": true,
+  "result": {
+    "last_pass_at": "2026-12-19T09:05:00.000Z",
+    "projects": [
+      {
+        "project": "demo",
+        "rules": [
+          {
+            "id": "lead_missing:demo",
+            "state": "firing",
+            "since": "2026-12-19T09:00:00.000Z",
+            "value": 300.0,
+            "acked": {
+              "by": "owner",
+              "at": "2026-12-19T09:05:00.000Z"
+            }
+          },
+          {
+            "id": "talk_missing:demo",
+            "state": "ok"
+          },
+          {
+            "id": "main_red:demo",
+            "state": "pending",
+            "since": "2026-12-19T08:50:00.000Z",
+            "value": 900.0
+          },
+          {
+            "id": "flow_stalled:demo",
+            "state": "ok"
+          },
+          {
+            "id": "merge_waiting:demo",
+            "state": "ok"
+          },
+          {
+            "id": "order_missed:demo",
+            "state": "ok"
+          },
+          {
+            "id": "slo_queue_age_s:demo",
+            "state": "no_data"
+          }
+        ]
+      }
+    ]
+  }
+}

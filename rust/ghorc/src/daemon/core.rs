@@ -137,7 +137,7 @@ pub(super) fn limit_range(name: &str, slots: u64, memory: u64) -> (u64, u64) {
         "min_free_memory_mib" => (0, memory),
         "max_processes" => (0, 1_000_000),
         "max_spawn_ms" => (0, super::host::PROBE_TIMEOUT.as_millis() as u64),
-        // Act (2) comes with 2.3.1.
+        // Act (2) is not in this version.
         "orders" | "run_reports" | "flow" => (0, 1),
         "ladder" => (0, 2),
         "ladder_max" => (1, 24),
@@ -519,6 +519,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             Command::AlarmTest(a) => self.alarm_test(now, a),
             Command::Flow(a) => self.flow_cmd(now, a),
             Command::FlowEdit(a) => self.flow_edit(now, a),
+            Command::Ack(a) => self.ack(now, a),
+            Command::Watch(a) => self.watch_cmd(a),
             Command::Get(r) => {
                 check_key(&r.project, &r.run_id)?;
                 let row = self.find(&r.project, &r.run_id)?;

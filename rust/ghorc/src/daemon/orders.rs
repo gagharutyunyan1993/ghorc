@@ -19,6 +19,7 @@ use super::core::{Core, Executor};
 use super::flow::{self, Formula};
 use super::limit::utc_offset_ms;
 use super::store::*;
+use super::watch;
 use crate::hook::{config, paths};
 use crate::proto::*;
 use crate::run::NOT_LISTED;
@@ -92,6 +93,8 @@ struct Loaded {
     read: bool,
     /// `flow` of the file (protocol 4.16): `Ok(None)` when it has none.
     pub(super) flow: std::result::Result<Option<Formula>, String>,
+    /// `watch` of the file (protocol 4.17): as `flow`.
+    watch: std::result::Result<Option<WatchConfig>, String>,
 }
 
 impl Default for Loaded {
@@ -103,6 +106,7 @@ impl Default for Loaded {
             review: None,
             read: false,
             flow: Ok(None),
+            watch: Ok(None),
         }
     }
 }
@@ -114,6 +118,7 @@ fn list_hash(
     orders: &[Order],
     review: Option<&[String]>,
     flow: Option<&Formula>,
+    watch: Option<&WatchConfig>,
 ) -> Result<String> {
     let orders: Vec<Value> = (orders.iter())
         .map(|o| serde_json::json!([o.name, o.cmd, o.trigger_text(), o.cooldown_s, o.timeout_s]))
@@ -122,6 +127,10 @@ fn list_hash(
     // A file without a flow has the hash it had before 2.3.
     if let Some(flow) = flow {
         all["flow"] = flow.canonical();
+    }
+    // And a file without a watch the hash it had before 2.3.1.
+    if let Some(watch) = watch {
+        all["watch"] = serde_json::to_value(watch).unwrap_or(Value::Null);
     }
     allow::sha256(all.to_string().as_bytes())
 }
@@ -308,7 +317,7 @@ fn run_id(project: &str, name: &str, slice: &str) -> String {
     format!("{KEY}{}{tail}", &project[..end])
 }
 
-fn row_id(project: &str, name: &str) -> String {
+pub(super) fn row_id(project: &str, name: &str) -> String {
     format!("{project}\n{name}")
 }
 
@@ -400,6 +409,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 flow_hash: None,
                 flow_mode: None,
                 flow_probes: BTreeMap::new(),
+                watch: None,
             },
         };
         self.store.atomic(|s| s.put_project(&row))
@@ -489,6 +499,14 @@ impl<S: Store, E: Executor> Core<S, E> {
                 self.lines
                     .push(format!("{name}: the flow is not read: {why}"));
             }
+            let watch = match stamp {
+                Some(_) => watch::parse_file(&file),
+                None => Ok(None),
+            };
+            if let Err(why) = &watch {
+                self.lines
+                    .push(format!("{name}: the watch is not read: {why}"));
+            }
             let (orders, review, read) = match parsed {
                 Ok(Some((orders, lines, review))) => {
                     let lines = lines.into_iter();
@@ -503,8 +521,15 @@ impl<S: Store, E: Executor> Core<S, E> {
                     // A mark stays until `orders_approve`: a file that says the listed line
                     // again, or a restart, does not take it away.
                     let mut differs = p.differs.clone();
-                    let found =
+                    let mut found =
                         self.differing(&name, &p.root, &orders, review.as_deref(), &formula)?;
+                    // The watch goes on as approved; this only says the file asks for another.
+                    let approved = p.watch.as_ref().map(|w| &w.config);
+                    let asked = watch.as_ref().map(Option::as_ref);
+                    let heard = approved.is_some() || self.listed(&name)?;
+                    if heard && asked != Ok(approved) {
+                        found.push(watch::DIFFERS.to_string());
+                    }
                     for what in found {
                         if !differs.contains(&what) {
                             differs.push(what);
@@ -536,6 +561,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 review,
                 read,
                 flow: if read { formula } else { Ok(None) },
+                watch: if read { watch } else { Ok(None) },
             };
             self.orders.loaded.insert(name, loaded);
         }
@@ -1058,12 +1084,23 @@ impl<S: Store, E: Executor> Core<S, E> {
                 return Err(invalid(why, "project"));
             }
         };
+        let watch = match &loaded.watch {
+            Ok(w) => w.clone(),
+            Err(why) => {
+                let why = format!(
+                    "the watch of {} is refused: {why}; nothing was approved",
+                    a.project
+                );
+                return Err(invalid(why, "project"));
+            }
+        };
         if let Some(expect) = &a.expect {
             let now_is = list_hash(
                 &root,
                 &loaded.orders,
                 loaded.review.as_deref(),
                 formula.as_ref(),
+                watch.as_ref(),
             )?;
             if !expect.eq_ignore_ascii_case(&now_is) {
                 let why = format!(
@@ -1119,6 +1156,10 @@ impl<S: Store, E: Executor> Core<S, E> {
         (project.approved, project.changed) = (None, false);
         project.differs.clear();
         project.flow_hash = formula.as_ref().map(|f| flow_hash(&root, f)).transpose()?;
+        project.watch = watch.clone().map(|config| watch::Approved {
+            config,
+            gates: formula.as_ref().map(watch::gates).unwrap_or_default(),
+        });
         let old: Vec<String> = (self.store.allowed_rows()?.into_iter())
             .filter(|r| r.project == a.project)
             .map(|r| format!("{}\n{}", r.project, r.kind))
@@ -1151,6 +1192,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             truncated: cut.then_some(true),
             allowed: Some(allowed),
             list_hash: None,
+            watch,
         })
     }
 
@@ -1205,15 +1247,19 @@ impl<S: Store, E: Executor> Core<S, E> {
         // Of the file as it is now, not as the last round saw it.
         let loaded = a.project.as_ref().and_then(|p| self.orders.loaded.get(p));
         let file = loaded.map(|l| (&l.root, l.root.join(".claude").join("ghorc.json")));
-        let read = |f: &Path| Some((parse_file(f).ok()?, flow::parse_file(f).ok()?));
+        let read = |f: &Path| {
+            let flow = flow::parse_file(f).ok()?;
+            Some((parse_file(f).ok()?, flow, watch::parse_file(f).ok()?))
+        };
         let hash = match file.and_then(|(root, f)| Some((root, read(&f)?))) {
-            Some((root, ((orders, _, review), formula))) => {
+            Some((root, ((orders, _, review), formula, watch))) => {
                 let root = root.display().to_string();
                 Some(list_hash(
                     &root,
                     &orders,
                     review.as_deref(),
                     formula.as_ref(),
+                    watch.as_ref(),
                 )?)
             }
             None => None,
@@ -1223,6 +1269,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             truncated: cut.then_some(true),
             allowed: None,
             list_hash: hash,
+            watch: None,
         })
     }
 }

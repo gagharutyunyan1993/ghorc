@@ -548,6 +548,9 @@ impl<S: Store, E: Executor> Core<S, E> {
                 self.lines.push(line);
             }
         }
+        let metrics: Vec<(String, f64)> =
+            (r.metrics.into_iter()).map(|m| (m.name, m.value)).collect();
+        self.take_metrics(now, project, &metrics)?;
         for it in r.items {
             match self.store.flow_item(&item_id(project, &it.item))? {
                 Some(mut item) => {
@@ -1211,7 +1214,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             match mode {
                 "shadow" => {}
                 "act" => {
-                    let why = "act needs the limit flow 2, which comes with 2.3.1: the flow \
+                    let why = "act needs the limit flow 2, which this version has not: the flow \
                                stays in the shadow";
                     return Err(invalid(why, "mode"));
                 }

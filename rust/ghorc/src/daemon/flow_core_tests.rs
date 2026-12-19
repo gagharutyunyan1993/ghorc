@@ -641,7 +641,10 @@ fn an_attempt_may_read_the_flow_and_not_edit_it() {
     let (_, answer) = c.handle_client(T0, &frame("flow_edit", add), attempt);
     let answer: Value = serde_json::from_slice(&answer).unwrap();
     let why = answer["error"]["message"].as_str().unwrap();
-    assert!(why.contains("orders, flow): flow_edit is refused"), "{why}");
+    assert!(
+        why.contains("orders, flow, watch): flow_edit is refused"),
+        "{why}"
+    );
     assert!(c.store.flow_items().unwrap().is_empty());
     let (_, answer) = c.handle_client(T0, &frame("flow", json!({ "project": "p" })), attempt);
     let answer: Value = serde_json::from_slice(&answer).unwrap();
@@ -843,7 +846,7 @@ fn the_edits_of_the_flow_are_checked_and_journaled() {
         ..edit("mode")
     };
     let why = c.flow_edit(T0, act).unwrap_err().message;
-    assert!(why.contains("2.3.1"), "{why}");
+    assert!(why.contains("flow 2"), "{why}");
     let shadow = FlowEditArgs {
         mode: Some("shadow".into()),
         ..edit("mode")
@@ -870,7 +873,7 @@ fn the_edits_of_the_flow_are_checked_and_journaled() {
     c.run_flow(T0 + MIN).unwrap();
     assert!(runs(&c).is_empty());
     let (lo, hi) = crate::daemon::core::limit_range("flow", 1, 1);
-    assert_eq!((lo, hi), (0, 1), "act comes with 2.3.1");
+    assert_eq!((lo, hi), (0, 1), "no act yet");
     done(&dir);
 }
 

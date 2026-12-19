@@ -1,0 +1,9 @@
+{
+  "proto": 1,
+  "id": "c-0031",
+  "cmd": "ack",
+  "args": {
+    "alert_id": "lead_missing:demo",
+    "by": "owner"
+  }
+}

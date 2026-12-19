@@ -234,6 +234,8 @@ pub enum Command {
     AlarmTest(AlarmTestArgs),
     Flow(FlowArgs),
     FlowEdit(FlowEditArgs),
+    Ack(AckArgs),
+    Watch(WatchArgs),
 }
 
 /// Why `cmd` and `args` do not make a command of this version.
@@ -258,7 +260,7 @@ impl std::fmt::Display for CommandError {
 
 impl Command {
     /// Wire names of the commands of this version.
-    pub const NAMES: [&'static str; 29] = [
+    pub const NAMES: [&'static str; 31] = [
         "hello",
         "submit",
         "get",
@@ -288,10 +290,12 @@ impl Command {
         "alarm_test",
         "flow",
         "flow_edit",
+        "ack",
+        "watch",
     ];
 
     /// The commands that change nothing; `reports` with `take` is not one of them.
-    pub const READS: [&str; 11] = [
+    pub const READS: [&str; 12] = [
         "hello",
         "get",
         "list",
@@ -303,6 +307,7 @@ impl Command {
         "fact_show",
         "orders",
         "flow",
+        "watch",
     ];
 
     /// Wire name of the command.
@@ -337,6 +342,8 @@ impl Command {
             Command::AlarmTest(_) => "alarm_test",
             Command::Flow(_) => "flow",
             Command::FlowEdit(_) => "flow_edit",
+            Command::Ack(_) => "ack",
+            Command::Watch(_) => "watch",
         }
     }
 
@@ -1377,6 +1384,10 @@ pub struct StatusResult {
     /// The flow of the stages, when a project has one or an item is kept (section 4.16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow: Option<FlowStatus>,
+    /// The watch pass: when it last ran, and each rule of each project with an approved `watch`
+    /// (section 4.17).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<WatchResult>,
     /// `true`: more sessions, alerts, heavy holders or nudge lines exist than are shown (the
     /// caps of section 4.4). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1543,6 +1554,15 @@ pub struct Alert {
     /// What the alarm command was told so far.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notified: Option<Notified>,
+    /// Who has seen it (`ack`): no more repeats of this burn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acked: Option<Acked>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Acked {
+    pub by: String,
+    pub at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1595,9 +1615,140 @@ pub enum AlertKind {
     LimitEpisode,
     /// Workers of a project start and take no work (section 4.15).
     StartsIdle,
+    /// Watch (section 4.17): no live `lead-*` session of a project.
+    LeadMissing,
+    /// Watch: no live `talk-*` session of a project.
+    TalkMissing,
+    /// Watch: a flow item has a would-be step and nothing moves it.
+    FlowStalled,
+    /// Watch: main has been red too long.
+    MainRed,
+    /// Watch: an item waits at the gate stage of the flow too long.
+    MergeWaiting,
+    /// Watch: an approved order has not run for two of its periods.
+    OrderMissed,
+    /// Watch: a metric of a probe is out of the bounds of `watch.slo`.
+    Slo,
+    /// An alarm command failed: alarms do not reach the owner.
+    AlarmUndelivered,
     /// A kind of a later version, met in its database.
     #[serde(other)]
     Unknown,
+}
+
+// ---------------------------------------------------------------- watch, ack (section 4.17)
+
+/// `watch` of `.claude/ghorc.json`: the thresholds of the watch pass, in seconds. It counts only
+/// as `orders_approve` recorded it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct WatchConfig {
+    /// `lead_missing`, `talk_missing`: no live session for this long.
+    pub grace_s: u64,
+    /// `flow_stalled`: a would-be step not taken for this long.
+    pub flow_stalled_s: u64,
+    /// `main_red`: main red for this long.
+    pub main_red_s: u64,
+    /// The second level of `main_red`.
+    pub main_red_2_s: u64,
+    /// `merge_waiting`: an item at the gate stage for this long.
+    pub merge_waiting_s: u64,
+    /// `order_missed`: no run for this many periods.
+    pub order_missed_periods: u64,
+    /// An alert of the watch nobody acked is told again this often.
+    pub repeat_s: u64,
+    /// `slo_<name>`: the bounds of the metrics the probes bring.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub slo: std::collections::BTreeMap<String, SloBound>,
+}
+
+impl Default for WatchConfig {
+    fn default() -> Self {
+        WatchConfig {
+            grace_s: 180,
+            flow_stalled_s: 600,
+            main_red_s: 1800,
+            main_red_2_s: 7200,
+            merge_waiting_s: 2700,
+            order_missed_periods: 2,
+            repeat_s: 900,
+            slo: Default::default(),
+        }
+    }
+}
+
+/// The bounds of one metric: it may not stay under `min` or over `max` for `for_s`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SloBound {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(default)]
+    pub for_s: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AckArgs {
+    pub alert_id: String,
+    /// Who has seen it; absent: `cli`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AckResult {
+    pub alert: Alert,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WatchArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WatchResult {
+    /// The last watch pass of the service; absent before the first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pass_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<ProjectWatch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectWatch {
+    pub project: String,
+    pub rules: Vec<WatchRule>,
+}
+
+/// One rule of a project. A rule with several subjects (items, orders, metrics) has one entry
+/// for each that holds, and one `ok` entry when none does.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WatchRule {
+    /// The id of its alert.
+    pub id: String,
+    pub state: RuleState,
+    /// Since when its condition holds (`pending`, `firing`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// Seconds for the rules of time; the number of the probe for `slo_<name>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acked: Option<Acked>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleState {
+    Ok,
+    /// The condition holds, not yet for its threshold.
+    Pending,
+    Firing,
+    /// Nothing to judge by: a metric no probe has brought.
+    NoData,
 }
 
 // ---------------------------------------------------------------- orders, order_run, orders_approve
@@ -1659,6 +1810,9 @@ pub struct OrdersResult {
     /// Of `orders` with a `project`: SHA-256 of what an approval of its file would record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_hash: Option<String>,
+    /// The answer of `orders_approve` only: the `watch` it recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<WatchConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

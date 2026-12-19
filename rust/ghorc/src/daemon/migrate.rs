@@ -553,6 +553,7 @@ mod tests {
                 flow_hash: None,
                 flow_mode: None,
                 flow_probes: Default::default(),
+                watch: None,
             })?;
             s.save_screen(&ScreenSettings {
                 trust_roots: vec![r"C:\work".into()],

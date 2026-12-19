@@ -19,6 +19,7 @@ use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::watch::{METRICS_MAX, metric_name_ok};
 use crate::proto::FactKind;
 
 /// The file a formula is read from is at most this long.
@@ -782,6 +783,15 @@ pub(super) struct ResultItem {
     pub outcome: Option<String>,
 }
 
+/// A number a probe brings (protocol 4.17): the bounds are in the approved `watch.slo`, never
+/// here.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ResultMetric {
+    pub name: String,
+    pub value: f64,
+}
+
 /// The result file of a run of the flow, checked.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -797,6 +807,8 @@ pub(super) struct FlowResult {
     pub items: Vec<ResultItem>,
     #[serde(default)]
     pub decision: Option<String>,
+    #[serde(default)]
+    pub metrics: Vec<ResultMetric>,
 }
 
 /// The bytes of a result file, checked: a probe alone may bring facts and items. `Err` says
@@ -821,8 +833,19 @@ pub(super) fn check_result(bytes: &[u8], probe: bool) -> Result<FlowResult, Stri
     if r.decision.as_deref().is_some_and(|d| !decision_ok(d)) {
         return Err("decision is retry, stop or to:<stage>".into());
     }
-    if !probe && (!r.facts.is_empty() || !r.items.is_empty()) {
-        return Err("facts and items come from a probe only".into());
+    if !probe && (!r.facts.is_empty() || !r.items.is_empty() || !r.metrics.is_empty()) {
+        return Err("facts, items and metrics come from a probe only".into());
+    }
+    if r.metrics.len() > METRICS_MAX {
+        return Err(format!("more than {METRICS_MAX} metrics"));
+    }
+    for (i, m) in r.metrics.iter().enumerate() {
+        let twice = r.metrics[..i].iter().any(|o| o.name == m.name);
+        if !metric_name_ok(&m.name) || twice {
+            return Err(format!(
+                "metric #{i}: a name is 1-32 of a-z, 0-9 and _, given once"
+            ));
+        }
     }
     if r.facts.len() > RESULT_FACTS_MAX {
         return Err(format!("more than {RESULT_FACTS_MAX} facts"));

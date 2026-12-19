@@ -60,6 +60,8 @@ the flow of the stages: flow [--project P] | flow show P ITEM | flow journal P [
 [--limit N] | flow check P | flow add P ITEM BRANCH [--stage S] [--label L] | flow set P ITEM \
 [--stage S] [--state active|done|failed] | flow driver P ITEM lead|controller | flow mode P shadow|act \
 (the changes: the lead or the owner's console)\n\
+the watch of the flow: watch [--project P] | ack ALERT-ID [--by WHO] (stops the repeats of that burn; the \
+lead or the owner's console)\n\
 facts of a project: fact --project P --branch B --head-sha S --kind ci|review --state X \
 [--check C --url U --log-file F --owner-title T --draft] | fact show ID\n\
 reports of workers: report --state checkpoint|needs_input|stuck|blocked|done|waiting --text T | \
@@ -176,7 +178,7 @@ pub fn run(
     }
 }
 
-/// `orders approve` and `alarm test` are for the lead and the owner's console: a session with another
+/// `orders approve`, `alarm test` and `ack` are for the lead and the owner's console: a session with another
 /// `GHORC_ROLE` (a worker, say) is refused before the service is asked (protocol 4.14).
 fn refused_here(cmd: &str, var: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let role = var("GHORC_ROLE")
@@ -187,6 +189,7 @@ fn refused_here(cmd: &str, var: &dyn Fn(&str) -> Option<String>) -> Option<Strin
         "orders_approve" => "orders approve",
         "alarm_test" => "alarm test",
         "flow_edit" => "a change of the flow",
+        "ack" => "ack",
         _ => return None,
     };
     (!matches!(role.as_str(), "" | "lead"))
@@ -467,6 +470,10 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
             (shown, rest) = (fields, &owned[..]);
             cmd
         }
+        ("ack", Some((id, after))) if !id.starts_with("--") => {
+            (shown, rest) = (vec![("alert_id", json!(id))], after);
+            cmd
+        }
         ("orders", Some((word, after))) if word == "approve" => {
             let (project, after) = after
                 .split_first()
@@ -492,6 +499,9 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
             flags.push(("draft", json!(true)));
         } else if cmd == "submit" && flag == "--report" {
             flags.push(("report", json!(true)));
+        } else if cmd == "ack" && flag == "--by" {
+            let name = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+            flags.push(("by", json!(name)));
         } else if cmd == "alarm_test" && flag == "--notify" {
             flags.push(("notify", json!(true)));
         // `clear` has flags of its own: `--limit` is no number there.
@@ -602,6 +612,23 @@ mod tests {
         );
         assert!(refused_here("alarm_test", &role("worker")).is_some());
         assert_eq!(refused_here("alarm_test", &role("lead")), None);
+    }
+
+    #[test]
+    fn ack_names_an_alert_and_is_not_for_a_worker_and_watch_is_a_read() {
+        let inv = parse_ok(&["ack", "lead_missing:vids", "--by", "owner"]);
+        assert_eq!(inv.cmd, "ack");
+        assert_eq!(
+            Value::Object(inv.args),
+            json!({"alert_id": "lead_missing:vids", "by": "owner"})
+        );
+        parse_err(&["ack", "a:b", "--by"]);
+        let worker = |_: &str| Some("worker".to_string());
+        assert!(refused_here("ack", &worker).is_some());
+        assert_eq!(refused_here("ack", &|_: &str| Some("lead".into())), None);
+        let inv = parse_ok(&["watch", "--project", "vids"]);
+        assert_eq!((inv.cmd.as_str(), inv.args.len()), ("watch", 1));
+        assert_eq!(refused_here("watch", &worker), None);
     }
 
     #[test]
