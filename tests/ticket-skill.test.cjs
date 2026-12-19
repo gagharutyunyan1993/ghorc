@@ -99,7 +99,7 @@ test('1.1.0: Review runs the review engine by default, with acceptance and trigg
   assert.match(fr, /re-run `\/code-review` \(a skill runner, code `cr`\) on the fix increment's range `<last reviewed sha>\.\.\.HEAD`/);
   assert.match(fr, /one verifier per report \(`acc` and `cr`, also when empty\)/);
   assert.match(fr, /also for an empty one and for `sr`/);
-  assert.match(review, /one `ghorc:finding-verifier` per report \(opus, max\)/);
+  assert.match(review, /one `ghorc:finding-verifier` per report \(opus, medium\)/);
   const skill = read(path.join(SKILL, 'SKILL.md'));
   assert.match(skill, /Review is the same at both sizes: the full review engine/);
   assert.doesNotMatch(skill, /one reviewer in Review/);

@@ -114,12 +114,12 @@ BLOCKED and lists the paths in the report. The lead reverts nothing: the user de
   names the engine builds: `<dir>.md`, and `<name>.md` for each tab or agent name of this run, in `<dir>/` and at the
   tabs guard path. No glob, no other file, not the folder. A report that was already there must never be read as new.
 - The three `ghorc:skill-reviewer` runs are always Agent calls in the lead's session, started in one response with
-  the model of the table above and effort high (opus) or medium (sonnet): they need the Skill and Agent tools, which
+  the model of the table above and effort medium: they need the Skill and Agent tools, which
   a tab worker under the worker profile does not have. The skills' own subagents run inside them; the agent guard
   checks only the lead's calls.
 - Lens finders and verifiers run as Agent calls (`model` and `effort` from the routing table of `ghorc:lead`:
-  `ghorc:reviewer` sonnet/medium, `ghorc:reviewer-critical` opus/high, `ghorc:finding-verifier` opus/max in mode `each`,
-  opus/high in mode `p0p1`) when any of
+  `ghorc:reviewer` sonnet/medium, `ghorc:reviewer-critical` opus/medium, `ghorc:finding-verifier` opus/medium in both
+  modes) when any of
   these holds: there is no project file (the project is not opted in, so no tab policy applies to it), no terminal
   backend, or `isolation.clone` is on (a clone role needs a prepared clone made from a checkout, and this review
   checks nothing out; Agent calls read the pinned SHA straight from the repository). Otherwise each runs as a tab
@@ -246,7 +246,7 @@ DONE 3
 ```
 
 ## Verifier step
-One `ghorc:finding-verifier` run (opus, max) per finder report, also for an empty one, never one for several
+One `ghorc:finding-verifier` run (opus, medium) per finder report, also for an empty one, never one for several
 reports: its brief holds the
 pinned `<head>`, the read-only rule, the sentence of `<untrusted>` above, and for each finding of that report its id,
 `file:line`, claim and severity, with the tag `[pre-existing]` after the location when the finder gave it, so that the
@@ -307,7 +307,7 @@ The paragraphs above are the mode `each`, the default. A verifier after every st
 so a project can set `review.verify` to `p0p1` (`verify: p0p1` in the settings output). Then:
 - after all finders, the lead collects the P0 and P1 findings of all finder reports; critical reviewer findings
   (confirmed already) and `simplify` findings (P2 at most) stay out;
-- with none, no verifier runs; otherwise one `ghorc:finding-verifier` run (opus, high) gets all of them, in the brief
+- with none, no verifier runs; otherwise one `ghorc:finding-verifier` run (opus, medium) gets all of them, in the brief
   above with `<check>` naming the check of each id, a VERIFY line for each; MISSED lines are optional. Its name is
   `mr<n>-p0p1-finding-verifier`;
 - the map is called with `--verify p0p1` and `--expect-verifiers` 0 or 1. It works out the number itself from the

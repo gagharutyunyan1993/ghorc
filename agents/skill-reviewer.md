@@ -2,7 +2,7 @@
 name: skill-reviewer
 description: skill-reviewer - runs one bundled Claude Code review skill (code-review, security-review or simplify) on the pinned range of a merge or pull request and returns its findings in the review report grammar; report only, changes no file. Started by /ghorc:mr-review as an Agent call.
 model: opus
-effort: high
+effort: medium
 maxTurns: 60
 tools: Skill, Agent, Read, Grep, Glob, Bash
 ---

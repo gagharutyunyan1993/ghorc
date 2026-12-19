@@ -7,7 +7,7 @@
 //   project:    the review.level value of the project file ('' = fall through)
 //   user:       the depth stored for this repository in the per-user file (repos.<origin>, see user-prefs.cjs repoDepth)
 //   userConfig: the value of the plugin's reviewLevel setting
-//   fallback:   the depth when nothing is set; default 'high' (the userConfig default); null = no depth (level null)
+//   fallback:   the depth when nothing is set; default 'medium' (the userConfig default); null = no depth (level null)
 // Order, first valid word wins: arg, project, user, userConfig, fallback. A value that is not one of the five words (a different
 // case, spaces, a placeholder that was never replaced) is ignored with one warning line and the next layer is asked; it is never
 // fatal. source is 'argument', 'project', 'user', 'userConfig' or 'default'.
@@ -29,7 +29,7 @@ function resolveLevel(input = {}) {
     if (typeof v === 'string' && LEVELS.includes(v)) return { level: v, source, warnings };
     warnings.push(`${what} is not one of ${LEVELS.join(', ')}: ignored`);
   }
-  const fb = input.fallback === undefined ? 'high' : input.fallback;
+  const fb = input.fallback === undefined ? 'medium' : input.fallback;
   return { level: LEVELS.includes(fb) ? fb : null, source: 'default', warnings };
 }
 
