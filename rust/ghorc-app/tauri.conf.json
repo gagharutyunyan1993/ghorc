@@ -29,7 +29,7 @@
     "windows": {
       "webviewInstallMode": { "type": "skip" },
       "nsis": {
-        "installMode": "currentUser",
+        "installMode": "perMachine",
         "installerHooks": "installer-hooks.nsh",
         "languages": ["English", "Russian"]
       }

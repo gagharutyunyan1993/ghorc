@@ -1,15 +1,12 @@
 // The banner above the verdict while a newer version lies in the plugin cache.
 import { el, keyed } from './dom.js';
 
-export function createBanner({ start }) {
+export function createBanner({ copy }) {
   const host = el('div', { class: 'update', role: 'status' });
   host.hidden = true;
   const build = keyed(host, (model) => {
-    let button = null;
-    if (model.button) {
-      button = el('button', { type: 'button', class: 'button outline' }, model.button);
-      button.addEventListener('click', start);
-    }
+    const button = el('button', { type: 'button', class: 'button outline' }, model.button);
+    button.addEventListener('click', copy);
     return [el('span', { class: 'update-text' }, model.text), button];
   });
   return {

@@ -147,20 +147,16 @@ export function view({ level, dots, age, okAt, seen }, strings) {
 export const iconSize = (scale) => SIZES.find((s) => s >= Math.round(16 * scale)) ?? SIZES.at(-1);
 
 /**
- * `api` has `TrayIcon`, `Menu`, `Image` of Tauri; `autostart` has `enable`, `disable`, `isEnabled`;
+ * `api` has `TrayIcon`, `Menu`, `Image` of Tauri;
  * `look()` returns `{dark, scale, contrast}`. `update` may be called at any rate: only changes reach the plugins.
  */
-export function createTray({ api, autostart, strings, open, quit, setup = () => {}, look, failed = () => {} }) {
+export function createTray({ api, strings, open, quit, setup = () => {}, look, failed = () => {} }) {
   const images = new Map();
   let tray = null;
   let menu = null;
   let shown = {};
   let latest = null;
   let running = null;
-  // The mark of the autostart item, asked only when the menu is built: not on every update.
-  let checked = false;
-  // How many times a rebuild was asked for past the view; `shown.asked` is the last one done.
-  let asks = 0;
 
   async function image(icon, dots) {
     const { dark, scale, contrast = false } = look();
@@ -170,18 +166,11 @@ export function createTray({ api, autostart, strings, open, quit, setup = () => 
     return { key, image: images.get(key) };
   }
 
-  async function toggle() {
-    if (await autostart.isEnabled()) await autostart.disable();
-    else await autostart.enable();
-    await refreshMenu();
-  }
-
   // Ids are never reused: closing the old menu drops the handlers of its ids, also those of a new menu.
   let built = 0;
   async function buildMenu(v) {
     const own = (id) => `${id}-${built}`;
     built++;
-    checked = await autostart.isEnabled().catch(() => false);
     const info = (id, text) => ({ id: own(id), text, enabled: false });
     const separator = { item: 'Separator' };
     return api.Menu.new({
@@ -192,7 +181,6 @@ export function createTray({ api, autostart, strings, open, quit, setup = () => 
         ...v.items.map((text, i) => ({ id: own(`item${i}`), text, action: open })),
         separator,
         { id: own('setup'), text: strings['tray.setup'], action: setup },
-        { id: own('autostart'), text: strings['tray.autostart'], checked, action: () => toggle().catch(failed) },
         { id: own('quit'), text: strings['tray.quit'], action: quit },
       ],
     });
@@ -202,8 +190,7 @@ export function createTray({ api, autostart, strings, open, quit, setup = () => 
     const picture = await image(v.icon, v.dots);
     const menuKey = JSON.stringify([v.now, v.was, v.items]);
     let next = null;
-    const asked = asks;
-    if (menuKey !== shown.menu || asked !== shown.asked) next = await buildMenu(v);
+    if (menuKey !== shown.menu) next = await buildMenu(v);
     try {
       await put(v, picture, next);
     } catch (e) {
@@ -215,7 +202,7 @@ export function createTray({ api, autostart, strings, open, quit, setup = () => 
       await menu?.close();
       menu = next;
     }
-    shown = { icon: picture.key, tooltip: v.tooltip, menu: menuKey, asked };
+    shown = { icon: picture.key, tooltip: v.tooltip, menu: menuKey };
   }
 
   async function put(v, picture, next) {
@@ -244,7 +231,7 @@ export function createTray({ api, autostart, strings, open, quit, setup = () => 
     latest = v;
     running ??= (async () => {
       let done = null;
-      while (done !== latest || shown.asked !== asks) {
+      while (done !== latest) {
         done = latest;
         await apply(done);
       }
@@ -256,18 +243,5 @@ export function createTray({ api, autostart, strings, open, quit, setup = () => 
     return running;
   }
 
-  /** The entry was changed past the menu: build it again. */
-  function refreshMenu() {
-    asks++;
-    return latest ? update(latest) : Promise.resolve();
-  }
-
-  return { update, refreshMenu };
-}
-
-/** The autostart entry is set once, at the first start; a later "off" of the owner stays. */
-export async function firstRun(storage, autostart) {
-  if (storage.getItem('autostart.first') !== null) return;
-  await autostart.enable();
-  storage.setItem('autostart.first', 'done');
+  return { update };
 }

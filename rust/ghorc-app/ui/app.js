@@ -4,7 +4,7 @@ import { LANG_KEY, REOPEN_KEY, pick } from './core/lang.js';
 import { level } from './core/level.js';
 import { createPoller, TICK_MS } from './core/poll.js';
 import { actionTypes, createToaster, deliver } from './core/toast.js';
-import { createTray, firstRun, view } from './core/tray.js';
+import { createTray, view } from './core/tray.js';
 import { createMain } from './screens/main.js';
 import { createBanner } from './components/update.js';
 import { createUpdater } from './core/update.js';
@@ -30,7 +30,7 @@ const { invoke } = window.__TAURI__.core;
 const { TrayIcon } = window.__TAURI__.tray;
 const { Menu } = window.__TAURI__.menu;
 const { Image } = window.__TAURI__.image;
-const { autostart, process, notification } = window.__TAURI__;
+const { process, notification } = window.__TAURI__;
 const appWindow = window.__TAURI__.window.getCurrentWindow();
 
 const darkTheme = window.matchMedia('(prefers-color-scheme: dark)');
@@ -65,7 +65,6 @@ async function setup() {
 
 const tray = createTray({
   api: { TrayIcon, Menu, Image },
-  autostart,
   strings,
   open,
   quit,
@@ -107,18 +106,15 @@ const updater = createUpdater({
   changed: () => banner.update(updater.model()),
   failed: (e) => console.error(e),
 });
-const banner = createBanner({ start: () => updater.start() });
+const banner = createBanner({ copy: () => updater.copy() });
 document.getElementById('screen').prepend(banner.node);
-// The lines of `ghorc update`, and its end when it did not come to the installer (update.rs).
-window.__TAURI__.event.listen('update', (event) => updater.heard(event.payload));
-window.__TAURI__.event.listen('update-end', (event) => updater.ended(event.payload));
 // Rust shows the window itself on a second start of the app (main.rs, `show`).
 window.__TAURI__.event.listen('shown', () => poller.shown().catch((e) => console.error(e)));
 
 function refresh() {
   const now = Date.now();
   const answer = level(poller.state, now);
-  tray.update(view(updater.isRunning() ? { ...answer, level: 'updating' } : answer, strings));
+  tray.update(view(answer, strings));
   updater.check(poller.state.snapshot?.daemon.version);
   const toasts = toaster.tick(poller.state, answer, now);
   listening
@@ -149,4 +145,3 @@ function tick() {
 }
 setInterval(tick, TICK_MS);
 tick();
-firstRun(localStorage, autostart).then(() => tray.refreshMenu(), (e) => console.error(e));

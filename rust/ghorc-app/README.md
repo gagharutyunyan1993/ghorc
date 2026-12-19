@@ -17,13 +17,15 @@ The icons are drawn as SVG in `icons/src`; `npm run icons` (repository root) mak
 
 `ghorc-app --tray` starts with the window hidden. All text of the window is in `ui/strings.ru.json` and `ui/strings.en.json` (same keys); the language is that of
 Windows unless chosen on the setup screen. After a change of an `installer.*` string run `node nsis-strings.mjs`.
-The journal is `ghorc-app.log` in `GHORC_HOME` (default `%LOCALAPPDATA%\ghorc`); with `GHORC_APP_TRACE`
-set it has a line for every `rpc`.
+The window runs with the highest rights (the task `ghorc-window`); a start without them runs that task and
+leaves. Its journal `ghorc-app.log` and its browser profile (`webview2`) are in the state directory of the
+service, `C:\ProgramData\ghorc\<account>`; with `GHORC_APP_TRACE` set the journal has a line for every `rpc`.
 
 A release is built with `npm run installer` only: without its `--config` the installer holds no `ghorc.exe` and `ghorcd.exe`; `node scripts/check-installer.cjs
 <setup.exe>` (7-Zip) checks its files. Before it replaces or removes files it uninstalls the service
 (`service-hooks.nsh`), and refuses with attempts in flight.
 
-The installer puts the window into `%LOCALAPPDATA%\Programs\ghorc-app`; Start menu and toasts name it
-`ghorc` (`productName`), the exe stays `ghorc-app.exe` (`ghorc.exe` is the CLI). An uninstall removes
-the files, the shortcut, the autostart entry and the WebView2 profile; an update keeps the last two.
+The installer is for all users and puts everything into `C:\Program Files\ghorc`; Start menu and toasts name
+it `ghorc` (`productName`), the exe stays `ghorc-app.exe` (`ghorc.exe` is the CLI). It removes the `Run` entry
+of older versions and leaves their directory in AppData alone. An uninstall removes the files, the shortcut and
+the profile of an older window; the state directory stays.

@@ -15,9 +15,25 @@ pub fn get(key: &str) -> String {
     PARSED[key].as_str().unwrap_or(key).to_string()
 }
 
-pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
+/// Whether the display language of Windows is Russian.
+fn russian() -> bool {
     // The primary language of a LANGID is its low 10 bits; 0x19 is Russian.
-    let russian = unsafe { GetUserDefaultUILanguage() } & 0x3ff == 0x19;
+    (unsafe { GetUserDefaultUILanguage() } & 0x3ff) == 0x19
+}
+
+/// The string for `key` in the display language, for what is shown before there is a page.
+pub fn shown(key: &str) -> String {
+    let table = if russian() {
+        include_str!("../ui/strings.ru.json")
+    } else {
+        EN
+    };
+    let table: serde_json::Value = serde_json::from_str(table).unwrap_or_default();
+    table[key].as_str().unwrap_or(key).to_string()
+}
+
+pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
+    let russian = russian();
     tauri::plugin::Builder::new("strings")
         .js_init_script(format!(
             "window.GHORC_STRINGS = {{ru: {}, en: {EN}}}; window.GHORC_OS_LANG = \"{}\";",

@@ -10,6 +10,8 @@ mod strings;
 mod update;
 mod watch;
 
+use std::os::windows::process::CommandExt;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,8 +21,10 @@ use tauri::{
 };
 
 use watch::{Action, Watch};
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW};
 
-/// Start without showing the window (the autostart entry).
+/// Start without showing the window (the task at logon).
 const TRAY: &str = "--tray";
 /// Set to journal every `rpc`, not only the changes (measurements).
 const TRACE: &str = "GHORC_APP_TRACE";
@@ -58,7 +62,10 @@ async fn copy_plain(window: WebviewWindow, text: String) -> Result<(), String> {
 
 /// The one window, as tauri.conf.json describes it; at start and when the watchdog replaces it.
 fn build_window(app: &AppHandle, visible: bool, focused: bool) -> tauri::Result<WebviewWindow> {
+    // The profile of the browser is in the state directory, where only an administrator writes.
+    let profile = log::home().expect("checked in main").join("webview2");
     WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+        .data_directory(profile)
         .visible(visible)
         .focused(focused)
         .build()
@@ -121,7 +128,61 @@ fn watchdog(app: AppHandle, watch: Arc<Watch>) {
     });
 }
 
+/// The line "the window needs administrator rights" in a box: there is no page to say it.
+fn say_needs_admin() {
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (text, title) = (wide(&strings::shown("window.needsAdmin")), wide("ghorc"));
+    // SAFETY: NUL-terminated texts and no owner window.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONWARNING,
+        )
+    };
+}
+
+/// A start without elevation (the Start menu) runs the task of `ghorc install`, which has it.
+fn hand_over() {
+    let schtasks = ghorc::elev::system_root().join(r"System32\schtasks.exe");
+    let run = Command::new(schtasks)
+        .args(["/run", "/tn", "ghorc-window"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    if !run.is_ok_and(|s| s.success()) {
+        say_needs_admin();
+    }
+}
+
 fn main() {
+    // WebView2 takes its folder, its browser and its flags from `WEBVIEW2_*` too, and a part of the
+    // environment of a task comes from HKCU, which a process without elevation writes.
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_uppercase()
+            .starts_with("WEBVIEW2_")
+        {
+            // SAFETY: no other thread has started yet.
+            unsafe { std::env::remove_var(name) };
+        }
+    }
+    if !ghorc::elev::elevated() {
+        hand_over();
+        return;
+    }
+    // What the window makes is owned by Administrators; the state directory must be the one that
+    // `install` made, or the browser would get a folder that is open to writing.
+    let _ = ghorc::elev::own_as_administrators();
+    let ready = log::home().is_some_and(|home| {
+        home.parent()
+            .is_some_and(|root| ghorc::daemon::acl::check_default_home(root, &home).is_ok())
+    });
+    if !ready {
+        say_needs_admin();
+        return;
+    }
     log::panic_hook();
     let watch = Arc::new(Watch::new(Instant::now()));
     tauri::Builder::default()
@@ -133,14 +194,6 @@ fn main() {
         }))
         .plugin(strings::plugin())
         .plugin(tauri_plugin_notification::init())
-        // Its own name: the uninstaller of the template removes the `Run` value of `productName` also
-        // when it runs before a reinstall, and this one must stay then (installer-hooks.nsh).
-        .plugin(
-            tauri_plugin_autostart::Builder::new()
-                .app_name("ghorc-app")
-                .args([TRAY])
-                .build(),
-        )
         .plugin(tauri_plugin_process::init())
         .manage(watch.clone())
         .invoke_handler(tauri::generate_handler![rpc, copy_plain, update::update])

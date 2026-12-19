@@ -1,5 +1,5 @@
 //! The modules of the window that need no running window. The service is a stand-in on a pipe of its
-//! own, never the real one; nothing here touches the clipboard or `GHORC_HOME`.
+//! own, never the real one; nothing here touches the clipboard or the state directory.
 #![allow(dead_code)]
 
 #[path = "../src/bridge.rs"]
@@ -233,6 +233,15 @@ fn a_machine_that_slept_does_not_reload_the_page() {
     let watch = Watch::new(start);
     let woke = start + Duration::from_secs(3600);
     assert_eq!(watch.check(woke), Action::Wait);
+}
+
+/// The window runs with the highest rights: its home is the service's, not the one of the profile.
+#[test]
+fn the_home_of_the_window_is_that_of_the_service() {
+    let home = log::home().expect("home");
+    assert_eq!(home, ghorc::elev::default_home().expect("default home"));
+    let profile = std::env::var("LOCALAPPDATA").expect("LOCALAPPDATA");
+    assert!(!home.starts_with(profile), "{}", home.display());
 }
 
 #[test]

@@ -62,6 +62,8 @@ fn call(pipe: &str, method: String, args: Value) -> Result<Value, Value> {
         call_with(pipe, &frame, CONNECT_WAIT, REPLY_WAIT).map_err(|error| match error {
             CallError::NoDaemon => json!({"code": "no_daemon"}),
             CallError::Busy => json!({"code": "busy"}),
+            // The window is elevated, so only a pipe of another account refuses it.
+            CallError::Denied => lost(CallError::Denied.to_string()),
             CallError::Lost(why) => lost(why),
         })?;
     serde_json::from_slice(&answer).map_err(|e| lost(e.to_string()))

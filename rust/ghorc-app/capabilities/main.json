@@ -1,6 +1,6 @@
 {
   "identifier": "main",
-  "description": "The one window: tray, menu, toasts, autostart, exit and the update from JS; nothing else.",
+  "description": "The one window: tray, menu, toasts, exit and the update from JS; nothing else.",
   "windows": ["main"],
   "permissions": [
     "allow-rpc",
@@ -20,9 +20,6 @@
     "notification:allow-notify",
     "notification:allow-register-action-types",
     "notification:allow-register-listener",
-    "autostart:allow-enable",
-    "autostart:allow-disable",
-    "autostart:allow-is-enabled",
     "process:allow-exit"
   ]
 }
