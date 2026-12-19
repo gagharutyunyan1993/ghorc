@@ -57,7 +57,7 @@ mode and never escapes. **Soft**: everything else.
 | context-guard (`context`) | subagent and worker-profile confinement, writes into `<tmp>/workers/` and the escape counters, a cancelled worker | handoff mode (new agents, edits, push guard), the handoff Stop block |
 | capacity-guard (`capacity`) | none | the Stop block |
 | git-guard (`git`) | `--no-verify` and `git commit -n`, force push, push to a protected branch or without an explicit remote and branch, writing `core.hooksPath`, aliases or includes | none (`guards.git.mode` changes nothing) |
-| ci-retry-guard (`ciRetry`) | `ciRetry.hardCap` | a restart without a reason file |
+| ci-retry-guard (`ciRetry`) | `ciRetry.hardCap` (lifted for one restart only by the owner's permission) | a restart without a reason file |
 | tabs-guard (`tabs`) | a worker start without its role, raw terminal spawns, the worker profile and clone rules, text sent to a tab on a dialog, commands the guard cannot read | names, limits, workspace, focus and `--cwd` rules, model, effort and permission arguments, dev commands, the Stop block |
 | comment-guard (`comment`) | none | the tone rules |
 | report-check (`reportCheck`) | none | the report contract (sent back once, so the escape is never reached) |
@@ -752,17 +752,35 @@ share one ledger. With `n` = ledger lines without `infra` in the last `ciRetry.w
   was modified within the last 30 minutes and after the last recorded restart (so each extra restart needs a new
   write); otherwise denied with the instruction to write there what failed, the error signature (the failing log line,
   quoted) and why a retry and not a fix;
-- `n >= hardCap`: denied even with a reason file; the reason says to stop and report to the owner, and when the window
-  frees the next restart.
+- `n >= hardCap`: denied even with a reason file, unless the owner gate below lets one restart through; the reason says
+  to stop and report to the owner, and when the window frees the next restart.
+
+**The owner gate at the hard cap.** Before it denies, the guard runs
+`ghorc gate take --project <P> --gate ci-retry --subject <S>` (ghorc service 2.3.2 or later). Exit 0 means the owner
+allowed this and it is now used: the restart passes and its ledger line carries `gate: "ci-retry"` and `subject` (it
+counts). Any other result denies: exit 1 (not asked, open, refused, expired or used), exit 2 (the service could not
+answer), no program, or no answer within 8 s (the hook's own timeout is 20 s). The deny prints the `ghorc gate ask`
+command to run, with a `--reason` to fill in. The owner taps the allow-once button in Telegram, the session runs the
+same restart again: one permission, one restart, 30 minutes. `guards.ciRetry.mode` and the escape do not apply.
+- `<P>` is the folder name of the main git checkout (also from a worktree), the name the service knows the project by.
+- `<S>` is `job <id>`, `pipeline <id>` or `run <id>` (a GitHub run) when the call names exactly one id, else `any`.
+- The permission is used only for a restart that is the only command on the line and starts with `glab` or `gh`
+  (a leading `cd <dir> &&`, a trailing `2>&1` and a pipe into `head`, `tail` or `cat` are allowed), or for an MCP call.
+  A chain, loop, variable or wrapper is denied without a `gate take`.
+- The program is `%ProgramFiles%\ghorc\ghorc.exe` on Windows when it exists, else the first `ghorc` in an absolute
+  `PATH` entry. No project key changes it. It needs an elevated terminal.
 
 **Limits.** The count is of permissions given, not of runs: a restart the owner then rejects in a permission prompt,
-or one that fails to start, still counts. The ledger and the reason file are plain files: nothing protects them, so a
+or one that fails to start, still counts, and a permission of the owner it took is used up. The owner gate is not an
+access control either: a session that can change the hook's environment (`PATH`) or the service's files, or that raises
+`ciRetry.hardCap` or sets `ciRetry.enabled` to `false` in `.claude/ghorc.json`, is not held by it. The ledger and the reason file are plain files: nothing protects them, so a
 session can edit or delete the ledger to reset the count; the guard is a speed bump against blind retries, not an
 access control. Scripts that restart CI, the web UI and other tools are not seen. `.claude/ghorc-out/` is in the git
 exclude that `/ghorc:setup` (item `exclude`) writes.
 
 **Failure behavior.** Any internal error allows the call; a ledger that cannot be read counts as empty, a line that
-cannot be parsed is skipped, and a restart that cannot be recorded is still allowed. Every deny goes to the denial log.
+cannot be parsed is skipped, and a restart that cannot be recorded is still allowed. The exception is the owner gate at
+the hard cap: whatever goes wrong with `gate take` denies. Every deny goes to the denial log.
 
 ## ledger.cjs
 

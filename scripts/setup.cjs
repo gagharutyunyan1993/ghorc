@@ -97,7 +97,6 @@ function denyRuleList(branches, root) {
     'Edit(~/.claude/settings.json)',
     // the installed plugins, ghorc's own hook scripts among them; Claude Code checks edits against Edit() rules only
     'Edit(~/.claude/plugins/**)',
-    'Write(~/.claude/plugins/**)',
   ];
 }
 // The settings file of a scope; userFile is the user's settings.json of this run.
@@ -1337,6 +1336,10 @@ function apply(cwd, ids, opts = {}) {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, JSON.stringify(settings, null, 2) + '\n');
       diff.push(`+ ${file}: permissions.deny, ${it.proposed.length} rule(s):\n${it.proposed.map((r) => `+   ${r}`).join('\n')}`);
+      // the `//` forms of the main checkout: absolute paths of this machine in a file that is usually committed
+      if (opts.scope === 'project' && it.proposed.some((r) => r.includes('(//'))) {
+        diff.push(`warning: the rules with // paths put a path of this machine into ${file}; check it before you commit the file`);
+      }
       continue;
     }
     if (it.id === 'heavy') {
@@ -1604,6 +1607,7 @@ if (require.main === module) {
     if (dr && dr.proposed.length) {
       console.log('proposed permissions.deny rules (the hard rules; written only by --apply denyRules --scope <project|local|user>):');
       for (const r of dr.proposed) console.log(`  ${r}`);
+      if (dr.proposed.includes('Edit(~/.claude/plugins/**)')) console.log("note: Edit(~/.claude/plugins/**) also blocks the owner's own work on a local plugin in that folder");
     }
     console.log(`info: handoff.candidatePermissionArgs is ${c.candidatePermissionArgsSet ? 'set' : 'not set'} (it can bypass permission prompts; written only by --apply permissions --mode <m>)`);
     console.log(`statusline: ${c.statusLineState}`);

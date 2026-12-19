@@ -308,11 +308,14 @@ test('setup denyRules: proposed by --check, written only when named with a scope
   assert.equal(found.ok, false);
   assert.equal(found.warn, true);
   assert.equal(found.owner, true);
-  for (const rule of ['Read(data/**)', 'Bash(git commit *--no-verify*)', 'Bash(git push *--no-verify*)', 'PowerShell(git commit -n *)', 'Edit(~/.claude/plugins/**)', 'Write(~/.claude/plugins/**)', 'Bash(claude -p *)','PowerShell(git push *--force*)', 'Bash(git push * main)', 'Bash(git push * *:master)', 'Edit(.claude/settings.json)']) {
+  for (const rule of ['Read(data/**)', 'Bash(git commit *--no-verify*)', 'Bash(git push *--no-verify*)', 'PowerShell(git commit -n *)', 'Edit(~/.claude/plugins/**)', 'Bash(claude -p *)','PowerShell(git push *--force*)', 'Bash(git push * main)', 'Bash(git push * *:master)', 'Edit(.claude/settings.json)']) {
     assert.ok(found.proposed.includes(rule), rule);
   }
   assert.ok(!found.proposed.includes('Read(.env*)'), 'present already');
-  assert.match(setup(home, proj, ['--check']).out, /proposed permissions\.deny rules/);
+  assert.ok(!found.proposed.some((r) => r.startsWith('Write(')), 'a Write rule matches no call');
+  const shown = setup(home, proj, ['--check']).out;
+  assert.match(shown, /proposed permissions\.deny rules/);
+  assert.match(shown, /also blocks the owner's own work on a local plugin/);
 
   assert.equal(setup(home, proj, ['--apply', 'all']).code, 0);
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), before, 'all never writes deny rules');
@@ -325,10 +328,19 @@ test('setup denyRules: proposed by --check, written only when named with a scope
   const done = setup(home, proj, ['--apply', 'denyRules', '--scope', 'project']);
   assert.equal(done.code, 0, done.out);
   assert.match(done.out, /backup: /);
+  assert.match(done.out, /^warning: .*a path of this machine/m);
   const after = JSON.parse(fs.readFileSync(file, 'utf8'));
   assert.deepEqual(after.permissions.allow, ['Bash(ls)']);
   assert.deepEqual(after.permissions.deny, [...before.permissions.deny, ...found.proposed]);
   assert.equal(denyItem(home, proj).ok, true);
+});
+
+test('setup denyRules: only the project scope warns about machine paths', () => {
+  const home = freshTmp();
+  const proj = tmpProject();
+  const r = setup(home, proj, ['--apply', 'denyRules', '--scope', 'local']);
+  assert.equal(r.code, 0, r.out);
+  assert.doesNotMatch(r.out, /a path of this machine/);
 });
 
 test('setup denyRules: absolute forms of the project root next to the bare ones, Windows and POSIX', () => {
@@ -338,7 +350,7 @@ test('setup denyRules: absolute forms of the project root next to the bare ones,
     for (const rule of [
       'Read(.env*)', 'Read(data/**)', 'Edit(.claude/settings.json)', 'Edit(.claude/hooks/**)',
       `Read(${abs}/**/.env*)`, `Read(${abs}/**/data/**)`, `Edit(${abs}/.claude/settings.json)`, `Edit(${abs}/.claude/hooks/**)`,
-      `Edit(${abs}/.git/config)`, 'Edit(~/.claude/settings.json)', 'Edit(~/.claude/plugins/**)', 'Write(~/.claude/plugins/**)',
+      `Edit(${abs}/.git/config)`, 'Edit(~/.claude/settings.json)', 'Edit(~/.claude/plugins/**)',
     ]) assert.ok(rules.includes(rule), `${root}: ${rule}`);
   }
 });

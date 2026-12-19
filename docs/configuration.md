@@ -519,7 +519,9 @@ is denied (report to the owner). `windowHours` (24, above 0 and at most 720): th
 restart needs `<project root>/.claude/ghorc-out/ci-retry-reason.md` written within 30 minutes and after the last
 restart. `infraMax` (6, 0..6: it can be lowered, not raised): restarts of an infrastructure failure in the window that
 are not counted (an `infra:` line in the reason file, once per job or pipeline id; [hooks.md](hooks.md#ci-retry-guardcjs)).
-The ledger is not protected from edits.
+At the hard cap the owner can allow one restart from the phone through the ghorc service (`ghorc gate ask`, then the
+allow-once button in Telegram; the guard uses it with `ghorc gate take`); no key here changes which program runs
+([hooks.md](hooks.md#ci-retry-guardcjs)). The ledger is not protected from edits.
 
 ### methods
 The decision methods and the red-team critic that ship with ghorc: the skill `ghorc:methodology-driven-thinking`, `/ghorc:method`,

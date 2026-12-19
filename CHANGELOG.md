@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.1.9
+
+### Added
+- `ci-retry-guard`: at the hard cap the owner can allow one restart from the phone. The guard runs `ghorc gate take
+  --gate ci-retry` (ghorc service 2.3.2 or later, elevated terminal) and passes on exit 0 alone; the deny prints the
+  `ghorc gate ask` command to run. The permission covers one restart that is the only command on the line, and the ledger
+  line names the gate. Without the service the cap denies as before.
+
+### Changed
+- The `ci-retry-guard` hook timeout is 20 s (was 5 s), above the 8 s the `gate take` call may take.
+- `/ghorc:setup` `--apply denyRules --scope project` warns that the `//` rules put a path of this machine into the file,
+  and `--check` says that `Edit(~/.claude/plugins/**)` also blocks the owner's own work on a local plugin.
+
+### Removed
+- `denyRules` no longer proposes `Write(~/.claude/plugins/**)`: a `Write` rule matches no call. An entry written by 1.1.8
+  may be deleted.
+
 ## 1.1.8 - 2026-12-19
 
 ### Added

@@ -5,21 +5,28 @@
 // after the last restart); from ciRetry.hardCap restarts every restart is denied. A restart of a failed runner or other
 // CI infrastructure (an `infra:` line in the reason file, see infraTarget/infraSignature) is not counted, once per id and at
 // most ciRetry.infraMax per window.
+// At the hard cap only the owner's one-time permission lets a restart through: `ghorc gate take` of the ghorc service
+// (protocol 4.19), which only the owner's answer in Telegram can grant. Anything but exit 0 of that call denies.
 // Modes (lib/guard.cjs): the hard cap is hard (paid CI minutes); the needs-a-reason refusal is soft and follows
 // guards.ciRetry.mode with the escape. A restart that is let through that way is recorded in the ledger like any other.
 // The ledger is a plain file: nothing protects it from being edited or deleted (docs/hooks.md).
 const fs = require('node:fs');
 const path = require('node:path');
+const cp = require('node:child_process'); // called as cp.execFileSync so tests can stub it
 const { deny, run } = require('./lib/hook-io.cjs');
 const { load, optedIn } = require('./lib/config.cjs');
 const { matches } = require('./lib/cmd.cjs');
-const { projectRoot } = require('./lib/root.cjs');
+const { projectRoot, gitCommonRoot } = require('./lib/root.cjs');
 const { refuse } = require('./lib/guard.cjs');
 
 const LEDGER_REL = path.join('.claude', 'ghorc-out', 'ci-retry-ledger.jsonl');
 const REASON_REL = path.join('.claude', 'ghorc-out', 'ci-retry-reason.md');
 const REASON_FRESH_MS = 30 * 60 * 1000;
 const INFRA_CEILING = 6; // ciRetry.infraMax may lower it, never raise it
+const GATE = 'ci-retry';
+const GATE_TIMEOUT_MS = 8000; // below the hook timeout in hooks.json: a hook killed by its timeout denies nothing
+// the label of the service's Telegram button, escaped: tracked files carry no Cyrillic
+const ALLOW_BUTTON = '\u00ab\u0420\u0430\u0437\u0440\u0435\u0448\u0438\u0442\u044c \u043e\u0434\u0438\u043d \u0440\u0430\u0437\u00bb';
 const DEFAULTS = { freeRetries: 1, hardCap: 3, windowHours: 24, infraMax: INFRA_CEILING };
 // GitLab failure_reason words of an infrastructure failure; script_failure is a code failure and never one of them.
 const INFRA_REASONS = new Set([
@@ -48,7 +55,9 @@ if (process.argv.includes('--help')) {
       'the first ciRetry.freeRetries (1) restarts are allowed; after that a restart is allowed only when ' +
       '<project root>/.claude/ghorc-out/ci-retry-reason.md was written within the last 30 minutes and after the last restart ' +
       '(what failed, the error signature, why a retry and not a fix); from ciRetry.hardCap (3) restarts every restart is denied ' +
-      '(report to the owner). ' +
+      '(report to the owner) unless `ghorc gate take --project <main checkout folder> --gate ci-retry --subject <job|pipeline|run ' +
+      'id, or any>` exits 0: the owner\'s one-time permission from Telegram, asked with `ghorc gate ask`, for one restart ' +
+      'that is the only command on the line. ' +
       'A restart of an infrastructure failure is not counted: the fresh reason file has a line `infra: <signature> job <id>` or ' +
       '`infra: <signature> pipeline <id>` with the id the command restarts, where the signature is a GitLab failure_reason (' +
       [...INFRA_REASONS].join(', ') +
@@ -214,13 +223,61 @@ function infraExempt(input, entries, reasonFile, now, infraMax) {
   return signature === null ? null : { infra: true, kind: 'infra', signature: signature.slice(0, 200), target: target.target, id: target.id };
 }
 
-function record(file, input, reason, infra) {
+// The words of a shell call that is one glab or gh command alone, or null. One permission of the owner covers one restart,
+// so a chain, a loop or a wrapper never takes it. An MCP call is always one.
+function soleRestart(input) {
+  if (!/^(?:Bash|PowerShell)$/.test(String(input.tool_name))) return [];
+  const words = soleWords((input.tool_input || {}).command);
+  return words && /^(?:\S*[\\/])?(?:glab|gh)(?:\.exe)?$/i.test(words[0]) ? words : null;
+}
+
+// The subject of the owner gate: the one thing the call restarts (`job <id>`, `pipeline <id>`, `run <id>` of GitHub), else
+// `any`. The same text goes to `gate take` and into the `gate ask` command of the refusal.
+function gateSubject(input, words) {
+  const t = infraTarget(input);
+  if (t) return `${t.target === 'pipeline' && /gh(?:\.exe)?$/i.test(words[0] || '') ? 'run' : t.target} ${t.id}`;
+  const run = /^mcp__/.test(String(input.tool_name)) ? digits((input.tool_input || {}).run_id) : null;
+  return run === null ? 'any' : `run ${run}`;
+}
+
+// The ghorc program: the installed one in the admin-only folder on Windows, else the first one on PATH. PATH is searched
+// here and relative entries are skipped, so a file planted in the current directory is never run. No project key changes it.
+function gateProgram() {
+  const win = process.platform === 'win32';
+  const name = win ? 'ghorc.exe' : 'ghorc';
+  const dirs = String(process.env.PATH || '')
+    .split(path.delimiter)
+    .map((d) => d.replace(/^"(.*)"$/, '$1'))
+    .filter((d) => path.isAbsolute(d));
+  if (win && process.env.ProgramFiles) dirs.unshift(path.join(process.env.ProgramFiles, 'ghorc'));
+  return dirs.map((d) => path.join(d, name)).find((f) => fs.existsSync(f) && fs.statSync(f).isFile()) || null;
+}
+
+// Uses the owner's permission. ok only on exit 0; answered: the service said no (exit 1); else it could not be judged.
+function gateTake(project, subject) {
+  const short = (v) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+  try {
+    const program = gateProgram();
+    if (!program) return { ok: false, answered: false, line: 'no ghorc program found' };
+    const args = ['gate', 'take', '--project', project, '--gate', GATE, '--subject', subject];
+    cp.execFileSync(program, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: GATE_TIMEOUT_MS, windowsHide: true });
+    return { ok: true };
+  } catch (e) {
+    const answered = e.status === 1;
+    return { ok: false, answered, line: short(answered ? e.stdout : e.stderr || e.stdout || e.code || e.message) };
+  }
+}
+
+// One argument of the printed command, literal in the shell of the call.
+const quoted = (s, powershell) => (/^[\w.-]+$/.test(s) ? s : `'${s.replace(/'/g, powershell ? "''" : "'\\''")}'`);
+
+function record(file, input, reason, extra) {
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const command = input.tool_input && typeof input.tool_input.command === 'string' ? input.tool_input.command : input.tool_name;
     const line = { ts: new Date().toISOString(), command: String(command).replace(/\s+/g, ' ').slice(0, 300), session: input.session_id || null, tool: input.tool_name };
     if (reason) line.reason = true;
-    fs.appendFileSync(file, JSON.stringify({ ...line, ...(infra || {}) }) + '\n');
+    fs.appendFileSync(file, JSON.stringify({ ...line, ...(extra || {}) }) + '\n');
   } catch {
     /* fail open: the restart is allowed even when it cannot be recorded */
   }
@@ -263,9 +320,28 @@ if (require.main === module) {
 
     if (n >= lim.hardCap) {
       const frees = new Date(times[n - lim.hardCap] + windowMs).toISOString();
+      const capped =
+        `${head} The hard cap is reached: do not restart again without the owner's permission. Report to the owner what failed ` +
+        `and the error signature, and fix the cause instead. The window frees a restart at ${frees}. ${exception}`;
+      const words = soleRestart(input);
+      if (!words) {
+        return deny(
+          `${capped} A permission of the owner covers one restart and is used only when the restart is the only command on ` +
+            'the line, starting with glab or gh (no chain, loop, variable or wrapper): run it that way to see how to ask.',
+        );
+      }
+      const project = path.basename(gitCommonRoot(root) || root); // the service's name of a project, also from a worktree
+      const subject = gateSubject(input, words);
+      const take = gateTake(project, subject);
+      if (take.ok) return record(ledger, input, false, { gate: GATE, subject });
+      const ps = input.tool_name === 'PowerShell';
+      const ask = `ghorc gate ask --project ${quoted(project, ps)} --gate ${GATE} --subject ${quoted(subject, ps)} --reason "<what failed, error signature>"`;
+      const why = take.answered
+        ? `Not allowed now: ${take.line}`
+        : `The service could not answer (it needs the ghorc service and an elevated terminal): ${take.line}`;
       return deny(
-        `${head} The hard cap is reached: do not restart again. Report to the owner what failed and the error signature, and fix ` +
-          `the cause instead. The window frees a restart at ${frees}. ${exception}`,
+        `${capped} The owner can allow one restart from the phone: run \`${ask}\`; the owner taps ${ALLOW_BUTTON} in ` +
+          `Telegram; then run the same restart again; one restart, 30 minutes; you cannot grant it yourself. ${why}`,
       );
     }
     if (n < lim.freeRetries) return record(ledger, input, false);
