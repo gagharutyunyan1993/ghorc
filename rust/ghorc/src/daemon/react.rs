@@ -54,6 +54,11 @@ fn run_id(branch: &str, sha: &str, failed: u32) -> String {
     format!("review:{}{tail}", &branch[..end])
 }
 
+/// The name of the runs of `review_cmd` of a branch in a storm of starts (section 4.13).
+fn storm_name(head: &HeadRow) -> String {
+    format!("{}/review:{}", head.project, head.branch)
+}
+
 /// `reactions.review_cmd` of the project of `cwd`, and the root of that project. In a linked
 /// worktree only the file of the main checkout counts: a branch does not choose its own review.
 fn review_cmd(cwd: &str) -> Option<(PathBuf, Vec<String>)> {
@@ -207,6 +212,12 @@ impl<S: Store, E: Executor> Core<S, E> {
             let mut head = was.clone();
             if let Some(run_id) = head.run_id.clone() {
                 let run = self.store.run(&head.project, &run_id)?;
+                if let Some(run) = run.as_ref()
+                    && matches!(run.rec.outcome, Some(Outcome::StartFailed { .. }))
+                {
+                    let (name, at) = (storm_name(&head), run.finished_ms.unwrap_or(now));
+                    self.edit_holds(|h| h.storm.hit(&name, &run_id, at))?;
+                }
                 match run.map(|r| (r.rec.state, r.rec.outcome)) {
                     Some((RunState::Finished, Some(Outcome::Succeeded))) => {
                         head.run_id = None;
@@ -277,6 +288,10 @@ impl<S: Store, E: Executor> Core<S, E> {
             "{sha}" => head.sha.clone(),
             _ => a,
         });
+        let storm = self.store.holds()?.storm;
+        if storm.blocked.contains_key(&storm_name(head)) {
+            return Ok(());
+        }
         let run_id = run_id(&head.branch, &head.sha, head.attempts);
         let req = RunRequest {
             project: head.project.clone(),
@@ -292,6 +307,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             silence_s: None,
             slot: None,
             priority: None,
+            // A review is a claude: it waits while the subscription is at its limit.
+            uses: vec![USES_CLAUDE.to_string()],
         };
         let raw = serde_json::to_value(&req)?;
         match self.submit(now, req, &raw) {
@@ -442,6 +459,18 @@ pub(super) mod tests {
             (&shown["check"], &shown["id"]),
             (&"unit".into(), &first.id.into())
         );
+    }
+
+    /// Keys are off for a herdr that nobody has verified; the lines still go.
+    #[test]
+    fn an_unverified_herdr_still_gets_the_line() {
+        let (core, fake) = (memory(), pane("idle"));
+        (core.lock().unwrap())
+            .herdr_version(Some("0.9.6".into()))
+            .unwrap();
+        fact(&core, T0, ci(A, "failed", "unit"));
+        round(&core, &fake, T0 + SEC);
+        assert_eq!(lines(&fake).len(), 1);
     }
 
     #[test]
@@ -621,6 +650,7 @@ pub(super) mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].run_id, first);
         assert_eq!(got[0].cmd, ["echo", "t50", A, "x{sha}"]);
+        assert_eq!(got[0].uses, [USES_CLAUDE]);
         assert_eq!(got[0].cwd, dir.display().to_string());
         assert_eq!(head(&core).review, ReviewState::Running);
 
@@ -660,6 +690,41 @@ pub(super) mod tests {
         verdict.kind = FactKind::Review;
         fact(&core, now + 12 * MIN, verdict);
         assert_eq!(head(&core).review, ReviewState::ChangesRequested);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Three starts that did not happen are a storm: the next head gets no run (section 4.13).
+    #[test]
+    fn a_review_that_cannot_start_three_times_is_a_storm() {
+        let (dir, core) = project("storm");
+        let fake = pane("working");
+        fact(&core, T0, ci(A, "passed", "unit"));
+        done(&core, T0, "r.md");
+        let mut now = T0 + 2 * MIN;
+        for _ in 0..3 {
+            round(&core, &fake, now);
+            let id = runs(&core).last().unwrap().run_id.clone();
+            let outcome = Outcome::StartFailed {
+                code: StartFailure::CreateFailed,
+                message: "no".into(),
+            };
+            (core.lock().unwrap())
+                .finish("vids", &id, now, outcome)
+                .unwrap();
+            round(&core, &fake, now);
+            now += 2 * MIN;
+        }
+        assert_eq!(runs(&core).len(), 3);
+        fact(&core, now, ci(B, "passed", "unit"));
+        done(&core, now, "r2.md");
+        round(&core, &fake, now + 2 * MIN);
+        round(&core, &fake, now + 4 * MIN);
+        assert_eq!(runs(&core).len(), 3, "a run of a storm");
+        let alarms = core.lock().unwrap().store.alerts().unwrap();
+        core.lock().unwrap().tick(now + 5 * MIN).unwrap();
+        let alarms = [alarms, core.lock().unwrap().store.alerts().unwrap()].concat();
+        let storm = "spawn_storm:vids/review:t50";
+        assert!(alarms.iter().any(|a| a.id == storm), "{alarms:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

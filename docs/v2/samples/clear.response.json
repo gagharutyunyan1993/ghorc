@@ -1,0 +1,10 @@
+{
+  "proto": 1,
+  "id": "c-0023",
+  "ok": true,
+  "result": {
+    "limit": true,
+    "probe": false,
+    "storm": true
+  }
+}

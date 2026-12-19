@@ -14,6 +14,8 @@ pub mod core_watch;
 pub mod dialog;
 pub mod exec;
 mod fact;
+pub mod herdr;
+mod holds;
 pub mod host;
 pub mod limit;
 pub mod logs;
@@ -27,10 +29,13 @@ pub mod server;
 pub mod store;
 pub mod store_memory;
 pub mod store_sqlite;
+mod storm;
 pub mod svclog;
 pub mod wake;
 
 #[cfg(test)]
 mod core_tests;
+#[cfg(test)]
+mod holds_tests;
 #[cfg(test)]
 mod store_tests;

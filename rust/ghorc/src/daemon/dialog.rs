@@ -129,6 +129,15 @@ impl<S: Store, E: Executor> Core<S, E> {
             let why = format!("ttl_s must be from 1 to {EXPECT_TTL_MAX_S}");
             return Err(invalid(why, "ttl_s"));
         }
+        // A storm of starts of one title (section 4.13).
+        if self.store.holds()?.storm.blocked.contains_key(&a.title) {
+            let why = format!(
+                "a storm of starts of {}: refused until `ghorc clear --storm`",
+                clip(&a.title)
+            );
+            return Err(ErrorBody::new(ErrorCode::Conflict, why));
+        }
+        self.edit_holds(|h| h.storm.hit(&a.title, &a.pane, now))?;
         self.expects.retain(|_, e| e.kept(now));
         if self.expects.len() >= KEPT && !self.expects.contains_key(&a.pane) {
             let oldest = (self.expects.iter())
@@ -150,6 +159,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             done_ms: None,
         };
         self.expects.insert(expect.args.pane.clone(), expect);
+        // The alarm of a storm rings with this start, not with the next request.
+        self.watch_alerts(now)?;
         to_value(&ExpectResult {
             until: rfc3339(until_ms),
         })
@@ -303,10 +314,11 @@ impl<S: Store, E: Executor> Look<'_, S, E> {
             }
             return;
         }
-        let (refused, screen_act) = {
+        let (refused, may_press, screen_act) = {
             let core = self.core();
             (
                 refusal(&shot, &e.args, &core.screen),
+                core.may_press(),
                 core.screen.screen_act,
             )
         };
@@ -315,7 +327,7 @@ impl<S: Store, E: Executor> Look<'_, S, E> {
             return;
         }
         let down = !shot.on_pick;
-        if !screen_act {
+        if !may_press {
             let what = if down {
                 "press down, enter"
             } else {
@@ -323,9 +335,11 @@ impl<S: Store, E: Executor> Look<'_, S, E> {
             };
             if e.would.as_deref() != Some(what) {
                 e.would = Some(what.into());
-                (self.log)(&format!(
-                    "dialog {name} pane {pane}: screen_act is off, would {what}"
-                ));
+                let why = match screen_act {
+                    true => "herdr is not verified",
+                    false => "screen_act is off",
+                };
+                (self.log)(&format!("dialog {name} pane {pane}: {why}, would {what}"));
             }
             return;
         }
@@ -476,6 +490,16 @@ mod tests {
             let alarms = self.core.lock().unwrap().dialog_alarms(now_ms());
             alarms.into_iter().next().map(|(_, message, _)| message)
         }
+    }
+
+    #[test]
+    fn an_unverified_herdr_gets_no_key_at_a_dialog() {
+        let start = Start::trust();
+        start.with(|c| {
+            c.herdr_version(Some("0.9.6".into())).unwrap();
+        });
+        start.rounds();
+        assert!(start.fake.typed().is_empty(), "{:?}", start.fake.typed());
     }
 
     #[test]

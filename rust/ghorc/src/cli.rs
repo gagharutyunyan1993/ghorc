@@ -45,7 +45,8 @@ const USAGE: &str = "usage: ghorc <cmd> [--json] [--args FILE|-] [--project P] [
 [--after N] [--limit N] [--stream S] [--offset N] [--tail N] [--pane P --cwd D --title T \
 [--session-id ID] [--ttl S]]\n\
 cmd: hello submit get list cancel logs events heartbeat drain status session hold unhold limits set_limits \
-set_screen expect report reports wake_done fact\n\
+set_screen expect report reports wake_done fact clear\n\
+let go of what holds the service: clear [--limit [--screen]] [--probe] [--storm TITLE-OR-KEY] (the lead or the owner)\n\
 facts of a project: fact --project P --branch B --head-sha S --kind ci|review --state X \
 [--check C --url U --log-file F --owner-title T --draft] | fact show ID\n\
 reports of workers: report --state checkpoint|needs_input|stuck|blocked|done|waiting --text T | \
@@ -223,19 +224,31 @@ fn print_limits(r: &LimitsResult, stdout: &mut dyn Write) {
         let _ = writeln!(stdout, "screen_act = {}", u8::from(s.screen_act));
         let _ = writeln!(stdout, "accept_bypass = {}", u8::from(s.accept_bypass));
         let _ = writeln!(stdout, "trust_roots = {roots}");
+        let _ = writeln!(stdout, "herdr_verified = {}", s.herdr_verified.join(","));
     }
 }
 
 /// Names of `config set` that are settings of the screens, not limits.
-const SCREEN_SETTINGS: [&str; 3] = ["screen_act", "accept_bypass", "trust_roots"];
+const SCREEN_SETTINGS: [&str; 4] = [
+    "screen_act",
+    "accept_bypass",
+    "trust_roots",
+    "herdr_verified",
+];
 
-/// The value of one screen setting: `0`/`1`, or folders separated by `;` (`-`: none).
+/// The value of one screen setting: `0`/`1`, folders separated by `;` or versions of herdr
+/// separated by `,` (`-`: none).
 fn screen_value(name: &str, text: &str) -> Result<Value, String> {
-    if name == "trust_roots" {
-        let roots: Vec<&str> = (text.split(';').map(str::trim))
+    let separator = match name {
+        "trust_roots" => Some(';'),
+        "herdr_verified" => Some(','),
+        _ => None,
+    };
+    if let Some(separator) = separator {
+        let list: Vec<&str> = (text.split(separator).map(str::trim))
             .filter(|r| !r.is_empty() && *r != "-")
             .collect();
-        return Ok(json!(roots));
+        return Ok(json!(list));
     }
     match text {
         "0" => Ok(json!(false)),
@@ -292,12 +305,13 @@ fn parse_config(rest: &[String]) -> Result<Invocation, String> {
 
 /// `report`, `reports` and `wake done` are about the pane of the caller unless they name
 /// another, a session or (the last two) a project: `HERDR_PANE_ID`, else `HC_TERMINAL_ID`.
-/// `reports --take` and `wake done` carry it always: they are refused by the pane of the caller.
+/// `reports --take`, `wake done` and `clear` carry it always: they are refused by the pane of the
+/// caller.
 fn fill_pane(cmd: &str, args: &mut Map<String, Value>, var: &dyn Fn(&str) -> Option<String>) {
-    if !matches!(cmd, "report" | "reports" | "wake_done") {
+    if !matches!(cmd, "report" | "reports" | "wake_done" | "clear") {
         return;
     }
-    let leads = cmd == "wake_done" || args.get("take") == Some(&json!(true));
+    let leads = matches!(cmd, "wake_done" | "clear") || args.get("take") == Some(&json!(true));
     let named = |f: &&str| args.contains_key(*f);
     if args.contains_key("pane") || !leads && ["session_id", "project"].iter().any(named) {
         return;
@@ -344,6 +358,16 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
             flags.push(("take", json!(true)));
         } else if flag == "--draft" {
             flags.push(("draft", json!(true)));
+        // `clear` has flags of its own: `--limit` is no number there.
+        } else if cmd == "clear" && flag == "--limit" {
+            flags.push(("limit", json!(true)));
+        } else if cmd == "clear" && flag == "--probe" {
+            flags.push(("probe", json!(true)));
+        } else if cmd == "clear" && flag == "--screen" {
+            flags.push(("screen", json!(true)));
+        } else if cmd == "clear" && flag == "--storm" {
+            let name = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+            flags.push(("storm", json!(name)));
         } else if flag == "--args" {
             let path = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
             if source.replace(path.clone()).is_some() {
@@ -484,12 +508,12 @@ mod tests {
         };
         let both = env(&[("HERDR_PANE_ID", "h"), ("HC_TERMINAL_ID", "c")]);
         let hc = env(&[("HERDR_PANE_ID", ""), ("HC_TERMINAL_ID", "c")]);
-        for cmd in ["report", "reports", "wake_done"] {
+        for cmd in ["report", "reports", "wake_done", "clear"] {
             assert_eq!(filled(cmd, json!({}), &both), Some(json!("h")), "{cmd}");
             assert_eq!(filled(cmd, json!({}), &hc), Some(json!("c")), "{cmd}");
             assert_eq!(filled(cmd, json!({}), &env(&[])), None);
             for named in ["session_id", "project"] {
-                let want = (cmd == "wake_done").then(|| json!("h"));
+                let want = matches!(cmd, "wake_done" | "clear").then(|| json!("h"));
                 assert_eq!(filled(cmd, json!({ named: "x" }), &both), want, "{cmd}");
             }
         }
@@ -546,6 +570,22 @@ mod tests {
         );
         let inv = parse_ok(&["config", "set", "trust_roots", "-"]);
         assert_eq!(Value::Object(inv.args), json!({"trust_roots": []}));
+        let inv = parse_ok(&["config", "set", "herdr_verified", "0.9.5, 0.9.6"]);
+        assert_eq!(
+            (inv.cmd.as_str(), Value::Object(inv.args)),
+            ("set_screen", json!({"herdr_verified": ["0.9.5", "0.9.6"]}))
+        );
+        let mut inv = parse_ok(&[
+            "clear", "--limit", "--screen", "--probe", "--storm", "a1", "--pane", "p",
+        ]);
+        let pane = inv.args.remove("pane");
+        assert_eq!(
+            (pane, Value::Object(inv.args)),
+            (
+                Some(json!("p")),
+                json!({"limit": true, "screen": true, "probe": true, "storm": "a1"})
+            )
+        );
         assert!(parse_err(&["config", "set", "accept_bypass", "yes"]).contains("0 or 1"));
         assert!(
             parse_err(&["config", "set", "slots", "1", "screen_act", "1"]).contains("two calls")

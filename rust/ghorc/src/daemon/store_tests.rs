@@ -54,6 +54,7 @@ pub(super) fn rec(project: &str, run_id: &str) -> RunRecord {
         timeout_s: 60,
         start_within_s: None,
         silence_s: 600,
+        uses: Vec::new(),
         fingerprint: format!("fp-{run_id}"),
         state: RunState::Queued,
         wait_reason: None,
@@ -549,6 +550,7 @@ fn documents<S: Store>(make: Make<S>) {
         reported_ms: None,
         done_ms: None,
         terminal: None,
+        lost: false,
     };
     s.atomic(|s| s.put_session(&row)).unwrap();
     assert_eq!(s.session("s1").unwrap().unwrap().last_ms, 2);

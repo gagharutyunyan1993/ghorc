@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-use super::cmd::{self, AGENT_START, DEFAULT_HEAVY, heavy_slot_wrapped};
+use super::cmd::{self, AGENT_START, CLEAR, DEFAULT_HEAVY, heavy_slot_wrapped};
 use super::config::Config;
 
 /// A command as the rules see it: its distinct segments, each with its readings.
@@ -45,6 +45,14 @@ pub fn agent_start(c: &Command) -> Option<String> {
     c.readings()
         .any(|v| AGENT_START.iter().any(|re| re.at_start(v)))
         .then(|| AGENTS.to_string())
+}
+
+/// P3 for a worker session (`GHORC_ROLE=worker`): `ghorc clear` is the lead's.
+pub fn worker_clear(c: &Command) -> Option<String> {
+    c.readings().any(|v| CLEAR.at_start(v)).then(|| {
+        "a worker may not run ghorc clear: it lets go of what holds the service; ask the lead"
+            .to_string()
+    })
 }
 
 /// P4. Valid config: a subagent or a daemon attempt may not run a command that matches

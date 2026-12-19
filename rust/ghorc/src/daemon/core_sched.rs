@@ -81,6 +81,8 @@ struct Usage {
     free_mib: Option<u64>,
     /// Too many processes or slow starts (`Core::load`).
     pressed: bool,
+    /// The subscription is at its limit: a run with `uses: claude` waits.
+    limited: bool,
     /// The processor or the pools of the whole machine are full. This holds work only while
     /// some of the service's own is going, so that one run or lease can always start.
     busy: bool,
@@ -116,6 +118,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             by_project: BTreeMap::new(),
             free_mib: None,
             pressed: load.is_some_and(|l| self.crowded.get() || slow_start(&l)),
+            limited: self.subscription(now)?.is_some(),
             busy: load.is_some() && (self.busy.get() || self.swollen.get()),
         };
         let mut reserved = 0u64;
@@ -173,10 +176,13 @@ impl<S: Store, E: Executor> Core<S, E> {
         Some(l)
     }
 
-    /// Why `item` cannot start now, in the order the reasons are reported: machine slots, the
-    /// project's limit, the heavy slot, free memory (the larger of the threshold and the limit of
-    /// the item), the pressure on the machine.
+    /// Why `item` cannot start now, in the order the reasons are reported: the limit of the
+    /// subscription (a run that uses it), machine slots, the project's limit, the heavy slot, free
+    /// memory (the larger of the threshold and the limit of the item), the pressure on the machine.
     fn block(&self, item: &Item, usage: &Usage) -> Option<WaitReason> {
+        if usage.limited && matches!(item, Item::Run(r) if r.claude) {
+            return Some(WaitReason::SubscriptionLimit);
+        }
         if usage.used >= self.opts.slots {
             return Some(WaitReason::MachineSlots);
         }
@@ -291,7 +297,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         }
     }
 
-    /// Brings the state up to `now`: forgets sessions and heartbeat records past their keep
+    /// Brings the state up to `now`: watches the sessions (`observe`), forgets heartbeat records past their keep
     /// time, drops the leases of dead wrappers, expires every queued run whose `start_within_s`
     /// passed and finishes every virtual-time attempt that is due, in time order.
     /// Each change is stamped with the moment it was due, and the queue is walked at that
@@ -303,6 +309,7 @@ impl<S: Store, E: Executor> Core<S, E> {
 
     /// `advance`, and the queued runs as it left them: `tick` schedules over the same read.
     pub(super) fn advance_view(&mut self, now: u64) -> Result<Vec<QueuedRun>> {
+        self.observe(now, false)?;
         self.forget_stale(now)?;
         self.sweep_leases()?;
         loop {
@@ -359,16 +366,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             .min_by_key(|x| (x.at_ms, x.order))
     }
 
-    /// A session `lost` for SESSION_LOST_KEEP_S is gone (section 4.5), and so is a heartbeat
-    /// record with no heartbeat for ENGINE_FORGET_S (section 4.3).
+    /// A heartbeat record with no heartbeat for ENGINE_FORGET_S is gone (section 4.3).
     fn forget_stale(&mut self, now: u64) -> Result<()> {
-        let keep_ms = (defaults::SESSION_TTL_S + defaults::SESSION_LOST_KEEP_S) * 1000;
-        for s in self.store.sessions()? {
-            if now.saturating_sub(s.last_ms) > keep_ms {
-                self.store
-                    .atomic(|st| st.remove_session(&s.info.session_id))?;
-            }
-        }
         let keep_ms = defaults::ENGINE_FORGET_S * 1000;
         for e in self.store.engines()? {
             if now.saturating_sub(e.last_ms) > keep_ms {

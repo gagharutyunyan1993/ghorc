@@ -19,6 +19,7 @@ use super::check::now_ms;
 use super::core::{Core, CoreOptions, Host, MAX_PROCESSES, MAX_SPAWN_MS};
 use super::dialog;
 use super::exec;
+use super::herdr;
 use super::host::{PROBE_EVERY, SystemHost, metrics, probe_if_due, sample_cpu, session_start_ms};
 use super::notice;
 use super::nudge;
@@ -453,27 +454,36 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         std::thread::spawn(move || {
             let (mut last, mut said) = (Instant::now(), Default::default());
             let (mut looked, mut reported) = (Instant::now(), Instant::now());
+            let say = |m: &str| log.line(m);
+            // All calls of herdr share one breaker (protocol 4.13).
+            let guarded = herdr::Guarded {
+                inner: &herdr::Cli,
+                core: &core,
+                now: &now_ms,
+                log: &say,
+            };
             while !quit.load(Ordering::SeqCst) {
+                // At the start, then every 10 minutes; before any pass may press a key.
+                herdr::version_pass(&core, &herdr::Cli, now_ms(), &say);
                 std::thread::sleep(CLOCK);
                 // A starting session waits at its dialog: a look each second, while one is expected.
                 if looked.elapsed() >= EXPECT_EVERY && lock(&core).has_expects() {
                     looked = Instant::now();
                     let pause = || std::thread::sleep(EXPECT_PAUSE);
-                    dialog::pass(&core, &nudge::Cli, &pause, &|m| log.line(m));
+                    dialog::pass(&core, &guarded, &pause, &say);
                 }
-                let say = |m: &str| log.line(m);
                 let mut taken = Default::default();
                 let due = last.elapsed() >= NUDGE_EVERY;
                 if due {
                     last = Instant::now();
                     let pause = || std::thread::sleep(nudge::PAUSE);
-                    let nudged = nudge::pass(&core, &nudge::Cli, &pause, &mut said, &say);
-                    taken = notice::pass(&core, &nudge::Cli, repeat_ms, nudged, &say);
+                    let nudged = nudge::pass(&core, &guarded, &pause, &mut said, &say);
+                    taken = notice::pass(&core, &guarded, repeat_ms, nudged, &say);
                 }
                 // The filter counts in seconds; with the nudges, so that one pane gets one line.
                 if due || reported.elapsed() >= REPORT_EVERY {
                     reported = Instant::now();
-                    wake::pass(&core, &nudge::Cli, now_ms(), &mut taken, &say);
+                    wake::pass(&core, &guarded, now_ms(), &mut taken, &say);
                 }
             }
         })

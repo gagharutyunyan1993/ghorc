@@ -1,5 +1,38 @@
 # Changelog
 
+## 2.0.15 - 2026-12-19
+
+### Added
+- The subscription limit is one state per machine, `status.limit {until, kind: "subscription", source: screen|guess}`.
+  A run may say `uses: ["claude"]`: such runs and the service's review wait (`wait_reason: subscription_limit`) and
+  start after `until`. A session waiting for the reset is not reported silent and not marked lost. The service never
+  switches accounts, restarts sessions or closes panes because of the limit.
+- Quiet limit: two runs with `uses: ["claude"]` of different works end by themselves less than 10 s after their start,
+  less than 10 minutes apart, with no longer such run between them: a limit of 1 hour and the alarm
+  `subscription_limit_guess`. The service's reviews do not count.
+- Watch fuse: a pass that would mark more than half of at least 5 sessions changes nothing and raises `probe_suspect`
+  (at most once an hour). The first start over a 2.0.14 base marks long-quiet sessions as lost with no event.
+- `ghorc clear [--limit [--screen]] [--probe] [--storm NAME]`: for the lead and the owner's console only.
+- herdr: the service asks the herdr server (`herdr status server --json`) at start, every 10 minutes and when the
+  breaker closes. It presses keys on dialog and limit screens only for a verified server version (`herdr_verified`,
+  default 0.9.5); otherwise the alarm `herdr_unverified`.
+- Breaker on herdr calls: 3 broken connections in a row open it; one probe after 1 s doubling up to 60 s, at least
+  15 s apart; waiting lines are kept. The alarm `herdr_failing` once per outage after 2 minutes;
+  `status.herdr.failing_since`.
+- Start storm: `expect` with one title 3 times in 10 minutes (the same pane counts once), or a branch review that ends
+  `start_failed` 3 times in 10 minutes: the alarm `spawn_storm`; further starts are refused until
+  `ghorc clear --storm NAME`.
+- `docs/v2/troubleshooting.md`.
+
+### Changed
+- The hooks deny `ghorc clear` to workers, subagents and daemon attempts.
+- The lead skill has a line on the service's holds.
+- Rollback to 2.0.14 is safe: it does not read the `holds` table and the `uses` field, and reads the new wait reason and
+  alarm kinds as `unknown`.
+
+### Requires
+- A herdr whose `herdr status server --json` works (checked with 0.9.5).
+
 ## 2.0.14 - 2026-12-19
 
 ### Added

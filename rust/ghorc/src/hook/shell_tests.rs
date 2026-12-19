@@ -114,6 +114,8 @@ fn p3_new_and_kept_forms() {
         "ghorc reports --args t.json",
         "ghorc wake done --outcome act --reason x",
         "ghorc wake_done --args w.json",
+        "ghorc clear --probe",
+        "ghorc.exe --json clear --storm a1",
         "ghorc fact --project p --branch b --kind ci --state failed",
         "ghorc.exe fact --args f.json",
         "bash -c \"ghorc reports --take\"",
@@ -398,4 +400,14 @@ fn p3_the_screen_commands_are_the_leads() {
         assert!(denied(text, Some("a1"), &none), "subagent: {text}");
         assert!(!denied(text, None, &none), "lead: {text}");
     }
+    let worker = |k: &str| (k == "GHORC_ROLE").then(|| "worker".to_string());
+    for text in [
+        "ghorc clear --probe",
+        "ghorc.exe --json clear --limit --screen",
+        "ghorc status && ghorc cle'ar' --storm a1",
+    ] {
+        assert!(denied(text, None, &worker), "worker: {text}");
+        assert!(!denied(text, None, &none), "lead: {text}");
+    }
+    assert!(!denied("ghorc status", None, &worker));
 }

@@ -106,6 +106,10 @@ impl SqliteStore {
             "CREATE TABLE IF NOT EXISTS facts(id TEXT PRIMARY KEY, data TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS heads(id TEXT PRIMARY KEY, data TEXT NOT NULL);",
         ))?;
+        // Added in 2.0.15.
+        db(conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS holds(id TEXT PRIMARY KEY, data TEXT NOT NULL);",
+        ))?;
         crash_point();
         Ok(SqliteStore {
             conn,
@@ -320,7 +324,7 @@ impl Store for SqliteStore {
         // One `json_extract` with several paths reads the record once and answers an array.
         let sql = "SELECT project, run_id, ord, json_extract(data, '$.rec.priority', \
                    '$.rec.slot', '$.rec.wait_reason', '$.rec.limits.memory_mib', \
-                   '$.expire_at_ms', '$.rec.start_within_s') \
+                   '$.expire_at_ms', '$.rec.start_within_s', '$.rec.uses') \
                    FROM runs WHERE state = 'queued' ORDER BY ord";
         type Fields = (
             i32,
@@ -329,6 +333,7 @@ impl Store for SqliteStore {
             u64,
             Option<u64>,
             Option<u64>,
+            Option<Vec<String>>,
         );
         let mut stmt = db(self.conn.prepare_cached(sql))?;
         let rows = db(stmt.query_map([], |r| {
@@ -338,7 +343,7 @@ impl Store for SqliteStore {
         let mut out = Vec::new();
         for row in rows {
             let (project, run_id, order, fields) = db(row)?;
-            let (priority, slot, wait_reason, memory_mib, expire_at_ms, start_within_s): Fields =
+            let (priority, slot, wait_reason, memory_mib, expire_at_ms, start_within_s, uses): Fields =
                 from_json(&fields)?;
             out.push(QueuedRun {
                 project,
@@ -350,6 +355,7 @@ impl Store for SqliteStore {
                 memory_mib,
                 expire_at_ms,
                 start_within_s,
+                claude: uses.is_some_and(|u| u.iter().any(|u| u == USES_CLAUDE)),
             });
         }
         Ok(out)

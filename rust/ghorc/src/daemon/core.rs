@@ -233,6 +233,10 @@ pub struct Core<S: Store, E: Executor> {
     pub(super) started: BTreeMap<(String, String), u64>,
     /// What the watchers (`core_watch.rs`) remember between ticks.
     pub(super) watch: WatchState,
+    /// When the version of herdr was asked for last (`holds`).
+    pub(super) version_asked: Option<u64>,
+    /// Askings in a row that herdr did not answer while no version was known.
+    pub(super) version_misses: u32,
     /// Second lines of handoff nudges, by pane (`nudge`); a restart forgets them.
     pub(super) followups: BTreeMap<String, super::nudge::Followup>,
     /// Alert lines, by alert and session (`notice`); a restart forgets them.
@@ -317,6 +321,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             min_free_mib,
             started: BTreeMap::new(),
             watch: WatchState::default(),
+            version_asked: None,
+            version_misses: 0,
             followups: BTreeMap::new(),
             notices: BTreeMap::new(),
             outbox: Vec::new(),
@@ -326,6 +332,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             busy: Cell::new(false),
             swollen: Cell::new(false),
         };
+        // Before the first watch pass (section 4.12).
+        core.adopt_sessions(now_ms)?;
         core.tick(now_ms)?;
         Ok(core)
     }
@@ -387,6 +395,7 @@ impl<S: Store, E: Executor> Core<S, E> {
     /// (`watch_alerts`).
     /// The daemon calls it on every request and from its clock.
     pub fn tick(&mut self, now_ms: u64) -> Result<()> {
+        self.clamp_holds(now_ms)?;
         let queued = self.advance_view(now_ms)?;
         self.schedule_at(now_ms, false, queued)?;
         self.watch_alerts(now_ms)
@@ -491,6 +500,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             Command::WakeDone(a) => self.wake_done(now, a),
             Command::Fact(a) => self.fact(now, a),
             Command::FactShow(a) => self.fact_show(&a.id),
+            Command::Clear(a) => self.clear(now, a),
             Command::Limits(_) => self.limits(),
             Command::SetLimits(a) => self.set_limits(now, a),
             Command::SetScreen(a) => self.set_screen(a),

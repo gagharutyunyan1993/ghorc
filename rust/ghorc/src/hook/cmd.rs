@@ -1796,11 +1796,18 @@ pub(crate) static AGENT_START: LazyLock<Vec<Gated>> = LazyLock::new(|| {
         ("wtcli", format!(r"{wtcli}(?:new-tab|send-keys|kill-pane)\b")),
         ("wt", format!(r"{wt}(?:new-tab|nt|split-pane|sp)\b")),
         ("warp", r"^.*\bwarp(?:preview)?:\/\/".to_string()),
-        ("ghorc", format!(r"{ghorc}(?:submit|cancel|drain|daemon|expect|set_screen|config\s+(?:--json\s+)*set|wake|wake_done|fact\s+--|reports(?:\s+\S+)*\s+--(?:take|args))\b")),
+        ("ghorc", format!(r"{ghorc}(?:submit|cancel|drain|daemon|expect|set_screen|clear|config\s+(?:--json\s+)*set|wake|wake_done|fact\s+--|reports(?:\s+\S+)*\s+--(?:take|args))\b")),
     ]
     .into_iter()
     .map(|(word, src)| Gated { gate: Gate::word(word), src, re: Default::default() })
     .collect()
+});
+
+/// `ghorc clear`, which a worker session may not run either.
+pub(crate) static CLEAR: LazyLock<Gated> = LazyLock::new(|| Gated {
+    gate: Gate::word("ghorc"),
+    src: format!(r"{}clear\b", prog("ghorc")),
+    re: Default::default(),
 });
 
 /// P4 while the config is invalid: the 1.1.x default heavy commands (`cmd.cjs:157-167`).

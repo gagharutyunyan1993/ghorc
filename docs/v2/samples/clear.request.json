@@ -1,0 +1,11 @@
+{
+  "proto": 1,
+  "id": "c-0023",
+  "cmd": "clear",
+  "args": {
+    "limit": true,
+    "probe": false,
+    "storm": "w7-implementer",
+    "pane": "w1:p1"
+  }
+}

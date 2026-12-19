@@ -49,6 +49,10 @@ pub struct LimitRow {
     /// `BLIND_RUNS` lines in a row have not ended the limit: nothing more is typed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub spent: bool,
+    /// Its reading of the screen is the limit of the machine already (section 4.12): a row is
+    /// read once, so that an old one does not undo a newer reading or a `clear`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told: bool,
     /// The keys it would press while `screen_act` is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub would: Option<String>,
@@ -209,6 +213,7 @@ pub(super) fn new_limit(
         state: LimitState::Waiting,
         pressed: false,
         spent: source != ResetSource::Screen && runs >= BLIND_RUNS,
+        told: false,
         would: None,
     }
 }
@@ -353,16 +358,31 @@ pub(super) fn step<S: Store, E: Executor>(
         }
     };
     let hit = limit.hit_ms;
+    // The limit of the subscription, for the runs that use it: read on the screen.
+    if (menu.is_some() || limit.source == ResetSource::Screen) && !limit.told {
+        let mut core = lock();
+        // One whose reset has passed lifts no newer one.
+        if limit.until_ms > now_ms()
+            && let Err(e) = core.screen_limit(limit.until_ms)
+        {
+            (io.log)(&format!("limit of {id}: {e}"));
+        } else {
+            core.limit_set(id, hit, |l| l.told = true);
+        }
+    }
     if limit.far() || limit.spent {
         return Done::default();
     }
-    // `screen_act` is off: what it would do is logged once and stands in `status`.
+    // `screen_act` is off, or herdr is not verified: what it would do is logged once and stands
+    // in `status`.
     let would = |what: &str| {
         if limit.would.as_deref() != Some(what) {
             lock().limit_set(id, hit, |l| l.would = Some(what.to_string()));
-            (io.log)(&format!(
-                "limit of {id} pane {pane}: screen_act is off, would {what}"
-            ));
+            let why = match lock().screen.screen_act {
+                true => "herdr is not verified",
+                false => "screen_act is off",
+            };
+            (io.log)(&format!("limit of {id} pane {pane}: {why}, would {what}"));
         }
         Done::default()
     };
@@ -370,14 +390,14 @@ pub(super) fn step<S: Store, E: Executor>(
         if limit.pressed || !menu.on_pick {
             return waits("the limit menu is on the screen");
         }
-        if !screen_act {
+        if !lock().may_press() {
             return would("press enter");
         }
         if !dialog::settled(io.herdr, pane, io.pause, &menu) {
             return waits("the limit menu changed between two looks: nothing entered");
         }
         // It may have gone off during the two looks.
-        if !lock().screen.screen_act {
+        if !lock().may_press() {
             return would("press enter");
         }
         // Written before the key: a restart must not press again.
@@ -614,6 +634,44 @@ mod tests {
         // Waiting for a limit costs no nudge.
         assert_eq!(lead.row().nudges, 0);
         assert!(lead.row().info.nudged_at.is_some());
+    }
+
+    /// The limit the lead has read is the limit of the machine (section 4.12).
+    #[test]
+    fn the_limit_screen_is_the_limit_of_the_machine() {
+        let lead = Lead::new(LIMIT);
+        lead.round();
+        let holds = lead.core.lock().unwrap().store.holds().unwrap();
+        let limit = holds.limit.expect("no limit of the machine");
+        assert_eq!(
+            (limit.source, limit.until_ms),
+            (ResetSource::Screen, lead.limit().until_ms)
+        );
+    }
+
+    /// Read once: an old row does not undo a newer reading or a `clear`.
+    #[test]
+    fn a_limit_that_was_cleared_is_not_read_again_from_the_same_row() {
+        let lead = Lead::new(LIMIT);
+        lead.round();
+        (lead.core.lock().unwrap())
+            .edit_holds(|h| h.limit = None)
+            .unwrap();
+        lead.round();
+        let holds = lead.core.lock().unwrap().store.holds().unwrap();
+        assert_eq!(holds.limit, None);
+    }
+
+    #[test]
+    fn an_unverified_herdr_gets_no_key_at_the_limit() {
+        let lead = Lead::new(LIMIT);
+        (lead.core.lock().unwrap())
+            .herdr_version(Some("0.9.6".into()))
+            .unwrap();
+        lead.round();
+        lead.round();
+        assert!(lead.fake.typed().is_empty());
+        assert_eq!(lead.limit().would.as_deref(), Some("press enter"));
     }
 
     #[test]

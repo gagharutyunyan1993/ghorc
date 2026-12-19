@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::check::rfc3339;
 use super::core::{CALM_MS, CALM_RUN, Core, Executor};
+use super::holds::{OPEN_ALARM_MS, UNKNOWN};
+use super::report;
 use super::store::*;
 use crate::proto::*;
 
@@ -21,6 +23,23 @@ pub const MISSED_PERIODS: u64 = 3;
 pub const PRESSURE_ALARM_S: u64 = 62;
 /// A wait this long without a break rings too, however quick the last starts are.
 pub const RECOVER_ALARM_S: u64 = 300;
+/// From this many known sessions on, a watch pass that would mark more than half of them does
+/// nothing: it is the probe that is wrong then (protocol 4.12).
+const FUSE_KNOWN: usize = 5;
+/// The alarm of the fuse rings no more often than this.
+const SUSPECT_EVERY_MS: u64 = 3_600_000;
+
+/// A session that stands because of a usage limit: not silent and not lost. `limited`: the
+/// limit of the subscription stands.
+pub(super) fn waits_limit(row: &SessionRow, now: u64, limited: bool) -> bool {
+    let ttl_ms = defaults::SESSION_TTL_S * 1000;
+    let own = row.limit.as_ref().is_some_and(|l| {
+        matches!(l.state, LimitState::Waiting | LimitState::Resuming)
+            && now < l.until_ms.saturating_add(ttl_ms)
+    });
+    let SessionRow { info: i, .. } = row;
+    own || limited && i.status == SessionStatus::Error && i.message.as_deref() == Some("rate_limit")
+}
 
 #[derive(Default)]
 pub(super) struct WatchState {
@@ -77,6 +96,75 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 
     /// Raises what burns and is not in the table, clears what is in the table and no longer burns.
+    /// The watch pass over the sessions (section 4.5): who is lost, who is forgotten, who stopped
+    /// without a report. When that is most of them, nothing changes and `probe_suspect` rings
+    /// (section 4.12), until `clear --probe` (`apply`).
+    pub(super) fn observe(&mut self, now: u64, apply: bool) -> Result<()> {
+        let sessions = self.store.sessions()?;
+        let limited = self.subscription(now)?.is_some();
+        let ttl_ms = defaults::SESSION_TTL_S * 1000;
+        let keep_ms = ttl_ms + defaults::SESSION_LOST_KEEP_S * 1000;
+        let (mut lost, mut gone, mut silent) = (Vec::new(), Vec::new(), Vec::new());
+        let mut marked = 0;
+        for row in sessions.iter().filter(|r| !waits_limit(r, now, limited)) {
+            let quiet = now.saturating_sub(row.last_ms);
+            if quiet > keep_ms {
+                gone.push(row);
+                // The removal of one that was marked already is no news.
+                marked += usize::from(!row.lost);
+                continue;
+            }
+            let goes = quiet > ttl_ms && !row.lost;
+            if goes {
+                lost.push(row);
+            }
+            let report = report::silent_report(row, &sessions, now);
+            marked += usize::from(goes || report.is_some());
+            silent.extend(report.map(|info| (row.info.session_id.clone(), info)));
+        }
+        let suspect = sessions.len() >= FUSE_KNOWN && marked * 2 > sessions.len();
+        if suspect && !apply {
+            let message = format!(
+                "a watch pass would mark {marked} of {} sessions: nothing changed; check herdr, then `ghorc clear --probe`",
+                sessions.len()
+            );
+            return self.edit_holds(|h| h.fuse.suspect = Some(message));
+        }
+        self.edit_holds(|h| h.fuse.suspect = None)?;
+        if lost.is_empty() && gone.is_empty() && silent.is_empty() {
+            return Ok(());
+        }
+        self.store.atomic(|s| {
+            let status = SessionStatus::Lost;
+            let lost_event = |row: &SessionRow| EventBody::SessionStatus {
+                session_id: row.info.session_id.clone(),
+                status,
+            };
+            for row in &lost {
+                let mut row = (*row).clone();
+                row.lost = true;
+                s.put_session(&row)?;
+                s.emit(now, lost_event(&row))?;
+            }
+            for row in &gone {
+                if !row.lost {
+                    s.emit(now, lost_event(row))?;
+                }
+                s.remove_session(&row.info.session_id)?;
+            }
+            for (id, info) in silent {
+                // Read again: it may have just been marked lost.
+                let Some(mut row) = s.session(&id)? else {
+                    continue;
+                };
+                row.reported_ms = Some(now);
+                s.put_session(&row)?;
+                report::add(s, now, info)?;
+            }
+            Ok(())
+        })
+    }
+
     pub(super) fn watch_alerts(&mut self, now: u64) -> Result<()> {
         let have = self.store.alerts()?;
         let burning: BTreeSet<String> = have.iter().map(|a| a.id.clone()).collect();
@@ -98,7 +186,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         use AlertKind::*;
         let old = std::mem::take(&mut self.watch.seen);
         let mut seen = BTreeMap::new();
-        let mut out = Vec::new();
+        let mut out = self.wanted_of_holds(now, burning)?;
         let want = |kind, key: [Option<&str>; 2], message: String, since| {
             let mut id = vec![kind_name(kind)];
             id.extend(key.into_iter().flatten().map(String::from));
@@ -241,6 +329,75 @@ impl<S: Store, E: Executor> Core<S, E> {
             });
         }
         self.watch.seen = seen;
+        Ok(out)
+    }
+
+    /// The alarms of what holds the service back (sections 4.12 and 4.13). Writes down what it
+    /// has rung for, so that each rings once.
+    fn wanted_of_holds(&mut self, now: u64, burning: &BTreeSet<String>) -> Result<Vec<Alert>> {
+        use AlertKind::*;
+        let holds = self.store.holds()?;
+        let mut out = Vec::new();
+        let mut want = |kind, name: Option<&str>, message: String, since: u64| {
+            let mut id = kind_name(kind);
+            if let Some(name) = name {
+                id = format!("{id}:{name}");
+            }
+            out.push(Alert {
+                id,
+                kind,
+                since: rfc3339(since),
+                project: None,
+                run_id: None,
+                message,
+                notified: None,
+            });
+        };
+        let guess = |l: &super::holds::SubLimit| l.source == ResetSource::Guess && now < l.until_ms;
+        if let Some(l) = holds.limit.filter(guess) {
+            let message = format!(
+                "two runs with uses claude in a row ended within 10 s: they wait until {} (`ghorc clear --limit`)",
+                rfc3339(l.until_ms)
+            );
+            want(SubscriptionLimitGuess, None, message, now);
+        }
+        let rings = burning.contains(&kind_name(ProbeSuspect))
+            || now.saturating_sub(holds.fuse.alarmed_ms) >= SUSPECT_EVERY_MS;
+        if let Some(message) = holds.fuse.suspect.clone().filter(|_| rings) {
+            if !burning.contains(&kind_name(ProbeSuspect)) {
+                self.edit_holds(|h| h.fuse.alarmed_ms = now)?;
+            }
+            want(ProbeSuspect, None, message, now);
+        }
+        let version = holds.herdr.version.as_deref().unwrap_or_default();
+        let id = format!("{}:{version}", kind_name(HerdrUnverified));
+        let burns = burning.contains(&id);
+        if let Some(version) = self.unverified(&holds.herdr, burns) {
+            if !burns {
+                self.told_version(version)?;
+            }
+            let what = match version {
+                UNKNOWN => "the version of herdr cannot be read".to_string(),
+                _ => format!("herdr {version} is not verified"),
+            };
+            let message = format!(
+                "{what}: no key is pressed (docs/v2/troubleshooting.md, then `ghorc config set herdr_verified`)"
+            );
+            want(HerdrUnverified, Some(version), message, now);
+        }
+        // A short break rings nothing; once it rings, it burns until the breaker closes.
+        let rung = burning.contains(&kind_name(HerdrFailing));
+        let long = |at: &u64| rung || now.saturating_sub(*at) >= OPEN_ALARM_MS;
+        if let Some(since) = holds.herdr.since_ms.filter(long) {
+            let message = "herdr does not answer: the service only probes it now and then";
+            want(HerdrFailing, None, message.into(), since);
+        }
+        for (name, since) in &holds.storm.blocked {
+            let message = format!(
+                "a storm of starts of {name}: more are refused until `ghorc clear --storm {name}`"
+            );
+            want(SpawnStorm, Some(name), message, *since);
+        }
         Ok(out)
     }
 }

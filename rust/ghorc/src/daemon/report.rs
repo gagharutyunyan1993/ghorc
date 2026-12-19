@@ -74,6 +74,41 @@ pub(super) fn add<S: Store>(s: &mut S, now: u64, info: ReportInfo) -> Result<()>
     Ok(())
 }
 
+/// The `silent` report that is due for `row`: a worker that stopped `SILENT_MS` ago and has said
+/// nothing in that turn.
+pub(super) fn silent_report(
+    row: &SessionRow,
+    sessions: &[SessionRow],
+    now: u64,
+) -> Option<ReportInfo> {
+    let SessionRow { info: i, .. } = row;
+    // A tab without a name of its own has the id of its pane as its title: that is the owner's,
+    // not a worker.
+    let worker = i.title.as_deref().is_some_and(|t| {
+        let own = i.pane.as_deref() != Some(t) && row.terminal.as_deref() != Some(t);
+        own && !no_worker(t)
+    });
+    // Another session holds the pane: this one is gone, its end was not reported.
+    let taken = i.pane.is_some()
+        && (sessions.iter()).any(|o| o.info.pane == i.pane && o.last_ms > row.last_ms);
+    let quiet = row
+        .stopped_ms
+        .is_some_and(|at| now >= at.saturating_add(SILENT_MS));
+    let said = (row.reported_ms).is_some_and(|at| at >= row.prompt_ms.unwrap_or(0));
+    let project = i.project.as_ref()?;
+    if !worker || taken || !quiet || said || i.status != SessionStatus::Idle {
+        return None;
+    }
+    Some(ReportInfo {
+        session_id: i.session_id.clone(),
+        title: i.title.clone(),
+        project: project.clone(),
+        state: ReportState::Silent,
+        text: "stopped 10 min ago without a report".into(),
+        at: rfc3339(now),
+    })
+}
+
 impl<S: Store, E: Executor> Core<S, E> {
     /// The session of `--session`, or the one that holds the pane now. An hc session has no
     /// pane: its title is the id of its terminal.
@@ -119,7 +154,8 @@ impl<S: Store, E: Executor> Core<S, E> {
         let other =
             |r: &SessionRow| !(r.info.title.as_deref()).is_some_and(|t| t.starts_with(LEAD));
         if self.holder(pane)?.as_ref().is_some_and(other) {
-            let m = "only the lead takes reports and closes a wake: this session is not lead-*";
+            let m =
+                "only the lead takes reports, closes a wake and clears: this session is not lead-*";
             return Err(invalid(m, "pane"));
         }
         Ok(())
@@ -233,46 +269,6 @@ impl<S: Store, E: Executor> Core<S, E> {
             project: project.to_string(),
             ..WakeRow::default()
         }))
-    }
-
-    /// `silent` for every worker that stopped `SILENT_MS` ago and has said nothing in that turn.
-    pub(super) fn mark_silent(&mut self, now: u64) -> Result<()> {
-        let sessions = self.store.sessions()?;
-        for row in &sessions {
-            let SessionRow { info: i, .. } = row;
-            // A tab without a name of its own has the id of its pane as its title: that is the
-            // owner's, not a worker.
-            let worker = i.title.as_deref().is_some_and(|t| {
-                let own = i.pane.as_deref() != Some(t) && row.terminal.as_deref() != Some(t);
-                own && !no_worker(t)
-            });
-            // Another session holds the pane: this one is gone, its end was not reported.
-            let taken = i.pane.is_some()
-                && (sessions.iter()).any(|o| o.info.pane == i.pane && o.last_ms > row.last_ms);
-            let quiet = row
-                .stopped_ms
-                .is_some_and(|at| now >= at.saturating_add(SILENT_MS));
-            let said = (row.reported_ms).is_some_and(|at| at >= row.prompt_ms.unwrap_or(0));
-            let Some(project) = &i.project else { continue };
-            if !worker || taken || !quiet || said || i.status != SessionStatus::Idle {
-                continue;
-            }
-            let info = ReportInfo {
-                session_id: i.session_id.clone(),
-                title: i.title.clone(),
-                project: project.clone(),
-                state: ReportState::Silent,
-                text: "stopped 10 min ago without a report".into(),
-                at: rfc3339(now),
-            };
-            let mut row = row.clone();
-            row.reported_ms = Some(now);
-            self.store.atomic(|s| {
-                s.put_session(&row)?;
-                add(s, now, info)
-            })?;
-        }
-        Ok(())
     }
 
     /// Forgets the reports that are of no use any more. A taken one stays for the repeat.
@@ -545,17 +541,17 @@ pub mod tests {
                 .map(|r| r.0)
                 .collect::<Vec<_>>()
         };
-        c.mark_silent(T0 + 11 * MIN - 1).unwrap();
+        c.observe(T0 + 11 * MIN - 1, false).unwrap();
         assert!(silent(&c).is_empty());
-        c.mark_silent(T0 + 11 * MIN).unwrap();
-        c.mark_silent(T0 + 12 * MIN).unwrap();
+        c.observe(T0 + 11 * MIN, false).unwrap();
+        c.observe(T0 + 12 * MIN, false).unwrap();
         assert_eq!(silent(&c), ["s1"]);
         // A turn after that, and another stop with nothing said: silent once more.
         hook(&mut c, T0 + 20 * MIN, "s1", "a1", "UserPromptSubmit");
-        c.mark_silent(T0 + 40 * MIN).unwrap();
+        c.observe(T0 + 40 * MIN, false).unwrap();
         assert_eq!(silent(&c).len(), 1, "a working session is not silent");
         hook(&mut c, T0 + 41 * MIN, "s1", "a1", "Stop");
-        c.mark_silent(T0 + 51 * MIN).unwrap();
+        c.observe(T0 + 51 * MIN, false).unwrap();
         assert_eq!(silent(&c), ["s1", "s1"]);
     }
 
@@ -573,7 +569,7 @@ pub mod tests {
             hook_in(&mut c, T0, id, title, (pane, terminal), "UserPromptSubmit");
             hook_in(&mut c, T0 + MIN, id, title, (pane, terminal), "Stop");
         }
-        c.mark_silent(T0 + 11 * MIN).unwrap();
+        c.observe(T0 + 11 * MIN, false).unwrap();
         // Only the one with a name of its own.
         assert_eq!(stored(&c), [("s4".to_string(), ReportState::Silent)]);
     }
