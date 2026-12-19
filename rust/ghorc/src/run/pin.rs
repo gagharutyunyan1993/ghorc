@@ -297,6 +297,11 @@ mod tests {
         std::fs::rename(&exe, &exe_long).unwrap();
         let short = short_name(&long).join("tool.exe");
         if short == exe_long {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI: the volume of {} gives no short name",
+                dir.display()
+            );
             eprintln!(
                 "skipped: the volume of {} gives no short name",
                 dir.display()
