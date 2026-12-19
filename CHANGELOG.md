@@ -20,8 +20,8 @@
   result word fails with the cause `no_result`.
 - A probe taken out of the formula is closed when its run ends: its result file is removed unread. The result file
   is opened first (a link itself, never followed) and the open handle is checked. `flow` replies carry at most 200
-  items (`truncated`), and `flow journal --diff` looks through the newest 5 000 lines of the project. The limit of the subscription holds what uses
-  `claude`; time held does not count for the stage.
+  items (`truncated`), and `flow journal --diff` looks through the newest 5 000 lines of the project.
+- The limit of the subscription holds what uses `claude`; time held does not count for the stage.
 - `ghorc flow [P]`, `flow show|journal [--diff]|check`, `flow add|set|driver|mode` (the lead and the owner's console;
   `mode act` is refused until 2.3.1), `status.flow`, limit `flow` 0/1 (default 1).
 - Tables `flow_items`, `flow_steps`, `flow_journal`, `flow_cards`, `flow_claims` (the schema version stays 1: 2.2.1
