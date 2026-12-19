@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.2.1 - 2026-12-19
+
+### Added
+- The service reports the end of an attempt to the lead (`ghorc reports --take`): a headless worker started by
+  `ghorc submit` may only read and cannot run `ghorc report`. It does so for an attempt with `uses: ["claude"]` or with
+  the new field `submit.args.report` (`ghorc submit --report`): `succeeded` is `done`, any other end `blocked`,
+  `cancelled` gives no report, nor do the attempts of the service (`order:`, `review:`). The report is written with the
+  outcome, so a restart loses and doubles none.
+- Limit `run_reports` 0/1 (default 1): 0 turns these reports off.
+
+### Fixed
+- Program pinning accepts a listed program written with 8.3 short names (`C:\PROGRA~1\...`): the written path
+  is expanded to its long name before it is compared with the name the file system gives the held file. A junction
+  or a link on the way is still refused.
+
 ## 2.2.0 - 2026-12-19
 
 ### Added

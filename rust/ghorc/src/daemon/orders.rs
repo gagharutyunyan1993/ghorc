@@ -842,6 +842,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             slot: None,
             priority: None,
             uses: Vec::new(),
+            report: None,
         };
         let raw = serde_json::to_value(&req)?;
         let refused = match self.submit_pinned(now, req, &raw, Some(allowed.sha256)) {

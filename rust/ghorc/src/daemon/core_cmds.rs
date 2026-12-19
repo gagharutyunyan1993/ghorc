@@ -155,10 +155,11 @@ impl<S: Store, E: Executor> Core<S, E> {
             },
         };
         let (env, stdin) = (req.env, req.stdin);
+        let report = req.report == Some(true);
         let done = self.store.atomic(|s| {
             let done = s.submit_run(rec, env, stdin)?;
-            if matches!(done, Submit::Created) && pin.is_some() {
-                s.set_pin(&project, &run_id, pin)?;
+            if matches!(done, Submit::Created) && (pin.is_some() || report) {
+                s.set_marks(&project, &run_id, pin, report)?;
             }
             Ok(done)
         })?;
@@ -695,6 +696,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             o.orders,
             o.ladder,
             o.ladder_max,
+            o.run_reports,
         ];
         let limits = LIMITS.iter().zip(values).map(|(&name, value)| {
             let source = if o.pinned.contains(&name) {
@@ -776,6 +778,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             None,
             Some(current[0]),
             Some(current[1]),
+            None,
             None,
             None,
             None,

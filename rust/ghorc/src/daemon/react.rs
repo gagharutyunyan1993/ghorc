@@ -363,6 +363,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             priority: None,
             // A review is a claude: it waits while the subscription is at its limit.
             uses: vec![USES_CLAUDE.to_string()],
+            report: None,
         };
         let raw = serde_json::to_value(&req)?;
         match self.submit_pinned(now, req, &raw, Some(allowed.sha256)) {

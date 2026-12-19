@@ -531,6 +531,9 @@ pub struct RunRequest {
     /// that is at its limit (section 4.12).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uses: Vec<String>,
+    /// The service reports the outcome to the lead (section 4.10); with `uses` it does anyway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<bool>,
 }
 
 /// Input of the run: a file whose bytes go to stdin. Read at start, not at submit.
@@ -1067,7 +1070,7 @@ pub struct DrainResult {
 // ---------------------------------------------------------------- limits
 
 /// The limits of the service that can be changed while it runs.
-pub const LIMITS: [&str; 9] = [
+pub const LIMITS: [&str; 10] = [
     "slots",
     "heavy_slots",
     "project_limit",
@@ -1077,6 +1080,7 @@ pub const LIMITS: [&str; 9] = [
     "orders",
     "ladder",
     "ladder_max",
+    "run_reports",
 ];
 /// Largest `slots`.
 pub const SLOTS_MAX: u32 = 256;

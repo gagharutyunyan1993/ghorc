@@ -36,6 +36,10 @@
         "value": 3,
         "source": "default"
       },
+      "run_reports": {
+        "value": 1,
+        "source": "default"
+      },
       "slots": {
         "value": 50,
         "source": "saved"

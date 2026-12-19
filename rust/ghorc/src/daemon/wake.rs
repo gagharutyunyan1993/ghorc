@@ -301,6 +301,7 @@ pub fn pass<S: Store, E: Executor>(
 
 #[cfg(test)]
 mod tests {
+    use crate::daemon::store_tests::rec;
     use std::cell::RefCell;
 
     use super::*;
@@ -372,6 +373,31 @@ mod tests {
             (line.kind, line.state),
             (NudgeLineKind::Report, NudgeLineState::Sent)
         );
+    }
+
+    /// An attempt of `uses: ["claude"]` ends: the report is the service's own.
+    fn ends(core: &Mutex<Core<MemoryStore, Idle>>, now: u64, id: &str, outcome: Outcome) {
+        let mut run = rec("vids", id);
+        run.uses = vec![USES_CLAUDE.to_string()];
+        let store = &mut core.lock().unwrap().store;
+        store.submit_run(run, None, None).unwrap();
+        store.finish_run("vids", id, now, outcome).unwrap();
+    }
+
+    #[test]
+    fn the_end_of_an_attempt_wakes_the_lead() {
+        for (outcome, after, word) in [
+            (Outcome::Succeeded, 15 * SEC, "done"),
+            (Outcome::Failed { exit_code: 3 }, 20 * SEC, "blocked"),
+        ] {
+            let (core, fake) = (memory(), pane("idle"));
+            ends(&core, T0, "r1", outcome);
+            round(&core, &fake, T0 + after - 1);
+            assert!(fake.typed().is_empty(), "{word}");
+            round(&core, &fake, T0 + after);
+            let line = format!("[ghorc] reports: 1 {word}: ghorc reports --take");
+            assert_eq!(fake.typed(), typed(&line));
+        }
     }
 
     #[test]

@@ -152,6 +152,192 @@ fn kinds<S: Store>(c: &Core<S, Quiet>) -> Vec<String> {
         .collect()
 }
 
+// ---------------------------------------------------------------- the report of an attempt
+
+/// (session_id, title, state, text) of the reports stored.
+fn told<S: Store>(c: &Core<S, Quiet>) -> Vec<(String, String, ReportState, String)> {
+    (c.store.reports().unwrap().into_iter())
+        .map(|r| {
+            let i = r.info;
+            (i.session_id, i.title.unwrap_or_default(), i.state, i.text)
+        })
+        .collect()
+}
+
+fn reported(id: &str, more: Value) -> Value {
+    let mut a = run_args("p", id);
+    a.as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
+    a
+}
+
+fn every_outcome_of_an_attempt_makes_its_report<S: Store>(make: Make<S>) {
+    use ReportState::{Blocked, Done};
+    let mut c = boot(make(), &Machine::default(), opts(16), T0);
+    let message = String::from("no such program");
+    let table: [(Outcome, &str, ReportState); 7] = [
+        (Outcome::Succeeded, "succeeded exit=0", Done),
+        (Outcome::Failed { exit_code: 3 }, "failed exit=3", Blocked),
+        (Outcome::TimedOut { timeout_s: 9 }, "timed_out", Blocked),
+        (
+            Outcome::Killed {
+                limit: KillLimit::Memory,
+                ceiling: 1,
+            },
+            "killed",
+            Blocked,
+        ),
+        (
+            Outcome::StartFailed {
+                code: StartFailure::ProgramNotFound,
+                message,
+            },
+            "start_failed",
+            Blocked,
+        ),
+        (Outcome::Expired { start_within_s: 1 }, "expired", Blocked),
+        (
+            Outcome::Interrupted {
+                reason: InterruptReason::DaemonStopped,
+            },
+            "interrupted",
+            Blocked,
+        ),
+    ];
+    let mut want = Vec::new();
+    for (i, (outcome, words, state)) in table.into_iter().enumerate() {
+        let id = format!("r{i}");
+        // A task names the report; without one the run_id does.
+        let (args, name) = match i {
+            0 => (json!({"report": true, "task": "T7"}), "T7".to_string()),
+            _ => (json!({"report": true}), id.clone()),
+        };
+        call(&mut c, 0, "submit", reported(&id, args));
+        c.finish("p", &id, T0 + 1000, outcome).unwrap();
+        // The first outcome wins: a second one says nothing.
+        c.finish("p", &id, T0 + 2000, Outcome::Succeeded).unwrap();
+        let text = format!("{name} {words}: ghorc logs --project p --run-id {id}");
+        want.push((format!("run:{id}"), name, state, text));
+    }
+    assert_eq!(told(&c), want);
+    let events = kinds(&c);
+    let received = events.iter().filter(|k| k.starts_with("report_received"));
+    assert_eq!(received.count(), 7);
+}
+
+fn only_an_asked_attempt_that_was_not_cancelled_reports<S: Store>(make: Make<S>) {
+    let mut c = boot(make(), &Machine::default(), opts(16), T0);
+    let asked = json!({"report": true});
+    for (id, more) in [
+        ("plain", json!({})),
+        ("no", json!({"report": false})),
+        ("order:p:x:t1", asked.clone()),
+        ("review:b:1", json!({"uses": ["claude"], "report": true})),
+        ("gone", asked.clone()),
+        ("claude", json!({"uses": ["claude"]})),
+    ] {
+        call(&mut c, 0, "submit", reported(id, more));
+    }
+    let cancel = json!({"project": "p", "run_id": "gone"});
+    call(&mut c, 1, "cancel", cancel);
+    for id in [
+        "plain",
+        "no",
+        "order:p:x:t1",
+        "review:b:1",
+        "gone",
+        "claude",
+    ] {
+        c.finish("p", id, T0 + 100_000, Outcome::Succeeded).unwrap();
+    }
+    // Cancelled while still queued.
+    let later = json!({"report": true, "start_within_s": 60});
+    let mut c = boot(c.store, &Machine::default(), opts(0), T0 + 200_000);
+    call(&mut c, 200, "submit", reported("queued", later));
+    let cancel = json!({"project": "p", "run_id": "queued"});
+    call(&mut c, 201, "cancel", cancel);
+    assert_eq!(state_of(&c, "p", "queued").state, RunState::Finished);
+    let ids: Vec<String> = told(&c).into_iter().map(|r| r.0).collect();
+    assert_eq!(ids, ["run:claude"]);
+}
+
+fn report_is_part_of_the_request<S: Store>(make: Make<S>) {
+    let mut c = boot(make(), &Machine::default(), opts(4), T0);
+    let bare = run_args("p", "a");
+    let first = call(&mut c, 0, "submit", bare.clone());
+    // Left out, the request is the one of 2.2.0, byte for byte.
+    assert_eq!(
+        first["result"]["run"]["fingerprint"],
+        super::check::fingerprint(&bare)
+    );
+    let again = call(&mut c, 1, "submit", bare);
+    assert_eq!(again["result"]["created"], false, "{again}");
+    let other = call(&mut c, 2, "submit", reported("a", json!({"report": true})));
+    assert_eq!(other["error"]["code"], "conflict", "{other}");
+    let with = reported("b", json!({"report": true}));
+    call(&mut c, 3, "submit", with.clone());
+    let again = call(&mut c, 4, "submit", with);
+    assert_eq!(again["result"]["created"], false, "{again}");
+    let other = call(&mut c, 5, "submit", run_args("p", "b"));
+    assert_eq!(other["error"]["code"], "conflict", "{other}");
+}
+
+fn a_restart_loses_no_report_and_doubles_none<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    let mut c = boot(make(), &machine, opts(2), T0);
+    for id in ["ended", "running", "other"] {
+        call(&mut c, 0, "submit", reported(id, json!({"report": true})));
+    }
+    let late = json!({"report": true, "start_within_s": 30});
+    call(&mut c, 0, "submit", reported("late", late));
+    c.finish("p", "ended", T0 + 1000, Outcome::Succeeded)
+        .unwrap();
+    // "running" and "other" die with the service, "late" runs out of time meanwhile.
+    let c = boot(c.store, &machine, opts(0), T0 + 60_000);
+    let c = boot(c.store, &machine, opts(0), T0 + 90_000);
+    let mut said: Vec<(String, ReportState)> = told(&c).into_iter().map(|r| (r.0, r.2)).collect();
+    said.sort_by(|a, b| a.0.cmp(&b.0));
+    let want = [
+        ("run:ended", ReportState::Done),
+        ("run:late", ReportState::Blocked),
+        ("run:other", ReportState::Blocked),
+        ("run:running", ReportState::Blocked),
+    ];
+    assert_eq!(said, want.map(|(id, s)| (id.to_string(), s)));
+}
+
+fn run_reports_zero_says_nothing<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    let mut c = boot(make(), &machine, opts(4), T0);
+    let shown = call(&mut c, 0, "limits", json!({}));
+    assert_eq!(limit(&shown, "run_reports"), (1, "default".to_string()));
+    let over = call(&mut c, 0, "set_limits", json!({"run_reports": 2}));
+    assert_eq!(over["error"]["code"], "invalid_request", "{over}");
+    let set = call(&mut c, 0, "set_limits", json!({"run_reports": 0}));
+    assert_eq!(limit(&set, "run_reports"), (0, "saved".to_string()));
+    for id in ["a", "b"] {
+        let args = json!({"report": true, "uses": ["claude"]});
+        call(&mut c, 1, "submit", reported(id, args));
+    }
+    c.finish("p", "a", T0 + 100_000, Outcome::Succeeded)
+        .unwrap();
+    // The saved value holds for the pass of the next start too.
+    let mut c = boot(c.store, &machine, opts(4), T0 + 200_000);
+    assert_eq!(state_of(&c, "p", "b").state, RunState::Finished);
+    assert!(told(&c).is_empty());
+    call(&mut c, 200, "set_limits", json!({"run_reports": 1}));
+    call(
+        &mut c,
+        201,
+        "submit",
+        reported("c", json!({"report": true})),
+    );
+    c.finish("p", "c", T0 + 202_000, Outcome::Succeeded)
+        .unwrap();
+    assert_eq!(told(&c).len(), 1);
+}
+
 // ---------------------------------------------------------------- sessions
 
 fn a_session_keeps_its_pane_and_its_nudges<S: Store>(make: Make<S>) {
@@ -808,6 +994,7 @@ fn writes_need_atomic<S: Store>(make: Make<S>) {
         env: None,
         stdin: None,
         pin: None,
+        report: false,
     };
     let ev = Event {
         seq: 1,
@@ -1857,4 +2044,9 @@ both!(
     pressure_that_holds_rings_and_goes,
     a_count_at_the_limit_holds_until_five_percent_below,
     a_session_keeps_its_pane_and_its_nudges,
+    every_outcome_of_an_attempt_makes_its_report,
+    only_an_asked_attempt_that_was_not_cancelled_reports,
+    report_is_part_of_the_request,
+    a_restart_loses_no_report_and_doubles_none,
+    run_reports_zero_says_nothing,
 );

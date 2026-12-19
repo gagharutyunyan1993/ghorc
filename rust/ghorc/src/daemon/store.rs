@@ -16,6 +16,7 @@
 //! changes only when the database is created anew. What grows with every daemon start is the
 //! start number (`start_daemon`).
 
+use super::report;
 use std::collections::BTreeMap;
 
 use serde::de::DeserializeOwned;
@@ -188,6 +189,9 @@ pub struct RunRow {
     /// A run of a listed command: the SHA-256 its program file must still have at the start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<String>,
+    /// `submit.args.report`: its outcome becomes a report for the lead (protocol 4.10).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub report: bool,
 }
 
 /// What is remembered about a key forever (section 5.3): its fingerprint, and whether it was
@@ -828,11 +832,18 @@ pub trait Store: Sized {
         })
     }
 
-    /// Writes on the run the hash its program file must still have at the start.
-    fn set_pin(&mut self, project: &str, run_id: &str, pin: Option<String>) -> Result<()> {
+    /// Writes on the run what the record of the protocol does not hold: the hash its program
+    /// file must still have at the start, and whether its outcome is reported.
+    fn set_marks(
+        &mut self,
+        project: &str,
+        run_id: &str,
+        pin: Option<String>,
+        report: bool,
+    ) -> Result<()> {
         self.atomic(|s| match s.run(project, run_id)? {
             Some(mut row) => {
-                row.pin = pin;
+                (row.pin, row.report) = (pin, report);
                 s.put_run(&row)
             }
             None => Ok(()),
@@ -879,6 +890,7 @@ pub trait Store: Sized {
                 env,
                 stdin,
                 pin: None,
+                report: false,
             };
             s.put_run(&row)?;
             Ok(Submit::Created)
@@ -1047,6 +1059,7 @@ pub trait Store: Sized {
             let started = row.rec.started_at.as_deref().and_then(parse_rfc3339);
             settle(row, now_ms, outcome.clone());
             s.emit(now_ms, finished_event(&row.rec, outcome.clone()))?;
+            report::of_run(s, now_ms, row)?;
             let claude = row.rec.uses.iter().any(|u| u == USES_CLAUDE);
             if let Some(started) = started.filter(|_| claude) {
                 let exited = matches!(outcome, Outcome::Succeeded | Outcome::Failed { .. });
@@ -1128,6 +1141,7 @@ pub trait Store: Sized {
                 settle(&mut row, now_ms, outcome.clone());
                 s.put_run(&row)?;
                 s.emit(now_ms, finished_event(&row.rec, outcome))?;
+                report::of_run(s, now_ms, &row)?;
             }
             Ok(out)
         })

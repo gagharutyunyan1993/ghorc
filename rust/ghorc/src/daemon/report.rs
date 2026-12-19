@@ -28,6 +28,8 @@ const KEPT: usize = 1000;
 /// The lead and its companion are no workers: they send no report and do not go `silent`.
 const LEAD: &str = "lead-";
 const NOT_WORKERS: [&str; 2] = [LEAD, "talk-"];
+/// The `run_id` of a review the service starts begins with this (`react`).
+const REVIEW_KEY: &str = "review:";
 
 fn no_worker(title: &str) -> bool {
     NOT_WORKERS.iter().any(|p| title.starts_with(p))
@@ -83,6 +85,47 @@ pub(super) fn add<S: Store>(s: &mut S, now: u64, info: ReportInfo) -> Result<()>
     })?;
     s.emit(now, event)?;
     Ok(())
+}
+
+/// The report of the service about an attempt that ended (protocol 4.10): a headless worker
+/// may only read, so it cannot send one itself. Due for a finished attempt with `uses:
+/// ["claude"]` or `submit.args.report`, unless it was cancelled or is one of the service's
+/// own. It is written in the transaction of the outcome. The limit `run_reports` 0 turns it
+/// off; it is read from what is saved, as this runs in the store.
+pub(super) fn of_run<S: Store>(s: &mut S, now: u64, row: &RunRow) -> Result<()> {
+    let rec = &row.rec;
+    let asked = row.report || rec.uses.iter().any(|u| u == USES_CLAUDE);
+    let own = [super::orders::KEY, REVIEW_KEY];
+    let off = || (s.saved_limits().ok()).is_some_and(|l| l.get("run_reports") == Some(&0));
+    if !asked || own.iter().any(|k| rec.run_id.starts_with(k)) || off() {
+        return Ok(());
+    }
+    let (word, state, code) = match &rec.outcome {
+        Some(Outcome::Succeeded) => ("succeeded", ReportState::Done, Some(0)),
+        Some(Outcome::Failed { exit_code }) => ("failed", ReportState::Blocked, Some(*exit_code)),
+        Some(Outcome::TimedOut { .. }) => ("timed_out", ReportState::Blocked, None),
+        Some(Outcome::Killed { .. }) => ("killed", ReportState::Blocked, None),
+        Some(Outcome::StartFailed { .. }) => ("start_failed", ReportState::Blocked, None),
+        Some(Outcome::Expired { .. }) => ("expired", ReportState::Blocked, None),
+        Some(Outcome::Interrupted { .. }) => ("interrupted", ReportState::Blocked, None),
+        Some(Outcome::Cancelled { .. }) | None => return Ok(()),
+    };
+    let name = rec.task.as_deref().filter(|t| !t.is_empty());
+    let name = name.unwrap_or(&rec.run_id);
+    let code = code.map(|c| format!(" exit={c}")).unwrap_or_default();
+    let text = format!(
+        "{name} {word}{code}: ghorc logs --project {} --run-id {}",
+        rec.project, rec.run_id
+    );
+    let info = ReportInfo {
+        session_id: format!("run:{}", rec.run_id),
+        title: Some(name.to_string()),
+        project: rec.project.clone(),
+        state,
+        text,
+        at: rfc3339(now),
+    };
+    add(s, now, info)
 }
 
 /// The `silent` report that is due for `row`: a worker that stopped `SILENT_MS` ago and has said

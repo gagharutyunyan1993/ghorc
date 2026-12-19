@@ -45,6 +45,7 @@ const FIELD_FLAGS: [(&str, &str, bool); 25] = [
 const USAGE: &str = "usage: ghorc <cmd> [--json] [--args FILE|-] [--project P] [--run-id R] \
 [--after N] [--limit N] [--stream S] [--offset N] [--tail N] [--pane P --cwd D --title T \
 [--session-id ID] [--ttl S]]\n\
+submit --report: the outcome becomes a report for the lead (with uses claude it does anyway)\n\
 cmd: hello submit get list cancel logs events heartbeat drain status session hold unhold limits set_limits \
 set_screen expect report reports wake_done fact clear orders alarm\n\
 let go of what holds the service: clear [--limit [--screen]] [--probe] [--storm TITLE-OR-KEY] (the lead or the owner)\n\
@@ -59,6 +60,7 @@ reports [--take] | wake done --outcome silent|digest|tell|act --reason R (the pa
 caller; else --pane, --session ID or --project P)\n\
 also: config [set NAME VALUE ...] | screen classify FILE | install uninstall doctor update\n\
 config set orders 0: no order runs\n\
+config set run_reports 0: the outcome of an attempt makes no report\n\
 config set ladder 0|1|2: the ladder of silent workers: off, events only (default), lines in their panes\n\
 config set screen_act 0: the service types nothing into any pane (limit and dialog screens, /clear, alert lines)";
 
@@ -409,6 +411,8 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
             flags.push(("take", json!(true)));
         } else if flag == "--draft" {
             flags.push(("draft", json!(true)));
+        } else if cmd == "submit" && flag == "--report" {
+            flags.push(("report", json!(true)));
         } else if cmd == "alarm_test" && flag == "--notify" {
             flags.push(("notify", json!(true)));
         // `clear` has flags of its own: `--limit` is no number there.

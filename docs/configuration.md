@@ -165,6 +165,11 @@ shown by `ghorc config` (protocol 4.8).
 - `ladder_max` (8, 1 to 24): steps of the ladder for one session; after the last one the alarm
   `ladder_exhausted:<session_id>` rings once (mode 2 only).
 
+### run_reports
+Not a key of `ghorc.json`: a setting of the service, as `ladder`.
+- `run_reports` (1, 0 or 1): the service reports the end of an attempt with `uses: ["claude"]` or `submit --report` to
+  the lead of the project (protocol 4.10). 0 off.
+
 ### readGuard
 - `maxRepeat` (3): reads of one file allowed between edits of it, per agent. A file changed by someone else starts a
   new count.
