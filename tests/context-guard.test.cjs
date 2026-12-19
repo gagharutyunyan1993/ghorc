@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { runScript, isDeny, tmpProject, ctxPath, sid, TEST_TMP } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, ctxPath, sid, resetEscape, TEST_TMP } = require('./helpers.cjs');
 
 process.env.GHORC_TMP = TEST_TMP; // the in-process lib calls below use the same tmp area as the spawned hooks
 const tmpLib = require('../scripts/lib/tmp.cjs');
@@ -119,6 +119,7 @@ test('the flag is sticky: after compaction (tokens drop) and with stale data the
   assert.equal(isDeny(call(pre(cwd, s, 'Agent'))), true, 'still handoff mode after compaction');
   assert.match(ctxText(call(hook(cwd, s, 'UserPromptSubmit'))), /Handoff threshold/);
   writeCtx(p, 30000, 60); // and the data is stale too
+  resetEscape(s); // the third identical call would pass by the escape
   assert.equal(isDeny(call(pre(cwd, s, 'Agent'))), true, 'stale data does not lift the flag');
   const other = project(30000); // a new session (after /clear) has no flag
   assert.equal(isDeny(call(pre(other.cwd, other.s, 'Agent'))), false);

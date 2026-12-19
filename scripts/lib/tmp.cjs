@@ -233,16 +233,22 @@ function markAlertsRead(root, sid, upTo) {
   }
 }
 
-// Denial log summary: { total, last: string[] (up to n), counts: { <hook>: n } }.
+// Denial log summary: { total, observed, escaped, last: string[] (up to n), counts: { <hook>: n } }. total and counts are the
+// refusals only; the "would-deny" lines of a guard in observe mode and the "escape" lines of a passed third try (lib/guard.cjs)
+// are counted apart. last shows all three.
 function denials(n = 5) {
-  const out = { total: 0, last: [], counts: {} };
+  const out = { total: 0, observed: 0, escaped: 0, last: [], counts: {} };
   try {
     const lines = fs.readFileSync(path.join(tmpDir(), 'denials.log'), 'utf8').split(/\r?\n/).filter(Boolean);
-    out.total = lines.length;
     out.last = lines.slice(-n);
     for (const l of lines) {
-      const hook = l.split(' ')[2] || '?';
-      out.counts[hook] = (out.counts[hook] || 0) + 1;
+      const [, , hook = '?', what = '', next = ''] = l.split(' ');
+      if (what === 'would-deny' && next.startsWith('rule=')) out.observed++;
+      else if (what === 'escape' && next.startsWith('session=')) out.escaped++;
+      else {
+        out.total++;
+        out.counts[hook] = (out.counts[hook] || 0) + 1;
+      }
     }
   } catch {
     /* no log yet */

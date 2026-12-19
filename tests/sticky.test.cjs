@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { runScript, isDeny, tmpProject, ctxPath, bareProject, sid, TEST_TMP } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, ctxPath, bareProject, sid, resetEscape, TEST_TMP } = require('./helpers.cjs');
 
 process.env.GHORC_TMP = TEST_TMP;
 const cg = require('../scripts/lib/ctxguard.cjs');
@@ -132,7 +132,7 @@ test('SENT of this session is not undone by a high token number (no new flag)', 
 test('Stop blocks once per turn until SENT, never on stop_hook_active; the reason has no numbers', () => {
   const { cwd, s } = project(9000);
   compact(cwd, s);
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 2; i++) {
     const first = stop(cwd, s);
     assert.equal(blocks(first), true, `turn ${i}`);
     noNumbers(json(first).reason, s);
@@ -140,6 +140,7 @@ test('Stop blocks once per turn until SENT, never on stop_hook_active; the reaso
     assert.equal(blocks(stop(cwd, s, true)), false, `turn ${i}: stop_hook_active`);
     rewind(s); // the next turn is more than 60 s later
   }
+  assert.equal(blocks(stop(cwd, s)), false, '1.1.7: the third stop after two blocks passes (the escape)');
   writeHandoff(cwd, 'SENT', s);
   assert.equal(blocks(stop(cwd, s)), false);
 });
@@ -624,6 +625,7 @@ test('N2: a qualifier applies only when whitespace alone separates it from branc
   const s = sid();
   writeCtx(cwd, s, 160000);
   const check = (line) => {
+    resetEscape(s); // one command, many STATE lines: each is judged on its own
     fs.writeFileSync(path.join(cwd, 'STATE.md'), `## in_flight\n${line}\n`);
     return call(hook(cwd, s, 'PreToolUse', { tool_name: 'Bash', tool_input: { command: start } }));
   };

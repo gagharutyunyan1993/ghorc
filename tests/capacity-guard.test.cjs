@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { runScript, tmpProject, ctxPath, sid } = require('./helpers.cjs');
+const { runScript, tmpProject, ctxPath, sid, resetEscape } = require('./helpers.cjs');
 const cap = require('../scripts/lib/capacity.cjs');
 const validate = require('../scripts/lib/validate.cjs');
 
@@ -21,7 +21,9 @@ function setup(capacity, { cpu = '20', free = '16', herdr = NO_WORKERS } = {}) {
 }
 const ev = (p, event, extra = {}) => ({ hook_event_name: event, session_id: p.s, cwd: p.cwd, ...extra });
 // a real assistant message by default: a Stop without text is the fail-open case and is tested on its own
+// every Stop is judged on its own here: the escape after two blocks is tested in guard-modes.test.cjs
 const stop = (p, extra = {}, env = {}) =>
+  resetEscape(p.s) ||
   runScript('capacity-guard.cjs', ev(p, 'Stop', { last_assistant_message: 'Waiting.', ...extra }), { env: { ...p.env, ...env } });
 const prompt = (p, extra = {}, env = {}) => runScript('capacity-guard.cjs', ev(p, 'UserPromptSubmit', extra), { env: { ...p.env, ...env } });
 const sub = (p, event, agent) => runScript('capacity-guard.cjs', ev(p, event, { agent_id: agent }), { env: p.env });

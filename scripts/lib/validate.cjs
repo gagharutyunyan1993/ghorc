@@ -49,6 +49,20 @@ function checkTabs(c, problems) {
   }
 }
 
+// guards.<name>: { mode: "off" | "observe" | "enforce" } (lib/guard.cjs). A wrong value is reported and the guard keeps its
+// default mode. Unknown guard names are reported by the generic check.
+function checkGuards(c, problems, tpl) {
+  for (const [name, g] of Object.entries(c)) {
+    if (name.startsWith('_comment') || !(name in tpl) || !isObj(g)) continue;
+    for (const k of Object.keys(g)) {
+      if (k !== 'mode' && !k.startsWith('_comment')) problems.push(`unknown key: guards.${name}.${k}`);
+    }
+    if (g.mode !== undefined && !require('./guard.cjs').MODES.includes(g.mode)) {
+      problems.push(`guards.${name}.mode: must be "off", "observe" or "enforce", got ${JSON.stringify(g.mode)}`);
+    }
+  }
+}
+
 // git.protectedBranches: non-empty strings ([] = no branch is protected). Wrong types are reported by the generic check.
 // commentTone: mode is "", "observe" or "enforce" (a project can only raise the user's mode, so it never writes off). Types are
 // reported by the generic check; only a string with a wrong value is added here.
@@ -339,8 +353,10 @@ function checkUnattended(c, problems, data, tpl) {
 // a problem under commentTone, the section itself included, is reported but not fatal: a typo must not make a guard deny everything;
 // the same holds for review.enabled, review.level and review.verify only: review.maxFixRounds and the type of the review section stay fatal;
 // project.host, project.repo and the type of the project section stay reported only (0.18.0 users must not lose their guards);
+// a problem under guards is reported but not fatal: a typo in a mode must not make a guard deny everything, and the guard then
+// enforces as if the key were not there;
 // the other project keys and every ticket problem are fatal since 0.19.0: the ticket CLI builds paths and branch names from them)
-const isFatal = (p) => !p.startsWith('unknown key') && !/^tabs\.devCommands\[\d+\]:/.test(p) && !/^(?:methods|commentTone)[.:]/.test(p) &&!/^review\.(?:enabled|level|verify)[.:]/.test(p) && !/^project(?:\.host|\.repo)?:/.test(p) && !/^host[.:]/.test(p) && !/^worker\.(?:fileModeEnd|startTimeoutS|window)[.:]/.test(p);
+const isFatal = (p) => !p.startsWith('unknown key') && !/^tabs\.devCommands\[\d+\]:/.test(p) && !/^(?:methods|commentTone|guards)[.:]/.test(p) &&!/^review\.(?:enabled|level|verify)[.:]/.test(p) && !/^project(?:\.host|\.repo)?:/.test(p) && !/^host[.:]/.test(p) && !/^worker\.(?:fileModeEnd|startTimeoutS|window)[.:]/.test(p);
 function result(path, problems) {
   return { path, problems, fatal: problems.filter(isFatal) };
 }
@@ -399,6 +415,7 @@ function checkFile(file) {
   if (isObj(data.capacity)) checkCapacity(data.capacity, problems);
   if (isObj(data.tabs)) checkTabs(data.tabs, problems);
   if (isObj(data.git)) checkGit(data.git, problems);
+  if (isObj(data.guards)) checkGuards(data.guards, problems, isObj(tpl.guards) ? tpl.guards : {});
   if (isObj(data.ciRetry)) checkCiRetry(data.ciRetry, problems);
   if (isObj(data.isolation)) checkIsolation(data.isolation, problems, data);
   if (isObj(data.unattended)) checkUnattended(data.unattended, problems, data, tpl);

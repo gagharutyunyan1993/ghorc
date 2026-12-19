@@ -143,6 +143,18 @@
   "agentGuard": {
     "enabled": true
   },
+  "guards": {
+    "agent": { "mode": "enforce" },
+    "capacity": { "mode": "enforce" },
+    "ciRetry": { "mode": "enforce" },
+    "comment": { "mode": "enforce" },
+    "context": { "mode": "enforce" },
+    "git": { "mode": "enforce" },
+    "heavyCheck": { "mode": "enforce" },
+    "read": { "mode": "enforce" },
+    "reportCheck": { "mode": "enforce" },
+    "tabs": { "mode": "enforce" }
+  },
   "methods": {
     "enabled": true
   },

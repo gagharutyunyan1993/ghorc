@@ -128,8 +128,9 @@ test('R14: the config validity cache key includes the template, so a template ch
   seed(config.templateKey());
   assert.match(reason(), /config invalid: stale verdict/, 'same template: the cached verdict is used');
   seed('0:0');
-  assert.doesNotMatch(reason(), /stale verdict/, 'another template: the verdict is recomputed');
-  assert.match(reason(), /only the lead runs heavy checks/);
+  const fresh = reason(); // asked once: a third identical refusal in a session would pass by the escape
+  assert.doesNotMatch(fresh, /stale verdict/, 'another template: the verdict is recomputed');
+  assert.match(fresh, /only the lead runs heavy checks/);
   assert.notEqual(config.templateKey(), '');
 });
 

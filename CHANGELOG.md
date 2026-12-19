@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.1.7
+
+### Added
+- Guard modes: `guards.<name>.mode` = `off` | `observe` | `enforce` in `.claude/ghorc.json`. The ten existing guards
+  default to `enforce`; a guard added later starts in `observe`. A mode never turns a hard rule off.
+- Escape: after two denials of the same attempt by the same guard in one session, the third identical attempt passes and the
+  denial log gets an `escape` line. Hard rules never escape.
+- `/ghorc:setup` item `denyRules`: shows the hard rules as `permissions.deny` entries and writes them only with
+  `--apply denyRules --scope <project|local|user>`, after a backup. It is not part of `--apply all`.
+- `/ghorc:status` shows the `would-deny` and `escape` totals and the guards that are not in `enforce`.
+
+### Changed
+- Every refusal that is not about money, secrets, force-push, pushing to main or a worker changing hooks or settings is now
+  soft. This includes the handoff Stop block (also the sticky one) and the capacity Stop block: after two blocks the next
+  stop passes. A CI restart that passes by the escape is recorded in the retry ledger like any other.
+
+### Removed
+- Agent guard: the refusal of the built-in `Explore`, `Plan` and `general-purpose` agents and of a call without
+  `subagent_type`.
+- Tabs guard: the refusal of a full or versioned `--model` id and of a missing or different `-n <name>`.
+
 ## 1.1.6 - 2026-12-19
 
 ### Changed
