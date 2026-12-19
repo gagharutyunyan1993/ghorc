@@ -295,6 +295,14 @@ fn copy_herdr(from: Option<&str>) -> Result<(), String> {
         Some(p) => PathBuf::from(p),
         None => herdr_in_path().ok_or("no herdr.exe in PATH: pass --herdr PATH")?,
     };
+    // The copy is trusted from now on: say so when its source lies where a process without
+    // elevation writes (the usual `~\.herdr`), so that the owner compares the SHA-256.
+    let source = from.parent().unwrap_or(Path::new(""));
+    if let Err(why) = crate::daemon::acl::check_programs(source) {
+        eprintln!(
+            "ghorc install: warning: the source of herdr is not written by administrators only ({why}); compare the SHA-256 below with the release of herdr"
+        );
+    }
     let to = crate::elev::herdr_copy().map_err(|e| format!("Program Files: {e}"))?;
     let bytes = std::fs::read(&from).map_err(|e| format!("{}: {e}", from.display()))?;
     std::fs::create_dir_all(to.parent().unwrap_or(&to)).map_err(|e| format!("{e}"))?;

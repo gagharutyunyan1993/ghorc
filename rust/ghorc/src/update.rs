@@ -401,7 +401,14 @@ pub fn main(args: &[String]) -> i32 {
     let dir = task
         .ok()
         .and_then(|(exe, _)| Some(Path::new(&exe).parent()?.to_path_buf()));
-    let dir = dir.filter(|d| d.join("ghorc.exe").is_file() && !in_plugin_cache(d));
+    // `update` runs elevated: a task of 2.1 names a program in AppData, written without
+    // elevation. Only a directory under Program Files that only administrators write is taken.
+    let dir = dir.filter(|d| {
+        d.join("ghorc.exe").is_file()
+            && !in_plugin_cache(d)
+            && crate::elev::under_program_files(d)
+            && crate::daemon::acl::check_programs(d).is_ok()
+    });
     let p = Plan {
         lock: r"Local\ghorc-update".into(),
         pipe,
