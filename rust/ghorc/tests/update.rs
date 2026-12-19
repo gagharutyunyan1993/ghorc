@@ -121,13 +121,22 @@ fn setup(name: &str) -> PathBuf {
     file
 }
 
+/// SHA-256 of the file that stands for the installer.
+fn sum() -> String {
+    ghorc::run::sha256(&b"not an installer"[..]).unwrap()
+}
+
 fn plan(stand: &Stand, name: &str) -> Plan {
+    let setup = setup(name);
+    let home = setup.with_file_name("home");
     Plan {
         version: VERSION.into(),
-        yes: true,
+        yes: Some(sum()),
         lock: format!(r"Local\ghorc-update-test-{}-{name}", std::process::id()),
         pipe: stand.pipe.clone(),
-        setup: setup(name),
+        setup,
+        home,
+        home_named: true,
         dir: PathBuf::from("Z:/nowhere"),
         options: Ok(vec!["--alarm-cmd".into(), "[]".into()]),
         force: false,
@@ -142,12 +151,18 @@ fn plan(stand: &Stand, name: &str) -> Plan {
 fn update(p: &Plan, stand: &mut Stand, code: i32, starts: &str) -> (i32, String, Vec<String>) {
     let (mut lines, mut steps) = (Vec::new(), Vec::new());
     let exec: &mut Exec = &mut |step| {
-        steps.push(format!("{step:?}"));
+        steps.push(match step {
+            Step::Installer(run, update) => {
+                assert_eq!(run, p.home.join("update").join("ghorc-setup.exe"));
+                format!("Installer({update})")
+            }
+            _ => format!("{step:?}"),
+        });
         if !matches!(step, Step::Window) {
             assert_eq!(interrupted(0), 1, "Ctrl+C is not ignored");
         }
         match step {
-            Step::Installer(_) => {
+            Step::Installer(..) => {
                 assert_eq!(stand.state.lock().unwrap().busy, 0, "attempts in flight");
                 stand.down();
                 return Ok(code);
@@ -217,7 +232,7 @@ fn a_service_left_drained_is_started_again() {
     let p = plan(&stand, "drained");
     let mut lines = Vec::new();
     let exec: &mut Exec = &mut |step| match step {
-        Step::Installer(_) => Err("cannot be started".into()),
+        Step::Installer(..) => Err("cannot be started".into()),
         _ => {
             stand.up("1.0.0");
             Ok(0)
@@ -241,7 +256,7 @@ fn a_second_update_leaves_at_once_and_touches_nothing() {
     };
     let mut inner = Vec::new();
     let exec: &mut Exec = &mut |step| {
-        if let Step::Installer(_) = step {
+        if let Step::Installer(..) = step {
             let asked = stand.state.lock().unwrap().asked.len();
             let none: &mut Exec = &mut |step| panic!("{step:?}");
             let code = run(&other, none, &mut |line| inner.push(line));
@@ -297,7 +312,7 @@ fn a_service_that_does_not_come_back_is_told_what_to_run() {
         };
         let mut lines = Vec::new();
         let exec: &mut Exec = &mut |step| {
-            if let Step::Installer(_) = step {
+            if let Step::Installer(..) = step {
                 stand.down();
                 return Ok(failed);
             }
@@ -357,17 +372,69 @@ fn force_does_not_go_back_to_the_layout_of_2_1() {
 fn without_yes_the_installer_is_shown_and_nothing_started() {
     let mut stand = Stand::new("shown", "1.0.0");
     let p = Plan {
-        yes: false,
+        yes: None,
         relaunch: true,
         ..plan(&stand, "shown")
     };
     let (code, out, steps) = update(&p, &mut stand, 0, VERSION);
     assert_eq!(code, 1, "{out}");
-    // SHA-256 of the file that stands for the installer.
-    let sum = ghorc::run::sha256(&b"not an installer"[..]).unwrap();
-    let shown = format!("installer: {} sha256 {sum}", p.setup.display());
+    let shown = format!("installer: {} sha256 {}", p.setup.display(), sum());
     assert!(out.starts_with(&shown), "{out}");
     assert!(out.contains("--yes"), "{out}");
+    assert!(steps.is_empty());
+    assert_eq!(stand.state.lock().unwrap().asked, ["hello"]);
+}
+
+#[test]
+fn yes_without_the_sum_of_the_copy_drains_nothing() {
+    let mut stand = Stand::new("sum", "1.0.0");
+    let mut p = plan(&stand, "sum");
+    let other = ghorc::run::sha256(&b"another installer"[..]).unwrap();
+    for yes in [String::new(), other, sum()[..63].to_string()] {
+        p.yes = Some(yes);
+        let (code, out, steps) = update(&p, &mut stand, 0, VERSION);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("--yes <sha256>"), "{out}");
+        assert!(steps.is_empty());
+    }
+    assert_eq!(stand.state.lock().unwrap().asked, ["hello"; 3]);
+    // As `Get-FileHash` writes it.
+    p.yes = Some(sum().to_uppercase());
+    assert_eq!(update(&p, &mut stand, 0, VERSION).0, 0);
+}
+
+#[test]
+fn a_source_changed_after_the_copy_does_not_change_what_runs() {
+    let mut stand = Stand::new("swapped", "1.0.0");
+    let p = plan(&stand, "swapped");
+    let mut ran = None;
+    let exec: &mut Exec = &mut |step| {
+        if let Step::Installer(run, _) = step {
+            std::fs::write(&p.setup, "swapped").unwrap();
+            ran = Some((run.to_path_buf(), std::fs::read(run).unwrap()));
+            stand.down();
+        } else {
+            stand.up(VERSION);
+        }
+        Ok(0)
+    };
+    assert_eq!(run(&p, exec, &mut |_| {}), 0);
+    let (path, bytes) = ran.expect("the installer");
+    assert_ne!(path, p.setup);
+    assert_eq!(bytes, b"not an installer");
+}
+
+#[test]
+fn an_installer_that_is_a_link_is_refused() {
+    let mut stand = Stand::new("link", "1.0.0");
+    let mut p = plan(&stand, "link");
+    let link = p.setup.with_file_name("link.exe");
+    let _ = std::fs::remove_file(&link);
+    std::os::windows::fs::symlink_file(&p.setup, &link).unwrap();
+    p.setup = link;
+    let (code, out, steps) = update(&p, &mut stand, 0, VERSION);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("is a link"), "{out}");
     assert!(steps.is_empty());
     assert_eq!(stand.state.lock().unwrap().asked, ["hello"]);
 }
