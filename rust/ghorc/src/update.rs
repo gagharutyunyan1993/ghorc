@@ -15,11 +15,11 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Console::*;
-use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CreateMutexW};
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::VERSION;
 use crate::autostart::{ask, in_plugin_cache, quote_arg, task_exec};
-use crate::proto::{ENV_PIPE, exit};
+use crate::proto::exit;
 use crate::transport;
 
 /// How the lines begin that the window reads (`ghorc-app/ui/core/update.js`).
@@ -28,6 +28,8 @@ pub const INSTALLING: &str = "installing ghorc ";
 pub const BUSY: &str = "another ghorc update is running";
 pub const SETUP: &str = "ghorc-setup.exe";
 const TASK: &str = "ghorc-daemon";
+/// The task of the window (`ghorc install`): it starts the window with the highest rights.
+const WINDOW_TASK: &str = "ghorc-window";
 
 /// What the update does outside the pipe.
 #[derive(Debug)]
@@ -105,14 +107,10 @@ static DEAF: AtomicUsize = AtomicUsize::new(0);
 
 /// The mutex of the name, unless somebody has it; it lives as long as its handle.
 fn only_one(name: &str) -> Option<OwnedHandle> {
-    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
-    // SAFETY: a NUL-terminated name, no security attributes; the handle made is owned here.
-    unsafe {
-        let made = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-        let new = !made.is_null() && GetLastError() != ERROR_ALREADY_EXISTS;
-        let held = (!made.is_null()).then(|| OwnedHandle::from_raw_handle(made));
-        held.filter(|_| new)
-    }
+    // The descriptor of the pipe: a process without elevation cannot hold it.
+    let made = crate::pipe::service_mutex(name)?;
+    // SAFETY: the handle was just made and is owned here.
+    Some(unsafe { OwnedHandle::from_raw_handle(made) })
 }
 
 fn note(text: &str) {
@@ -337,7 +335,8 @@ fn step(p: &Plan, step: Step) -> Result<i32, String> {
             let started = command(Path::new("schtasks"), &["/run", "/tn", TASK]);
             registered.and_then(|code| if code == 0 { started } else { Ok(code) })
         }
-        Step::Window => window(&mut Command::new(p.dir.join("ghorc-app.exe"))),
+        // The window runs with the highest rights from its task, not as a child of this terminal.
+        Step::Window => command(Path::new("schtasks"), &["/run", "/tn", WINDOW_TASK]),
     }
 }
 
@@ -377,6 +376,11 @@ pub fn main(args: &[String]) -> i32 {
         );
         return exit::USAGE;
     }
+    // Before anything is changed, `drain` above all: it cannot be undone.
+    if !has("--check") && !crate::elev::elevated() {
+        eprintln!("ghorc update: {}", crate::elev::NEED_ADMIN);
+        return exit::FAILED;
+    }
     let task = task_exec(TASK);
     // The console code page of `schtasks` does not keep every character.
     let options = match &task {
@@ -390,22 +394,21 @@ pub fn main(args: &[String]) -> i32 {
         .flat_map(|o| o.windows(2))
         .find(|w| w[0] == "--pipe");
     let pipe = match named {
-        Some(w) if std::env::var_os(ENV_PIPE).is_none_or(|v| v.is_empty()) => w[1].clone(),
-        _ => transport::pipe_name(),
+        Some(w) => w[1].clone(),
+        _ => transport::own_pipe_name(),
     };
     // Where the service of the task lives, unless that is a plugin cache or cannot be read.
     let dir = task
         .ok()
         .and_then(|(exe, _)| Some(Path::new(&exe).parent()?.to_path_buf()));
     let dir = dir.filter(|d| d.join("ghorc.exe").is_file() && !in_plugin_cache(d));
-    let local = std::env::var_os("LOCALAPPDATA").unwrap_or_default();
     let p = Plan {
         lock: r"Local\ghorc-update".into(),
         pipe,
         setup: std::env::current_exe()
             .unwrap_or_default()
             .with_file_name(SETUP),
-        dir: dir.unwrap_or_else(|| Path::new(&local).join("Programs").join("ghorc-app")),
+        dir: dir.unwrap_or_else(|| crate::elev::program_dir().unwrap_or_default()),
         options,
         force: has("--force"),
         relaunch: has("--relaunch-window"),
@@ -423,4 +426,20 @@ pub fn main(args: &[String]) -> i32 {
     // SAFETY: a handler with the signature the console expects, for the life of the process.
     unsafe { SetConsoleCtrlHandler(Some(interrupted), 1) };
     run(&p, &mut |s| step(&p, s), &mut say)
+}
+
+#[cfg(test)]
+mod elevation_tests {
+    use super::*;
+
+    /// Plan 2.2: without elevation `update` stops before anything, `drain` above all; `--check`
+    /// is a read and goes on.
+    #[test]
+    fn update_without_elevation_changes_nothing() {
+        crate::elev::force(Some(false));
+        let code = main(&["--yes".to_string()]);
+        crate::elev::force(None);
+        assert_eq!(code, exit::FAILED);
+        assert!(NOTE.lock().unwrap().is_empty());
+    }
 }

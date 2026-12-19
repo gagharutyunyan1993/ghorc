@@ -119,6 +119,7 @@ fn the_installer_replaces_a_working_service_and_waits_for_its_attempts() {
     let start = || {
         let args = [
             "install",
+            "--test-exe-anywhere",
             "--prefix",
             &prefix,
             "--home",

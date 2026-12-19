@@ -19,7 +19,8 @@ const ALERT: &str = r#"{"kind":"queue_stuck","project":"p","message":"queued wor
 fn notify(profile: &std::path::Path, api: &str) -> std::process::Child {
     let mut c = Command::new(GHORC);
     c.args(["notify", "telegram", "--api", api])
-        .env("USERPROFILE", profile);
+        .arg("--home")
+        .arg(profile.join(".ghorc"));
     c.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -110,7 +111,7 @@ fn failures_have_their_codes_and_say_nothing_of_the_token() {
     assert!(clean(&out), "{}", said(&out));
     // Not an alert on stdin.
     let mut c = Command::new(GHORC);
-    c.args(["notify", "telegram"]).env("USERPROFILE", &home);
+    c.args(["notify", "telegram", "--home"]).arg(home.join(".ghorc"));
     c.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

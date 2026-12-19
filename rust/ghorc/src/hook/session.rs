@@ -155,6 +155,9 @@ pub fn service_note(pipe: &str) -> Option<String> {
     let hello = json!({"proto": PROTO, "id": "hook", "cmd": "hello", "args": {}});
     match transport::call_with(pipe, hello.to_string().as_bytes(), HELLO.0, HELLO.1) {
         Err(transport::CallError::Busy) => None,
+        Err(transport::CallError::Denied) => Some(
+            "ghorc: the ghorc service takes only clients with administrator rights; the guards work without it.".to_string(),
+        ),
         Err(e) => {
             // With no pipe at all there may be no service yet.
             let none = matches!(e, transport::CallError::NoDaemon).then_some("; without that task run the ghorc installer, then %LOCALAPPDATA%\\Programs\\ghorc-app\\ghorc.exe install");

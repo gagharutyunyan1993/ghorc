@@ -370,3 +370,30 @@ fn session_start_puts_the_directory_of_ghorc_on_the_path_of_bash() {
         }
     }
 }
+
+/// Plan 2.2: a hook `--status-only` of a session without elevation meets the refused pipe of the
+/// service: it prints nothing, ends with 0 and within 2 s. Needs administrator rights.
+#[test]
+fn a_hook_without_elevation_is_silent() {
+    assert!(ghorc::elev::elevated(), "this test needs administrator rights");
+    let project = dir("restricted-project");
+    std::fs::create_dir_all(project.join(".claude")).unwrap();
+    std::fs::write(project.join(".claude").join("ghorc.json"), "{}").unwrap();
+    let pipe = pipe_of("restricted");
+    service(&pipe, "0.0.0", PROTO);
+    std::fs::write(project.join("in.json"), r#"{"session_id":"s1"}"#).unwrap();
+    for event in ["SessionStart", "Stop"] {
+        let out = project.join(format!("{event}.txt"));
+        let line = format!(
+            r#"cmd.exe /d /c "set GHORC_PIPE={pipe}&& set GHORC_TMP={tmp}&& "{GHORC}" hook {event} --status-only < in.json > "{out}" 2>&1""#,
+            tmp = project.join("tmp").display(),
+            out = out.display()
+        );
+        let start = std::time::Instant::now();
+        let code = ghorc::elev::run_restricted(&line, &project).unwrap();
+        let took = start.elapsed();
+        assert_eq!(code, 0, "{event}");
+        assert!(took < std::time::Duration::from_secs(2), "{event}: {took:?}");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "", "{event}");
+    }
+}

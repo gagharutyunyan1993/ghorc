@@ -134,6 +134,7 @@ pub fn run(
     let frame = match transport::call(&pipe, &request) {
         Ok(frame) => frame,
         Err(why) => {
+            // `Denied`: one line, the terminal needs administrator rights.
             let _ = writeln!(stderr, "ghorc: {why}");
             // The request may or may not have been executed (section 2).
             let error = ErrorBody::new(

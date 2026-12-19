@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `ghorc install` registers a third task `<prefix>-window` (at logon, highest rights, `ghorc-app.exe --tray`); `ghorc
+  update --relaunch-window` runs that task instead of starting the window itself.
+- `ghorc install --herdr PATH` (default: `herdr.exe` of the PATH of the administrator terminal) copies the herdr client
+  to `C:\Program Files\ghorc\herdr\herdr.exe` and prints its source, place and SHA-256; the service calls only that copy.
+- `ghorc doctor` checks the owner and the access of the state directory and of the program directory, the run level of
+  the tasks and the copy of herdr.
+
+### Changed
+- The service runs with the highest rights: tasks `ghorc-daemon` and `ghorc-check` have `RunLevel HighestAvailable`, their
+  program must lie under Program Files (`install` refuses otherwise; `--test-exe-anywhere` only for a test prefix).
+- State directory `C:\ProgramData\ghorc\<account>\` (by API), owned by Administrators, `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`;
+  made by `install`, not by the service; a foreign owner refuses the start and `install`. The Telegram token and chat id
+  are read from it, not from the profile; `ghorc notify telegram --home DIR` for a test service.
+- The service takes `--home` and `--pipe` from its arguments only; it reads neither `GHORC_HOME`, `GHORC_PIPE`,
+  `LOCALAPPDATA` nor `USERNAME` (the account comes from the token). Attempts and alarm commands get the machine's `PATH`
+  and `SystemRoot` (HKLM, by API) plus the directory of ghorc, without the account's part.
+- The task XML is written into the state directory, not `%TEMP%`; the alarm of `doctor --alarm` no longer falls back to
+  `%TEMP%`.
+
+### Security
+- Pipe DACL `O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;HI)`; the client accepts only a pipe owned by Administrators;
+  the service also refuses a client whose token is not elevated (`TokenElevation` by PID), reads included. The named
+  mutexes of the service and of `update` get the same descriptor.
+- A client without elevation is told apart from "no service": the CLI says it needs an administrator terminal, the
+  `SessionStart` note says the service takes only administrator clients; hooks `--status-only` stay silent with code 0.
+- `install`, `uninstall` and `update` (but `--check`) without elevation refuse before any change (before `drain`), code 1.
+
 ## 2.1.0 - 2026-12-19
 
 ### Added

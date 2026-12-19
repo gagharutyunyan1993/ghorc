@@ -385,3 +385,55 @@ fn cli_version_mismatch_is_75_and_dropped_reply_is_75() {
     assert_eq!(one_frame(&c)["error"]["code"], "daemon_unavailable");
     assert_eq!(cli(&pipe, &["status", "--json"], None).code, 0);
 }
+
+/// Needs administrator rights (the CI runner is one): fails, never skips.
+fn admin() {
+    assert!(
+        ghorc::elev::elevated(),
+        "this test needs a terminal with administrator rights"
+    );
+}
+
+/// Plan 2.2: a server whose pipe is owned by the account itself (what a process without
+/// elevation can make) is not taken, nothing is written to it.
+#[test]
+fn a_pipe_owned_by_the_account_is_refused() {
+    admin();
+    let pipe = unique_pipe();
+    let me = ghorc::pipe::current_sid_text().unwrap();
+    let sddl = format!("O:{me}D:P(A;;GA;;;{me})");
+    let listener = ghorc::pipe::PipeListener::bind_sddl(&pipe, &sddl).expect("bind");
+    let seen = Arc::new(AtomicU32::new(0));
+    let count = seen.clone();
+    std::thread::spawn(move || {
+        serve_forever(
+            listener,
+            Arc::new(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Some(b"{}".to_vec())
+            }),
+        )
+    });
+    let err = ghorc::pipe::connect(&pipe, Duration::from_secs(2)).err();
+    assert_eq!(err.map(|e| e.kind()), Some(std::io::ErrorKind::InvalidData));
+    assert!(matches!(transport::call(&pipe, b"{}"), Err(CallError::Lost(_))));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
+}
+
+/// Plan 2.2: the pipe of the service serves an elevated client and refuses the same account
+/// without elevation (Administrators for deny only, medium integrity) with access denied.
+#[test]
+fn a_client_without_elevation_is_refused_by_the_pipe() {
+    admin();
+    let pipe = unique_pipe();
+    let listener = transport::bind(&pipe).expect("bind");
+    std::thread::spawn(move || serve_forever(listener, Arc::new(|_| Some(b"{}".to_vec()))));
+    assert_eq!(transport::call(&pipe, b"{}").unwrap(), b"{}");
+    let start = Instant::now();
+    let refused = ghorc::elev::as_restricted(|| transport::call(&pipe, b"{}")).unwrap();
+    assert!(matches!(refused, Err(CallError::Denied)), "{refused:?}");
+    assert!(start.elapsed() < Duration::from_secs(2));
+    let said = CallError::Denied.to_string();
+    assert!(said.contains("administrator rights"), "{said}");
+}

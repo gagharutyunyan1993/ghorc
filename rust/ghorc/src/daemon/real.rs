@@ -159,7 +159,7 @@ impl RealExec {
         RealExec {
             exec: Arc::new(exec::Executor::new(cfg, shared.clone())),
             shared,
-            daemon_env: std::env::vars().collect(),
+            daemon_env: crate::elev::trusted_env(&std::env::vars().collect::<Vec<_>>()),
             pipe: None,
         }
     }

@@ -7,6 +7,7 @@
 pub mod autostart;
 pub mod cli;
 pub mod daemon;
+pub mod elev;
 pub mod hook;
 pub mod mock;
 pub mod notify;

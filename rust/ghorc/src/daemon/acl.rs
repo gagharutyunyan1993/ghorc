@@ -1,5 +1,7 @@
-//! Access to the state directory: the current account only (Q-D4-1). The database holds the
-//! environments and input paths of the attempts until they finish.
+//! Access to the state directory: SYSTEM and Administrators only, owned by Administrators (plan
+//! 2.2, section 2). The database holds the environments and input paths of the attempts, the
+//! trusted roots and the approvals; the service takes them as instructions, so a process without
+//! elevation may not write there.
 
 use std::io;
 use std::path::Path;
@@ -12,11 +14,12 @@ use windows_sys::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
 use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorDacl,
+    ACL, DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
     OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
 };
 
-use crate::pipe::{current_sid_text, wide};
+use crate::elev::{ADMINISTRATORS, HOME_DACL};
+use crate::pipe::wide;
 
 /// The owner and the DACL of `path`, as SDDL text (`O:<sid>D:P(A;OICI;FA;;;<sid>)`).
 fn security_text(path: &Path) -> io::Result<String> {
@@ -77,48 +80,159 @@ fn same_sid(a: &str, b: &str) -> bool {
     }
 }
 
-/// The DACL part of `security_text` is the one `protect_dir` sets: protected, one entry, full
-/// access for `sid`, inherited by files and folders.
-fn is_protected(dacl: &str, sid: &str) -> bool {
-    const HEAD: &str = "(A;OICI;FA;;;";
-    let Some(at) = dacl.rfind(HEAD) else {
-        return false;
+/// The entries of a DACL in SDDL (`(A;OICI;FA;;;SY)` without the parentheses).
+fn entries(dacl: &str) -> Vec<&str> {
+    dacl.split('(')
+        .skip(1)
+        .map(|e| e.trim_end_matches(')'))
+        .collect()
+}
+
+/// The DACL part of `security_text` is the one `protect_dir` sets: protected, two entries, full
+/// access for SYSTEM and for Administrators, inherited by files and folders.
+fn is_protected(dacl: &str) -> bool {
+    const HEAD: &str = "A;OICI;FA;;;";
+    let found = entries(dacl);
+    let has = |sid: &str| {
+        found
+            .iter()
+            .any(|e| e.strip_prefix(HEAD).is_some_and(|s| same_sid(s, sid)))
     };
-    dacl.starts_with("D:P")
-        && dacl.matches('(').count() == 1
-        && dacl.ends_with(')')
-        && same_sid(&dacl[at + HEAD.len()..dacl.len() - 1], sid)
+    dacl.starts_with("D:P") && found.len() == 2 && has("SY") && has(ADMINISTRATORS)
 }
 
-/// The owner of the directory is the current account, or Administrators (the default owner of
-/// an elevated process; nobody else can make that so).
-fn owner_ok(owner: &str, me: &str) -> bool {
-    same_sid(owner, me) || same_sid(owner, "S-1-5-32-544")
+/// The owner of the directory is Administrators or SYSTEM: an owner may always rewrite the DACL,
+/// and a process without elevation can own a folder it made first in `C:\ProgramData`.
+fn owner_ok(owner: &str) -> bool {
+    same_sid(owner, ADMINISTRATORS) || same_sid(owner, "SY")
 }
 
-/// What the service needs of its state directory before it goes on: owned by the current
-/// account (or by Administrators, the default owner of an elevated process; nobody else can
-/// make that so), else an `Err` with one line; and protected (`protect_dir`) when it was just
-/// `created`, or when its own DACL is not the protected one. A protected directory is not walked
-/// again: `runs\` may hold gigabytes of logs.
-pub fn secure_dir(dir: &Path, created: bool) -> Result<(), String> {
-    let me = current_sid_text().map_err(|e| format!("cannot read the account: {e}"))?;
+fn owner_and_dacl(dir: &Path) -> Result<(String, String), String> {
     let text = security_text(dir)
-        .map_err(|e| format!("cannot read the access of the state directory: {e}"))?;
+        .map_err(|e| format!("cannot read the access of {}: {e}", dir.display()))?;
     let at = text.find("D:").unwrap_or(text.len());
-    let owner = text[..at].trim_start_matches("O:");
-    if !owner_ok(owner, &me) {
-        return Err("the state directory belongs to another account".into());
+    Ok((
+        text[..at].trim_start_matches("O:").to_string(),
+        text[at..].to_string(),
+    ))
+}
+
+/// An `Err` with one line when `dir` is not owned by Administrators or SYSTEM.
+pub fn check_owner(dir: &Path) -> Result<(), String> {
+    let (owner, _) = owner_and_dacl(dir)?;
+    match owner_ok(&owner) {
+        true => Ok(()),
+        false => Err(format!(
+            "{} belongs to another account ({owner}): delete the folder from a terminal with administrator rights",
+            dir.display()
+        )),
     }
-    if created || !is_protected(&text[at..], &me) {
+}
+
+/// What `doctor` says of the state directory: its owner and its DACL.
+pub fn check_home(dir: &Path) -> Result<(), String> {
+    check_owner(dir)?;
+    let (_, dacl) = owner_and_dacl(dir)?;
+    match is_protected(&dacl) {
+        true => Ok(()),
+        false => Err(format!("{} has another access: {dacl}", dir.display())),
+    }
+}
+
+/// Well-known accounts that may write a directory of programs: SYSTEM, Administrators,
+/// TrustedInstaller, and the creator owner on what is made below.
+const WRITERS: [&str; 4] = [
+    "SY",
+    ADMINISTRATORS,
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+    "CO",
+];
+
+/// Whether an access mask of SDDL lets write, delete or change the access.
+fn writes(rights: &str) -> bool {
+    if let Some(hex) = rights.strip_prefix("0x") {
+        // write data, append, write EA, delete child, write attributes, delete, DAC, owner
+        return u32::from_str_radix(hex, 16).is_ok_and(|m| m & 0x000d_0156 != 0);
+    }
+    ["FA", "FW", "GA", "GW", "WD", "WO", "SD", "DC", "WP"]
+        .iter()
+        .any(|r| rights.contains(r))
+}
+
+/// What `doctor` says of the directory of programs: owned by Administrators, SYSTEM or
+/// TrustedInstaller, and nobody else may write it.
+pub fn check_programs(dir: &Path) -> Result<(), String> {
+    let (owner, dacl) = owner_and_dacl(dir)?;
+    if !WRITERS[..3].iter().any(|w| same_sid(&owner, w)) {
+        return Err(format!("{} is owned by {owner}", dir.display()));
+    }
+    for entry in entries(&dacl) {
+        let f: Vec<&str> = entry.split(';').collect();
+        if f.len() < 6 || f[0] != "A" || !writes(f[2]) {
+            continue;
+        }
+        if !WRITERS.iter().any(|w| same_sid(f[5], w)) {
+            return Err(format!("{} may be written by {}", dir.display(), f[5]));
+        }
+    }
+    Ok(())
+}
+
+/// Tests: makes Administrators the owner of `path` (the DACL stays). A test service refuses a
+/// directory that the account itself owns, which is what an elevated token without a default
+/// owner of Administrators makes.
+#[doc(hidden)]
+pub fn give_to_administrators(path: &Path) -> Result<(), String> {
+    let sddl = wide("O:BA");
+    let name = wide(&path.to_string_lossy());
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: out-pointers are valid; `descriptor` is freed here.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        ) == 0
+        {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        let (mut owner, mut defaulted) = (null_mut(), 0);
+        GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted);
+        let code = SetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        );
+        LocalFree(descriptor.cast());
+        match code {
+            0 => Ok(()),
+            c => Err(io::Error::from_raw_os_error(c as i32).to_string()),
+        }
+    }
+}
+
+/// What the service needs of its state directory before it goes on: owned by Administrators or
+/// SYSTEM, else an `Err` with one line; and protected (`protect_dir`) when it was just `created`,
+/// or when its own DACL is not the protected one. A protected directory is not walked again:
+/// `runs\` may hold gigabytes of logs.
+pub fn secure_dir(dir: &Path, created: bool) -> Result<(), String> {
+    check_owner(dir)?;
+    let (_, dacl) = owner_and_dacl(dir)?;
+    if created || !is_protected(&dacl) {
         protect_dir(dir).map_err(|e| format!("cannot protect the state directory: {e}"))?;
     }
     Ok(())
 }
 
-/// Gives `dir` and everything below it to the current account alone, nothing inherited.
+/// Gives `dir` and everything below it to SYSTEM and Administrators alone, nothing inherited,
+/// and makes Administrators its owner.
 fn protect_dir(dir: &Path) -> io::Result<()> {
-    let sddl = wide(&format!("D:P(A;OICI;FA;;;{})", current_sid_text()?));
+    let sddl = wide(&format!("O:BA{HOME_DACL}"));
     let path = wide(&dir.to_string_lossy());
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
     // SAFETY: out-pointers are valid; `descriptor` is freed once the call that reads it is done.
@@ -134,11 +248,15 @@ fn protect_dir(dir: &Path) -> io::Result<()> {
         }
         let (mut present, mut defaulted, mut dacl) = (0, 0, null_mut::<ACL>());
         GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted);
+        let mut owner = null_mut();
+        GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted);
         let code = SetNamedSecurityInfoW(
             path.as_ptr(),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            null_mut(),
+            OWNER_SECURITY_INFORMATION
+                | DACL_SECURITY_INFORMATION
+                | PROTECTED_DACL_SECURITY_INFORMATION,
+            owner,
             null_mut(),
             dacl,
             null_mut(),
@@ -167,96 +285,66 @@ mod tests {
         dir
     }
 
-    /// Q-D4-1: after `secure_dir` the directory and a file made before it have one entry, the
-    /// current account's, and inherit nothing.
+    /// Plan 2.2: after `secure_dir` the directory and a file made before it are owned by
+    /// Administrators and have two entries, SYSTEM and Administrators, inheriting nothing.
+    /// Needs administrator rights (the owner is set to Administrators).
     #[test]
-    fn the_state_directory_is_for_the_current_account_only() {
+    fn the_state_directory_is_for_administrators_only() {
         let dir = fresh("one");
         std::fs::write(dir.join("ghorc.db"), b"x").unwrap();
+        // Made by this test, it is owned by the account: refused until Administrators own it.
+        assert!(secure_dir(&dir, true).is_err());
+        give_to_administrators(&dir).unwrap();
         secure_dir(&dir, true).unwrap();
-        let sid = current_sid_text().unwrap();
         for path in [dir.clone(), dir.join("ghorc.db")] {
             let text = dacl_text(&path).unwrap();
-            assert_eq!(text.matches('(').count(), 1, "{text}");
-            let entry = text.rsplit(";;;").next().unwrap().trim_end_matches(')');
-            assert!(same_sid(entry, &sid), "{text}");
-            assert!(text.contains(";FA;"), "{text}");
+            assert_eq!(text.matches('(').count(), 2, "{text}");
+            assert!(text.contains("FA;;;SY)") && text.contains("FA;;;BA)"), "{text}");
         }
-        assert!(dacl_text(&dir).unwrap().starts_with("D:P"), "protected");
-        // A file made afterwards inherits the same single entry.
+        assert!(is_protected(&dacl_text(&dir).unwrap()));
+        let (owner, _) = owner_and_dacl(&dir).unwrap();
+        assert!(same_sid(&owner, ADMINISTRATORS), "{owner}");
+        check_home(&dir).unwrap();
         std::fs::write(dir.join("later.log"), b"x").unwrap();
-        assert_eq!(
-            dacl_text(&dir.join("later.log"))
-                .unwrap()
-                .matches('(')
-                .count(),
-            1
-        );
+        assert_eq!(dacl_text(&dir.join("later.log")).unwrap().matches('(').count(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An existing directory is protected only when its own DACL is not the protected one, and
-    /// the check sees the difference.
+    /// An existing directory is protected only when its own DACL is not the protected one.
     #[test]
     fn an_existing_directory_is_protected_once() {
         let dir = fresh("two");
-        let sid = current_sid_text().unwrap();
-        let before = dacl_text(&dir).unwrap();
-        assert!(!is_protected(&before, &sid), "{before}");
+        give_to_administrators(&dir).unwrap();
+        assert!(!is_protected(&dacl_text(&dir).unwrap()));
         secure_dir(&dir, false).unwrap();
-        assert!(is_protected(&dacl_text(&dir).unwrap(), &sid));
-        // Nothing to do the second time, and nothing breaks.
+        assert!(is_protected(&dacl_text(&dir).unwrap()));
         secure_dir(&dir, false).unwrap();
-        assert!(is_protected(&dacl_text(&dir).unwrap(), &sid));
-        assert!(!is_protected("D:P(A;OICI;FA;;;S-1-5-18)", &sid));
-        assert!(!is_protected(
-            &format!("D:P(A;OICI;FA;;;{sid})(A;;FA;;;WD)"),
-            &sid
-        ));
+        assert!(is_protected("D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"));
+        assert!(is_protected("D:P(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)"));
+        assert!(!is_protected("D:P(A;OICI;FA;;;SY)"));
+        assert!(!is_protected("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;WD)"));
+        assert!(!is_protected("D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The full `S-1-...` text of an SDDL alias on this machine.
-    fn full_text(alias: &str) -> String {
-        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-        let a = wide(alias);
-        let mut sid: *mut core::ffi::c_void = null_mut();
-        let mut text: *mut u16 = null_mut();
-        // SAFETY: valid out-pointers; both buffers are freed.
-        unsafe {
-            assert_ne!(ConvertStringSidToSidW(a.as_ptr(), &mut sid), 0);
-            assert_ne!(ConvertSidToStringSidW(sid, &mut text), 0);
-            let mut n = 0;
-            while *text.add(n) != 0 {
-                n += 1;
-            }
-            let out = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
-            LocalFree(sid);
-            LocalFree(text.cast());
-            out
-        }
+    /// A folder owned by the account itself (made first by a process without elevation) is
+    /// refused: its owner may rewrite the DACL at any time.
+    #[test]
+    fn a_foreign_owner_is_refused() {
+        let me = crate::pipe::current_sid_text().unwrap();
+        assert!(!owner_ok(&me));
+        assert!(!owner_ok("LA") && !owner_ok("WD") && !owner_ok("not a sid"));
+        assert!(owner_ok("BA") && owner_ok(ADMINISTRATORS) && owner_ok("SY"));
+        assert!(owner_ok("S-1-5-18"));
     }
 
-    /// Q-CI-5: the runner works as the built-in Administrator, whom SDDL writes as `LA` while
-    /// `current_sid_text` gives the full SID. Standing in for it: the full text of `LA` as "me",
-    /// without being that account.
     #[test]
-    fn an_alias_and_the_full_sid_are_the_same_account() {
-        let admin = full_text("LA");
-        assert!(
-            admin.starts_with("S-1-5-21-") && admin.ends_with("-500"),
-            "{admin}"
-        );
-        assert!(is_protected("D:P(A;OICI;FA;;;LA)", &admin));
-        assert!(is_protected(&format!("D:P(A;OICI;FA;;;{admin})"), &admin));
-        assert!(owner_ok("LA", &admin));
-        // Other accounts stay other, aliases or not.
-        assert!(!is_protected("D:P(A;OICI;FA;;;SY)", &admin));
-        assert!(!is_protected("D:P(A;OICI;FA;;;LA)(A;OICI;FA;;;SY)", &admin));
-        assert!(!is_protected("D:(A;OICI;FA;;;LA)", &admin));
-        assert!(!owner_ok("SY", &admin) && !owner_ok("LS", &admin));
-        // One Administrators branch: the alias and the SID text.
-        assert!(owner_ok("BA", &admin) && owner_ok("S-1-5-32-544", &admin));
-        assert!(!same_sid("not a sid", &admin));
+    fn a_directory_of_programs_is_written_by_administrators_only() {
+        let pf = crate::elev::program_files().unwrap();
+        check_programs(&pf).unwrap();
+        assert!(writes("FA") && writes("0x1301bf") && !writes("0x1200a9") && !writes("GXGR"));
+        let temp = fresh("programs");
+        assert!(check_programs(&temp).is_err());
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

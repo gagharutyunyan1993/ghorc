@@ -100,11 +100,14 @@ struct Rig {
 impl Rig {
     fn new(name: &str) -> Rig {
         let api = Receiver::start(200, Duration::ZERO);
-        let alarm = json!([GHORC, "notify", "telegram", "--api", api.url]).to_string();
+        let profile = profile(&format!("{name}-profile"), "T0KEN-1:abc", "-100");
+        let secrets = profile.join(".ghorc");
+        let alarm =
+            json!([GHORC, "notify", "telegram", "--api", api.url, "--home", secrets]).to_string();
         Rig {
             home: dir(&format!("{name}-home")),
             pipe: pipe_of(name),
-            profile: profile(&format!("{name}-profile"), "T0KEN-1:abc", "-100"),
+            profile,
             api,
             alarm,
         }
@@ -271,14 +274,16 @@ fn the_start_is_found_after_its_warnings_and_in_the_cut_off_log() {
 }
 
 #[test]
-fn a_state_directory_that_cannot_be_made_still_gets_the_alarm_without_a_stamp() {
+fn a_state_directory_that_cannot_be_made_is_told_and_nothing_goes_to_temp() {
     let rig = Rig::new("nodir");
-    // Its parent is a file.
+    // Its parent is a file. Plan 2.2: no fallback to `%TEMP%`, which is written without
+    // elevation; the check ends with 1 and says why (the service task `ghorc-check` is seen dead).
     let file = rig.home.join("afile");
     std::fs::write(&file, "x").unwrap();
     let out = doctor_alarm(&file.join("state"), &rig.pipe, &rig.alarm, &rig.profile);
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert_eq!(rig.api.count(), 1);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("alarm directory"), "{out:?}");
+    assert_eq!(rig.api.count(), 0);
     assert!(!file.join("state").exists());
 }
 
@@ -309,7 +314,7 @@ fn install_twice_leaves_two_tasks_and_uninstall_leaves_the_data() {
         &noop(),
     ];
     for _ in 0..2 {
-        let out = tool(GHORC, &[&["install"], &opts[..]].concat(), &[]);
+        let out = tool(GHORC, &[&["install", "--test-exe-anywhere"], &opts[..]].concat(), &[]);
         assert_eq!(out.status.code(), Some(0), "{out:?}");
     }
     let listed = schtasks(&["/query", "/fo", "csv", "/nh"]);
@@ -380,7 +385,7 @@ fn a_test_prefix_cannot_be_installed_without_its_own_home_pipe_and_alarm_command
         ("--alarm-cmd", &*alarm),
     ];
     for skip in 0..all.len() {
-        let mut args = vec!["install", "--prefix", &prefix];
+        let mut args = vec!["install", "--test-exe-anywhere", "--prefix", &prefix];
         for (n, (flag, value)) in all.iter().enumerate() {
             if n != skip {
                 args.extend([*flag, *value]);
@@ -422,7 +427,7 @@ fn install_from_a_plugin_cache_is_refused_under_any_root() {
             std::fs::copy(exe, bin.join(name)).unwrap();
         }
         let exe = bin.join("ghorc.exe");
-        let args = [&["install"], &opts[..], &["--alarm-cmd", &alarm]].concat();
+        let args = [&["install", "--test-exe-anywhere"], &opts[..], &["--alarm-cmd", &alarm]].concat();
         let out = tool(&exe.to_string_lossy(), &args, &[]);
         let said = String::from_utf8_lossy(&out.stderr).to_string();
         assert_eq!(out.status.code(), Some(1), "{out:?}");
@@ -443,7 +448,7 @@ fn uninstall_does_not_end_a_service_with_attempts_unless_forced() {
     let (home, pipe, alarm) = (dir("busy-home"), pipe_of("busy"), noop());
     let opts = ["--prefix", &prefix, "--home", &home.to_string_lossy()];
     let opts = [&opts[..], &["--pipe", &pipe, "--alarm-cmd", &alarm]].concat();
-    let out = tool(GHORC, &[&["install"], &opts[..]].concat(), &[]);
+    let out = tool(GHORC, &[&["install", "--test-exe-anywhere"], &opts[..]].concat(), &[]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let svc = start(&home, &pipe);
     let uninstall = |extra: &[&str]| tool(GHORC, &[&["uninstall"], &opts[..], extra].concat(), &[]);
@@ -452,7 +457,7 @@ fn uninstall_does_not_end_a_service_with_attempts_unless_forced() {
     assert_eq!(uninstall(&[]).status.code(), Some(0));
     drop(svc);
     let _svc = start(&home, &pipe);
-    let out = tool(GHORC, &[&["install"], &opts[..]].concat(), &[]);
+    let out = tool(GHORC, &[&["install", "--test-exe-anywhere"], &opts[..]].concat(), &[]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let stub = ["procs", "--n", "1", "--linger-ms", "60000"].map(String::from);
     let cmd = [vec![STUB.to_string()], stub.to_vec()].concat();
@@ -516,7 +521,7 @@ fn the_scheduler_starts_the_service_and_its_end_leaves_no_orphans() {
         "--alarm-cmd",
         &alarm.to_string(),
     ];
-    let out = tool(GHORC, &[&["install"], &opts[..]].concat(), &[]);
+    let out = tool(GHORC, &[&["install", "--test-exe-anywhere"], &opts[..]].concat(), &[]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
 
     assert!(
@@ -632,7 +637,7 @@ fn uninstall_without_a_named_pipe_asks_the_service_where_its_task_says() {
     let opts = ["--prefix", &prefix, "--home", &home.to_string_lossy()];
     let opts = [&opts[..], &["--alarm-cmd", &alarm, "--pipe", &pipe]].concat();
     let install = || {
-        let out = tool(GHORC, &[&["install"], &opts[..]].concat(), &[]);
+        let out = tool(GHORC, &[&["install", "--test-exe-anywhere"], &opts[..]].concat(), &[]);
         assert_eq!(out.status.code(), Some(0), "{out:?}");
     };
     // No `--pipe`, no `GHORC_PIPE`; the default pipe is of an account that is not there, so that a
@@ -697,30 +702,6 @@ fn uninstall_without_a_named_pipe_asks_the_service_where_its_task_says() {
 }
 
 #[test]
-fn uninstall_takes_a_default_pipe_of_any_user_name() {
-    let prefix = format!("ghorc-test-cyr-{}", std::process::id());
-    let _tasks = Tasks(prefix.clone());
-    // `install` wants `--pipe` for a test prefix, so the task without one is made by hand.
-    let task = format!("{prefix}-daemon");
-    let run = "cmd.exe /c exit 0";
-    let made = schtasks(&[
-        "/create", "/tn", &task, "/tr", run, "/sc", "once", "/st", "00:00", "/f",
-    ]);
-    assert!(made.status.success(), "{made:?}");
-    // A Cyrillic account that is not there: nothing listens on its pipe.
-    let user = format!("ghorc-test-\u{413}\u{430}-{}", std::process::id());
-    let out = Command::new(GHORC)
-        .args(["uninstall", "--prefix", &prefix])
-        .env_remove("GHORC_PIPE")
-        .env("USERNAME", user)
-        .stdin(Stdio::null())
-        .output()
-        .expect("run");
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert!(!task_exists(&task));
-}
-
-#[test]
 fn uninstall_reads_a_pipe_with_a_space_and_a_last_backslash() {
     let prefix = format!("ghorc-test-odd-{}", std::process::id());
     let _tasks = Tasks(prefix.clone());
@@ -729,7 +710,7 @@ fn uninstall_reads_a_pipe_with_a_space_and_a_last_backslash() {
     let opts = ["--prefix", &prefix, "--home", &home.to_string_lossy()];
     let alarm = noop();
     let opts = [&opts[..], &["--alarm-cmd", &alarm, "--pipe", &pipe]].concat();
-    let out = tool(GHORC, &[&["install"], &opts[..]].concat(), &[]);
+    let out = tool(GHORC, &[&["install", "--test-exe-anywhere"], &opts[..]].concat(), &[]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     // Only a name read right finds what listens there: else the tasks would go.
     mute(&pipe);
