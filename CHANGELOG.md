@@ -30,6 +30,14 @@
 - With `ladder` 2 the `silent` report of a worker comes when the 4th step of its ladder is due (about 22 minutes; after
   the last step if `ladder_max` is under 4), or when a line has not gone for 10 minutes, not 10 minutes after the
   `Stop`.
+- The `SessionStart` hook, in both modes, appends `export PATH="<directory of ghorc>:$PATH"` to
+  `CLAUDE_ENV_FILE` once, so `ghorc report` works in the Bash commands of every session, without the plugin's `bin/`
+  on the PATH.
+
+### Fixed
+- The grey prompt suggestion of Claude Code in an empty input no longer counts as a draft: the service reads the input
+  with `--format ansi` and skips the dim tail. Since 2.0.11 it kept back the alarm lines to `lead-*` and `talk-*`, the
+  continue line after a limit and the ladder lines in a pane that showed a suggestion.
 
 ### Rollback to 2.0.16
 - Safe: it skips the new fields of the `holds` and session records and the saved `ladder` limits, and reads the new alarm
