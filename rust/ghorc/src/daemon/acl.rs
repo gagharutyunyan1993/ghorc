@@ -3,7 +3,7 @@
 //! trusted roots and the approvals; the service takes them as instructions, so a process without
 //! elevation may not write there.
 
-use std::io;
+use std::io::{self, Read};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -22,7 +22,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
 };
 
@@ -164,6 +164,15 @@ fn writes(rights: &str) -> bool {
     .any(|r| rights.contains(r))
 }
 
+/// The first account of `dacl` that may write and is none of `WRITERS`.
+fn foreign_writer(dacl: &str) -> Option<&str> {
+    entries(dacl).into_iter().find_map(|entry| {
+        let f: Vec<&str> = entry.split(';').collect();
+        let grants = f.len() >= 6 && f[0] == "A" && writes(f[2]);
+        (grants && !WRITERS.iter().any(|w| same_sid(f[5], w))).then(|| f[5])
+    })
+}
+
 /// What `doctor` says of the directory of programs: owned by Administrators, SYSTEM or
 /// TrustedInstaller, and nobody else may write it.
 pub fn check_programs(dir: &Path) -> Result<(), String> {
@@ -171,16 +180,10 @@ pub fn check_programs(dir: &Path) -> Result<(), String> {
     if !WRITERS[..3].iter().any(|w| same_sid(&owner, w)) {
         return Err(format!("{} is owned by {owner}", dir.display()));
     }
-    for entry in entries(&dacl) {
-        let f: Vec<&str> = entry.split(';').collect();
-        if f.len() < 6 || f[0] != "A" || !writes(f[2]) {
-            continue;
-        }
-        if !WRITERS.iter().any(|w| same_sid(f[5], w)) {
-            return Err(format!("{} may be written by {}", dir.display(), f[5]));
-        }
+    match foreign_writer(&dacl) {
+        Some(who) => Err(format!("{} may be written by {who}", dir.display())),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Tests: makes `sid` (SDDL text: `BA`, `S-1-...`) the owner of `path` (the DACL stays).
@@ -349,9 +352,9 @@ fn check_ours(dir: &Path, root: &Path) -> Result<(), String> {
     }
 }
 
-/// Makes `dir` with `HOME_SDDL` at once: no moment with the access of its parent.
-fn create_protected(dir: &Path) -> io::Result<()> {
-    let sddl = wide(HOME_SDDL);
+/// Makes `dir` with `sddl` at once: no moment with the access of its parent.
+fn create_protected(dir: &Path, sddl: &str) -> io::Result<()> {
+    let sddl = wide(sddl);
     let name = wide(&dir.to_string_lossy());
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
     // SAFETY: NUL-terminated texts; `descriptor` is freed once the directory is made.
@@ -383,7 +386,7 @@ fn create_protected(dir: &Path) -> io::Result<()> {
 /// Makes `dir` protected when nothing is there (one that appears meanwhile is judged as found).
 fn make_if_missing(dir: &Path) -> Result<(), String> {
     if inspect(dir)?.is_none() {
-        match create_protected(dir) {
+        match create_protected(dir, HOME_SDDL) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
                 return Err(format!("cannot create {}: {e}", dir.display()));
             }
@@ -512,6 +515,66 @@ pub fn check_trusted_program(file: &Path) -> Result<(), String> {
     check_file_owner(file)?;
     check_programs(file)?;
     file.parent().map_or(Ok(()), check_programs)
+}
+
+/// A folder of receipts: owned by Administrators, written by SYSTEM and Administrators alone,
+/// read by Users (`BU`: read and traverse).
+const READABLE_SDDL: &str = "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+
+/// Makes `dir` with `READABLE_SDDL` when nothing is there; what is there must be a directory of
+/// an administrator that no one else may write.
+pub(crate) fn make_readable_dir(dir: &Path) -> Result<(), String> {
+    if inspect(dir)?.is_none() {
+        match create_protected(dir, READABLE_SDDL) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+                return Err(format!("cannot create {}: {e}", dir.display()));
+            }
+            _ => {}
+        }
+    }
+    match inspect(dir)? {
+        Some(s)
+            if s.dir && !s.reparse && owner_ok(&s.owner) && foreign_writer(&s.dacl).is_none() =>
+        {
+            Ok(())
+        }
+        _ => Err(format!(
+            "{} is not a directory that only administrators write",
+            dir.display()
+        )),
+    }
+}
+
+/// The bytes of `file` when only an administrator can have written them: no reparse point, owned
+/// by Administrators or SYSTEM, written by nobody else; judged and read on one handle. `None`:
+/// no such file. Needs no more than the right to read it.
+pub(crate) fn read_trusted(file: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, String> {
+    let err = |e: io::Error| format!("cannot read {}: {e}", file.display());
+    let Some(h) = open_raw(file, FILE_GENERIC_READ).map_err(err)? else {
+        return Ok(None);
+    };
+    let s = seen_by(&h).map_err(err)?;
+    if s.reparse || s.dir {
+        return Err(format!("{} is not a plain file", file.display()));
+    }
+    if !owner_ok(&s.owner) {
+        return Err(format!(
+            "{} belongs to another account ({})",
+            file.display(),
+            s.owner
+        ));
+    }
+    if let Some(who) = foreign_writer(&s.dacl) {
+        return Err(format!("{} may be written by {who}", file.display()));
+    }
+    let mut bytes = Vec::new();
+    (std::fs::File::from(h).take(max_bytes + 1))
+        .read_to_end(&mut bytes)
+        .map_err(err)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!("{} is over {max_bytes} bytes", file.display()));
+    }
+    Ok(Some(bytes))
 }
 
 /// Gives the open directory the protected DACL of SYSTEM and Administrators, on itself alone.

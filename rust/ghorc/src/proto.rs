@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use crate::receipts::{ReceiptPutArgs, ReceiptPutResult};
+
 /// Protocol version spoken by this build.
 pub const PROTO: u32 = 1;
 
@@ -230,6 +232,7 @@ pub enum Command {
     OrderRun(OrderRunArgs),
     OrdersApprove(OrdersApproveArgs),
     AlarmTest(AlarmTestArgs),
+    ReceiptPut(ReceiptPutArgs),
 }
 
 /// Why `cmd` and `args` do not make a command of this version.
@@ -254,7 +257,7 @@ impl std::fmt::Display for CommandError {
 
 impl Command {
     /// Wire names of the commands of this version.
-    pub const NAMES: [&'static str; 27] = [
+    pub const NAMES: [&'static str; 28] = [
         "hello",
         "submit",
         "get",
@@ -282,6 +285,7 @@ impl Command {
         "order_run",
         "orders_approve",
         "alarm_test",
+        "receipt_put",
     ];
 
     /// The commands that change nothing; `reports` with `take` is not one of them.
@@ -328,6 +332,7 @@ impl Command {
             Command::OrderRun(_) => "order_run",
             Command::OrdersApprove(_) => "orders_approve",
             Command::AlarmTest(_) => "alarm_test",
+            Command::ReceiptPut(_) => "receipt_put",
         }
     }
 

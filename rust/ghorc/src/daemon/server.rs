@@ -42,6 +42,8 @@ pub const MAX_CONNECTIONS: usize = 32;
 pub(super) const DRAIN_TREES_WAIT: Duration = Duration::from_secs(60);
 /// The write-ahead log is folded into the database and emptied this often.
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(300);
+/// The receipts that are too old or too many are removed this often.
+const SWEEP_EVERY: Duration = Duration::from_secs(3600);
 /// How often the stopped leads are looked for.
 const NUDGE_EVERY: Duration = Duration::from_secs(60);
 /// The reports of the workers are looked at this often.
@@ -419,8 +421,10 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
     let clockwork = {
         let (core, stop, log, clock) = (core.clone(), stop.clone(), log.clone(), clock.clone());
         let (drained, quit) = (drained.clone(), quit.clone());
+        let home = o.home.clone();
         std::thread::spawn(move || {
             let (mut since, mut checkpointed, mut metered) = (None, Instant::now(), Instant::now());
+            let mut swept: Option<Instant> = None;
             // The first sample is only the start of the first minute.
             sample_cpu();
             while !quit.load(Ordering::SeqCst) {
@@ -444,6 +448,11 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
                     }
                     if let Err(e) = result {
                         say(&format!("tick failed: {e}"));
+                    }
+                    // Under the lock of the core: no `receipt_put` writes meanwhile.
+                    if swept.is_none_or(|at| at.elapsed() >= SWEEP_EVERY) {
+                        swept = Some(Instant::now());
+                        crate::receipts::store::sweep(&home, now);
                     }
                     if let Err(e) = c.run_orders(now) {
                         say(&format!("orders failed: {e}"));
@@ -536,6 +545,7 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
                         log.line(&format!("client refused: {why}"));
                         return Some(refusal(frame, &why));
                     }
+                    c.client = client.as_ref().ok().copied();
                     let checked = || may_control(&attempts, client, &log);
                     let (name, answer) = c.handle_client(clock.now(), frame, checked);
                     log_request(&log, frame, name, &answer);

@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.2.2
+
+### Added
+- Check receipts: `ghorc receipt put` records through the service that a local check of a commit passed or failed
+  (profile, hash of the test set, time); `ghorc receipt check` tells a CI job on the same machine whether a green
+  receipt exists (exit 0 and one line; 1 none; 2 cannot be read), so it need not run the tests again. `ghorc receipts`
+  lists them. Reading needs no pipe and no administrator rights; only an elevated client that is not a process of an
+  attempt writes. Kept 14 days, at most 1000 commits per project (protocol 4.16, engine guide 11).
+- `ghorc submit --wait`: waits for the attempt and exits with its exit code (fixed codes 120-125 for the other ends).
+- Heavy places: a check before a merge takes `priority: 10`, background work 0 (engine guide 3).
+
 ## 2.2.1 - 2026-12-19
 
 ### Added
