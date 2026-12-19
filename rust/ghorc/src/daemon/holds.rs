@@ -343,6 +343,7 @@ impl Holds {
     }
 
     /// Why the ladder stands (protocol 4.15): the cause rings on its own.
+    #[allow(dead_code)] // the ladder is its caller
     pub(super) fn frozen(&self, now: u64) -> bool {
         self.herdr.since_ms.is_some()
             || self.limit.is_some_and(|l| now < l.until_ms)
@@ -350,7 +351,7 @@ impl Holds {
     }
 
     /// Why no start is counted as empty (protocol 4.15). Unlike `frozen` it leaves herdr out:
-    /// the watch of the starts does not call it.
+    /// the starts are watched without it.
     pub(super) fn limited(&self, now: u64) -> bool {
         self.limit.is_some_and(|l| now < l.until_ms) || self.episode.is_some()
     }
