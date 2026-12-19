@@ -522,7 +522,7 @@ test('wrappers: a send behind env options, nohup and env -S is recorded; a denie
     assert.deepEqual(Object.keys(taskedOf(q)), [NAME], head);
   }
   // a start the checks deny records nothing, wrapper or not
-  for (const command of [START('', 'env -i GHORC_ROLE=worker').replace('--model sonnet', '--model gpt'), `env -Shc run --bg --name a1-implementer --cwd . env GHORC_ROLE=worker claude --effort medium "do it"`, START('', 'env -S x GHORC_ROLE=worker')]) {
+  for (const command of [START('', 'env -i GHORC_ROLE=worker').replace('--model sonnet', ''), `env -Shc run --bg --name a1-implementer --cwd . env GHORC_ROLE=worker claude --effort medium "do it"`, START('', 'env -S x GHORC_ROLE=worker')]) {
     const p = project();
     assert.ok(pre(p, command, cEnv(p, hcl([]))).out.includes('deny'), command);
     assert.deepEqual(taskedOf(p), {}, command);

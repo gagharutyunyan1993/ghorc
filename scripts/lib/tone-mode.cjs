@@ -32,6 +32,14 @@ function effectiveMode({ env, project, user } = {}) {
   return { mode: 'off', source: 'default', warning };
 }
 
+// guards.comment.mode (1.1.7) caps what the project file itself asks for. It never lowers the user's own mode: the cap is
+// applied to the project's object before effectiveMode() compares it with the user's.
+function capProject(tone, cap) {
+  if (cap === 'off') return { ...tone, enabled: false };
+  if (cap === 'observe' && tone.mode === 'enforce') return { ...tone, mode: 'observe' };
+  return tone;
+}
+
 // The commentTone object of the project file as the guard finds it (CLAUDE_PROJECT_DIR, the cwd ancestors, and from a linked
 // worktree the main checkout), or undefined: no file, an unreadable file or no such key. The status line and the setup items call
 // this too, so what they show is what the guard acts on. Reads files only.
@@ -40,7 +48,7 @@ function projectTone(cwd) {
     const config = require('./config.cjs');
     const file = config.findConfig(cwd);
     const json = file ? config.readJson(file) : null;
-    if (json && typeof json.commentTone === 'object') return json.commentTone;
+    if (json && json.commentTone && typeof json.commentTone === 'object') return capProject(json.commentTone, json.guards?.comment?.mode);
   } catch {
     /* an unreadable project file contributes nothing */
   }

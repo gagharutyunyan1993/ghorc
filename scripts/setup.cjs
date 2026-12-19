@@ -48,6 +48,40 @@ function pctPlan(root) {
   };
 }
 
+// The hard rules (1.1.7) as permissions.deny entries of Claude Code. The item denyRules only proposes them: it is never part
+// of "all", and --apply denyRules --scope <project|local|user> writes them after the owner's yes. Claude Code merges the deny
+// lists of every scope, so a rule counts as present wherever it is. They hold for every session, the lead's too.
+const DENY_SCOPES = ['project', 'local', 'user'];
+function denyRuleList(branches) {
+  const names = (Array.isArray(branches) ? branches : []).filter((b) => typeof b === 'string' && /^[A-Za-z0-9._/-]+$/.test(b));
+  const commands = [
+    // paid calls
+    'claude -p *',
+    'claude --print *',
+    'claude * -p *',
+    'claude * --print *',
+    // force-push
+    'git push *--force*',
+    'git push -f *',
+    'git push * -f',
+    'git push * -f *',
+    'git push * +*',
+    // push to a protected branch
+    ...names.flatMap((b) => [`git push * ${b}`, `git push * ${b} *`, `git push * *:${b}`, `git push * *:${b} *`, `git push * refs/heads/${b}`]),
+  ];
+  return [
+    'Read(.env*)',
+    'Read(data/**)',
+    ...commands.flatMap((c) => [`Bash(${c})`, `PowerShell(${c})`]),
+    // hooks and settings
+    ...['.claude/settings.json', '.claude/settings.local.json', '.claude/hooks/**', '.claude/ghorc.json', '.git/hooks/**', '.git/config', '~/.claude/settings.json'].map((p) => `Edit(${p})`),
+  ];
+}
+// The settings file of a scope; userFile is the user's settings.json of this run.
+const denyFile = (root, userFile, scope) =>
+  scope === 'user' ? userFile : path.join(root, '.claude', scope === 'local' ? 'settings.local.json' : 'settings.json');
+const denyListOf = (json) => (json && json.permissions && Array.isArray(json.permissions.deny) ? json.permissions.deny : []);
+
 // Opt-in guards offered by setup: --apply <id> sets exactly the key below in the project config; never part of "all".
 const GUARDS = [
   {
@@ -1069,6 +1103,33 @@ function check(cwd, opts = {}) {
     why: 'a comment that reads as a verdict is denied only in enforce; below it the guard allows the call (observe logs rule ids, off does nothing)',
     ok: !ownerEnv || tone.mode === 'enforce',
   });
+  {
+    let branches = ['main', 'master'];
+    try {
+      const b = load(root, { cli: true }).git?.protectedBranches;
+      if (Array.isArray(b) && b.length) branches = b;
+    } catch {
+      /* defaults */
+    }
+    const rules = denyRuleList(branches);
+    const have = new Set(DENY_SCOPES.flatMap((s) => denyListOf(readJson(denyFile(root, settingsFile, s)))));
+    const missing = rules.filter((r) => !have.has(r));
+    add({
+      id: 'denyRules',
+      scope: 'project',
+      owner: true,
+      warn: true,
+      applicable: missing.length > 0,
+      what: 'permissions.deny in .claude/settings.json, .claude/settings.local.json or the user settings.json (any of them counts)',
+      current: `${rules.length - missing.length}/${rules.length} hard rules present`,
+      recommended: missing.length
+        ? `show the list to the owner, then on their yes --apply denyRules --scope <${DENY_SCOPES.join('|')}>`
+        : 'as it is',
+      why: 'the hard rules as harness deny entries: paid claude -p calls, reading .env* and data/, force-push and push to a protected branch, editing hooks and settings. They bind every session, the lead too; a Bash pattern can be written around, so the guards stay',
+      ok: !missing.length,
+      proposed: missing,
+    });
+  }
   if (!opts.hook) {
     // The terminal host the workers would start in (0.21.0). Report only: detection reads env markers and runs the cheap
     // verify calls of the adapters, it never spawns a worker; never part of "all" and never written.
@@ -1135,6 +1196,9 @@ function apply(cwd, ids, opts = {}) {
   }
   if (ids.includes('clone') && !SWITCH.includes(String(opts.clone))) {
     throw new Error(`clone needs --clone <${SWITCH.join('|')}> (the owner's choice)`);
+  }
+  if (ids.includes('denyRules') && !DENY_SCOPES.includes(opts.scope)) {
+    throw new Error(`denyRules needs --scope <${DENY_SCOPES.join('|')}> (the owner's choice)`);
   }
   const c = check(cwd, { ...opts, permMode });
   // With the worker profile on (already in the file, or switched on by this same apply) the profile sets the permission
@@ -1231,6 +1295,25 @@ function apply(cwd, ids, opts = {}) {
       settings.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = it.recommended;
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, JSON.stringify(settings, null, 2) + '\n');
+      continue;
+    }
+    if (it.id === 'denyRules') {
+      const file = denyFile(c.root, c.settingsFile, opts.scope);
+      const exists = fs.existsSync(file);
+      const settings = exists ? readJson(file) : {};
+      const perms = isObject(settings) ? (settings.permissions ?? {}) : null;
+      if (!isObject(perms) || (perms.deny !== undefined && !Array.isArray(perms.deny))) {
+        throw new Error(`${file}: not readable as settings with a permissions.deny list; fix it by hand first`);
+      }
+      if (exists) {
+        const bak = `${file}.ghorc-${stamp()}.bak`;
+        fs.copyFileSync(file, bak);
+        diff.push(`backup: ${bak}`);
+      }
+      settings.permissions = { ...perms, deny: [...(perms.deny ?? []), ...it.proposed] };
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(settings, null, 2) + '\n');
+      diff.push(`+ ${file}: permissions.deny, ${it.proposed.length} rule(s):\n${it.proposed.map((r) => `+   ${r}`).join('\n')}`);
       continue;
     }
     if (it.id === 'heavy') {
@@ -1373,6 +1456,13 @@ function featureLines(cwd, cfg) {
   return lines;
 }
 
+// One line naming the guards whose mode is not enforce (guards.<name>.mode), or nothing.
+function guardModeLines(cfg) {
+  const { LEGACY, modeOf } = require('./lib/guard.cjs');
+  const other = Object.keys(LEGACY).filter((n) => modeOf(cfg, n) !== 'enforce');
+  return other.length ? [`status: guard modes: ${other.map((n) => `${n}=${modeOf(cfg, n)}`).join(', ')} (the rest enforce; hard rules always on)`] : [];
+}
+
 // Lines for /ghorc:status: role, guards, heavy patterns, watchdog, feature block, last denials.
 function statusBlock(cwd) {
   const tmp = require('./lib/tmp.cjs');
@@ -1397,7 +1487,12 @@ function statusBlock(cwd) {
         : `status: tabs-guard on (maxWorkers=${t.maxWorkers ?? '?'}, idle ${t.idleMin ?? '?'}m, overtime ${t.overtimeMin ?? '?'}m, Stop block ${t.stopBlock === false ? 'off' : 'on'})`;
     })(),
     ...featureLines(cwd, cfg),
-    `status: denials ${d.total} total` + (d.total ? ` (${Object.entries(d.counts).map(([k, v]) => `${k}=${v}`).join(', ')}), last ${d.last.length}:` : ''),
+    `status: denials ${d.total} total` +
+      (d.total ? ` (${Object.entries(d.counts).map(([k, v]) => `${k}=${v}`).join(', ')})` : '') +
+      (d.observed ? `, observed ${d.observed} (would-deny)` : '') +
+      (d.escaped ? `, escaped ${d.escaped}` : '') +
+      (d.last.length ? `, last ${d.last.length}:` : ''),
+    ...guardModeLines(cfg),
     ...d.last.map((l) => `  ${l}`),
   ];
   if (cfg.invalid) out.push(`status: config invalid: ${cfg.invalid}`);
@@ -1414,10 +1509,11 @@ if (require.main === module) {
   if (args.includes('--help') || (!args.includes('--check') && !args.includes('--apply') && !args.includes('--restore') && !args.includes('--interview'))) {
     console.log(
       'setup.cjs --check [--project] [--cwd <dir>]: report each setup item (scope, current -> recommended, why) as human lines plus a final JSON line. ' +
-        'Items marked WARN (heavy, watchdog, explore, permissions, leadTabClose, confine, workerProfile, clone, bypassPrompt, effortGlobal, features, dupMethods, localFiles, userPrefs, denylist, ownGuard, host, and the opt-in guards capacity, heavySlots, pushGuard, stickyOnCompact, gitGuard, ciRetry) never make the setup unclean and are applied only when named (not by "all"); ' +
+        'Items marked WARN (heavy, watchdog, explore, permissions, leadTabClose, confine, workerProfile, clone, bypassPrompt, effortGlobal, features, dupMethods, localFiles, userPrefs, denylist, ownGuard, host, denyRules, and the opt-in guards capacity, heavySlots, pushGuard, stickyOnCompact, gitGuard, ciRetry) never make the setup unclean and are applied only when named (not by "all"); ' +
         'heavy prints a proposed regex list from the package.json scripts (root and app/). --status adds the role, guards, watchdog and recent denials.\n' +
-        'setup.cjs --apply <all|statusLine,statusLineStale,pct,idle,model,effort,effortGlobal,permissions,leadTabClose,confine,workerProfile,clone,bypassPrompt,config,claudemd,exclude,heavy,watchdog,explore,capacity,heavySlots,pushGuard,stickyOnCompact,gitGuard,ciRetry> [--mode <bypass|acceptEdits|prompts>] [--closer <lead|owner>] [--confine <on|off>] [--profile <on|off>] [--clone <on|off>] [--project] [--cwd <dir>]: apply the chosen items; ' +
+        'setup.cjs --apply <all|statusLine,statusLineStale,pct,idle,model,effort,effortGlobal,permissions,leadTabClose,confine,workerProfile,clone,bypassPrompt,config,claudemd,exclude,heavy,watchdog,explore,capacity,heavySlots,pushGuard,stickyOnCompact,gitGuard,ciRetry,denyRules> [--scope <project|local|user>] [--mode <bypass|acceptEdits|prompts>] [--closer <lead|owner>] [--confine <on|off>] [--profile <on|off>] [--clone <on|off>] [--project] [--cwd <dir>]: apply the chosen items; ' +
         'backs up ~/.claude/settings.json first, touches only the listed keys and prints a diff. ' +
+        'denyRules shows the hard rules as permissions.deny entries and writes them only when named with --scope (project: <root>/.claude/settings.json, local: <root>/.claude/settings.local.json, user: the user settings.json), after a backup, adding only the missing ones. ' +
         'pct is written GLOBALLY (every project) unless --project, which writes <root>/.claude/settings.local.json instead. ' +
         'model, effort, effortGlobal, permissions, leadTabClose and bypassPrompt are owner-level decisions: name them only after the owner says yes; permissions needs --mode (bypass: no permission prompts in tab workers and candidate leads; acceptEdits; prompts: []); leadTabClose needs --closer (lead: the new lead closes the old lead tab after a handoff; owner: the owner does, the default; the row is ok once either is chosen); confine needs --confine (on: a subagent stays inside the project, fail-closed; off: the 0.11.5 behaviour) and workerProfile needs --profile (on: tab workers start in dontAsk with a command list, no MCP and a scrubbed environment, also sets worker.permissionArgs to [] and prints the --canary line to run next; off), and clone needs --clone (on: tab workers of isolation.cloneRoles work in a clone outside the project and code copies their changed files into a worktree; needs the worker profile on; off), all three ok once the key is in the project file. GHORC_HOME overrides the home directory. ' +
         'Applying statusLine saves the replaced status line (once) in ~/.claude/ghorc-statusline-backup.json; ' +
@@ -1467,7 +1563,7 @@ if (require.main === module) {
         .map((s) => s.trim())
         .filter(Boolean);
       if (!list.length) throw new Error('--apply needs "all" or a comma-separated item list');
-      const r = apply(cwd, list, { project, mode: opt('--mode'), closer: opt('--closer'), confine: opt('--confine'), profile: opt('--profile'), clone: opt('--clone') });
+      const r = apply(cwd, list, { project, mode: opt('--mode'), closer: opt('--closer'), confine: opt('--confine'), profile: opt('--profile'), clone: opt('--clone'), scope: opt('--scope') });
       console.log(r.diff.length ? r.diff.join('\n') : 'nothing to change');
     }
     const c = check(cwd, { project });
@@ -1480,6 +1576,11 @@ if (require.main === module) {
     if (hv && hv.proposed.length) {
       console.log('proposed heavyCommands (from package.json scripts; checks.fast is never proposed):');
       for (const p of hv.proposed) console.log(`  ${p}`);
+    }
+    const dr = c.items.find((i) => i.id === 'denyRules');
+    if (dr && dr.proposed.length) {
+      console.log('proposed permissions.deny rules (the hard rules; written only by --apply denyRules --scope <project|local|user>):');
+      for (const r of dr.proposed) console.log(`  ${r}`);
     }
     console.log(`info: handoff.candidatePermissionArgs is ${c.candidatePermissionArgsSet ? 'set' : 'not set'} (it can bypass permission prompts; written only by --apply permissions --mode <m>)`);
     console.log(`statusline: ${c.statusLineState}`);

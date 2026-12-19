@@ -14,7 +14,7 @@
 // Any internal error allows the call, like every other guard of ghorc (hook-io run(): fail open), with one stderr line.
 // Weight on the hot path: a shell command without `gh ` or `glab ` as a word exits before any library but hook-io is loaded; one
 // that only mentions them is not a comment call and exits before the mode is read.
-const { deny, run } = require('./lib/hook-io.cjs');
+const { run } = require('./lib/hook-io.cjs');
 
 if (process.argv.includes('--help')) {
   console.log(
@@ -26,7 +26,9 @@ if (process.argv.includes('--help')) {
       '(commentTone.enabled true + commentTone.mode); off = nothing, observe = allow and append the rule ids to ' +
       '<tmp>/ghorc-<user>/tone-observe.log, enforce = deny with the rules found. The draft publish tools publish_draft_note ' +
       'and bulk_publish_draft_notes carry no text: enforce answers ask (the client asks the user first), observe logs ' +
-      'publish would-ask, off allows. Works without .claude/ghorc.json. Reads the ' +
+      'publish would-ask, off allows. guards.comment.mode of .claude/ghorc.json (off, observe) lowers only what the project ' +
+      'file asks for, never the user file. A refusal is soft: after two denials of the same call in a session the third passes ' +
+      'with an escape line in the denial log. Works without .claude/ghorc.json. Reads the ' +
       'comment, stores rule ids only, no network, starts no process. Any internal error allows the call.',
   );
   process.exit(0);
@@ -92,7 +94,7 @@ function reasonFor(hits, opaque) {
     'Rewrite it per the comment-tone skill: state the file:line fact plainly, hedge the interpretation, keep it to 2-4 sentences, ' +
     'close with an open question, no instruction to the author. Then retry the same call. ' +
     (opaque ? 'The body could not be read exactly (it comes from a pipe, a variable, a substitution or a file out of reach), so the text of the command that carries it was checked. ' : '') +
-    'For a deliberate exception set GHORC_COMMENT_GUARD=off (needs a client restart).'
+    'For a deliberate exception set GHORC_COMMENT_GUARD=off (needs a client restart).' // and the escape, lib/guard.cjs
   );
 }
 
@@ -139,9 +141,16 @@ function guard(input) {
     const { appendCapped, OBSERVE_LOG } = require('./lib/tmp.cjs');
     const sid8 = require('./lib/hook-io.cjs').safeId(input.session_id).slice(0, 8);
     appendCapped(OBSERVE_LOG, `${new Date().toISOString()} ${sid8} ${surface.kind} would-deny ${ids}`);
+    // guards.comment.mode observe: the would-deny also goes to the denial log, like that of every other guard
+    const config = require('./lib/config.cjs');
+    const file = config.findConfig(cwd);
+    const cfg = file ? config.readJson(file) : null;
+    const { modeOf, judge } = require('./lib/guard.cjs');
+    if (modeOf(cfg, 'comment') === 'observe') judge(input, { guard: 'comment', cfg, rule: ids.replaceAll(',', '+'), reason: ids, log: ids });
     return;
   }
-  deny(reasonFor(hits, opaque), { log: ids });
+  // no cfg here: the mode is already decided above (the user's enforce must not be lowered by the project file)
+  require('./lib/guard.cjs').refuse(input, { guard: 'comment', rule: ids.replaceAll(',', '+'), reason: reasonFor(hits, opaque), log: ids });
 }
 
 // run() already allows on any failure; the wrapper adds the one stderr line.

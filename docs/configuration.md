@@ -110,6 +110,18 @@ Since 1.0.0 every key below is part of the stable surface ([stability.md](stabil
   },
   "git": { "guard": false, "protectedBranches": ["main", "master"] },
   "ciRetry": { "enabled": false, "freeRetries": 1, "hardCap": 3, "windowHours": 24 },
+  "guards": {
+    "agent": { "mode": "enforce" },
+    "capacity": { "mode": "enforce" },
+    "ciRetry": { "mode": "enforce" },
+    "comment": { "mode": "enforce" },
+    "context": { "mode": "enforce" },
+    "git": { "mode": "enforce" },
+    "heavyCheck": { "mode": "enforce" },
+    "read": { "mode": "enforce" },
+    "reportCheck": { "mode": "enforce" },
+    "tabs": { "mode": "enforce" }
+  },
   "methods": { "enabled": true },
   "commentTone": { "enabled": false, "mode": "" }
 }
@@ -459,12 +471,16 @@ the same purpose; the lead launches them by name with explicit `model` and `effo
 the project's own role at opus / medium (fable / medium on work implemented by Opus). Without `.claude/agents/` nothing changes.
 
 ### agentGuard
-`enabled` (true): the agent guard ([hooks.md](hooks.md#agent-guardcjs)) denies the lead the built-in `Explore`, `Plan` and
-`general-purpose` agents and any Agent call without `model`. `false` turns it off.
+`enabled` (true): the agent guard ([hooks.md](hooks.md#agent-guardcjs)) denies the lead a `fork` and any Agent call
+without `model`. `false` turns it off.
 
-### agentGuard
-`enabled` (true): the agent guard ([hooks.md](hooks.md#agent-guardcjs)) denies the lead the built-in `Explore`, `Plan` and
-`general-purpose` agents and any Agent call without `model`. `false` turns it off.
+### guards
+`guards.<name>.mode` is `off`, `observe` or `enforce`, for the names `agent`, `capacity`, `ciRetry`, `comment`, `context`,
+`git`, `heavyCheck`, `read`, `reportCheck` and `tabs`; all default to `enforce`. It moves only the soft rules of a guard:
+a hard rule is refused in every mode ([hooks.md](hooks.md#guard-modes-and-the-escape), which also describes the escape
+after two denials). `observe` lets the call pass and writes `would-deny` to the denial log; `off` writes nothing.
+`guards.comment.mode` lowers only what `commentTone` of the project asks for, never the user key `commentGuard`.
+A wrong value is reported by `check-config.cjs`, is not fatal, and the guard stays in `enforce`.
 
 ### capacity
 The capacity guard (`scripts/capacity-guard.cjs`, [hooks.md](hooks.md#capacity-guardcjs)) keeps an idle lead working.
@@ -576,6 +592,7 @@ as `off`; a value in another case, or with spaces around it, is unknown and stat
   `GHORC_TEST_FREE_RAM_GB`: for tests of the slots.
 
 ## Denial log
-Every deny from the read, heavy-check, tabs, git, CI retry and comment guards appends
+Every deny from the read, heavy-check, agent, context, tabs, git, CI retry and comment guards, every `would-deny` of
+observe mode and every `escape` appends
 `<iso time> <session8> <hook> <reason>` to
 `<tmp>/ghorc-<user>/denials.log` (7 days are kept). `/ghorc:status` shows the last 5 lines and the counts per hook.

@@ -1006,8 +1006,8 @@ function tabCreateLines(command, ctx, missingShown) {
   const add = (x) => {
     if (x && !out.includes(x)) out.push(x);
   };
-  if (!vals.length && !missingShown) add(`--cwd is missing: without it the tab starts in the herdr server's directory, outside the project; ${CWD_ASK}`);
-  for (const v of vals) add(v === null ? `--cwd has no value: ${CWD_ASK}` : cwdProblem(v, ctx, c.msys));
+  if (!vals.length && !missingShown) add(soft(`--cwd is missing: without it the tab starts in the herdr server's directory, outside the project; ${CWD_ASK}`));
+  for (const v of vals) add(v === null ? soft(`--cwd has no value: ${CWD_ASK}`) : cwdProblem(v, ctx, c.msys));
   return out;
 }
 // The session's directory: bash $PWD, ${PWD} and $(pwd) (case matters there: $pwd is another, unset variable); PowerShell
@@ -1130,7 +1130,7 @@ function cloneRootOf(abs, ctx) {
 function dirProblem(abs, shown, ctx) {
   const cl = cloneRootOf(abs, ctx);
   if (cl) return cl.dir || !(ctx.s && ctx.s.profile) ? '' : realDirProblem(abs, shown, ctx, cl.root, true);
-  if (!inside(abs, ctx.root)) return outsideText(shown, ctx.root);
+  if (!inside(abs, ctx.root)) return ctx.s && ctx.s.profile ? outsideText(shown, ctx.root) : soft(outsideText(shown, ctx.root));
   if (!(ctx.s && ctx.s.profile)) return '';
   return realDirProblem(abs, shown, ctx, path.resolve(ctx.root), false);
 }
@@ -1273,7 +1273,6 @@ function ownWorkspace(env = process.env, entries = null, session = '') {
 
 // ---------------------------------------------------------------------------------------------------------------------
 // PreToolUse: the rules
-const alias = (m) => MODELS.find((x) => String(m).toLowerCase().includes(x)) || null;
 const ENV_EXAMPLE = process.platform === 'win32' ? '"C:\\Program Files\\Git\\usr\\bin\\env.exe"' : 'env';
 // a blanked quoted value is shown as "...", the blanked prompt (the last word) as "<task>"
 const show = (tokens) => tokens.map((t, i) => (t === '""' ? (i === tokens.length - 1 ? '"<task>"' : '"..."') : t)).join(' ');
@@ -1308,7 +1307,23 @@ function roleRow(name, leadPrefix, talkPrefix) {
   return ROLE_ROW[p.role === 'lead' || p.role === 'interlocutor' ? 'lead' : p.kind] || ['sonnet', 'medium'];
 }
 
-function checkClaudeArgs(args, name, cmp, permArgs, v, leadPrefix = 'lead-', talkPrefix = 'talk-') {
+// Refusals that guards.tabs.mode and the escape may let through (lib/guard.cjs). Each is marked where it is written; every
+// other one is hard (a missing GHORC_ROLE, the worker profile and clones, an unreadable shape, a blocked dialog, a raw spawn),
+// so a rule added later stays hard until someone marks it. Cleared at the start of each check.
+const SOFT = new Set();
+const soft = (text) => {
+  SOFT.add(text);
+  return text;
+};
+// Whether a refusal of checkCommand or checkWorkerCommand holds soft violations only (its "- " lines).
+function isSoft(reason) {
+  const items = String(reason)
+    .split('\n')
+    .filter((l) => l.startsWith('- '));
+  return items.length > 0 && items.every((l) => SOFT.has(l.slice(2)));
+}
+
+function checkClaudeArgs(args, name, permArgs, v, leadPrefix = 'lead-', talkPrefix = 'talk-') {
   const fixed = args.slice();
   const [rowModel, rowEffort] = roleRow(name, leadPrefix, talkPrefix);
   const val = (names) => {
@@ -1328,33 +1343,21 @@ function checkClaudeArgs(args, name, cmp, permArgs, v, leadPrefix = 'lead-', tal
 
   const model = val(['--model']);
   if (!model) {
-    v.push('--model is missing: pass --model <opus|sonnet|haiku|fable> (an alias follows the newest model)');
+    v.push(soft('--model is missing: pass --model <opus|sonnet|haiku|fable> (an alias follows the newest model)'));
     fixed.unshift('--model', rowModel);
-  } else if (!unknownValue(model.v) && !new RegExp(`^(?:${MODELS.join('|')})(?:\\[1m\\])?$`, 'i').test(model.v)) {
-    const a = alias(model.v);
-    v.push(`--model ${model.v} is not an alias: use ${a || 'opus, sonnet, haiku or fable'} (the alias follows the newest model; a full or versioned id does not)`);
-    set(model, a || rowModel);
   }
   const effort = val(['--effort']);
   if (!effort) {
-    v.push('--effort is missing: pass --effort <low|medium|high|xhigh|max>');
+    v.push(soft('--effort is missing: pass --effort <low|medium|high|xhigh|max>'));
     fixed.push('--effort', rowEffort);
   } else if (!unknownValue(effort.v) && !EFFORTS.includes(effort.v.toLowerCase())) {
-    v.push(`--effort ${effort.v} is not one of ${EFFORTS.join(', ')}`);
+    v.push(soft(`--effort ${effort.v} is not one of ${EFFORTS.join(', ')}`));
     set(effort, rowEffort);
-  }
-  const nm = val(['-n', '--name']);
-  if (!nm) {
-    v.push(`-n ${name || '<pkg>-<kind>'} is missing: the session name must equal the tab name, so /resume and the terminal title show it`);
-    fixed.push('-n', name || '<pkg>-<kind>');
-  } else if (cmp && name && !unknownValue(nm.v) && nm.v !== name) {
-    v.push(`-n ${nm.v} differs from the tab name ${name}: use -n ${name}`);
-    set(nm, name);
   }
   const have = new Set(args.flatMap((t) => (t.startsWith('--') && t.includes('=') ? [t.slice(0, t.indexOf('=')), t.slice(t.indexOf('=') + 1)] : [t])));
   const missing = permArgs.filter((a) => !have.has(a));
   if (missing.length) {
-    v.push(`permission arguments are missing: ${missing.join(' ')}`);
+    v.push(soft(`permission arguments are missing: ${missing.join(' ')}`));
     fixed.push(...missing);
   }
   // a blanked prompt ("") stays last
@@ -2652,7 +2655,7 @@ function checkParsed(p, ctx) {
   const wsToken = ctx.powershell ? '$env:HERDR_WORKSPACE_ID' : '"$HERDR_WORKSPACE_ID"';
   const otherWs = (what, w) => `${what} is in workspace ${w}, this pane is in ${ownWs}: the lead acts in its own workspace only (ask the owner)`;
   if (kind === 'herdr' && p.foreign) {
-    v.push(`${p.foreign.split('=')[0]} aims the command at another herdr session, machine or host: the lead starts and closes tabs only in its own session and workspace (ask the owner)`);
+    v.push(soft(`${p.foreign.split('=')[0]} aims the command at another herdr session, machine or host: the lead starts and closes tabs only in its own session and workspace (ask the owner)`));
   }
 
   // a valid name: not used by a live tab, and room for one more agent worker
@@ -2669,14 +2672,14 @@ function checkParsed(p, ctx) {
     const regs = (ctx.registered || []).filter((r) => LIVE.includes(r.state));
     const regDup = regs.find((r) => r.key === low);
     if (ctx.pending.some((x) => x.name === name) || dup || regDup) {
-      v.push(`name ${name} is already used by a live tab: pick another name, or close the old tab first (${kind === 'hc' ? `hc kill ${name}; hc rm ${name}` : `herdr tab close ${(dup && dup.tab) || '<tab_id>'}`})`);
+      v.push(soft(`name ${name} is already used by a live tab: pick another name, or close the old tab first (${kind === 'hc' ? `hc kill ${name}; hc rm ${name}` : `herdr tab close ${(dup && dup.tab) || '<tab_id>'}`})`));
     } else if (parsed.role === 'worker' && !parsed.long && entries) {
       const regKeys = new Set((ctx.registered || []).map((r) => r.key));
       const inv = inventory(entries, kind, { root: ctx.root, self: ctx.self, leadPrefix: s.leadPrefix, talkPrefix: s.talkPrefix, workspace: ownWs, clones: ctx.clones }).filter((e) => !e.parsed.long && !regKeys.has(e.name.toLowerCase()));
       const held = regs.filter((r) => !r.long);
       const n = inv.length + held.length + ctx.pending.filter((x) => x.agent).length;
       if (n >= s.maxWorkers) {
-        v.push(`${n} agent workers are already live (tabs.maxWorkers is ${s.maxWorkers}${inv.length + held.length ? `: ${[...inv.map((e) => e.name), ...held.map((r) => r.name)].join(', ')}` : ''}): accept and close a finished one first (${closeHint}), or raise tabs.maxWorkers`);
+        v.push(soft(`${n} agent workers are already live (tabs.maxWorkers is ${s.maxWorkers}${inv.length + held.length ? `: ${[...inv.map((e) => e.name), ...held.map((r) => r.name)].join(', ')}` : ''}): accept and close a finished one first (${closeHint}), or raise tabs.maxWorkers`));
       }
     }
     ctx.pending.push({ name, agent: parsed.role === 'worker' && !parsed.long });
@@ -2691,15 +2694,22 @@ function checkParsed(p, ctx) {
     let valid = false;
     let roleReplaced = false; // a wrong GHORC_ROLE word of the corrected form was replaced in place, so no second one is added
     let cloneRes = null;
+    const envVals = tabEnvVals(p, ctx); // quotes read: --env "GHORC_ROLE=interlocutor" is the same word as without them
+    // A name rule is soft only while the tab still gets the role its hard rules hang on, and no clone check is skipped with it
+    const roleGiven = (roles) => {
+      const words = envVals.map(roleWord).filter(Boolean);
+      return words.length > 0 && words.every((w) => roles.includes(w.value));
+    };
     if (!label) {
-      v.push('--label is missing: every tab is named, --label <pkg>-<kind> for a worker or --label <lead prefix><name> for a lead');
+      const text = '--label is missing: every tab is named, --label <pkg>-<kind> for a worker or --label <lead prefix><name> for a lead';
+      v.push(!s.clone && !s.profile && roleGiven(['worker', 'lead']) ? soft(text) : text);
       tk.splice(p.at, 0, '--label', '<pkg>-<kind>');
       if (!envs.some((o) => /^GHORC_ROLE=/i.test(o.value || ''))) tail.push('--env', 'GHORC_ROLE=worker');
     } else if (!unknownValue(label.value)) {
       const bad = nameViolation(label.value, s.leadPrefix, '--label', s.talkPrefix);
       const role = roleOf(label.value);
       if (bad) {
-        v.push(bad);
+        v.push(!s.clone && roleGiven([role]) ? soft(bad) : bad);
         const sug = suggestName(label.value, role, s.talkPrefix);
         if (label.inline) tk[label.i] = `--label=${sug}`;
         else tk[label.i + 1] = sug;
@@ -2708,7 +2718,6 @@ function checkParsed(p, ctx) {
       const pn = parseName(label.value, s.leadPrefix, s.talkPrefix);
       const needsRole = !(pn.ok && pn.role === 'worker' && pn.long);
       const hasRole = !needsRole || envs.some((o) => /^GHORC_ROLE=/i.test(o.value || '') && o.value.slice(11).toLowerCase() === role);
-      const envVals = tabEnvVals(p, ctx); // quotes read: --env "GHORC_ROLE=interlocutor" is the same word as without them
       if (!bad && !hasRole && !envs.some((o) => unknownValue(o.value))) {
         v.push(`${role === 'interlocutor' ? 'an' : 'a'} ${role} tab needs --env GHORC_ROLE=${role} on herdr tab create (a variable set in front of herdr agent start never reaches the session)`);
         // the corrected form of an interlocutor carries the role once: a wrong GHORC_ROLE value is replaced, not doubled
@@ -2750,31 +2759,31 @@ function checkParsed(p, ctx) {
     // the own workspace and the owner's focus
     const wsOpt = optVals(p.opts, '--workspace')[0];
     if (!wsOpt) {
-      v.push('--workspace is missing: without it herdr creates the tab in the UI-focused workspace, which may belong to another project; pass --workspace ' + wsToken);
+      v.push(soft('--workspace is missing: without it herdr creates the tab in the UI-focused workspace, which may belong to another project; pass --workspace ' + wsToken));
       tail.push('--workspace', wsToken);
     } else if (String(wsOpt.value || '').startsWith('__SQ__') || (/[$%]/.test(wsOpt.value || '') && !WS_REF.test(wsOpt.value || ''))) {
       // only the exact variable (bash $HERDR_WORKSPACE_ID, PowerShell $env:HERDR_WORKSPACE_ID, cmd %HERDR_WORKSPACE_ID%) expands to the own workspace
-      v.push(`--workspace ${String(wsOpt.value).replace('__SQ__', "'") + (String(wsOpt.value).startsWith('__SQ__') ? "'" : '')} does not name the own workspace: a single-quoted reference is not expanded and only the exact variable counts; pass --workspace ${wsToken}`);
+      v.push(soft(`--workspace ${String(wsOpt.value).replace('__SQ__', "'") + (String(wsOpt.value).startsWith('__SQ__') ? "'" : '')} does not name the own workspace: a single-quoted reference is not expanded and only the exact variable counts; pass --workspace ${wsToken}`));
       if (wsOpt.inline) tk[wsOpt.i] = `--workspace=${wsToken}`;
       else tk[wsOpt.i + 1] = wsToken;
     } else if (ownWs && ctx.envWorkspace && ctx.envWorkspace !== ownWs && WS_REF.test(wsOpt.value || '')) {
       // the pane was moved: its list row is in ownWs, while HERDR_WORKSPACE_ID of this process still holds the old workspace
-      v.push(`--workspace ${wsOpt.value} still expands to ${ctx.envWorkspace}, but this pane is now in ${ownWs} (its herdr agent list row; the pane was moved): pass --workspace ${ownWs}`);
+      v.push(soft(`--workspace ${wsOpt.value} still expands to ${ctx.envWorkspace}, but this pane is now in ${ownWs} (its herdr agent list row; the pane was moved): pass --workspace ${ownWs}`));
       if (wsOpt.inline) tk[wsOpt.i] = `--workspace=${ownWs}`;
       else tk[wsOpt.i + 1] = ownWs;
     } else if (ownWs && !WS_REF.test(wsOpt.value || '') && !unknownValue(wsOpt.value) && wsOpt.value.toLowerCase() !== ownWs) {
-      v.push(`--workspace ${wsOpt.value} is not this pane's workspace (${ownWs}): the lead creates tabs in its own workspace only; pass --workspace ${wsToken}`);
+      v.push(soft(`--workspace ${wsOpt.value} is not this pane's workspace (${ownWs}): the lead creates tabs in its own workspace only; pass --workspace ${wsToken}`));
       if (wsOpt.inline) tk[wsOpt.i] = `--workspace=${wsToken}`;
       else tk[wsOpt.i + 1] = wsToken;
     }
     if (!p.opts.some((o) => o.name === '--no-focus')) {
-      v.push("--no-focus is missing: without it the new tab takes the owner's focus");
+      v.push(soft("--no-focus is missing: without it the new tab takes the owner's focus"));
       tail.push('--no-focus');
     }
     // a tab outside the project is neither counted nor watched (the inventory needs its cwd inside the root)
     const cwdOpt = optVals(p.opts, '--cwd')[0];
     if (!cwdOpt) {
-      v.push("--cwd is missing: without it the tab starts in the herdr server's directory, outside the project, and the guard neither counts nor watches it; pass --cwd <dir> inside the project (a worktree under .claude/worktrees counts)");
+      v.push(soft("--cwd is missing: without it the tab starts in the herdr server's directory, outside the project, and the guard neither counts nor watches it; pass --cwd <dir> inside the project (a worktree under .claude/worktrees counts)"));
       tail.push('--cwd', cloneRes && cloneRes.fix ? cloneRes.C : '<dir>');
     }
     // the shape and the value are judged in tabCreateLines (checkCommand)
@@ -2786,12 +2795,15 @@ function checkParsed(p, ctx) {
     const isClaude = kinds.length > 0 && String(kinds[0].value).toLowerCase() === 'claude';
     let name = null;
     let known = false;
-    if (!p.name) v.push('the agent name is missing: herdr agent start <pkg>-<kind> --kind claude --pane <pane> -- <claude args>');
+    if (!p.name) {
+      const text = 'the agent name is missing: herdr agent start <pkg>-<kind> --kind claude --pane <pane> -- <claude args>';
+      v.push(s.clone ? text : soft(text));
+    }
     else if (!unknownValue(p.name.t)) {
       name = p.name.t;
       const bad = nameViolation(name, s.leadPrefix, 'agent name', s.talkPrefix);
       if (bad) {
-        v.push(bad);
+        v.push(s.clone ? bad : soft(bad));
         name = suggestName(name, 'worker');
         tk[p.name.i] = name;
       } else known = true;
@@ -2799,7 +2811,7 @@ function checkParsed(p, ctx) {
     const paneOpt = optVals(p.opts, '--pane')[0];
     if (ownWs && paneOpt && !unknownValue(paneOpt.value)) {
       const w = wsOfPane(paneOpt.value);
-      if (w && w !== ownWs) v.push(otherWs(`--pane ${paneOpt.value}`, w));
+      if (w && w !== ownWs) v.push(soft(otherWs(`--pane ${paneOpt.value}`, w)));
     }
     // the worker clone (isolation.clone): an entry for the name that is not preparing; the pane's cwd is not visible here
     if (s.clone && known) checkClone(p, ctx, v, name, null);
@@ -2810,7 +2822,7 @@ function checkParsed(p, ctx) {
     if (isClaude || workerStart) {
       const before = v.length;
       let shift = 0; // tokens inserted in front of `--` in the corrected form
-      let fixedArgs = checkClaudeArgs(p.args, name, known, known ? (roleOf(name) === 'lead' ? s.leadPerm : s.workerPerm) : s.workerPerm, v, s.leadPrefix, s.talkPrefix);
+      let fixedArgs = checkClaudeArgs(p.args, name, known ? (roleOf(name) === 'lead' ? s.leadPerm : s.workerPerm) : s.workerPerm, v, s.leadPrefix, s.talkPrefix);
       if (workerStart) {
         const prof = checkProfile(p, ctx, v, fixedArgs, known ? name : null);
         if (prof.args) fixedArgs = prof.args;
@@ -2835,21 +2847,21 @@ function checkParsed(p, ctx) {
     }
   } else if (p.type === 'herdr-other') {
     if (p.noun === 'workspace') {
-      v.push(`herdr workspace ${p.verb} is the owner's: the lead works in its own workspace${ownWs ? ` (${ownWs})` : ''} and never creates or closes one`);
+      v.push(soft(`herdr workspace ${p.verb} is the owner's: the lead works in its own workspace${ownWs ? ` (${ownWs})` : ''} and never creates or closes one`));
     } else if (p.noun === 'worktree') {
-      v.push(`herdr worktree ${p.verb} is the owner's: a worktree workspace is a separate workspace; the lead keeps its tabs in its own workspace${ownWs ? ` (${ownWs})` : ''} and makes git worktrees with git`);
+      v.push(soft(`herdr worktree ${p.verb} is the owner's: a worktree workspace is a separate workspace; the lead keeps its tabs in its own workspace${ownWs ? ` (${ownWs})` : ''} and makes git worktrees with git`));
     } else if (p.noun === 'pane' && p.verb === 'move') {
-      v.push(`herdr pane move is the owner's: a moved pane may leave this workspace${ownWs ? ` (${ownWs})` : ''} and gets a new pane id`);
+      v.push(soft(`herdr pane move is the owner's: a moved pane may leave this workspace${ownWs ? ` (${ownWs})` : ''} and gets a new pane id`));
     } else {
       if (p.noun === 'pane' && p.verb === 'split' && !p.opts.some((o) => o.name === '--no-focus')) {
-        v.push("herdr pane split needs --no-focus: without it the new pane takes the owner's focus");
+        v.push(soft("herdr pane split needs --no-focus: without it the new pane takes the owner's focus"));
         fixed = [...p.tokens, '--no-focus'];
       }
       const tgt = optVals(p.opts, '--pane', '--tab')[0];
       const raw = tgt ? tgt.value : p.pos[0] && p.pos[0].t;
       if (ownWs && raw && !unknownValue(raw)) {
         const w = wsOfPane(raw); // the part of the id before ":" (an unqualified id is not judged)
-        if (w && w !== ownWs) v.push(otherWs(`herdr ${p.noun} ${p.verb} target ${raw}`, w));
+        if (w && w !== ownWs) v.push(soft(otherWs(`herdr ${p.noun} ${p.verb} target ${raw}`, w)));
       }
     }
   } else {
@@ -2861,13 +2873,13 @@ function checkParsed(p, ctx) {
     let name = null;
     let known = false;
     if (!nm) {
-      v.push('--name is missing: every tab is named, --name <pkg>-<kind> for a worker or --name <lead prefix><name> for a lead');
+      v.push(soft('--name is missing: every tab is named, --name <pkg>-<kind> for a worker or --name <lead prefix><name> for a lead'));
       inserts.push('--name', '<pkg>-<kind>');
     } else if (!unknownValue(nm.value)) {
       name = nm.value;
       const bad = nameViolation(name, s.leadPrefix, '--name', s.talkPrefix);
       if (bad) {
-        v.push(bad);
+        v.push(soft(bad));
         name = suggestName(name, 'worker');
         if (nm.inline) tk[nm.i] = `--name=${name}`;
         else tk[nm.i + 1] = name;
@@ -2876,7 +2888,7 @@ function checkParsed(p, ctx) {
     const parsed = known ? parseName(name, s.leadPrefix, s.talkPrefix) : null;
     const role = parsed ? parsed.role : 'worker';
     if (parsed && parsed.long && parsed.role === 'worker' && !p.opts.some((o) => o.name === '--outlive-parent')) {
-      v.push(`${name} is a long-lived tab (kind ${parsed.kind}): start it with --outlive-parent, otherwise closing the lead kills it`);
+      v.push(soft(`${name} is a long-lived tab (kind ${parsed.kind}): start it with --outlive-parent, otherwise closing the lead kills it`));
       inserts.push('--outlive-parent');
     }
     if (p.envBad) {
@@ -2885,7 +2897,7 @@ function checkParsed(p, ctx) {
     if (!p.claude && !p.envBad && known && parsed.kind !== 'runner' && ctx.devRe.length && p.progIdx < p.tokens.length) {
       const payload = p.tokens.slice(p.progIdx).join(' ');
       if (matches(payload, ctx.devRe, { powershell: ctx.powershell })) {
-        v.push(`"${payload}" is a long-running process (tabs.devCommands): it runs only in a runner tab, hc run --bg --outlive-parent --name <pkg>-runner --cwd <dir> <cmd>`);
+        v.push(soft(`"${payload}" is a long-running process (tabs.devCommands): it runs only in a runner tab, hc run --bg --outlive-parent --name <pkg>-runner --cwd <dir> <cmd>`));
       }
     }
     // the worker clone (isolation.clone): K-1..K-3 come before the claude and profile words; a wrong --cwd is replaced in the corrected form
@@ -2920,7 +2932,7 @@ function checkParsed(p, ctx) {
         for (const { a } of roleBad) tk[a.i] = `GHORC_ROLE=${role}`;
         envRole = null;
       }
-      fixedArgs = checkClaudeArgs(p.args, name, known, role === 'lead' ? s.leadPerm : s.workerPerm, v, s.leadPrefix, s.talkPrefix);
+      fixedArgs = checkClaudeArgs(p.args, name, role === 'lead' ? s.leadPerm : s.workerPerm, v, s.leadPrefix, s.talkPrefix);
       // the worker profile: claude words, environment words and the start state (a lead or a long-lived tab gets none of it)
       if (s.profile && role === 'worker' && !(parsed && parsed.long)) {
         prof = checkProfile(p, ctx, v, fixedArgs);
@@ -2977,7 +2989,7 @@ function checkSend(x, ctx) {
     const text = x.payload.join(' ');
     const bad = [/[\r\n]/.test(text) && 'a newline', text.includes('"') && 'a double quote', text.includes('`') && 'a backtick'].filter(Boolean);
     if (bad.length) {
-      v.push(`the text carries ${bad.join(', ')}: a pane send must be one line without " or backticks, or it may be cut, submitted early or lose its quotes. Write the text to a file and send one line that points to it: ${pfx}herdr pane run <pane_id> "Read <file> and follow it."`);
+      v.push(soft(`the text carries ${bad.join(', ')}: a pane send must be one line without " or backticks, or it may be cut, submitted early or lose its quotes. Write the text to a file and send one line that points to it: ${pfx}herdr pane run <pane_id> "Read <file> and follow it."`));
     }
   }
   const tgt = x.target;
@@ -2998,6 +3010,7 @@ const UNREADABLE = 'the guard could not parse this command (nesting too deep or 
 // workspace: the own herdr workspace id, or a function that returns it (asked once, only when a herdr command is judged).
 // registered: the registered worker rows (readRegistered): their live names count as used names and as held slots (B-13).
 function checkCommand(command, { powershell = false, s, list, root, cwd, self, session, workspace = '', envWorkspace = '', clones = [], registered = [] }) {
+  SOFT.clear();
   try {
     // K-4: the lead's command that names a clone (the hook calls cloneTouch itself for every command; here for direct callers)
     const touched = clones.length ? cloneTouch(command, { clones, powershell, starts: true, cwd, root }) : null;
@@ -3110,31 +3123,25 @@ function workerSpawnLines(words, s) {
   const roleVal = optv('--role');
   let role = 'worker';
   if (roleVal !== undefined && !unknownValue(roleVal)) {
-    if (roleVal !== 'worker' && roleVal !== 'lead') v.push(`--role ${roleVal} is not worker or lead`);
+    if (roleVal !== 'worker' && roleVal !== 'lead') v.push(soft(`--role ${roleVal} is not worker or lead`));
     else role = roleVal;
   }
   const shownName = name !== undefined && !unknownValue(name) ? name : null;
-  // --model and --effort, and the name rule, are the ones of a raw start (checkClaudeArgs); its -n line is worded for --name here
+  // --model and --effort are the ones of a raw start (checkClaudeArgs); the name rule follows below
   const args = [];
   const model = optv('--model');
   const effort = optv('--effort');
   if (model !== undefined) args.push('--model', model);
   if (effort !== undefined) args.push('--effort', effort);
-  if (name !== undefined) args.push('--name', name);
-  const raw = [];
-  checkClaudeArgs(args, shownName, true, [], raw, s.leadPrefix, s.talkPrefix);
-  for (const x of raw) {
-    if (/^-n /.test(x)) continue;
-    v.push(x);
-  }
+  checkClaudeArgs(args, shownName, [], v, s.leadPrefix, s.talkPrefix);
   if (name === undefined) {
-    v.push(`--name is missing: pass --name <pkg>-<kind> for a worker, or --name ${s.leadPrefix}<name> with --role lead`);
+    v.push(soft(`--name is missing: pass --name <pkg>-<kind> for a worker, or --name ${s.leadPrefix}<name> with --role lead`));
   } else if (shownName !== null) {
     const bad = nameViolation(shownName, s.leadPrefix, '--name', s.talkPrefix);
-    if (bad) v.push(bad);
+    if (bad) v.push(soft(bad));
     else {
       const p = parseName(shownName, s.leadPrefix, s.talkPrefix);
-      if (p.role !== role) v.push(`--name ${shownName} is ${p.role === 'interlocutor' ? 'an' : 'a'} ${p.role} name but --role is ${role}`);
+      if (p.role !== role) v.push(soft(`--name ${shownName} is ${p.role === 'interlocutor' ? 'an' : 'a'} ${p.role} name but --role is ${role}`));
     }
   }
   return v;
@@ -3142,6 +3149,7 @@ function workerSpawnLines(words, s) {
 
 // -> reason string, or null. Never throws (a parse problem is "no objection"): the hook only calls it for the lead.
 function checkWorkerCommand(command, { powershell = false, s } = {}) {
+  SOFT.clear();
   try {
     if (!WORKER_WORD.test(command)) return null;
     const lines = [];
@@ -3846,6 +3854,7 @@ module.exports = {
   inventory,
   checkCommand,
   checkWorkerCommand,
+  isSoft,
   readRegistered,
   registeredLiveNames,
   devMatch,

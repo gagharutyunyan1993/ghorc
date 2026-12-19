@@ -68,7 +68,8 @@ before it runs.
 | 🎯 | **Model routing by role** | Each role has its own model and effort ([why each one](docs/models.md)). |
 | 🛡️ | **read-guard** | The 4th read of a file with no edit in between is denied. |
 | 🧪 | **heavy-check-guard** | Only the lead runs heavy commands (`npm run test:full`, e2e, builds). |
-| 🤖 | **agent-guard** | No untyped `general-purpose` agents or `fork`s that run at Opus rates. |
+| 🤖 | **agent-guard** | No Agent call without a `model`, and no `fork`: both run at the lead's rates. |
+| 🎚️ | **Guard modes** | `off`, `observe` or `enforce` per guard ([docs](docs/hooks.md#guard-modes-and-the-escape)). |
 | 🔄 | **Handoff, not compaction** | `/ghorc:handoff` passes the lead shift to a fresh session via `STATE.md`. |
 | 📊 | **Status line** | Model, effort, context %, 5h and 7d usage, role, branch, at a glance. |
 | 📒 | **Call ledger** | One line per subagent call: role, model, tokens, duration. Never the prompt. |
@@ -223,6 +224,11 @@ Full cycle: [docs/workflow.md](docs/workflow.md).
 
 Denied for subagents: `claude -p`, `herdr agent start|prompt|send-keys`, `herdr pane run|send-keys|send-text`,
 `hc run|exec|keys|interrupt` (and `hc send`, except a worker to its own parent).
+
+Rules about money, secrets, force-push, pushing to main and a worker changing hooks or settings are hard: no mode and
+no escape. The other refusals can be set to `observe` or `off` per guard, and pass on the third identical attempt
+([modes and the escape](docs/hooks.md#guard-modes-and-the-escape)). `/ghorc:setup` also proposes the hard rules as
+`permissions.deny` entries and writes them only on your yes.
 
 Details: [docs/hooks.md](docs/hooks.md) and [docs/workflow.md](docs/workflow.md).
 

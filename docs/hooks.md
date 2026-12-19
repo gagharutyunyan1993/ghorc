@@ -41,6 +41,41 @@ purpose an `hc` or `herdr` command they cannot parse, a `herdr tab create` of th
 target cannot be read. Confinement still fails open when node cannot start the hook, when `context-guard.cjs` cannot load
 (except in a profiled worker) and at Claude Code's 10 s hook timeout.
 
+## Guard modes and the escape
+
+Every refusal of a guard is hard or soft.
+
+**Hard**: money and paid calls, secrets, force-push and pushing to main, a worker changing hooks or settings, and the rules
+that hold these up. A hard refusal is the same in every mode and never escapes. **Soft**: everything else.
+
+| Guard (mode name) | Hard | Soft |
+|---|---|---|
+| read-guard (`read`) | none | repeat reads, PDF, image and media budgets, who may read media |
+| heavy-check-guard (`heavyCheck`) | agent starts and prompts by a subagent or worker (`claude -p`, pane run, `hc send` to another session, ...) | heavy commands, slots, lead env, invalid config |
+| agent-guard (`agent`) | none | `fork`, a call without `model` |
+| context-guard (`context`) | subagent and worker-profile confinement, writes into `<tmp>/workers/`, a cancelled worker | handoff mode (new agents, edits, push guard), the handoff Stop block |
+| capacity-guard (`capacity`) | none | the Stop block |
+| git-guard (`git`) | force push, push to a protected branch or without an explicit remote and branch, writing `core.hooksPath`, aliases or includes | `--no-verify` |
+| ci-retry-guard (`ciRetry`) | `ciRetry.hardCap` | a restart without a reason file |
+| tabs-guard (`tabs`) | a worker start without its role, raw terminal spawns, the worker profile and clone rules, text sent to a tab on a dialog, commands the guard cannot read | names, limits, workspace, focus and `--cwd` rules, model, effort and permission arguments, dev commands, the Stop block |
+| comment-guard (`comment`) | none | the tone rules |
+| report-check (`reportCheck`) | none | the report contract (sent back once, so the escape is never reached) |
+
+A call that breaks a hard and a soft rule at once is refused as hard.
+
+**Modes.** `guards.<name>.mode` in `.claude/ghorc.json` ([configuration.md](configuration.md#guards)):
+`off` (the soft rules of that guard do nothing), `observe` (the call passes and the denial log gets
+`would-deny rule=<id> digest=<d> <reason>`), `enforce` (the default for the ten guards above; a guard added later starts
+in `observe`). The older switches (`git.guard`, `tabs.enabled`, `agentGuard.enabled`, `isolation.*`, ...) still switch a
+whole guard off.
+
+**Escape.** In `enforce`, after two denials of the same attempt by the same guard in one session, the third identical
+attempt and every later one passes, and the denial log gets `escape session=<id> rule=<id> digest=<d>`. Identical means
+the same tool, the same calling agent and the same command (for `Bash` and `PowerShell` the command text, not its
+description) or the same input without `description`; a Stop block counts per rule and the state it reports. The counters
+are in `<tmp>/ghorc-<user>/<session>/escape/`. Without a session id there is no escape. This includes the sticky handoff
+Stop block: the third stop passes.
+
 ## read-guard.cjs
 
 **When it fires.** PreToolUse on `Read` and on MCP screenshot, snapshot and read_page tools (the matcher is in
@@ -250,18 +285,16 @@ file mtime and size in `<tmp>/ghorc-<user>/config-valid.json`.
 ## agent-guard.cjs
 
 PreToolUse on `Agent|Task`, for the lead only (no `agent_id`, `GHORC_ROLE` not `worker`), in a project with
-`.claude/ghorc.json`, while `agentGuard.enabled` is true (the default). It denies:
+`.claude/ghorc.json`, while `agentGuard.enabled` is true (the default). It denies, both as soft rules
+([modes and the escape](#guard-modes-and-the-escape)):
 
-- A call without `subagent_type`: it starts `general-purpose`.
 - `subagent_type` `fork`: a fork inherits the lead's whole context and always runs on the lead's model (a per-call
   `model` is ignored), so every turn costs the lead's rates.
-- `subagent_type` `Explore`, `Plan` or `general-purpose`, unless the project defines its own agent of that name in
-  `.claude/agents/<name>.md` (`/ghorc:setup` item `explore` writes a Haiku `Explore`). They have no ghorc report
-  contract (a short report, check rules, an effort in the frontmatter), and without a `model` they run on the session's
-  model (the guide: "the built-in Explore subagent runs on your session's model"). The reason names `ghorc:scout` and
-  `ghorc:log-reader`.
 - A call without `model`. A role without a model in its frontmatter (a project agent, an agent of another plugin)
   runs on the lead's model; the call's `model` outranks the frontmatter, so the lead passes it from the Routing table.
+
+The built-in `Explore`, `Plan` and `general-purpose` agents, and a call without `subagent_type`, are no longer denied
+(1.1.7): the lead skill still advises against them, and the `model` rule covers their cost.
 
 A missing `effort` is not denied: every ghorc role has an effort in its frontmatter. Subagents, workers and projects
 without a config are never judged.
@@ -415,8 +448,7 @@ that binds every session (lead, subagent, worker) is the dev-command rule below.
   the label is not the name of a live agent (this session's own tab is never a duplicate or a worker: a lead named `lead-next` may start `lead-next` again, and no hint closes it; names compare case-insensitively); an agent-kind worker label is refused when `tabs.maxWorkers` agent-kind workers of
   the project are already live (tabs created earlier in the same command count).
 - `herdr agent start <NAME> --kind claude ... -- <claude args>` and `hc run ... claude[.exe] <args>`: NAME valid; the claude
-  args hold `--model opus|sonnet|haiku|fable` (a full or versioned id is refused: the alias follows the newest model;
-  `opus[1m]` is accepted), `--effort low|medium|high|xhigh|max`, `-n <NAME>` (or `--name`) equal to the tab name, and every element
+  args hold `--model <model>` (an alias or an id), `--effort low|medium|high|xhigh|max` and every element
   of `worker.permissionArgs` (lead name: `handoff.candidatePermissionArgs`; an interlocutor name: `worker.permissionArgs` too, because every hook treats it as a worker, with the model and effort of the lead row, `opus` and `medium`). `hc run` also needs `GHORC_ROLE=worker`
   (`=lead` for a lead name, `=interlocutor` for an interlocutor name) in front of claude (`env GHORC_ROLE=worker claude ...`), `--name`, the duplicate-name and
   `maxWorkers` checks against `hc ls --json`, and `--outlive-parent` for kinds `full`, `runner`, `train`.
@@ -730,7 +762,8 @@ up to 300 MB, so the report keeps the session after Claude Code deletes old tran
 **When it fires.** SubagentStop (`report-check.cjs stop`) and PreToolUse on `SubagentHandback`, both with a 10 s timeout. The
 SubagentStop matcher is `^ghorc:(red-team-critic|evidence-scout)$`: only those two agents are checked, by exact type.
 It acts in every project, with or without `.claude/ghorc.json`; `comment-guard.cjs` is the other hook that does. A
-project switches it off with `methods.enabled: false` in its project file.
+project switches it off with `methods.enabled: false` in its project file, or with `guards.reportCheck.mode: "off"`;
+with `"observe"` nothing is sent back and the denial log gets a `would-deny` line with the error kinds.
 
 **What it does.** Reads the final message of the agent (`last_assistant_message`) and checks that it is one JSON report
 of the shape the agent is told to return (fields, enums, types). A report that fails is sent back once with the list of
@@ -807,7 +840,8 @@ update note tools and the two publish tools of every MCP server whose name conta
 matcher is in `hooks/hooks.json`). Off by default. The setup box
 "comment-tone guard" or the user key `commentGuard` turns it on; `GHORC_COMMENT_GUARD=off` turns it off again. Unlike
 the guards above it does not wait for `.claude/ghorc.json`: the mode of the user file applies in every project, and the
-project file can only raise it. The second hook that acts without a project file, after `report-check.cjs`.
+project file can only raise it. `guards.comment.mode` `observe` or `off` lowers only what the project file asks for,
+never the user file. The second hook that acts without a project file, after `report-check.cjs`.
 
 **What it does.** For a call that posts a comment (`gh pr|issue comment|review`, `glab mr|issue note|comment`, or a
 note tool) it reads the text of the comment and checks it against 14 phrase and length rules (T1 to T14). In
@@ -836,11 +870,12 @@ without any comment text. No network call and no child process.
 
 ## Denial log
 
-Every deny of the read, heavy-check, tabs, git, CI retry and comment guards appends
+Every deny of the read, heavy-check, agent, context, tabs, git, CI retry and comment guards, every `would-deny` of
+observe mode and every `escape` ([modes](#guard-modes-and-the-escape)) appends
 `<iso time> <session8> <hook> <reason>` to
 `<tmp>/ghorc-<user>/denials.log`; cleanup keeps 7 days. The append goes only into a private tmp directory and a regular
 file, never through a link, and the file is capped at 1 MiB (the oldest half is dropped). `/ghorc:status` (through
-`setup.cjs --check --status`) shows the counts per hook and the last lines:
+`setup.cjs --check --status`) shows the denial counts per hook, the `would-deny` and `escape` totals and the last lines:
 
 ```
 status: role=lead (GHORC_ROLE not set)

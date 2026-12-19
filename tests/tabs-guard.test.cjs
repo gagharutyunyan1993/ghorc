@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { runScript, isDeny, tmpProject, bareProject, TEST_TMP } = require('./helpers.cjs');
+const { runScript, isDeny, tmpProject, bareProject, TEST_TMP, resetEscape } = require('./helpers.cjs');
 process.env.GHORC_TMP = TEST_TMP; // the state file path of this process equals the one of the hook processes
 const tabs = require('../scripts/lib/tabs.cjs');
 const validate = require('../scripts/lib/validate.cjs');
@@ -152,16 +152,17 @@ test('herdr tab create: tabs opened in one command count together', () => {
 });
 
 // ---- herdr agent start ----
-test('herdr agent start: a full model id is denied and the corrected form is shown', () => {
+test('herdr agent start: missing arguments are denied and the corrected form is shown', () => {
   const p = project();
-  const bad = 'herdr agent start x-implementer --kind claude --pane w1:p1 -- --model claude-opus-5-5 --effort medium';
+  const bad = 'herdr agent start x-implementer --kind claude --pane w1:p1 -- --model claude-opus-5-5';
   const r = pre(p, bad);
   assert.ok(denied(r));
   const why = reasonOf(r);
-  assert.match(why, /--model claude-opus-5-5 is not an alias: use opus/);
-  assert.match(why, /-n x-implementer is missing/);
+  assert.match(why, /--effort is missing/);
   assert.match(why, /permission arguments are missing: --permission-mode bypassPermissions/);
-  assert.match(why, /Corrected form: herdr agent start x-implementer --kind claude --pane w1:p1 -- --model opus --effort medium -n x-implementer --permission-mode bypassPermissions/);
+  // 1.1.7: a full model id and a missing -n are no longer refused (preference rules removed)
+  assert.doesNotMatch(why, /not an alias|-n x-implementer/);
+  assert.match(why, /Corrected form: herdr agent start x-implementer --kind claude --pane w1:p1 -- --model claude-opus-5-5 --effort medium --permission-mode bypassPermissions/);
   const fixed = why.split('Corrected form: ')[1].trim();
   allowed(pre(p, fixed), 'the corrected form must pass');
 });
@@ -176,15 +177,16 @@ test('herdr agent start: every rule on its own', () => {
     [`--effort medium -n a-implementer ${PERM}`, /--model is missing/],
     [`--model opus -n a-implementer ${PERM}`, /--effort is missing/],
     [`--model opus --effort extreme -n a-implementer ${PERM}`, /--effort extreme is not one of/],
-    [`--model sonnet-4-5 --effort low -n a-implementer ${PERM}`, /--model sonnet-4-5 is not an alias: use sonnet/],
-    [`${ARGS} -n other-implementer ${PERM}`, /-n other-implementer differs from the tab name a-implementer/],
-    [`${ARGS} ${PERM}`, /-n a-implementer is missing/],
     [`${ARGS} -n a-implementer`, /permission arguments are missing/],
   ]) {
     const r = pre(p, START('a-implementer', args));
     assert.ok(denied(r), args);
     assert.match(reasonOf(r), re, args);
   }
+  // 1.1.7: any model spelling and any or no -n pass
+  allowed(pre(p, START('a-implementer', `--model sonnet-4-5 --effort low -n a-implementer ${PERM}`)));
+  allowed(pre(p, START('a-implementer', `${ARGS} -n other-implementer ${PERM}`)));
+  allowed(pre(p, START('a-implementer', `${ARGS} ${PERM}`)));
   const bare = pre(p, 'herdr agent start a-implementer --kind claude --pane w1:p1');
   assert.ok(denied(bare));
   assert.match(reasonOf(bare), /--model is missing/);
@@ -225,8 +227,8 @@ test('hc run: role env, model, effort, name, permission args', () => {
   allowed(pre(p, HC('lead-next', 'lead', `${ARGS} -n lead-next ${PERM}`)));
   const full = pre(p, HC('a-implementer', 'worker', 'claude-opus-5-5-x'.length ? '--model claude-opus-5-5 --effort medium' : ''));
   assert.ok(denied(full));
-  assert.match(reasonOf(full), /--model claude-opus-5-5 is not an alias: use opus/);
-  assert.match(reasonOf(full), /-n a-implementer is missing/);
+  assert.doesNotMatch(reasonOf(full), /not an alias|-n a-implementer/);
+  assert.match(reasonOf(full), /permission arguments are missing/);
   assert.ok(denied(pre(p, 'hc run --bg --cwd . env GHORC_ROLE=worker claude --model opus --effort medium')));
   assert.match(reasonOf(pre(p, 'hc run --bg --cwd . env GHORC_ROLE=worker claude --model opus --effort medium')), /--name is missing/);
   assert.ok(denied(pre(p, HC('BAD', 'worker', good))));
@@ -277,7 +279,7 @@ test('PowerShell form', () => {
   const ps = (c) => pre(p, c, { tool: 'PowerShell' });
   const r = ps(String.raw`& "C:\Users\me\bin\herdr.exe" agent start x-implementer --kind claude --pane w1:p1 -- --model claude-opus-5-5 --effort medium`);
   assert.ok(denied(r));
-  assert.match(reasonOf(r), /--model claude-opus-5-5 is not an alias/);
+  assert.match(reasonOf(r), /permission arguments are missing/);
   assert.ok(denied(ps('herdr tab create --label Bad_Label --env GHORC_ROLE=worker ' + WSF)));
   allowed(ps('herdr tab create --label a1-implementer --cwd . --env GHORC_ROLE=worker --workspace $env:HERDR_WORKSPACE_ID --no-focus'));
   assert.ok(denied(ps(String.raw`Start-Process hc -ArgumentList "run --bg --name a-implementer claude --model opus --effort medium"`)));
@@ -300,6 +302,7 @@ test('fail open: unreadable lists skip the list rules only; garbage config and f
     allowed(pre(p, TAB('a-implementer', 'worker'), { env: { GHORC_CAPACITY_HERDR_JSON: garbage } }), JSON.stringify(garbage));
     allowed(pre(p, HC('a-implementer', 'worker', `${ARGS} -n a-implementer ${PERM}`), { env: { GHORC_CAPACITY_HC_JSON: garbage } }), JSON.stringify(garbage));
     // the static rules still apply
+    resetEscape(p.sid); // the same refused create for every garbage value: the third would pass by the escape
     assert.ok(denied(pre(p, TAB('Bad', 'worker'), { env: { GHORC_CAPACITY_HERDR_JSON: garbage } })));
   }
   // no tool command at all, non-string command, garbage stdin
@@ -1400,7 +1403,8 @@ test('tabs-guard: worker-spawn: worker.cjs spawn arguments are checked, a raw sp
   const p = project();
   const sp = (args) => `node scripts/worker.cjs spawn ${args}`;
   allowed(pre(p, sp('--name a1-implementer --model opus --effort medium --role worker --brief b.md')), 'a valid spawn');
-  const bad = pre(p, sp('--name a1-implementer --model gpt9 --effort medium'));
+  allowed(pre(p, sp('--name a1-implementer --model gpt9 --effort medium')), '1.1.7: the spelling of a model is not judged');
+  const bad = pre(p, sp('--name a1-implementer --effort medium'));
   assert.ok(denied(bad));
   assert.match(reasonOf(bad), /--model/);
   assert.match(reasonOf(pre(p, sp('--name Bad_Name --model opus --effort medium'))), /--name/);
@@ -1628,9 +1632,6 @@ test('interlocutor: herdr agent start takes the lead row for model and effort an
   const bare = pre(p, START('talk-vids', '--permission-mode acceptEdits'));
   assert.ok(denied(bare));
   assert.match(reasonOf(bare), /Corrected form: .*--model opus .*--effort medium/);
-  assert.match(reasonOf(bare), /-n talk-vids is missing/);
-  assert.match(reasonOf(pre(p, START('talk-vids', `--model claude-opus-5-5 --effort medium -n talk-vids --permission-mode acceptEdits`))), /--model claude-opus-5-5 is not an alias/);
-  assert.match(reasonOf(pre(p, START('talk-vids', `${ARGS} -n other --permission-mode acceptEdits`))), /-n other differs from the tab name talk-vids/);
   // a bare prefix is no name
   assert.ok(denied(pre(p, START('talk-', good))));
 });

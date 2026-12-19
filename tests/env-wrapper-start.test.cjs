@@ -56,9 +56,8 @@ test('env wrapper start: every other check still applies behind an env option', 
   const eff = pre(p, `${HEAD} env -i GHORC_ROLE=worker claude --model opus -n a-implementer --permission-mode bypassPermissions "task"`);
   assert.ok(denied(eff));
   assert.match(reasonOf(eff), /--effort is missing/);
-  const nm = pre(p, `${HEAD} env -u FOO GHORC_ROLE=worker claude --model opus --effort medium --permission-mode bypassPermissions "task"`);
-  assert.ok(denied(nm));
-  assert.match(reasonOf(nm), /-n a-implementer is missing/);
+  // 1.1.7: a start without -n passes (a preference rule, removed)
+  allowed(pre(p, `${HEAD} env -u FOO GHORC_ROLE=worker claude --model opus --effort medium --permission-mode bypassPermissions "task"`));
   const perm = pre(p, `${HEAD} env --ignore-environment GHORC_ROLE=worker claude --model opus --effort medium -n a-implementer "task"`);
   assert.ok(denied(perm));
   assert.match(reasonOf(perm), /--permission-mode/);

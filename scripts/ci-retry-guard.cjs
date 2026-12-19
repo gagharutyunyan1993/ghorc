@@ -2,7 +2,9 @@
 // PreToolUse(Bash|PowerShell and MCP retry tools): a CI job is not restarted blindly. Opt-in: ciRetry.enabled (default false).
 // Every allowed restart is one line in <project root>/.claude/ghorc-out/ci-retry-ledger.jsonl. Within ciRetry.windowHours the
 // first ciRetry.freeRetries restarts pass; after that a restart needs a fresh reason file (written within 30 minutes and
-// after the last restart); from ciRetry.hardCap restarts every restart is denied. The ledger is a plain file: nothing
+// after the last restart); from ciRetry.hardCap restarts every restart is denied.
+// Modes (lib/guard.cjs): the hard cap is hard (paid CI minutes); the needs-a-reason refusal is soft and follows
+// guards.ciRetry.mode with the escape. A restart that is let through that way is recorded in the ledger like any other. The ledger is a plain file: nothing
 // protects it from being edited or deleted (docs/hooks.md).
 const fs = require('node:fs');
 const path = require('node:path');
@@ -10,6 +12,7 @@ const { deny, run } = require('./lib/hook-io.cjs');
 const { load, optedIn } = require('./lib/config.cjs');
 const { matches } = require('./lib/cmd.cjs');
 const { projectRoot } = require('./lib/root.cjs');
+const { refuse } = require('./lib/guard.cjs');
 
 const LEDGER_REL = path.join('.claude', 'ghorc-out', 'ci-retry-ledger.jsonl');
 const REASON_REL = path.join('.claude', 'ghorc-out', 'ci-retry-reason.md');
@@ -26,7 +29,9 @@ if (process.argv.includes('--help')) {
       'the first ciRetry.freeRetries (1) restarts are allowed; after that a restart is allowed only when ' +
       '<project root>/.claude/ghorc-out/ci-retry-reason.md was written within the last 30 minutes and after the last restart ' +
       '(what failed, the error signature, why a retry and not a fix); from ciRetry.hardCap (3) restarts every restart is denied ' +
-      '(report to the owner). The ledger is not protected from edits. Every deny is appended to <tmp>/ghorc-<user>/denials.log. ' +
+      '(report to the owner). The needs-a-reason deny follows guards.ciRetry.mode (off, observe, enforce; default enforce) and ' +
+      'passes on the third identical try after two denials in a session; the hard cap ignores both. ' +
+      'The ledger is not protected from edits. Every deny is appended to <tmp>/ghorc-<user>/denials.log. ' +
       'Any internal error allows the call.',
   );
   process.exit(0);
@@ -112,7 +117,8 @@ if (require.main === module) {
     if (!isRestart(input)) return;
     const cwd = input.cwd || process.cwd();
     if (!optedIn(cwd)) return; // a project without .claude/ghorc.json never opted in
-    const lim = limits(load(cwd));
+    const cfg = load(cwd);
+    const lim = limits(cfg);
     if (!lim.enabled) return;
 
     const root = projectRoot(cwd);
@@ -136,11 +142,12 @@ if (require.main === module) {
     const m = mtime(reasonFile);
     const last = n ? times[n - 1] : 0;
     if (m !== null && m >= now - REASON_FRESH_MS && m > last) return record(ledger, input, true);
-    return deny(
+    const reason =
       `${head} Another restart needs a reason first: write ${reasonFile} with what failed, the error signature (the failing ` +
-        'log line, quoted) and why a retry and not a fix, then run the command again. The file counts for 30 minutes and only ' +
-        'when written after the last restart.',
-    );
+      'log line, quoted) and why a retry and not a fix, then run the command again. The file counts for 30 minutes and only ' +
+      'when written after the last restart.';
+    if (refuse(input, { guard: 'ciRetry', rule: 'reason', cfg, reason })) return;
+    record(ledger, input, false); // observed, off or escaped: the restart runs, so it counts
   }, 'ci-retry-guard');
 }
 
