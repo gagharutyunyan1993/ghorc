@@ -400,4 +400,14 @@ fn p3_the_screen_commands_are_the_leads() {
         assert!(denied(text, Some("a1"), &none), "subagent: {text}");
         assert!(!denied(text, None, &none), "lead: {text}");
     }
+    let worker = |k: &str| (k == "GHORC_ROLE").then(|| "worker".to_string());
+    for text in [
+        "ghorc clear --probe",
+        "ghorc.exe --json clear --limit --screen",
+        "ghorc status && ghorc cle'ar' --storm a1",
+    ] {
+        assert!(denied(text, None, &worker), "worker: {text}");
+        assert!(!denied(text, None, &none), "lead: {text}");
+    }
+    assert!(!denied("ghorc status", None, &worker));
 }

@@ -1803,6 +1803,13 @@ pub(crate) static AGENT_START: LazyLock<Vec<Gated>> = LazyLock::new(|| {
     .collect()
 });
 
+/// `ghorc clear`, which a worker session may not run either.
+pub(crate) static CLEAR: LazyLock<Gated> = LazyLock::new(|| Gated {
+    gate: Gate::word("ghorc"),
+    src: format!(r"{}clear\b", prog("ghorc")),
+    re: Default::default(),
+});
+
 /// P4 while the config is invalid: the 1.1.x default heavy commands (`cmd.cjs:157-167`).
 pub(crate) static DEFAULT_HEAVY: LazyLock<Vec<Re>> = LazyLock::new(|| {
     [

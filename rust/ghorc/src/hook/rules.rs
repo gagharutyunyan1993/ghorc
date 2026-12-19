@@ -64,14 +64,19 @@ fn command_rules(
     let text = input
         .pointer("/tool_input/command")
         .and_then(Value::as_str)?;
-    // O16: a subagent (agent_id) or a daemon attempt (GHORC_RUN_ID); GHORC_ROLE is not read
+    // O16: a subagent (agent_id) or a daemon attempt (GHORC_RUN_ID); GHORC_ROLE is read for
+    // `ghorc clear` only
     let sub = truthy(input.get("agent_id")) || var("GHORC_RUN_ID").is_some_and(|v| !v.is_empty());
+    let worker = var("GHORC_ROLE").is_some_and(|v| v == "worker");
     let git = shell::git_guard(cfg);
-    if !sub && cfg.invalid.is_none() && !(git.is_some() && shell::may_be_git(text)) {
+    if !sub && !worker && cfg.invalid.is_none() && !(git.is_some() && shell::may_be_git(text)) {
         return None;
     }
     let c = Command::read(text, tool == "PowerShell");
     if sub && let Some(why) = shell::agent_start(&c) {
+        return Some(Decision::Deny(3, "heavy-check-guard", why));
+    }
+    if worker && let Some(why) = shell::worker_clear(&c) {
         return Some(Decision::Deny(3, "heavy-check-guard", why));
     }
     match shell::heavy(&c, cfg, sub) {
@@ -124,7 +129,7 @@ pub(super) fn truthy(v: Option<&Value>) -> bool {
 const ROLES: &str = "Use a ghorc role (ghorc:scout for facts about code and git, ghorc:log-reader for logs, ghorc:implementer, ...) with model and effort from the Routing table (skill ghorc:lead)";
 
 /// P6: the main session's Agent calls name a role and a model (`agent-guard.cjs`). The main
-/// session is a call without `agent_id`; `GHORC_ROLE` is not read (O16), so a daemon attempt
+/// session is a call without `agent_id`; `GHORC_ROLE` is not read here (O16), so a daemon attempt
 /// (`GHORC_RUN_ID`, no `agent_id`) is under P6 too (O17).
 fn agent_guard(input: &Value, cfg: &Config) -> Option<String> {
     let tool = input.get("tool_name").and_then(Value::as_str);
