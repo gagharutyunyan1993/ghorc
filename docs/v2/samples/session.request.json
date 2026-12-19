@@ -8,6 +8,8 @@
     "project": "demo",
     "status": "waiting_permission",
     "hook_event": "PermissionRequest",
-    "message": "Claude needs your permission to use Bash"
+    "message": "Claude needs your permission to use Bash",
+    "claude_pid": 21844,
+    "claude_created_at": 1765000000123
   }
 }
