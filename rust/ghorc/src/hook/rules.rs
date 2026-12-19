@@ -221,6 +221,8 @@ mod tests {
             "ghorc.exe alarm_test --project vids",
             "ghorc flow set vids pkg-1 --stage review",
             "ghorc flow mode vids act",
+            "ghorc flow resume vids",
+            "ghorc flow release vids pkg-1",
             "ghorc ack lead_missing:vids",
             "ghorc.exe --json flow_edit --args e.json",
         ] {
@@ -235,6 +237,13 @@ mod tests {
             "a read"
         );
         assert!(!call("worker", "", "git log --grep approve"));
+        // A worker of the flow takes and reports its item.
+        assert!(!call("worker", "", "ghorc flow claim vids"));
+        assert!(!call(
+            "worker",
+            "",
+            "ghorc flow done vids pkg-1 --generation 1 --outcome done"
+        ));
     }
 
     #[test]

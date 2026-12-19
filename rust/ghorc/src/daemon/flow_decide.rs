@@ -29,6 +29,13 @@ pub(super) struct Input<'a> {
     pub main_red: bool,
     /// The limit of the subscription stands.
     pub limit: bool,
+    /// The item is acted on (the limit `flow` 2, the project in `act`, its driver `controller`);
+    /// else the flow only writes what it would do.
+    pub act: bool,
+    /// The run of the step waits in the queue for the limit of the subscription.
+    pub step_limited: bool,
+    /// The name of the action of the item is in a storm or quarantined.
+    pub storm: bool,
     pub now: u64,
 }
 
@@ -51,6 +58,8 @@ pub(super) enum Decision {
     },
     /// The step failed: the next attempt; `spend` counts it against `retries`.
     Retry { spend: bool },
+    /// The step never ran (held back at a gate): the next attempt, nothing counted.
+    Again,
     /// The item waits until `flow set` (its run was cancelled).
     Park(&'static str),
     /// The action of the stage starts (in the shadow: is written as what would start).
@@ -65,6 +74,9 @@ pub(super) enum Decision {
 pub(super) const BACKOFF_MS: u64 = 60_000;
 /// Steps in a row that end `interrupted` before a decision is asked for.
 pub(super) const INTERRUPTED_MAX: u32 = 3;
+/// How long the head a result of a stage with `needs_push` names has to become the head of the
+/// branch, as the facts tell it.
+pub(super) const PUSH_MS: u64 = 15 * 60_000;
 
 fn ask(why: impl Into<String>) -> Decision {
     Decision::Move {
@@ -108,9 +120,18 @@ pub(super) fn decide(i: &Input<'_>) -> Decision {
     let Some(stage) = f.stage(&item.stage) else {
         return ask("stage_gone");
     };
-    // 2. The head.
+    // In act a step written as what would have run never ran: the action starts, on that key.
+    // One whose run was taken back before it started (`rolled_back`) takes the next attempt:
+    // its run id is spent.
+    let step = i
+        .step
+        .filter(|s| !(i.act && s.state == WOULD && s.outcome.is_none()));
+    // 2. The head. A stage that pushes its branch waits for the step that pushes: its result
+    // names the head it pushed, and is judged on the key it ran with.
+    let pushing = stage.needs_push && step.is_some_and(|s| s.state != WOULD && s.state != VOID);
     if let Some(head) = i.head
         && item.sha.as_deref() != Some(head)
+        && !pushing
     {
         let back_to = match item.sha {
             // The first head: nothing was done on another one.
@@ -135,22 +156,61 @@ pub(super) fn decide(i: &Input<'_>) -> Decision {
     let command = stage.run.as_deref().and_then(|c| f.command(c));
     // 3. The step of the key.
     let mut result: Option<(&str, &str)> = None;
-    if let Some(step) = i.step {
+    if let Some(step) = step {
         match step.state.as_str() {
+            INTENDED | SUBMITTED if i.step_limited => return Decision::Wait("subscription_limit"),
             INTENDED | SUBMITTED => return Decision::Wait("step"),
-            WOULD => result = item.observed.as_deref().map(|w| (w, "observed")),
+            // An action that ran and ended after the flow stepped back: nobody knows whether
+            // its result still holds.
+            VOID if i.act => return ask("rolled_back"),
+            WOULD if i.act => return Decision::Again,
+            WOULD | VOID => result = item.observed.as_deref().map(|w| (w, "observed")),
             _ => {
                 let once = command.is_some_and(|c| c.once);
                 match (step.outcome.as_deref(), step.result.as_deref()) {
+                    // A stage that pushes its branch: a result that names the head its step
+                    // started on pushed nothing, whatever it says (a word that pushes nothing,
+                    // `gave_up`, goes its own way).
+                    (Some("succeeded"), Some(word))
+                        if stage.needs_push
+                            && !pushless(Some(stage), word)
+                            && step.head_sha.is_some()
+                            && step.head_sha.as_deref() == key_sha(&step.key) =>
+                    {
+                        return ask("head_unchanged");
+                    }
+                    // The push is confirmed by the facts of the branch, not by the result. A
+                    // result that names no head pushed nothing (`gave_up`): nothing to confirm.
+                    (Some("succeeded"), Some(_))
+                        if stage.needs_push
+                            && step.head_sha.is_some()
+                            && i.head != step.head_sha.as_deref() =>
+                    {
+                        if i.now < step.at_ms.saturating_add(PUSH_MS) {
+                            return Decision::Wait("push");
+                        }
+                        if item.failures < stage.retries {
+                            return Decision::Retry { spend: true };
+                        }
+                        return failed(stage, "not_pushed");
+                    }
                     (Some("succeeded"), Some(word)) => result = Some((word, "result")),
+                    (Some("gated"), _) => return Decision::Again,
                     (Some("cancelled"), _) => return Decision::Park("cancelled"),
-                    (Some("not_listed"), _) => return Decision::Wait("formula_changed"),
+                    // Approved again (else the flow is off above): it never ran, the next attempt.
+                    (Some("not_listed"), _) => return Decision::Again,
                     (Some("interrupted"), _) if once => return ask("unclear_once"),
                     (Some("interrupted"), _) if item.interrupted + 1 >= INTERRUPTED_MAX => {
                         return ask("interrupted");
                     }
                     (Some("interrupted"), _) => return Decision::Retry { spend: false },
-                    (Some("timed_out" | "killed"), _) if once => return ask("unclear_once"),
+                    // What a `once` command did is not known: it is never repeated.
+                    (Some("timed_out" | "killed" | "claim_expired" | "no_result" | "lost"), _)
+                    | (None | Some("succeeded"), None)
+                        if once =>
+                    {
+                        return ask("unclear_once");
+                    }
                     (outcome, _) => {
                         // `succeeded` here had no result word: the file was missing or refused.
                         let why = match outcome {
@@ -225,7 +285,7 @@ pub(super) fn decide(i: &Input<'_>) -> Decision {
     let Some(cmd) = command else {
         return Decision::Idle;
     };
-    if i.step.is_some() {
+    if step.is_some() {
         return Decision::Idle;
     }
     if cmd.paid {
@@ -237,9 +297,31 @@ pub(super) fn decide(i: &Input<'_>) -> Decision {
     if cmd.uses_claude && i.limit {
         return Decision::Wait("subscription_limit");
     }
+    if i.act && i.storm {
+        return Decision::Wait("storm");
+    }
     Decision::Start {
         command: cmd.name.clone(),
     }
+}
+
+/// Whether the result `word` of `stage` may name no head: the stage pushes nothing
+/// (no `needs_push`), or the word moves the item to `needs_decision` (`gave_up` pushed nothing).
+pub(super) fn pushless(stage: Option<&Stage>, word: &str) -> bool {
+    stage.is_none_or(|s| {
+        !s.needs_push
+            || (s.on.iter())
+                .any(|m| m.to == NEEDS_DECISION && matches!(&m.cond, Cond::Result(w) if w == word))
+    })
+}
+
+/// The head in the key of a step (`<project>|<item>:<stage>:<sha>:<attempt>`); `None` for `-`.
+fn key_sha(key: &str) -> Option<&str> {
+    let rest = key.split_once('|').map_or(key, |(_, k)| k);
+    let mut parts = rest.rsplitn(3, ':');
+    let (_attempt, sha) = (parts.next()?, parts.next()?);
+    parts.next()?;
+    (sha != "-").then_some(sha)
 }
 
 #[cfg(test)]

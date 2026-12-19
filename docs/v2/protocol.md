@@ -148,7 +148,7 @@ ghorc не знает предмета работы проекта. `project`, `
 | `orders_approve` | лид, владелец | `{project, expect?}` | `{orders, truncated?, allowed}`, раздел 4.14 |
 | `alarm_test` | лид, владелец | `{project, notify?}` | `{line, sessions, blocked?, reason?, notify}`, раздел 4.5 |
 | `flow` | все | `{project?, item?, view?, limit?}` | вид `items`, `show`, `journal`, `diff` или `check`, раздел 4.16 |
-| `flow_edit` | лид, владелец | `{project, op, item?, branch?, label?, stage?, state?, driver?, mode?}` | пакет или `{project, mode}`, раздел 4.16 |
+| `flow_edit` | лид, владелец; `claim`, `done` — воркер потока | `{project, op, item?, branch?, label?, stage?, state?, driver?, mode?, pane?, renew?, generation?, outcome?, head_sha?, note?}` | пакет, `{project, mode}` или захват, раздел 4.16 |
 | `receipt_put` | локальный прогон проверки (`ghorc receipt put`) | `{project, sha, profile, tests_hash, result, at, log?, tests_from_diff?}` | `{project, sha, profile, tests_hash, result, at, received_at, tests_from_diff?}`, раздел 4.17 |
 | `receipt_policy` | лид, владелец (`ghorc receipt policy set`) | `{project, never}` | `{project, never, received_at}`, раздел 4.17 |
 | `watch` | все | `{project?}` | `{last_pass_at?, projects}`, раздел 4.18 |
@@ -246,7 +246,7 @@ ghorc не знает предмета работы проекта. `project`, `
   `session_limited` (раздел 4.5), `session_dialog` (раздел 4.9), `subscription_limit_guess`, `probe_suspect`
   (раздел 4.12), `herdr_unverified`, `herdr_failing`, `spawn_storm` (раздел 4.13), `order_failing` и `orders_changed` (раздел 4.14),
   `limit_episode` (раздел 4.12), `session_quarantined` (раздел 4.13), `starts_idle` и `ladder_exhausted` (раздел 4.15),
-  `lead_missing`, `talk_missing`, `flow_stalled`, `main_red`, `merge_waiting`, `order_missed`, `slo` и
+  `flow_storm` (раздел 4.16), `lead_missing`, `talk_missing`, `flow_stalled`, `main_red`, `merge_waiting`, `order_missed`, `slo` и
   `alarm_undelivered` (раздел 4.18). `acked?` — `{by, at}`: тревогу увидели (`ack`), повторов нет.
 - `watch?` — `{last_pass_at?, projects}`: сторож потока (раздел 4.18); нет до первого его прохода.
 - `limit?` — `{until, kind: "subscription", source}`: лимит подписки, пока он стоит (раздел 4.12).
@@ -555,7 +555,7 @@ pane}], blocked?, reason?, notify}`: при `screen_act` 0 или непрове
 | `ladder` | 1 | 0–2 | Лестница молчащих воркеров (раздел 4.15): 0 — выключена, 1 — только события, 2 — действует |
 | `ladder_max` | 8 | 1–24 | Сколько ступеней лестницы у одной сессии |
 | `run_reports` | 1 | 0–1 | 0 — конец попытки не даёт отчёта лиду (раздел 4.10) |
-| `flow` | 1 | 0–1 | поток стадий: 0 — нет, 1 — тень (раздел 4.16); `act` (2) — в этой версии нет |
+| `flow` | 1 | 0–2 | поток стадий: 0 — нет, 1 — тень, 2 — act разрешён (раздел 4.16) |
 | `sweep` | 1 | 0–2 | процессы мёртвых сессий (раздел 4.20): 0 — нет, 1 — только отчёт, 2 — завершать |
 
 - Обе команды отвечают `{limits, memory_total_mib?, warning?, screen?}`, `screen` — настройки нажатий (ниже). `limits` — объект «имя → `{value, source}`» с именами таблицы; `value` — действующее значение, `source` — `default`, `saved` или `flag`.
@@ -1087,7 +1087,7 @@ last_result?, failures, approved}`; `next_due` нет у заказа `on`; `sta
 **Откат** на 2.0.16 безопасен: новые поля в записях `holds` и сессий он пропускает, новые виды тревог и событие
 `ladder_step` читает как `unknown`, сохранённые `ladder` и `ladder_max` не читает.
 
-### 4.16. `flow`, `flow_edit`: поток стадий (2.3.0 — тень)
+### 4.16. `flow`, `flow_edit`: поток стадий (2.3.0 — тень, 2.4.0 — act)
 
 Проект описывает стадии своих пакетов и переходы между ними **формулой**: ключ `flow` в `.claude/ghorc.json`
 основного checkout (там же, где `orders`, раздел 4.14). Служба держит пакеты (items) на стадиях и двигает их только по
@@ -1187,17 +1187,115 @@ state, url?}`), `items` (≤ 16: `{item, branch, label?, outcome?}`) и `metrics
   `matched` (пакет ушёл со стадии по увиденному: работу сделал лид), `other` (владелец, новая голова, срок) или
   `nothing`, и `minutes` до ухода.
 - `flow_edit {project, op, item?, branch?, label?, stage?, state?, driver?, mode?}`: `add` (ветка обязательна),
-  `set` (`stage` и/или `state`: `active`, `done`, `failed`), `driver`, `mode` (`act` в 2.3.0 — отказ: нужен предел
-  `flow` 2, в этой версии его нет). Каждое изменение — строка журнала с `cause` = `owner`. Лид и консоль владельца: из Job
+  `set` (`stage` и/или `state`: `active`, `done`, `failed`), `driver`, `mode` (`act` — только при пределе `flow` 2,
+  иначе отказ с подсказкой `ghorc config set flow 2`), `resume`, `release`, `claim`, `done` (2.4.0, ниже). Каждое изменение — строка журнала с `cause` = `owner`. Лид и консоль владельца: из Job
   попытки — отказ демона, субагенту и сессии с `GHORC_ROLE`, отличным от `lead`, — отказ хуком и CLI.
 - `status.flow` — `{limit, projects: [{project, mode, main_red?, cards_open, waits?}], items (≤ 32, незакрытые
   первыми), truncated?}`; нет, пока ни у одного проекта нет `flow` и пакетов нет.
 
 CLI: `ghorc flow [P]`, `ghorc flow show P ITEM`, `ghorc flow journal P [--diff]`, `ghorc flow check P`,
 `ghorc flow add P ITEM --branch B [--label L] [--stage S]`, `ghorc flow set P ITEM [--stage S] [--state X]`,
-`ghorc flow driver P ITEM lead|controller`, `ghorc flow mode P shadow`.
+`ghorc flow driver P ITEM lead|controller`, `ghorc flow mode P shadow|act`, `ghorc flow resume P`,
+`ghorc flow release P ITEM`; воркер: `ghorc flow claim P [--stage S] [--item I] [--renew]`,
+`ghorc flow done P ITEM --generation N --outcome WORD [--head-sha S] [--note N]`.
 
-**Предел** `flow` (0–1, по умолчанию 1): 0 — потока нет (ни проб, ни решений), 1 — тень.
+**Предел** `flow` (0–2, по умолчанию 1): 0 — потока нет (ни проб, ни решений), 1 — тень, 2 — act разрешён.
+
+#### Act (2.4.0)
+
+**Когда служба действует.** Пакет ведёт служба, только если все три ступени открыты: предел `flow` = 2, режим проекта
+`act` (`ghorc flow mode P act`) и `driver` пакета `controller`. Иначе всё как в тени: шаг `would`, строка журнала с
+`mode` = `shadow`. Строки журнала о том, что служба сделала, — `mode` = `act`, `applied` = true.
+
+**Запуск.** Решение «старт» пишет шаг `intended` (ключ как выше), потом подаёт запуск `run_id` = `flow:<ключ>`
+(`task` = `flow-<стадия>`, `cwd` — корень проекта, слот по `slot` команды, `uses` команды) и переводит шаг в
+`submitted`. Перед подачей служба заново читает формулу и белый список: команда должна быть одобрена такой, какая она
+в файле (запись `flow:<name>`, тот же путь и хэш программы), строка — только из `cmd` с подстановками, без оболочки.
+Иначе запуск не подаётся: шаг `not_listed` (отметка `flow` в `differs`, пакет ждёт `formula_changed`; после нового
+`orders approve` — следующая попытка, повтор не тратится, ведь шаг не шёл). Отказ подачи —
+`refused` (неудача). Перезапуск службы между `intended` и подачей подаёт тот же `run_id`: `submit` идемпотентен, ключ
+не исполняется дважды. Шаг `would` того же ключа (из тени) в act не считается: действие стартует на этом ключе. Шаг `intended`, ключ которого
+уже не ключ пакета (новая голова, новая попытка), закрывается `gone` и не подаётся.
+`paid` не запускается никогда (решение `paid`).
+
+**Исходы шага** (раздел 3 плана): `succeeded` с результатом — переход; без файла или с отказанным — `no_result`;
+`failed`, `timed_out`, `killed`, `start_failed`, `refused`, `lost` — неудача (пауза 60 с × 2^n, после `retries` —
+`on_fail` или решение); `interrupted` — новая попытка без траты повтора (третий подряд — решение `interrupted`);
+`once` после неясного исхода (`interrupted`, `timed_out`, `killed`, `claim_expired`, `no_result`, `lost`) — решение
+`unclear_once`, никогда не повтор; `cancelled` — пакет
+ждёт `flow set`.
+
+**Красный main и ворота.** Пока main красный, `gate: main_green` не стартует; запуск такой команды, уже стоящий в
+очереди (в том числе повтор), отменяется службой: шаг `gated`, попытка не тратится, пакет ждёт `main_red`. В act
+`on_main_red` подаётся по-настоящему, раз на голову (ключ `<project>|main:<sha>`, подставляется только `{sha}`).
+
+**Лимит подписки** — состояние, а не неудача: пока лимит стоит, запуск с `uses: ["claude"]` ждёт в очереди
+(`subscription_limit`), пакет — `waiting` с той же причиной; время этого ожидания, как и `main_red`, `storm` и
+`flow_storm`, в срок стадии не идёт. Шаг, начатый до лимита,
+доживает своим исходом.
+
+**Буря и тормоз.** Три `start_failed` действия одной стадии пакета за 10 мин — буря (раздел 4.13): пакет ждёт
+`storm`, пока её не снимет `ghorc clear --storm <имя>` (имя `<project>/flow:<item>:<stage>`). Шестой старт одного
+имени за час — карантин; он держится до того же `clear --storm`, сам по часам не снимается (в отличие от карантина
+сессии, раздел 4.13). Больше 12 стартов потока проекта за 10 мин — тормоз: проект на паузе
+(пакеты ждут `flow_storm`, строка журнала, тревога `flow_storm:<project>`), снимает `ghorc flow resume P`
+(ответ `{project, resumed}`).
+
+**Откат тремя ступенями**, каждая — с идущим шагом: `ghorc flow driver P ITEM lead` (один пакет),
+`ghorc flow mode P shadow` (проект), `ghorc config set flow 0` (машина). Идущий запуск служба не убивает: он доживает,
+его итог приходит, но ничего не двигает — шаг `void`, строка журнала «the flow stepped back». Если пакет потом снова в
+act, такой шаг — решение `rolled_back`. Запуск, который ещё стоит в очереди (за слотом или за лимитом подписки), не
+стартует: служба отменяет его (`cancelled`, причина `rolled_back`) на проходе или при попытке старта, шаг снова
+`would` с исходом `rolled_back`; повтор не тратится, а когда пакет снова в act — следующая попытка (ключ потрачен). Так
+же и запуск `on_main_red` проекта, вышедшего из act, но его шаг закрывается (`finished`, `rolled_back`): когда проект
+снова в act, а main всё ещё красный на той же голове, `on_main_red` подаётся заново (новый id запуска
+`flow:<project>|main:<sha>:<n>`, строка — одобренная тогда), по-прежнему раз на голову. При `flow` 0 проход только
+судит идущие шаги, ничего не подаёт.
+
+**Строка при старте.** Строку шага пакета или `on_main_red` служба делает при подаче, а при старте запуска (за слотом,
+за лимитом) сверяет её с той, что даёт команда, одобренная **сейчас**: программа, хэш и аргументы. Если команду
+изменили и одобрили снова (или она не одобрена как есть), запуск не стартует: он отменяется (`cancelled`, причина
+`rolled_back`, строка журнала «its line is not the one approved now»), выдачи нет, повтор не тратится; шаг пакета —
+снова `would` с исходом `rolled_back`, и следующий проход в act начинает новую попытку со строкой, одобренной тогда
+(не одобрена — шаг `not_listed`). Запуск старого ключа пакета (пакет ушёл на новую голову) не сверяется.
+
+**Захват.** Стадия с `claim: true` не запускает действие на пакет: пакет ждёт `pool`, а служба держит в очереди по
+запуску пула на каждый ждущий пакет (ключ `<project>|pool:<stage>:<n>`). Пакет выдаётся запуску **при его старте**, в
+той же записи базы, что и `starting`: самый старый готовый пакет, захват (`flow_claims`, держатель `run:<run_id>`,
+срок — `timeout_s` команды), шаг пакета `submitted` с поколением, поколение пакета + 1, строка команды с подстановками
+пакета. Запуск получает `GHORC_CLAIM` — путь к JSON `{item, branch, stage, sha, generation, cause, attempt}`, и
+`GHORC_RESULT` для итога. Строка делается при старте из команды, одобренной **сейчас** (тот же разбор файла и белый
+список, что перед подачей): программа и хэш те же, что при подаче; иначе запуск кончается без процесса и без выдачи
+(`cancelled`, шаг пула `not_listed`, отметка `flow` в `differs`), а неудачная подстановка — шаг пула `refused`.
+Готового пакета нет — запуск кончается `succeeded` без процесса (шаг пула `idle`). Пул держит в очереди не больше
+запусков, чем готовых пакетов без живого захвата: пакет, который воркер ещё держит (и на старой голове), не готов.
+Перезапуск службы между `starting` и стартом процесса — исход `interrupted`: захват освобождается, повтор не тратится.
+
+Сессия-воркер берёт пакет сама: `flow_edit {op: "claim", project, pane, stage?, item?, renew?}` →
+`{item, branch, stage, sha, generation, cause}`; держатель — живая сессия в панели (или терминале hc) `pane`, как её
+назвал клиент (CLI всегда шлёт панель вызывающего; имени сессии `flow claim` и `flow done` не берут, заголовок сессии
+за панель не считается). Проверить панель клиента канала служба не может: это то же доверие, что и роль по окружению,
+— воркер, подставивший чужую панель, действует от её имени. У сессии один живой захват: второй `claim` — `conflict`, пока первый не закрыт `done` или `release`. Срок — 30 мин после её последнего пульса
+(не раньше срока захвата; пока у сессии лимит, захват не истекает); `renew` продлевает свой захват. Пакет, который
+держит другой, — `conflict` с именем держателя; нет готового — `conflict`; проект в тени — `conflict` (`shadow`).
+Итог — `flow_edit {op: "done", project, pane, item, generation, outcome, head_sha?, note?}` → `{item, outcome, result,
+moves}`. Итог прежнего поколения (захват истёк, пакет выдан заново) — `conflict` `stale_generation` и строка журнала;
+ничего не двигается. `release` (лид) снимает захват: поколение + 1 и новая попытка (`{project, item, generation}`). Истёкший захват — шаг
+`claim_expired` (неудача), поколение + 1.
+
+**`needs_push`.** Итог стадии с `needs_push` называет `head_sha`, которую воркер запушил сам (служба не пушит).
+Переход применяется, только когда эта голова стала головой ветки по фактам пробы; до того пакет ждёт `push`, голова
+ветки пакета не двигается. Нет подтверждения 15 мин — неудача `not_pushed`. Итог без `head_sha` — `no_result`, кроме
+слова, которое ведёт в `needs_decision` (`gave_up` ничего не пушил). Итог, чья `head_sha` равна SHA ключа шага (той
+голове, на которой шаг начался), ничего не запушил: решение `head_unchanged` (не повтор и не переход), кроме того же
+слова в `needs_decision`.
+
+**Стюард** — обычная стадия с `needs_push` и `{cause}` (`ci_failed` или `conflict`): `ci failed` → `steward` →
+`fixed` с новой `head_sha` → `review` на новой голове.
+
+**Откат** на 2.3.x: новые поля (`claim_file` запуска, `head_sha`, `generation`, `holder` шага, `starts`, `paused`
+держаний) необязательны; сохранённый `flow` 2 версия 2.3.x отбрасывает как вне границ (строка в журнале службы) и
+работает с пределом по умолчанию — тенью.
 
 **Откат** на 2.2.1 безопасен: схема та же (версия 1), таблицы `flow_items`, `flow_steps`, `flow_journal`,
 `flow_cards`, `flow_claims` он не читает, новые поля строк (`flow_hash`, `flow_mode`, `flow_probes` проекта,
@@ -1820,6 +1918,8 @@ queued ──> starting ──> running ──exit/limit/deadline/cancel──> 
 - `ghorc report --state S --text T`, `ghorc reports [--take]`, `ghorc wake done --outcome O --reason R` (это
   `wake_done`): без `--pane`, `--session` и `--project` CLI берёт панель вызывающего — `HERDR_PANE_ID`, затем
   `HC_TERMINAL_ID` (раздел 4.10); `reports --take` и `wake done` — панель вызывающего всегда.
+- `ghorc flow claim P ...` и `ghorc flow done P ITEM ...` (это `flow_edit`, раздел 4.16): панель вызывающего всегда;
+  `--session-id`, `--session` и `--pane` им — ошибка использования.
 - `ghorc fact --project P --branch B --head-sha S --kind ci|review --state S [...]` и `ghorc fact show <id>` (это
   `fact_show`) — раздел 4.11.
 - `ghorc submit ... --wait` — отдать попытку и ждать её конца (ниже).

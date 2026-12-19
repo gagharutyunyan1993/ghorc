@@ -15,7 +15,7 @@ use crate::proto::{
 use crate::transport;
 
 /// Flags that fill one field of `args`: (flag, field, is a number).
-const FIELD_FLAGS: [(&str, &str, bool); 30] = [
+const FIELD_FLAGS: [(&str, &str, bool); 32] = [
     ("--expect", "expect", false),
     ("--project", "project", false),
     ("--run-id", "run_id", false),
@@ -42,6 +42,8 @@ const FIELD_FLAGS: [(&str, &str, bool); 30] = [
     ("--log-file", "log_file", false),
     ("--owner-title", "owner_title", false),
     ("--item", "item", false),
+    ("--generation", "generation", true),
+    ("--note", "note", false),
     ("--stage", "stage", false),
     ("--label", "label", false),
     ("--gate", "gate", false),
@@ -63,7 +65,9 @@ owner's console)\n\
 the flow of the stages: flow [--project P] | flow show P ITEM | flow journal P [--diff] [--item I] \
 [--limit N] | flow check P | flow add P ITEM BRANCH [--stage S] [--label L] | flow set P ITEM \
 [--stage S] [--state active|done|failed] | flow driver P ITEM lead|controller | flow mode P shadow|act \
-(the changes: the lead or the owner's console)\n\
+| flow resume P | flow release P ITEM (the changes: the lead or the owner's console)\n\
+a worker of the flow: flow claim P [--stage S] [--item I] [--renew] | flow done P ITEM --generation N \
+--outcome WORD [--head-sha S] [--note N] (the session is that of the pane of the caller)\n\
 the watch of the flow: watch [--project P] | ack ALERT-ID [--by WHO] (stops the repeats of that burn; the \
 lead or the owner's console)\n\
 gates of the owner: gate ask --project P --gate G --subject S [--reason R] (the owner answers in Telegram) | \
@@ -132,7 +136,7 @@ pub fn run(
             return exit::USAGE;
         }
     };
-    if let Some(why) = refused_here(&inv.cmd, &|name| std::env::var(name).ok()) {
+    if let Some(why) = refused_here(checked_as(&inv), &|name| std::env::var(name).ok()) {
         let _ = writeln!(stderr, "ghorc: {why}");
         return exit::FAILED;
     }
@@ -191,6 +195,16 @@ pub fn run(
             let envelope = json!({ "proto": PROTO, "id": id, "ok": false, "error": error });
             print(&inv, &envelope.to_string(), &envelope, stdout, stderr)
         }
+    }
+}
+
+/// The name the role check knows a command by: `flow claim` and `flow done` are the work of a
+/// worker of the flow, every other `flow_edit` a change of the flow.
+fn checked_as(inv: &Invocation) -> &str {
+    let op = inv.args.get("op").and_then(Value::as_str);
+    match (inv.cmd.as_str(), op) {
+        ("flow_edit", Some("claim" | "done")) => "flow_work",
+        (cmd, _) => cmd,
     }
 }
 
@@ -468,12 +482,17 @@ fn parse_config(rest: &[String]) -> Result<Invocation, String> {
 /// `reports --take`, `wake done` and `clear` carry it always: they are refused by the pane of the
 /// caller.
 fn fill_pane(cmd: &str, args: &mut Map<String, Value>, var: &dyn Fn(&str) -> Option<String>) {
-    if !matches!(cmd, "report" | "reports" | "wake_done" | "clear") {
+    // `flow claim` and `flow done` act for the session of the pane of the caller, always: the
+    // service knows the holder by that pane, never by a name given (`parse` refuses one).
+    let worker = flow_work(cmd, args);
+    if !matches!(cmd, "report" | "reports" | "wake_done" | "clear") && !worker {
         return;
     }
     let leads = matches!(cmd, "wake_done" | "clear") || args.get("take") == Some(&json!(true));
     let named = |f: &&str| args.contains_key(*f);
-    if args.contains_key("pane") || !leads && ["session_id", "project"].iter().any(named) {
+    if !worker
+        && (args.contains_key("pane") || !leads && ["session_id", "project"].iter().any(named))
+    {
         return;
     }
     let pane = ["HERDR_PANE_ID", "HC_TERMINAL_ID"]
@@ -482,6 +501,15 @@ fn fill_pane(cmd: &str, args: &mut Map<String, Value>, var: &dyn Fn(&str) -> Opt
     if let Some(pane) = pane {
         args.insert("pane".into(), json!(pane));
     }
+}
+
+/// `flow claim` and `flow done`: the work of a worker of the flow.
+fn flow_work(cmd: &str, args: &Map<String, Value>) -> bool {
+    cmd == "flow_edit"
+        && matches!(
+            args.get("op").and_then(Value::as_str),
+            Some("claim" | "done")
+        )
 }
 
 fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
@@ -580,11 +608,22 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
                             ("mode", json!(m)),
                         ],
                     ),
+                    ("resume" | "claim", [p, ..]) => {
+                        (&edit, vec![("op", json!(word)), ("project", json!(p))])
+                    }
+                    ("release" | "done", [p, i, ..]) => (
+                        &edit,
+                        vec![
+                            ("op", json!(word)),
+                            ("project", json!(p)),
+                            ("item", json!(i)),
+                        ],
+                    ),
                     _ => return Err(format!("flow {word}: see the usage of flow")),
                 };
             let used = match word.as_str() {
                 "add" | "driver" => 3,
-                "show" | "set" | "mode" => 2,
+                "show" | "set" | "mode" | "release" | "done" => 2,
                 _ => 1,
             };
             if diff && word != "journal" {
@@ -621,6 +660,8 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
             flags.push(("take", json!(true)));
         } else if flag == "--draft" {
             flags.push(("draft", json!(true)));
+        } else if cmd == "flow_edit" && flag == "--renew" {
+            flags.push(("renew", json!(true)));
         } else if cmd == "submit" && flag == "--report" {
             flags.push(("report", json!(true)));
         } else if cmd == "hold" && flag == "--priority" {
@@ -698,6 +739,15 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
             return Err(format!("{field} is both a flag and in the arguments file"));
         }
         args.insert(field.to_string(), value);
+    }
+    if flow_work(cmd, &args)
+        && let Some(f) = ["session_id", "pane"]
+            .iter()
+            .find(|f| args.contains_key(**f))
+    {
+        return Err(format!(
+            "flow claim and flow done are for the session of the pane of the caller: {f} is not taken"
+        ));
     }
     fill_pane(cmd, &mut args, &|name| std::env::var(name).ok());
     Ok(Invocation {
@@ -793,6 +843,32 @@ mod tests {
         let inv = parse_ok(&["watch", "--project", "vids"]);
         assert_eq!((inv.cmd.as_str(), inv.args.len()), ("watch", 1));
         assert_eq!(refused_here("watch", &worker), None);
+        // A worker of the flow claims and reports; it changes nothing else of the flow.
+        for (argv, refused) in [
+            (&["flow", "claim", "vids"][..], false),
+            (
+                &[
+                    "flow",
+                    "done",
+                    "vids",
+                    "x",
+                    "--generation",
+                    "1",
+                    "--outcome",
+                    "done",
+                ][..],
+                false,
+            ),
+            (&["flow", "release", "vids", "x"][..], true),
+            (&["flow", "resume", "vids"][..], true),
+        ] {
+            let inv = parse_ok(argv);
+            assert_eq!(
+                refused_here(checked_as(&inv), &worker).is_some(),
+                refused,
+                "{argv:?}"
+            );
+        }
     }
 
     #[test]
@@ -925,6 +1001,15 @@ mod tests {
         // `take` is the lead's: the pane of the caller goes with it, a project named or not.
         let take = json!({"take": true, "project": "x"});
         assert_eq!(filled("reports", take, &both), Some(json!("h")));
+        // A worker of the flow: the pane of the caller goes, whatever is named.
+        for op in ["claim", "done"] {
+            let args = json!({"op": op, "project": "vids", "item": "x"});
+            assert_eq!(filled("flow_edit", args, &both), Some(json!("h")), "{op}");
+            let args = json!({"op": op, "project": "vids"});
+            assert_eq!(filled("flow_edit", args, &hc), Some(json!("c")), "{op}");
+        }
+        let release = json!({"op": "release", "project": "vids", "item": "x"});
+        assert_eq!(filled("flow_edit", release, &both), None);
         assert_eq!(filled("status", json!({}), &both), None);
     }
 
@@ -939,6 +1024,34 @@ mod tests {
         // One name for the arguments file, as in the protocol: no alias.
         assert!(parse_err(&["get", "--request", "x.json"]).contains("unknown argument"));
         assert!(parse_ok(&["hold"]).args.is_empty());
+        // A worker of the flow names no session: it is that of its pane.
+        for argv in [
+            &["flow", "claim", "vids", "--session-id", "a"][..],
+            &[
+                "flow",
+                "claim",
+                "vids",
+                "--item",
+                "x",
+                "--renew",
+                "--session",
+                "a",
+            ][..],
+            &[
+                "flow",
+                "done",
+                "vids",
+                "x",
+                "--generation",
+                "1",
+                "--outcome",
+                "done",
+                "--pane",
+                "w",
+            ][..],
+        ] {
+            assert!(parse_err(argv).contains("is not taken"), "{argv:?}");
+        }
     }
 
     #[test]

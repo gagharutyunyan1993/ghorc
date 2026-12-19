@@ -513,6 +513,7 @@ mod tests {
             pin: None,
             report: false,
             result_file: None,
+            claim_file: None,
         }
     }
 

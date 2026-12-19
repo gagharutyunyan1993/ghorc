@@ -317,6 +317,7 @@ fn nothing_goes_and_nothing_counts_while_the_machine_is_held() {
                 since_ms: T0,
                 until_ms: T0 + 24 * HOUR,
                 project: None,
+                held: false,
             };
             if on {
                 h.storm.quarantine.insert("w-a1".into(), q);

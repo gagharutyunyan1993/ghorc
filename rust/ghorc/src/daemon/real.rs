@@ -183,8 +183,11 @@ impl Executor for RealExec {
         env.extend(self.pipe.clone().map(|p| (ENV_PIPE.to_string(), p)));
         // A run of a flow writes its result here (protocol 4.16); set after the spec, which may
         // not name a `GHORC_*` variable.
-        env.retain(|(k, _)| !k.eq_ignore_ascii_case(ENV_RESULT));
+        env.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case(ENV_RESULT) && !k.eq_ignore_ascii_case(ENV_CLAIM)
+        });
         env.extend((row.result_file.clone()).map(|p| (ENV_RESULT.to_string(), p)));
+        env.extend((row.claim_file.clone()).map(|p| (ENV_CLAIM.to_string(), p)));
         let launched = self.exec.launch(Launch {
             key: key.clone(),
             cmd: rec.cmd.clone(),

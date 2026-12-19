@@ -80,7 +80,7 @@ pub struct CoreOptions {
     pub ladder_max: u64,
     /// 0: the outcome of an attempt makes no report (protocol 4.10).
     pub run_reports: u64,
-    /// The flow of the stages (protocol 4.16): 0 off, 1 the shadow at most.
+    /// The flow of the stages (protocol 4.16): 0 off, 1 the shadow at most, 2 act allowed.
     pub flow: u64,
     /// The sweep of the processes of dead sessions (protocol 4.20): 0 off, 1 report, 2 kill.
     pub sweep: u64,
@@ -147,9 +147,8 @@ pub(super) fn limit_range(name: &str, slots: u64, memory: u64) -> (u64, u64) {
         "min_free_memory_mib" => (0, memory),
         "max_processes" => (0, 1_000_000),
         "max_spawn_ms" => (0, super::host::PROBE_TIMEOUT.as_millis() as u64),
-        // Act (2) is not in this version.
-        "orders" | "run_reports" | "flow" => (0, 1),
-        "ladder" | "sweep" => (0, 2),
+        "orders" | "run_reports" => (0, 1),
+        "ladder" | "flow" | "sweep" => (0, 2),
         "ladder_max" => (1, 24),
         _ => (1, slots),
     }

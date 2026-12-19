@@ -43,6 +43,9 @@ pub struct Quarantine {
     pub until_ms: u64,
     /// Whose lead is told.
     pub project: Option<String>,
+    /// Held until `clear --storm`, whatever room the hour has (an action of the flow).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 fn keep_hour(starts: &mut Starts, now: u64) {
@@ -176,11 +179,37 @@ impl Storm {
         }
     }
 
-    /// Until when `name` is quarantined at `now`.
+    /// A start of an action of the flow (`<project>/flow:<item>:<stage>`, protocol 4.16) by its
+    /// run `run_id`. `false`: it would be the sixth start of the hour; the name is quarantined
+    /// until `clear --storm` (never lifted by the clock) and nothing is counted. Only a start
+    /// that failed counts for a storm (`hit`).
+    pub fn flow_start(&mut self, name: &str, run_id: &str, now: u64, project: &str) -> bool {
+        self.prune(now);
+        if self.quarantined(name, now).is_some() {
+            return false;
+        }
+        let known = |l: Option<&Vec<(u64, String)>>| {
+            (l.into_iter().flatten()).any(|(_, once)| once == run_id)
+        };
+        let new = !known(self.tries.get(name)) && !known(self.seen.get(name));
+        if new && self.starts(name).len() >= STARTS_MOST {
+            self.hold(name, now, Some(project));
+            if let Some(q) = self.quarantine.get_mut(name) {
+                q.held = true;
+            }
+            return false;
+        }
+        if new {
+            push(&mut self.seen, name, now, run_id);
+        }
+        true
+    }
+
+    /// Until when `name` is quarantined at `now` (one held until the word: as long as it is).
     pub fn quarantined(&self, name: &str, now: u64) -> Option<u64> {
         (self.quarantine.get(name))
+            .filter(|q| q.held || now < q.until_ms)
             .map(|q| q.until_ms)
-            .filter(|until| now < *until)
     }
 
     /// Drops the quarantines that have ended. A clock that went back stretches none.
@@ -194,7 +223,7 @@ impl Storm {
         for q in self.quarantine.values_mut() {
             q.until_ms = q.until_ms.min(now + HOUR_MS);
         }
-        self.quarantine.retain(|_, q| now < q.until_ms);
+        self.quarantine.retain(|_, q| q.held || now < q.until_ms);
     }
 
     /// `false`: there was neither a storm nor a quarantine of this name.
@@ -212,6 +241,31 @@ mod tests {
     use super::*;
 
     const MIN: u64 = 60_000;
+
+    #[test]
+    fn the_sixth_start_of_a_flow_action_in_an_hour_is_quarantined() {
+        let mut s = Storm::default();
+        for n in 0..5 {
+            let run = format!("flow:r{n}");
+            assert!(s.flow_start("p/flow:a:x", &run, n * MIN, "p"), "{n}");
+            // The same run again is no new start.
+            assert!(s.flow_start("p/flow:a:x", &run, n * MIN, "p"));
+        }
+        // Five starts are no storm: only failed starts make one.
+        assert!(s.blocked.is_empty());
+        assert!(!s.flow_start("p/flow:a:x", "flow:r5", 6 * MIN, "p"));
+        let until = s.quarantined("p/flow:a:x", 6 * MIN).unwrap();
+        assert_eq!(until, HOUR_MS);
+        assert_eq!(s.quarantine["p/flow:a:x"].project.as_deref(), Some("p"));
+        // Held until the word: the hour that has room again lifts nothing.
+        let later = 6 * MIN + 3 * HOUR_MS;
+        s.expire(later);
+        assert!(s.quarantined("p/flow:a:x", later).is_some());
+        assert!(!s.flow_start("p/flow:a:x", "flow:r6", later, "p"));
+        assert!(s.flow_start("p/flow:b:x", "flow:q", 6 * MIN, "p"));
+        assert!(s.clear("p/flow:a:x"));
+        assert!(s.flow_start("p/flow:a:x", "flow:r5", later + MIN, "p"));
+    }
 
     #[test]
     fn three_in_ten_minutes_are_a_storm() {

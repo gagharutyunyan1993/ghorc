@@ -38,7 +38,7 @@ pub enum Verdict {
     Undecided(String),
 }
 
-const AGENTS: &str = "subagents and daemon attempts may not start other agents (claude -p, herdr agent start/prompt/send-keys, herdr pane run/send-keys/send-text, herdr tab create, hc run/exec/keys/interrupt/send, tmux, wezterm, wt, Warp, ghorc submit/cancel/drain/daemon/expect/set_screen/config set/wake/order run/orders approve/alarm test/ack/flow add,set,driver,mode/fact/reports --take): ask the lead.";
+const AGENTS: &str = "subagents and daemon attempts may not start other agents (claude -p, herdr agent start/prompt/send-keys, herdr pane run/send-keys/send-text, herdr tab create, hc run/exec/keys/interrupt/send, tmux, wezterm, wt, Warp, ghorc submit/cancel/drain/daemon/expect/set_screen/config set/wake/order run/orders approve/alarm test/ack/flow add,set,driver,mode,resume,release/fact/reports --take): ask the lead.";
 
 /// P3: for a subagent or a daemon attempt (`sub`), the built-in agent-start list.
 pub fn agent_start(c: &Command) -> Option<String> {
@@ -59,7 +59,7 @@ pub fn worker_clear(c: &Command) -> Option<String> {
 /// lead or the owner, not by a worker session.
 pub fn orders_approve(c: &Command) -> Option<String> {
     c.readings().any(|v| ORDERS_APPROVE.at_start(v)).then(|| {
-        "ghorc orders approve, alarm test, ack and flow add|set|driver|mode are for the lead and \
+        "ghorc orders approve, alarm test, ack and flow add|set|driver|mode|resume|release are for the lead and \
          the owner's console: ask the lead."
             .into()
     })
