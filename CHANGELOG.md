@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.3.0
+
+### Added
+- The flow of the stages (protocol 4.16), first night in the shadow: a project describes the stages of its items and
+  the moves between them as a formula (`flow` in `.claude/ghorc.json`), read strictly and approved with the orders
+  (`flow` joins `list_hash`; the list gets `flow:<command>` and `flow:probe:<name>`). The service moves items by facts
+  only (the result of the step, the `ci` and `review` facts of the current head, a new head, the time of a stage) and
+  starts nothing but the probes: what would start is a step `would` and a line of the journal. A step has one key
+  `<project>|<item>:<stage>:<sha>:<attempt>`, written before its run, so a restart repeats nothing.
+- Probes: project commands that bring facts and items in a result file (`GHORC_RESULT`, in the home of the service):
+  at most 16 KiB, strict JSON, unknown fields refused; nothing of it reaches a command line or a pane.
+- A red main branch (a `failed` `ci` fact on its head) holds the commands with `gate: "main_green"`; after two
+  failures in a row on the same head `on_main_red` would start. The limit of the subscription holds what uses
+  `claude`; time held does not count for the stage.
+- `ghorc flow [P]`, `flow show|journal [--diff]|check`, `flow add|set|driver|mode` (the lead and the owner's console;
+  `mode act` is refused until 2.3.1), `status.flow`, limit `flow` 0/1 (default 1).
+- Tables `flow_items`, `flow_steps`, `flow_journal`, `flow_cards`, `flow_claims` (the schema version stays 1: 2.2.1
+  opens the database and reads none of them).
+
 ## 2.2.1
 
 ### Added
