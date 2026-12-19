@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { CHECK_MS, createUpdater } from './update.js';
 
 const strings = JSON.parse(readFileSync(new URL('../strings.ru.json', import.meta.url)));
-const command = '"C:\\Program Files\\ghorc\\ghorc.exe" update';
+const command = '"C:\\Program Files\\ghorc\\ghorc.exe" update --relaunch-window';
 
 function setup(version) {
   const calls = [];

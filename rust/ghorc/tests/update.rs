@@ -122,6 +122,8 @@ fn setup(name: &str) -> PathBuf {
 
 fn plan(stand: &Stand, name: &str) -> Plan {
     Plan {
+        version: VERSION.into(),
+        yes: true,
         lock: format!(r"Local\ghorc-update-test-{}-{name}", std::process::id()),
         pipe: stand.pipe.clone(),
         setup: setup(name),
@@ -262,7 +264,7 @@ fn a_lost_answer_of_drain_is_asked_about() {
     let p = plan(&stand, "lost");
     stand.state.lock().unwrap().drain_lost = Some(false);
     let (code, out, steps) = update(&p, &mut stand, 0, VERSION);
-    assert!(out.starts_with("not updated: "), "{out}");
+    assert!(out.contains("\nnot updated: "), "{out}");
     assert_eq!(code, ghorc::proto::exit::LATER);
     assert!(steps.is_empty());
 
@@ -316,6 +318,11 @@ fn the_same_version_is_left_and_a_newer_one_refused() {
     );
     assert!(steps.is_empty());
 
+    // Both of the layout of 2.2: going back there is what `--force` does.
+    let p = Plan {
+        version: "2.2.0".into(),
+        ..p
+    };
     stand.up("99.0.0");
     let (code, out, steps) = update(&p, &mut stand, 0, VERSION);
     assert_eq!(code, 1);
@@ -324,7 +331,44 @@ fn the_same_version_is_left_and_a_newer_one_refused() {
     assert!(!stand.state.lock().unwrap().asked.contains(&"drain".into()));
 
     let p = Plan { force: true, ..p };
-    assert_eq!(update(&p, &mut stand, 0, VERSION).0, 0);
+    assert_eq!(update(&p, &mut stand, 0, "2.2.0").0, 0);
+}
+
+#[test]
+fn force_does_not_go_back_to_the_layout_of_2_1() {
+    let mut stand = Stand::new("layout", "2.2.0-rc.1");
+    let p = Plan {
+        version: "2.1.0".into(),
+        force: true,
+        ..plan(&stand, "layout")
+    };
+    let (code, out, steps) = update(&p, &mut stand, 0, "2.1.0");
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("rollback to 2.1.0 in docs/v2/update.md"),
+        "{out}"
+    );
+    assert!(steps.is_empty());
+    assert_eq!(stand.state.lock().unwrap().asked, ["hello"]);
+}
+
+#[test]
+fn without_yes_the_installer_is_shown_and_nothing_started() {
+    let mut stand = Stand::new("shown", "1.0.0");
+    let p = Plan {
+        yes: false,
+        relaunch: true,
+        ..plan(&stand, "shown")
+    };
+    let (code, out, steps) = update(&p, &mut stand, 0, VERSION);
+    assert_eq!(code, 1, "{out}");
+    // SHA-256 of the file that stands for the installer.
+    let sum = ghorc::run::sha256(&b"not an installer"[..]).unwrap();
+    let shown = format!("installer: {} sha256 {sum}", p.setup.display());
+    assert!(out.starts_with(&shown), "{out}");
+    assert!(out.contains("--yes"), "{out}");
+    assert!(steps.is_empty());
+    assert_eq!(stand.state.lock().unwrap().asked, ["hello"]);
 }
 
 #[test]

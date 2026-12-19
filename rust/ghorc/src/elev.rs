@@ -105,6 +105,11 @@ pub fn own_as_administrators() -> io::Result<()> {
     use windows_sys::Win32::Security::{
         SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_OWNER, TokenOwner,
     };
+    // A test that forces "not elevated" gets what such a token gets: ERROR_INVALID_OWNER.
+    #[cfg(test)]
+    if FORCE.with(std::cell::Cell::get) == Some(false) {
+        return Err(io::Error::from_raw_os_error(1307));
+    }
     let text = wide(ADMINISTRATORS);
     // SAFETY: the token and the SID are checked and freed here.
     unsafe {

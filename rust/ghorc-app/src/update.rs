@@ -9,5 +9,7 @@ use serde_json::{Value, json};
 pub fn update(service: String) -> Option<Value> {
     let (version, _) = newest(&config_dir()).filter(|(version, _)| newer(version, &service))?;
     let exe = ghorc::elev::program_dir().ok()?.join("ghorc.exe");
-    Some(json!({"version": version, "command": format!("\"{}\" update", exe.display())}))
+    // `--relaunch-window`: the installer closes the window, the update opens it again.
+    let command = format!("\"{}\" update --relaunch-window", exe.display());
+    Some(json!({"version": version, "command": command}))
 }

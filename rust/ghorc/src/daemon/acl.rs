@@ -157,9 +157,11 @@ fn writes(rights: &str) -> bool {
         // write data, append, write EA, delete child, write attributes, delete, DAC, owner
         return u32::from_str_radix(hex, 16).is_ok_and(|m| m & 0x000d_0156 != 0);
     }
-    ["FA", "FW", "GA", "GW", "WD", "WO", "SD", "DC", "WP"]
-        .iter()
-        .any(|r| rights.contains(r))
+    [
+        "FA", "FW", "GA", "GW", "WD", "WO", "SD", "DC", "LC", "DT", "WP",
+    ]
+    .iter()
+    .any(|r| rights.contains(r))
 }
 
 /// What `doctor` says of the directory of programs: owned by Administrators, SYSTEM or
@@ -412,8 +414,9 @@ pub fn check_default_home(root: &Path, home: &Path) -> Result<(), String> {
 
 /// A state directory named by `--home` (a test or a choice of the administrator): made
 /// protected when missing; an existing one must be no reparse point and owned by Administrators
-/// or SYSTEM, and gets the protected DACL on itself alone when it has another (nothing below it
-/// is walked: `runs\` may hold gigabytes of logs).
+/// or SYSTEM. With the protected DACL it is taken as it is, with what it holds (nothing below it
+/// is walked: `runs\` may hold gigabytes of logs). With another one it must be empty, then it is
+/// protected: what was made in it before keeps its own access.
 pub fn make_named_home(home: &Path) -> Result<(), String> {
     if inspect(home)?.is_none() {
         if let Some(parent) = home.parent() {
@@ -437,6 +440,14 @@ pub fn make_named_home(home: &Path) -> Result<(), String> {
         return Err(foreign(home, &s.owner));
     }
     if !is_protected(&s.dacl) {
+        if std::fs::read_dir(home).map_err(err)?.next().is_some() {
+            return Err(format!(
+                "{} is not the one install makes (owner {}, {}) and not empty: delete it from a terminal with administrator rights or name an empty directory",
+                home.display(),
+                s.owner,
+                s.dacl
+            ));
+        }
         protect_handle(&h).map_err(err)?;
     }
     Ok(())
@@ -629,18 +640,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A home named by `--home` gets the protected DACL on itself alone; what lies below is not
-    /// walked.
+    /// An existing home named by `--home` gets the protected DACL only while it is empty: one that
+    /// holds something is refused and left as it is. A protected one is taken with what it holds.
     #[test]
-    fn an_existing_named_home_is_protected_alone() {
+    fn an_existing_named_home_must_be_empty_or_protected() {
         let dir = fresh("named");
         std::fs::write(dir.join("before.log"), b"x").unwrap();
-        let below = security_text(&dir.join("before.log")).unwrap();
         give_to_administrators(&dir).unwrap();
+        let before = security_text(&dir).unwrap();
+        let e = make_named_home(&dir).unwrap_err();
+        assert!(
+            e.contains("not the one install makes") && e.contains("not empty"),
+            "{e}"
+        );
+        assert_eq!(security_text(&dir).unwrap(), before);
+        std::fs::remove_file(dir.join("before.log")).unwrap();
         assert!(check_home(None, &dir).is_err());
         make_named_home(&dir).unwrap();
         check_home(None, &dir).unwrap();
-        assert_eq!(security_text(&dir.join("before.log")).unwrap(), below);
+        std::fs::write(dir.join("ghorc.db"), b"x").unwrap();
         make_named_home(&dir).unwrap();
         let fresh_home = dir.join("sub").join("home");
         make_named_home(&fresh_home).unwrap();
@@ -686,6 +704,15 @@ mod tests {
                 .contains("another account")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every right that changes a directory counts, by its mnemonic or in a mask.
+    #[test]
+    fn rights_that_write_are_named() {
+        for rights in ["LC", "DT", "DC", "CCLCRPLO", "0x4", "0x40"] {
+            assert!(writes(rights), "{rights}");
+        }
+        assert!(!writes("GXGR") && !writes("FRFX") && !writes("0x1200a9"));
     }
 
     /// A folder owned by the account itself (made first by a process without elevation) is

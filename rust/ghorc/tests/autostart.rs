@@ -106,8 +106,11 @@ impl Rig {
             GHORC, "notify", "telegram", "--api", api.url, "--home", secrets
         ])
         .to_string();
+        // Protected while empty, as `install` leaves it: the check writes into it first.
+        let home = dir(&format!("{name}-home"));
+        ghorc::daemon::acl::make_named_home(&home).expect("home");
         Rig {
-            home: dir(&format!("{name}-home")),
+            home,
             pipe: pipe_of(name),
             profile,
             api,

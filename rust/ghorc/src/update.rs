@@ -47,6 +47,10 @@ pub type Exec<'a> = dyn FnMut(Step) -> Result<i32, String> + 'a;
 type Say<'a> = dyn FnMut(String) + 'a;
 
 pub struct Plan {
+    /// The version of this program and of the installer beside it.
+    pub version: String,
+    /// `--yes`: the printed path and SHA-256 of the installer are accepted.
+    pub yes: bool,
     /// The name of the mutex that one update at a time holds.
     pub lock: String,
     pub pipe: String,
@@ -76,6 +80,11 @@ fn key(v: &str) -> Option<[u32; 4]> {
 
 pub fn newer(a: &str, b: &str) -> bool {
     matches!((key(a), key(b)), (Some(a), Some(b)) if a > b)
+}
+
+/// Whether `v` keeps the program and the state where 2.2 put them.
+fn layout_2_2(v: &str) -> bool {
+    key(v).is_some_and(|k| (k[0], k[1]) >= (2, 2))
 }
 
 /// Where Claude Code keeps its plugins.
@@ -125,7 +134,7 @@ fn hello(pipe: &str) -> Result<Option<Value>, String> {
 fn wait_attempts(p: &Plan, say: &mut Say) {
     let states = json!({"states": ["starting", "running"]});
     let exe = std::env::current_exe().unwrap_or_default();
-    let again = format!("to continue: \"{}\" update", exe.display());
+    let again = format!("to continue: \"{}\" update --yes", exe.display());
     // Said before the first `list`, so that Ctrl+C has something to say from the `drain` on.
     let mut line = "waiting for the attempts of the drained service".to_string();
     let mut pause = Duration::ZERO;
@@ -220,19 +229,27 @@ pub fn run(p: &Plan, exec: &mut Exec, say: &mut Say) -> i32 {
     };
     let old = service.as_ref().map(|h| text(&h["daemon_version"]));
     let old = old.unwrap_or("none");
-    if old == VERSION {
+    let version = p.version.as_str();
+    if old == version {
         let leaves = service.as_ref().is_some_and(|h| h["state"] == "draining");
         say(if leaves {
             format!(
-                "the service {VERSION} is drained and leaves after its attempts; then run `schtasks /run /tn {TASK}`"
+                "the service {version} is drained and leaves after its attempts; then run `schtasks /run /tn {TASK}`"
             )
         } else {
-            format!("the service is already {VERSION}")
+            format!("the service is already {version}")
         });
         return exit::OK;
     }
-    if newer(old, VERSION) && !p.force {
-        let why = format!("{old} is newer than {VERSION}; --force goes back");
+    // The database of 2.2 is not carried back: `--force` does not help here.
+    if layout_2_2(old) && !layout_2_2(version) {
+        let why = format!(
+            "{version} keeps its files elsewhere than {old}: see the rollback to 2.1.0 in docs/v2/update.md"
+        );
+        return refused(say, exit::FAILED, why);
+    }
+    if newer(old, version) && !p.force {
+        let why = format!("{old} is newer than {version}; --force goes back");
         return refused(say, exit::FAILED, why);
     }
     if !p.setup.is_file() {
@@ -243,6 +260,17 @@ pub fn run(p: &Plan, exec: &mut Exec, say: &mut Say) -> i32 {
         Ok(options) => options,
         Err(e) => return refused(say, exit::FAILED, e.clone()),
     };
+    // It lies where no rights are needed to write it and carries no signature: shown first.
+    let sum = std::fs::File::open(&p.setup).and_then(crate::run::sha256);
+    let sum = match sum {
+        Ok(sum) => sum,
+        Err(e) => return refused(say, exit::FAILED, format!("{}: {e}", p.setup.display())),
+    };
+    say(format!("installer: {} sha256 {sum}", p.setup.display()));
+    if !p.yes {
+        let why = "compare this sum with the release page, then run the command again with --yes";
+        return refused(say, exit::FAILED, why.into());
+    }
     if service.is_some() {
         // A lost answer of `drain` does not say that it was not applied.
         if let Err(e) = ask(&p.pipe, "drain", json!({}))
@@ -257,7 +285,7 @@ pub fn run(p: &Plan, exec: &mut Exec, say: &mut Say) -> i32 {
         by_hand(p, options)
     ));
     DEAF.fetch_add(1, SeqCst);
-    say(format!("{INSTALLING}{VERSION}"));
+    say(format!("{INSTALLING}{version}"));
     let installed = p.dir.join("ghorc.exe").is_file();
     let code = exec(Step::Installer(installed)).unwrap_or_else(|e| {
         say(e);
@@ -268,12 +296,12 @@ pub fn run(p: &Plan, exec: &mut Exec, say: &mut Say) -> i32 {
         let now = now
             .as_ref()
             .map_or("nothing", |h| text(&h["daemon_version"]));
-        say(if now == VERSION {
-            format!("updated: {old} -> {VERSION}, the service answers")
+        say(if now == version {
+            format!("updated: {old} -> {version}, the service answers")
         } else {
-            format!("installed {VERSION}, but the service answers {now}: see `ghorc doctor`")
+            format!("installed {version}, but the service answers {now}: see `ghorc doctor`")
         });
-        now == VERSION
+        now == version
     } else {
         say(match code {
             3 => "code 3: the service was not stopped (attempts, or it cannot be read)".into(),
@@ -297,9 +325,10 @@ pub fn check(p: &Plan, say: &mut Say) -> i32 {
     let found = hello(&p.pipe).ok().flatten();
     let service = found.as_ref().map(|h| text(&h["daemon_version"]));
     let installer = p.setup.is_file();
-    let update = installer && service != Some(VERSION) && !newer(service.unwrap_or(""), VERSION);
+    let version = p.version.as_str();
+    let update = installer && service != Some(version) && !newer(service.unwrap_or(""), version);
     say(
-        json!({"available": VERSION, "service": service, "installer": installer, "update": update})
+        json!({"available": version, "service": service, "installer": installer, "update": update})
             .to_string(),
     );
     exit::OK
@@ -417,6 +446,8 @@ pub fn main(args: &[String]) -> i32 {
             && crate::daemon::acl::check_programs(d).is_ok()
     });
     let p = Plan {
+        version: VERSION.into(),
+        yes: has("--yes"),
         lock: r"Local\ghorc-update".into(),
         pipe,
         setup: std::env::current_exe()

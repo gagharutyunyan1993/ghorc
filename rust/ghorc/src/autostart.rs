@@ -704,8 +704,8 @@ fn call_alarm(o: &ServerOptions, kind: &str, why: &str) -> Result<(), String> {
 /// not when it ends with a failure (checked on this machine), so another dead service is started
 /// again from here by running its task.
 fn check_alarm(o: &ServerOptions, prefix: &str) -> Result<(), String> {
-    // The stamp and the files of the alarm command belong to Administrators where it can.
-    let _ = crate::elev::own_as_administrators();
+    // The stamp and the files of the alarm command belong to Administrators, or are not written.
+    crate::elev::own_or_refuse("ghorc doctor")?;
     let now = now_ms();
     let lines = log_lines(&o.home);
     let last = lines.last().cloned().unwrap_or_default();
@@ -869,5 +869,31 @@ mod tests {
                 "doctor", "--alarm", "--prefix", "x", "--home", "H", "--pipe", "P"
             ]
         );
+    }
+
+    /// The stamp and the files of the alarm are written as Administrators or not at all.
+    #[test]
+    fn an_alarm_check_that_cannot_own_its_files_writes_none() {
+        let home = std::env::temp_dir().join(format!("ghorc-noowner-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let args: Vec<String> = [
+            "--home",
+            &home.to_string_lossy(),
+            "--pipe",
+            r"\\.\pipe\ghorc-noowner",
+        ]
+        .map(String::from)
+        .to_vec();
+        let o = ServerOptions::parse(&args).unwrap();
+        crate::elev::force(Some(false));
+        let r = check_alarm(&o, "ghorc-test-noowner");
+        crate::elev::force(None);
+        let e = r.unwrap_err();
+        assert!(
+            e.contains("Administrators the owner") && !e.contains('\n'),
+            "{e}"
+        );
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
