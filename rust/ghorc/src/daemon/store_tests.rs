@@ -119,6 +119,7 @@ fn lease(key: &str, order: u64) -> LeaseRow {
         label: "cargo test".into(),
         pid: 10,
         pid_created_at: 5,
+        priority: 0,
         state: LeaseState::Waiting,
         wait_reason: None,
         requested_at: rfc3339(0),

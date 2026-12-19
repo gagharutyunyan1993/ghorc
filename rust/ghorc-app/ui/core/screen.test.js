@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { recheck, sessionDetail } from './detail.js';
 import { level } from './level.js';
-import { plural, screen, select, span } from './screen.js';
+import { classOf, plural, screen, select, span } from './screen.js';
 import { clock, fill, view } from './tray.js';
 
 const t = JSON.parse(readFileSync(new URL('../strings.ru.json', import.meta.url), 'utf8'));
@@ -388,4 +388,22 @@ test('the watch of a project is a line with every rule, its state and value', ()
   ].join(' · ');
   assert.equal(line.note, fill(t['watch.line'], { rules }));
   assert.equal(line.chip.label, t['watch.chip']);
+});
+
+test('a waiting lease shows its class, its wait and what the wait raised it to', () => {
+  const at = poll();
+  const lease = (label, priority, rank, waits) => ({ key: label, class: 'heavy', label, priority, rank, requested_at: ago(waits) });
+  at.snapshot.slots.heavy.waiting = [lease('cargo test', 0, 10, 3000), lease('cargo build', 20, 20, 60)];
+  const item = screen(at, NOW, t).machine.find((i) => i.id === 'waiting');
+  const first = fill(t['lease.aged'], { label: 'cargo test', class: t['class.K3'], time: span(3_000_000, t), rank: t['class.K2'] });
+  const second = fill(t['lease.waiting'], { label: 'cargo build', class: t['class.K1'], time: span(60_000, t) });
+  assert.equal(item.value, `${first}; ${second}`);
+});
+
+test('the class of a priority, and why a run waits for the reserve', () => {
+  for (const [priority, name] of [[30, 'K0'], [29, 'K1'], [20, 'K1'], [10, 'K2'], [5, 'K3'], [0, 'K3'], [-1, 'K4'], [-10, 'K4']]) {
+    assert.equal(classOf(priority, t), t[`class.${name}`], `${priority}`);
+  }
+  const model = screen(poll({ runs: [run('a-1', 'queued', { wait_reason: 'heavy_reserved', priority: 0 })] }), NOW, t);
+  assert.equal(model.groups[3].rows[0].note, t['wait.heavy_reserved']);
 });

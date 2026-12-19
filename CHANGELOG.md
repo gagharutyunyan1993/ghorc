@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.3.3
+
+### Added
+- Priority classes for one queue of runs and leases: K0 30 (red main, merge), K1 20 (merge request CI, steward), K2 10
+  (final check), K3 0 (work, the default), K4 -10 (background). `hold` takes `priority` (-10 to 30), and
+  `ghorc hold --priority N`.
+- Aging: a wait of 45 min raises the rank by one class, again every 45 min, up to K1. It changes the order and the
+  reserve, not the stored priority.
+- `heavy_reserve` (default 1, 0 = off, up to `heavy_slots - 1`): the free heavy slots kept for K2 and above; the rest
+  waits with `heavy_reserved`. With one heavy slot (the default) nothing is kept.
+- `status.slots.heavy.waiting` lists the waiting leases with their class and rank; the window shows them.
+
+### Changed
+- With something of the service running, K2 and above waits for the processor only from 85 %; work (0 to 9) from 70 %
+  as before. Background (below 0) does not start at 70 % or above even when nothing runs.
+
 ## 2.3.1 - 2026-12-19
 
 ### Added

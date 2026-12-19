@@ -380,7 +380,8 @@ impl Store for SqliteStore {
         // One `json_extract` with several paths reads the record once and answers an array.
         let sql = "SELECT project, run_id, ord, json_extract(data, '$.rec.priority', \
                    '$.rec.slot', '$.rec.wait_reason', '$.rec.limits.memory_mib', \
-                   '$.expire_at_ms', '$.rec.start_within_s', '$.rec.uses') \
+                   '$.expire_at_ms', '$.rec.start_within_s', '$.rec.uses', \
+                   '$.rec.submitted_at') \
                    FROM runs WHERE state = 'queued' ORDER BY ord";
         type Fields = (
             i32,
@@ -390,6 +391,7 @@ impl Store for SqliteStore {
             Option<u64>,
             Option<u64>,
             Option<Vec<String>>,
+            String,
         );
         let mut stmt = db(self.conn.prepare_cached(sql))?;
         let rows = db(stmt.query_map([], |r| {
@@ -399,13 +401,17 @@ impl Store for SqliteStore {
         let mut out = Vec::new();
         for row in rows {
             let (project, run_id, order, fields) = db(row)?;
-            let (priority, slot, wait_reason, memory_mib, expire_at_ms, start_within_s, uses): Fields =
-                from_json(&fields)?;
+            let fields: Fields = from_json(&fields)?;
+            let (priority, slot, wait_reason, memory_mib) =
+                (fields.0, fields.1, fields.2, fields.3);
+            let (expire_at_ms, start_within_s, uses, submitted_at) =
+                (fields.4, fields.5, fields.6, fields.7);
             out.push(QueuedRun {
                 project,
                 run_id,
                 order: order as u64,
                 priority,
+                submitted_ms: parse_rfc3339(&submitted_at).unwrap_or(u64::MAX),
                 slot,
                 wait_reason,
                 memory_mib,

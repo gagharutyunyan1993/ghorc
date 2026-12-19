@@ -1,7 +1,7 @@
 // What the panel of a row, the cancel question and the menu of a row say (merged.md 3, artboards Task,
 // Queue, Cancel). No DOM.
 import { fill, clock } from './tray.js';
-import { chipOf, sessionProject, span, waitReason } from './screen.js';
+import { chipOf, classOf, sessionProject, span, waitReason } from './screen.js';
 
 const time = (iso) => (iso ? Date.parse(iso) : NaN);
 const num = (value, t) => String(Math.round(value * 10) / 10).replace('.', t['format.decimal']);
@@ -44,7 +44,7 @@ function facts(run, now, t) {
     add('queued', fill(t['panel.since'], { time: clock(time(run.submitted_at)), span: span(now - time(run.submitted_at), t) }));
     add('term', run.timeout_s ? span(run.timeout_s * 1000, t) : null);
     add('kind', t[run.slot === 'heavy' ? 'panel.heavy' : 'panel.normal']);
-    add('priority', run.priority === undefined ? null : String(run.priority));
+    add('priority', run.priority === undefined ? null : `${classOf(run.priority, t)} (${run.priority})`);
     return list;
   }
   const started = time(run.started_at);
@@ -95,7 +95,7 @@ export function runDetail(run, { runs, snapshot, lost }, now, t) {
     key: runKey(run),
     chip: lost ? { ...chip, label: fill(t['state.was'], { state: chip.label }) } : chip,
     title: `${run.project} · ${task(run)}`,
-    subtitle: [run.run_id, kind, run.priority === undefined ? null : fill(t['panel.priorityShort'], { value: run.priority })]
+    subtitle: [run.run_id, kind, run.priority === undefined ? null : fill(t['panel.priorityShort'], { value: classOf(run.priority, t) })]
       .filter(Boolean).join(' · '),
     why: run.state === 'queued' ? { label: t['panel.why'], text: whyQueued(run, runs, snapshot, t) } : null,
     facts: facts(run, now, t),

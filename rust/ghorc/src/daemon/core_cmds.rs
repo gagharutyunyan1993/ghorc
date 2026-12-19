@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use super::check::*;
 use super::core::{Core, Executor, limit_range};
+use super::core_sched::aged;
 use super::core_watch::MISSED_PERIODS;
 use super::ladder;
 use super::limit::LimitRow;
@@ -508,11 +509,21 @@ impl<S: Store, E: Executor> Core<S, E> {
             return Err(invalid("label is empty", "label"));
         }
         check_bytes("label", &a.label, defaults::HOLD_LABEL_MAX_BYTES)?;
+        let asked = a.priority.unwrap_or(priority::K3);
+        if !(priority::K4..=priority::K0).contains(&asked) {
+            let why = format!(
+                "priority must be from {} to {}, not {asked}",
+                priority::K4,
+                priority::K0
+            );
+            return Err(invalid(why, "priority"));
+        }
         if let Some(l) = self.store.lease(&a.key)? {
             // A repeat without `pid_created_at` means the time the daemon read at the first hold.
             let same = l.lease.class == a.class
                 && l.lease.label == a.label
                 && l.lease.pid == a.pid
+                && l.lease.priority == asked
                 && a.pid_created_at.is_none_or(|t| t == l.lease.pid_created_at);
             if !same {
                 return Err(ErrorBody::new(
@@ -544,6 +555,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                     label: a.label,
                     pid: a.pid,
                     pid_created_at: created,
+                    priority: asked,
                     state: LeaseState::Waiting,
                     wait_reason: None,
                     requested_at: rfc3339(now),
@@ -580,8 +592,26 @@ impl<S: Store, E: Executor> Core<S, E> {
                 since: r.rec.started_at.clone().unwrap_or_default(),
             })
             .collect();
-        let mut held = self.store.leases()?;
-        held.retain(|l| l.lease.state == LeaseState::Held);
+        let (held, mut waiting): (Vec<_>, Vec<_>) =
+            (self.store.leases()?.into_iter()).partition(|l| l.lease.state == LeaseState::Held);
+        let rank = |l: &LeaseRow| {
+            let since = parse_rfc3339(&l.lease.requested_at).unwrap_or(now);
+            aged(l.lease.priority, now.saturating_sub(since))
+        };
+        waiting.sort_by_key(|l| (std::cmp::Reverse(rank(l)), l.order));
+        let waiting: Vec<WaitingLease> = (waiting.into_iter())
+            .map(|l| WaitingLease {
+                rank: rank(&l),
+                rank_class: priority::class(rank(&l)).to_string(),
+                priority_class: priority::class(l.lease.priority).to_string(),
+                key: l.lease.key,
+                class: l.lease.class,
+                label: l.lease.label,
+                priority: l.lease.priority,
+                wait_reason: l.lease.wait_reason,
+                requested_at: l.lease.requested_at,
+            })
+            .collect();
         let used = (started.len() + held.len()) as u32;
         holders.extend(
             (held.into_iter())
@@ -603,6 +633,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         });
         // Caps of section 4.4, the most recent first: the largest `status` fits into a frame.
         let (holders, cut_holders) = capped(holders, defaults::STATUS_HOLDERS_MAX);
+        let (waiting, cut_waiting) = capped(waiting, defaults::STATUS_WAITING_MAX);
         let mut engines = self.store.engines()?;
         // All of them: no more than ENGINES_MAX are kept.
         engines.sort_by_key(|e| (std::cmp::Reverse(e.last_ms), e.project.clone()));
@@ -612,7 +643,8 @@ impl<S: Store, E: Executor> Core<S, E> {
         let (nudge_lines, cut_lines) = self.nudge_lines();
         let (reactions, cut_reactions) = self.reactions()?;
         let (orders, cut_orders) = self.order_infos(now, None)?;
-        let cut = cut_holders || cut_sessions || cut_lines || cut_reactions || cut_orders;
+        let cut =
+            cut_holders || cut_waiting || cut_sessions || cut_lines || cut_reactions || cut_orders;
         let truncated = cut.then_some(true);
         let flow = self.flow_status()?;
         let watch = self.watch_view(None)?;
@@ -634,6 +666,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 heavy: HeavySlot {
                     total: self.opts.heavy_slots,
                     holders,
+                    waiting,
                 },
             },
             runs: RunCounts {
@@ -692,9 +725,11 @@ impl<S: Store, E: Executor> Core<S, E> {
             watch,
             truncated,
         };
-        // The other parts at their caps leave a few KiB of the frame: the reactions give way.
+        // The other parts at their caps leave a few KiB of the frame: the waiting leases, the
+        // reactions and the rest below give way.
         while to_value(&status)?.to_string().len() > RESULT_BUDGET
-            && (status.reactions.pop().is_some()
+            && (status.slots.heavy.waiting.pop().is_some()
+                || status.reactions.pop().is_some()
                 || status.orders.pop().is_some()
                 || (status.watch.as_mut()).is_some_and(|w| w.projects.pop().is_some()))
         {
@@ -710,6 +745,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         let values = [
             u64::from(o.slots),
             u64::from(o.heavy_slots),
+            u64::from(o.heavy_reserve),
             u64::from(o.project_limit),
             self.min_free_mib,
             o.max_processes,
@@ -795,9 +831,21 @@ impl<S: Store, E: Executor> Core<S, E> {
             .unwrap_or(u64::from(self.opts.slots));
         let memory = self.host.total_memory_mib().unwrap_or(u64::MAX);
         let current = [self.opts.heavy_slots, self.opts.project_limit].map(u64::from);
+        // `heavy_reserve` above `heavy_slots - 1` is refused only when asked for: a kept one
+        // counts up to that (`Core::block`).
+        if let Some(&reserve) = asked.get("heavy_reserve") {
+            let heavy = asked.get("heavy_slots").copied().unwrap_or(current[0]);
+            let max = heavy.saturating_sub(1);
+            if reserve > max {
+                let why = format!("heavy_reserve must be from 0 to {max}, not {reserve}");
+                return Err(ErrorBody::new(ErrorCode::InvalidRequest, why)
+                    .with_details(json!({ "field": "heavy_reserve", "min": 0, "max": max })));
+            }
+        }
         let kept_of = [
             None,
             Some(current[0]),
+            None,
             Some(current[1]),
             None,
             None,

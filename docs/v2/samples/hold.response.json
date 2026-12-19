@@ -9,6 +9,7 @@
       "label": "cargo test",
       "pid": 22100,
       "pid_created_at": 1796981499850,
+      "priority": 10,
       "state": "held",
       "requested_at": "2026-12-11T09:31:40.000Z",
       "granted_at": "2026-12-11T09:31:40.000Z"

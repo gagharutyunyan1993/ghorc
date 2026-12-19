@@ -272,13 +272,34 @@ export function select(all, filter, search, t) {
     .filter((g) => filter !== 'all' || !needle || g.rows.length);
 }
 
-function machine(snapshot, since, t) {
+/** The class of a priority (engine-guide §3), in words; a value between two belongs to the lower one. */
+export function classOf(priority, t) {
+  const name = priority >= 30 ? 'K0' : priority >= 20 ? 'K1' : priority >= 10 ? 'K2' : priority >= 0 ? 'K3' : 'K4';
+  return t[`class.${name}`];
+}
+
+/** A waiting lease: its class, how long it waits and, when the wait raised it, what it ranks as. */
+function leaseText(lease, now, t) {
+  const values = {
+    label: lease.label,
+    class: classOf(lease.priority, t),
+    time: span(now - time(lease.requested_at), t),
+    rank: classOf(lease.rank, t),
+  };
+  return fill(t[lease.rank > lease.priority ? 'lease.aged' : 'lease.waiting'], values);
+}
+
+function machine(snapshot, since, now, t) {
   const { slots, daemon, machine: m } = snapshot;
   const heavy = slots.heavy.holders.map((h) => (h.run_id ? `${h.project} · ${h.run_id}` : h.label));
   const items = [
     { id: 'slots', label: t['machine.slots'], short: t['machine.slotsShort'], value: fill(t['machine.running'], { used: slots.used, total: slots.total }) },
     { id: 'heavy', label: t['machine.heavy'], value: heavy.join(', ') || t['machine.noHeavy'] },
   ];
+  const waiting = slots.heavy.waiting ?? [];
+  if (waiting.length) {
+    items.push({ id: 'waiting', label: t['machine.waiting'], value: waiting.map((l) => leaseText(l, now, t)).join('; ') });
+  }
   if (m) {
     items.push(
       { id: 'cpu', label: t['machine.cpu'], value: fill(t['machine.percent'], { value: m.cpu_percent }) },
@@ -516,7 +537,7 @@ export function screen(poll, now, t) {
     at,
   };
   if (!snapshot) return model;
-  model.machine = lost ? lostMachine(answer, t) : machine(snapshot, poll.drainingSince, t);
+  model.machine = lost ? lostMachine(answer, t) : machine(snapshot, poll.drainingSince, at, t);
   model.projects = watched(projects(snapshot, runs, seen, at, t), snapshot, t);
   if (lost) {
     model.projects = (snapshot.engines ?? []).map((e) => ({

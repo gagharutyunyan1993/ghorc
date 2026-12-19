@@ -142,6 +142,8 @@ pub struct QueuedRun {
     pub run_id: String,
     pub order: u64,
     pub priority: i32,
+    /// When it was submitted (Unix ms): a long wait raises its rank.
+    pub submitted_ms: u64,
     pub slot: SlotClass,
     pub wait_reason: Option<WaitReason>,
     /// `limits.memory_mib` in force.
@@ -159,6 +161,7 @@ impl QueuedRun {
             run_id: row.rec.run_id.clone(),
             order: row.order,
             priority: row.rec.priority,
+            submitted_ms: parse_rfc3339(&row.rec.submitted_at).unwrap_or(u64::MAX),
             slot: row.rec.slot,
             wait_reason: row.rec.wait_reason,
             memory_mib: row.rec.limits.memory_mib,

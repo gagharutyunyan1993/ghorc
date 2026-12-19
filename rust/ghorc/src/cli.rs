@@ -49,6 +49,7 @@ const USAGE: &str = "usage: ghorc <cmd> [--json] [--args FILE|-] [--project P] [
 [--after N] [--limit N] [--stream S] [--offset N] [--tail N] [--pane P --cwd D --title T \
 [--session-id ID] [--ttl S]]\n\
 submit --report: the outcome becomes a report for the lead (with uses claude it does anyway)\n\
+hold --priority N: the class of the lease, -10 (background) to 30 (red main, merge); default 0\n\
 cmd: hello submit get list cancel logs events heartbeat drain status session hold unhold limits set_limits \
 set_screen expect report reports wake_done fact clear orders alarm\n\
 let go of what holds the service: clear [--limit [--screen]] [--probe] [--storm TITLE-OR-KEY] (the lead or the owner)\n\
@@ -507,6 +508,15 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
             flags.push(("draft", json!(true)));
         } else if cmd == "submit" && flag == "--report" {
             flags.push(("report", json!(true)));
+        } else if cmd == "hold" && flag == "--priority" {
+            let text = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+            let n: i32 = text
+                .parse()
+                .map_err(|_| format!("{flag}: not an integer: {text}"))?;
+            if flags.iter().any(|(name, _)| *name == "priority") {
+                return Err(format!("{flag} given twice"));
+            }
+            flags.push(("priority", json!(n)));
         } else if cmd == "ack" && flag == "--by" {
             let name = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
             flags.push(("by", json!(name)));
@@ -637,6 +647,16 @@ mod tests {
         let inv = parse_ok(&["watch", "--project", "vids"]);
         assert_eq!((inv.cmd.as_str(), inv.args.len()), ("watch", 1));
         assert_eq!(refused_here("watch", &worker), None);
+    }
+
+    #[test]
+    fn hold_takes_a_signed_priority() {
+        let inv = parse_ok(&["hold", "--priority", "-10"]);
+        assert_eq!(Value::Object(inv.args), json!({"priority": -10}));
+        parse_err(&["hold", "--priority"]);
+        parse_err(&["hold", "--priority", "high"]);
+        parse_err(&["hold", "--priority", "1", "--priority", "2"]);
+        parse_err(&["get", "--priority", "1"]);
     }
 
     #[test]

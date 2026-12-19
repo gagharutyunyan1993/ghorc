@@ -36,12 +36,30 @@ impl Item {
         }
     }
 
-    /// Priority first (a lease has 0), then arrival.
-    fn rank(&self) -> (Reverse<i32>, u64) {
+    /// The priority as stored: of the request.
+    fn priority(&self) -> i32 {
         match self {
-            Item::Run(r) => (Reverse(r.priority), r.order),
-            Item::Lease(l) => (Reverse(0), l.order),
+            Item::Run(r) => r.priority,
+            Item::Lease(l) => l.lease.priority,
         }
+    }
+
+    /// The priority raised by the wait so far (`aged`).
+    fn aged(&self, now: u64) -> i32 {
+        let since = match self {
+            Item::Run(r) => r.submitted_ms,
+            Item::Lease(l) => parse_rfc3339(&l.lease.requested_at).unwrap_or(now),
+        };
+        aged(self.priority(), now.saturating_sub(since))
+    }
+
+    /// Aged priority first, then arrival.
+    fn rank(&self, now: u64) -> (Reverse<i32>, u64) {
+        let order = match self {
+            Item::Run(r) => r.order,
+            Item::Lease(l) => l.order,
+        };
+        (Reverse(self.aged(now)), order)
     }
 
     /// A queued run past its `start_within_s` does not start any more.
@@ -58,6 +76,20 @@ impl Item {
 const RESERVE_MS: u64 = 60_000;
 /// New work waits from this busy share of the processors, and from this much kernel pool.
 pub const MAX_CPU_PERCENT: u64 = 70;
+/// Priority 10 (K2) and above passes the busy processor until this.
+pub const MAX_CPU_URGENT_PERCENT: u64 = 85;
+/// A wait this long raises the rank by one class, again every time it passes, up to K1.
+pub const AGING_MS: u64 = 45 * 60_000;
+
+/// The rank of a priority after `waited_ms`: it changes the order and the reserve, never the
+/// stored priority.
+pub fn aged(priority: i32, waited_ms: u64) -> i32 {
+    // In i64: the quotient of a u64 by 45 min, times a class, fits with room to spare.
+    let classes = (waited_ms / AGING_MS) as i64;
+    let raised = i64::from(priority) + classes * i64::from(priority::K3 - priority::K4);
+    let raised = raised.min(i64::from(priority::K1));
+    i32::try_from(raised).map_or(priority, |raised| priority.max(raised))
+}
 pub const MAX_POOL_MIB: u64 = 14 * 1024;
 
 fn slow_start(l: &Load) -> bool {
@@ -86,6 +118,10 @@ struct Usage {
     /// The processor or the pools of the whole machine are full. This holds work only while
     /// some of the service's own is going, so that one run or lease can always start.
     busy: bool,
+    /// The same against the higher processor limit of priority 10 and above.
+    busy_urgent: bool,
+    /// The processor is at its limit right now, something running or not: background waits.
+    hot: bool,
 }
 
 impl Usage {
@@ -117,10 +153,13 @@ impl<S: Store, E: Executor> Core<S, E> {
             heavy: 0,
             by_project: BTreeMap::new(),
             free_mib: None,
-            pressed: load.is_some_and(|l| self.crowded.get() || slow_start(&l)),
+            pressed: false,
             limited: self.subscription(now)?.is_some(),
-            busy: load.is_some() && (self.busy.get() || self.swollen.get()),
+            busy: false,
+            busy_urgent: false,
+            hot: false,
         };
+        self.measure(&mut u, load);
         let mut reserved = 0u64;
         let mut live = BTreeSet::new();
         for row in self.store.query_runs(&q)? {
@@ -151,14 +190,23 @@ impl<S: Store, E: Executor> Core<S, E> {
         Ok(u)
     }
 
+    /// What `load`, just read, says of the machine (`load` keeps the bands of the limits).
+    fn measure(&self, usage: &mut Usage, load: Option<Load>) {
+        let measured = load.is_some();
+        usage.pressed = load.is_some_and(|l| self.crowded.get() || slow_start(&l));
+        usage.busy = measured && (self.busy.get() || self.swollen.get());
+        usage.busy_urgent = measured && (self.busy_urgent.get() || self.swollen.get());
+        usage.hot = measured && self.busy.get();
+    }
+
     /// Queued runs and waiting leases in start order.
-    fn queue(&self, queued: Vec<QueuedRun>) -> Result<Vec<Item>> {
+    fn queue(&self, now: u64, queued: Vec<QueuedRun>) -> Result<Vec<Item>> {
         let runs = queued.into_iter().map(Item::Run);
         let waiting = (self.store.leases()?.into_iter())
             .filter(|l| l.lease.state == LeaseState::Waiting)
             .map(Item::Lease);
         let mut all: Vec<Item> = runs.chain(waiting).collect();
-        all.sort_by_key(Item::rank);
+        all.sort_by_cached_key(|item| item.rank(now));
         Ok(all)
     }
 
@@ -171,15 +219,17 @@ impl<S: Store, E: Executor> Core<S, E> {
         let crowded = over(&self.crowded, l.processes, l.max_processes);
         let cpu = l.cpu_percent.unwrap_or(0);
         let busy = over(&self.busy, cpu, l.max_cpu_percent);
+        over(&self.busy_urgent, cpu, MAX_CPU_URGENT_PERCENT);
         let swollen = over(&self.swollen, l.pool_mib, l.max_pool_mib);
         l.pressure = crowded || busy || swollen || slow_start(&l);
         Some(l)
     }
 
     /// Why `item` cannot start now, in the order the reasons are reported: the limit of the
-    /// subscription (a run that uses it), machine slots, the project's limit, the heavy slot, free
-    /// memory (the larger of the threshold and the limit of the item), the pressure on the machine.
-    fn block(&self, item: &Item, usage: &Usage) -> Option<WaitReason> {
+    /// subscription (a run that uses it), machine slots, the project's limit, the heavy slot, its
+    /// reserve, free memory (the larger of the threshold and the limit of the item), the pressure
+    /// on the machine. The reserve goes by the aged rank, the processor by the priority asked.
+    fn block(&self, item: &Item, usage: &Usage, now: u64) -> Option<WaitReason> {
         if usage.limited && matches!(item, Item::Run(r) if r.claude) {
             return Some(WaitReason::SubscriptionLimit);
         }
@@ -192,14 +242,28 @@ impl<S: Store, E: Executor> Core<S, E> {
                 return Some(WaitReason::ProjectLimit);
             }
         }
-        if item.class() == SlotClass::Heavy && usage.heavy >= self.opts.heavy_slots {
-            return Some(WaitReason::HeavySlot);
+        if item.class() == SlotClass::Heavy {
+            let total = self.opts.heavy_slots;
+            if usage.heavy >= total {
+                return Some(WaitReason::HeavySlot);
+            }
+            let reserve = self.opts.heavy_reserve.min(total.saturating_sub(1));
+            if total - usage.heavy <= reserve && item.aged(now) < priority::K2 {
+                return Some(WaitReason::HeavyReserved);
+            }
         }
         let need = self.min_free_mib.max(item.limit_mib());
         if usage.free_mib.is_some_and(|free| free < need) {
             return Some(WaitReason::Memory);
         }
-        let pressed = usage.pressed || (usage.busy && usage.used > 0);
+        let asked = item.priority();
+        let busy = if asked >= priority::K2 {
+            usage.busy_urgent
+        } else {
+            usage.busy
+        };
+        let background = asked < priority::K3 && usage.hot;
+        let pressed = usage.pressed || (busy && usage.used > 0) || background;
         pressed.then_some(WaitReason::MachinePressure)
     }
 
@@ -222,14 +286,15 @@ impl<S: Store, E: Executor> Core<S, E> {
         let mut usage = self.usage(now, past)?;
         // A moment gone: only ends and expiries are brought up to date, nothing starts in it.
         let frozen = past && self.exec.real_time();
-        for item in self.queue(queued)? {
+        for item in self.queue(now, queued)? {
             let reason = if self.draining {
                 Some(WaitReason::Draining)
             } else if item.in_time(now) {
-                self.block(&item, &usage)
+                self.block(&item, &usage, now)
             } else {
                 // Past its `start_within_s`: it expires, it does not start.
-                self.block(&item, &usage).or(Some(WaitReason::MachineSlots))
+                let why = self.block(&item, &usage, now);
+                why.or(Some(WaitReason::MachineSlots))
             };
             let Some(reason) = reason else {
                 if frozen {
@@ -242,7 +307,8 @@ impl<S: Store, E: Executor> Core<S, E> {
                 if started {
                     usage.take(&item);
                     // The start itself was measured: a slow one holds the rest back.
-                    usage.pressed = self.load().is_some_and(|l| l.pressure);
+                    let load = self.load();
+                    self.measure(&mut usage, load);
                 }
                 continue;
             };

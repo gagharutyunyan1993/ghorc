@@ -29,6 +29,19 @@
             "pid": 22100,
             "since": "2026-12-11T09:31:40.000Z"
           }
+        ],
+        "waiting": [
+          {
+            "key": "heavy-23100-1",
+            "class": "heavy",
+            "label": "cargo clippy",
+            "priority": 0,
+            "priority_class": "K3",
+            "rank": 10,
+            "rank_class": "K2",
+            "wait_reason": "heavy_slot",
+            "requested_at": "2026-12-11T08:51:40.000Z"
+          }
         ]
       }
     },
