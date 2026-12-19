@@ -88,7 +88,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         if self.opts.flow == 0 {
             return Ok(());
         }
-        let cursor = self.store.holds()?.flow.cursor;
+        let cursor = self.store.holds()?.flow.cursor.unwrap_or(0);
         let fresh = self.store.latest_seq()? > cursor;
         let last = self.flow.last_ms;
         if !fresh && now >= last && now < last.saturating_add(PASS_MS) {
@@ -173,13 +173,13 @@ impl<S: Store, E: Executor> Core<S, E> {
     /// the items, the reports of the sessions of the items.
     fn flow_events(&mut self, now: u64) -> Result<()> {
         let mut holds = self.store.holds()?;
-        if holds.flow.cursor == 0 {
+        let Some(cursor) = holds.flow.cursor else {
             // The first pass reads nothing of the past.
-            holds.flow.cursor = self.store.latest_seq()?;
+            holds.flow.cursor = Some(self.store.latest_seq()?);
             self.store.atomic(|s| s.put_holds(&holds))?;
             return Ok(());
-        }
-        let events = self.store.events_after(holds.flow.cursor, EVENTS_PER_PASS)?;
+        };
+        let events = self.store.events_after(cursor, EVENTS_PER_PASS)?;
         let Some(last) = events.last().map(|e| e.seq) else {
             return Ok(());
         };
@@ -201,7 +201,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             }
         }
         let mut holds = self.store.holds()?;
-        holds.flow.cursor = last;
+        holds.flow.cursor = Some(last);
         self.store.atomic(|s| s.put_holds(&holds))
     }
 
@@ -250,7 +250,9 @@ impl<S: Store, E: Executor> Core<S, E> {
         red_cmd: Option<&str>,
     ) -> Result<()> {
         let main = self.flow_of(project).map(|(_, f)| f.main.clone());
-        let head = self.store.head(&HeadRow::id(project, &main.unwrap_or_default()))?;
+        let head = self
+            .store
+            .head(&HeadRow::id(project, &main.unwrap_or_default()))?;
         if head.is_none_or(|h| h.sha != sha) {
             return Ok(());
         }
@@ -270,12 +272,28 @@ impl<S: Store, E: Executor> Core<S, E> {
                 };
                 holds.flow.main_red.insert(project.to_string(), red);
                 let text = format!("main is red at {}", short(sha));
-                self.journal(now, project, "main", "green", "red", "fact:ci:failed", &text)?;
+                self.journal(
+                    now,
+                    project,
+                    "main",
+                    "green",
+                    "red",
+                    "fact:ci:failed",
+                    &text,
+                )?;
             }
             ("passed", Some(red)) if red.sha != sha => {
                 holds.flow.main_red.remove(project);
                 let text = format!("main is green at {}", short(sha));
-                self.journal(now, project, "main", "red", "green", "fact:ci:passed", &text)?;
+                self.journal(
+                    now,
+                    project,
+                    "main",
+                    "red",
+                    "green",
+                    "fact:ci:passed",
+                    &text,
+                )?;
             }
             _ => return Ok(()),
         }
@@ -333,7 +351,8 @@ impl<S: Store, E: Executor> Core<S, E> {
     /// The result file of a run: in the home of the service, one per run id.
     fn result_file(&self, run_id: &str) -> PathBuf {
         let hash = super::allow::sha256(run_id.as_bytes()).unwrap_or_default();
-        self.result_dir().join(format!("{}.json", &hash[..hash.len().min(32)]))
+        self.result_dir()
+            .join(format!("{}.json", &hash[..hash.len().min(32)]))
     }
 
     /// Takes over the outcomes of the probes that ended, and starts again a step that was
@@ -344,7 +363,11 @@ impl<S: Store, E: Executor> Core<S, E> {
         };
         let mut changed = false;
         for probe in &f.probes {
-            let Some(key) = row.flow_probes.get(&probe.name).and_then(|p| p.step.clone()) else {
+            let Some(key) = row
+                .flow_probes
+                .get(&probe.name)
+                .and_then(|p| p.step.clone())
+            else {
                 continue;
             };
             let Some(mut step) = self.store.flow_step(&key)? else {
@@ -453,7 +476,10 @@ impl<S: Store, E: Executor> Core<S, E> {
                 draft: false,
             };
             if let Err(e) = self.fact_from(now, args, Some(source.clone())) {
-                let line = format!("{project}: a fact of probe {probe} is refused: {}", e.message);
+                let line = format!(
+                    "{project}: a fact of probe {probe} is refused: {}",
+                    e.message
+                );
                 self.lines.push(line);
             }
         }
@@ -491,12 +517,19 @@ impl<S: Store, E: Executor> Core<S, E> {
             let Some(row) = self.store.project(project)? else {
                 return Ok(());
             };
-            let state = row.flow_probes.get(&probe.name).cloned().unwrap_or_default();
+            let state = row
+                .flow_probes
+                .get(&probe.name)
+                .cloned()
+                .unwrap_or_default();
             if state.step.is_some() {
                 continue;
             }
             let due = state.last_ms == 0
-                || now >= state.last_ms.saturating_add(probe.every_s.saturating_mul(1000))
+                || now
+                    >= state
+                        .last_ms
+                        .saturating_add(probe.every_s.saturating_mul(1000))
                 || now < state.last_ms;
             if !due {
                 continue;
@@ -537,7 +570,8 @@ impl<S: Store, E: Executor> Core<S, E> {
     ) -> Result<()> {
         let run_id = step.run_id.clone().unwrap_or_else(|| run_id_of(&step.key));
         let refuse = |c: &mut Self, step: &mut StepRow, why: String| -> Result<()> {
-            c.lines.push(format!("{project}: probe {} refused: {why}", probe.name));
+            c.lines
+                .push(format!("{project}: probe {} refused: {why}", probe.name));
             step.state = FINISHED.into();
             step.outcome = Some("refused".into());
             let step = step.clone();
@@ -552,19 +586,29 @@ impl<S: Store, E: Executor> Core<S, E> {
             Some(f) => approved.as_deref() == Some(flow_hash(&root_text, f)?.as_str()),
             None => false,
         };
-        let entry = self.store.allowed_row(&format!("{project}\n{}", probe_kind(&probe.name)))?;
+        let entry = self
+            .store
+            .allowed_row(&format!("{project}\n{}", probe_kind(&probe.name)))?;
         let entry = entry.filter(|r| {
             same && r.root == root_text && r.argv == probe.cmd && super::allow::unchanged(r)
         });
         let Some(allowed) = entry else {
             self.mark_differs(project, FLOW_DIFFERS)?;
-            return refuse(self, step, "not approved as it is: ghorc orders approve".into());
+            return refuse(
+                self,
+                step,
+                "not approved as it is: ghorc orders approve".into(),
+            );
         };
         let mut cmd = allowed.argv;
         cmd[0] = allowed.program;
         let file = self.result_file(&run_id);
         if let Err(e) = std::fs::create_dir_all(self.result_dir()) {
-            return refuse(self, step, format!("no folder for results ({:?})", e.kind()));
+            return refuse(
+                self,
+                step,
+                format!("no folder for results ({:?})", e.kind()),
+            );
         }
         // A file of an earlier run of this id is never taken for this one.
         let _ = std::fs::remove_file(&file);
@@ -755,9 +799,9 @@ impl<S: Store, E: Executor> Core<S, E> {
                 unhold(&mut item);
                 // The line is made as it would be: a value that breaks its rule asks for a
                 // decision instead of a start.
-                let template = self.flow_of(project).and_then(|(_, f)| {
-                    f.command(&command).map(|c| c.cmd.clone())
-                });
+                let template = self
+                    .flow_of(project)
+                    .and_then(|(_, f)| f.command(&command).map(|c| c.cmd.clone()));
                 let vars = Vars {
                     item: Some(&item.item),
                     branch: Some(&item.branch),
@@ -767,7 +811,8 @@ impl<S: Store, E: Executor> Core<S, E> {
                     cause: item.cause.as_deref(),
                 };
                 if let Some(Err(why)) = template.map(|t| substitute(&t, &vars)) {
-                    (item.state, item.wait_reason) = (NEEDS_DECISION.into(), Some("bad_line".into()));
+                    (item.state, item.wait_reason) =
+                        (NEEDS_DECISION.into(), Some("bad_line".into()));
                     let text = format!("{command}: {why}");
                     self.journal(now, project, &name, &from, NEEDS_DECISION, "flow", &text)?;
                     self.store.atomic(|s| s.put_flow_item(&item))?;
@@ -829,7 +874,10 @@ impl<S: Store, E: Executor> Core<S, E> {
             return Ok(Err(invalid("branch is not a branch name", "branch")));
         }
         if label.as_deref().is_some_and(|l| !item_ok(l)) {
-            return Ok(Err(invalid("label is 1-40 of A-Z, a-z, 0-9, . _ -", "label")));
+            return Ok(Err(invalid(
+                "label is 1-40 of A-Z, a-z, 0-9, . _ -",
+                "label",
+            )));
         }
         if self.store.flow_item(&item_id(project, item))?.is_some() {
             let why = format!("{project} has an item {item} already");
@@ -873,7 +921,8 @@ impl<S: Store, E: Executor> Core<S, E> {
         let over = lines.len().saturating_sub(JOURNAL_KEPT);
         for (n, line) in lines.iter().enumerate() {
             if n < over || now.saturating_sub(line.at_ms) > JOURNAL_KEPT_MS {
-                self.store.atomic(|s| s.remove_flow_line(&JournalRow::id(line.seq)))?;
+                self.store
+                    .atomic(|s| s.remove_flow_line(&JournalRow::id(line.seq)))?;
             }
         }
         // Items done long ago, with their steps.
@@ -893,11 +942,18 @@ impl<S: Store, E: Executor> Core<S, E> {
         for step in steps {
             let of_gone = (step.item.as_ref())
                 .is_some_and(|i| gone.contains(&(step.project.clone(), i.clone())));
-            let probe = step.key.split_once('|').and_then(|(_, k)| k.strip_prefix("probe:"));
-            let series = probe.and_then(|k| k.rsplit_once(':')).map(|(s, _)| s.to_string());
+            let probe = step
+                .key
+                .split_once('|')
+                .and_then(|(_, k)| k.strip_prefix("probe:"));
+            let series = probe
+                .and_then(|k| k.rsplit_once(':'))
+                .map(|(s, _)| s.to_string());
             let old = match &series {
                 Some(series) => {
-                    let count = counts.entry(format!("{}|{series}", step.project)).or_default();
+                    let count = counts
+                        .entry(format!("{}|{series}", step.project))
+                        .or_default();
                     *count += 1;
                     let aged = now.saturating_sub(step.at_ms) > PROBE_RUNS_MS;
                     step.state == FINISHED && (*count > PROBE_RUNS_KEPT || aged)
@@ -1041,7 +1097,12 @@ impl<S: Store, E: Executor> Core<S, E> {
                 let names: Vec<String> = f.stages.iter().map(|s| s.name.clone()).collect();
                 (true, None, approved, names)
             }
-            Ok(None) => (false, Some("the file has no flow".to_string()), false, Vec::new()),
+            Ok(None) => (
+                false,
+                Some("the file has no flow".to_string()),
+                false,
+                Vec::new(),
+            ),
             Err(why) => (false, Some(why), false, Vec::new()),
         };
         Ok(json!({
@@ -1079,7 +1140,11 @@ impl<S: Store, E: Executor> Core<S, E> {
         }
         let name = a.item.as_deref().ok_or_else(|| need("item"))?;
         let Some((_, f)) = self.flow_of(p).map(|(r, f)| (r, f.clone())) else {
-            let why = format!("{} has no flow that reads: ghorc flow check {}", clip(p), clip(p));
+            let why = format!(
+                "{} has no flow that reads: ghorc flow check {}",
+                clip(p),
+                clip(p)
+            );
             return Err(invalid(why, "project"));
         };
         let stage_of = |s: &str| match f.stage(s) {
@@ -1094,7 +1159,8 @@ impl<S: Store, E: Executor> Core<S, E> {
                     row.stage = stage_of(stage)?;
                 }
                 if let Some(d) = &a.driver {
-                    let d = Driver::of(d).ok_or_else(|| invalid("driver is lead or controller", "driver"))?;
+                    let d = Driver::of(d)
+                        .ok_or_else(|| invalid("driver is lead or controller", "driver"))?;
                     row.driver = d.word().into();
                 }
                 self.store.atomic(|s| s.put_flow_item(&row))?;
@@ -1129,7 +1195,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             "driver" => {
                 let mut row = self.item_or_404(p, name)?;
                 let word = a.driver.as_deref().ok_or_else(|| need("driver"))?;
-                let d = Driver::of(word).ok_or_else(|| invalid("driver is lead or controller", "driver"))?;
+                let d = Driver::of(word)
+                    .ok_or_else(|| invalid("driver is lead or controller", "driver"))?;
                 row.driver = d.word().into();
                 row.updated_ms = now;
                 self.store.atomic(|s| s.put_flow_item(&row))?;
@@ -1142,10 +1209,12 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 
     fn item_or_404(&self, project: &str, item: &str) -> Reply<ItemRow> {
-        self.store.flow_item(&item_id(project, item))?.ok_or_else(|| {
-            let why = format!("no item {} of {}", clip(item), clip(project));
-            ErrorBody::new(ErrorCode::NotFound, why)
-        })
+        self.store
+            .flow_item(&item_id(project, item))?
+            .ok_or_else(|| {
+                let why = format!("no item {} of {}", clip(item), clip(project));
+                ErrorBody::new(ErrorCode::NotFound, why)
+            })
     }
 
     fn info(&self, i: &ItemRow) -> FlowItemInfo {

@@ -84,8 +84,10 @@ pub struct Holds {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FlowHolds {
-    /// `seq` of the last event the flow has read.
-    pub cursor: u64,
+    /// `seq` of the last event the flow has read; `None` before its first pass, which reads
+    /// nothing of the past.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<u64>,
     /// By project: the main branch is red.
     pub main_red: std::collections::BTreeMap<String, MainRed>,
 }
