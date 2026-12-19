@@ -1250,7 +1250,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 }
                 self.store.atomic(|s| s.put_flow_item(&row))?;
                 self.journal(now, p, name, "", &row.stage, "owner", "added")?;
-                to_value(&self.info(&row))
+                to_value(&self.item_info(&row))
             }
             "set" => {
                 let mut row = self.item_or_404(p, name)?;
@@ -1275,7 +1275,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 self.store.atomic(|s| s.put_flow_item(&row))?;
                 let text = format!("set {}", row.state);
                 self.journal(now, p, name, &from, &row.stage, "owner", &text)?;
-                to_value(&self.info(&row))
+                to_value(&self.item_info(&row))
             }
             "driver" => {
                 let mut row = self.item_or_404(p, name)?;
@@ -1287,7 +1287,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 self.store.atomic(|s| s.put_flow_item(&row))?;
                 let (stage, text) = (row.stage.clone(), format!("driver {}", d.word()));
                 self.journal(now, p, name, &stage, &stage, "owner", &text)?;
-                to_value(&self.info(&row))
+                to_value(&self.item_info(&row))
             }
             _ => Err(invalid("op is add, set, driver or mode", "op")),
         }
@@ -1302,7 +1302,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             })
     }
 
-    fn info(&self, i: &ItemRow) -> FlowItemInfo {
+    fn item_info(&self, i: &ItemRow) -> FlowItemInfo {
         FlowItemInfo {
             project: i.project.clone(),
             item: i.item.clone(),
@@ -1324,7 +1324,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             .filter(|i| project.is_none_or(|p| i.project == p))
             .collect();
         items.sort_by_key(|i| std::cmp::Reverse(i.updated_ms));
-        Ok(items.iter().map(|i| self.info(i)).collect())
+        Ok(items.iter().map(|i| self.item_info(i)).collect())
     }
 
     fn project_infos(&self, project: Option<&str>) -> Result<Vec<FlowProjectInfo>> {
