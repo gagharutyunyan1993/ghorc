@@ -9,8 +9,8 @@
       "name": "ghorc",
       "source": {
         "source": "archive",
-        "url": "https://github.com/gagharutyunyan1993/ghorc/releases/download/v2.0.15/ghorc-2.0.15.zip",
-        "sha256": "b275a44b74a225f196e2790cbb7c24eab4ad506f2ac0db9672e920b819871ecb"
+        "url": "https://github.com/gagharutyunyan1993/ghorc/releases/download/v2.0.16/ghorc-2.0.16.zip",
+        "sha256": "77119fb7ece3e932ec1e6138a39e303457ef7905f86099d799fcc1f0e394467b"
       },
       "description": "Claude Code plugin: multi-agent orchestration, with built-in decision methods and a red-team critic. An Opus lead plans, Sonnet subagents work, hooks block repeated reads and worker test-suite runs. It also reviews merge and pull requests."
     }

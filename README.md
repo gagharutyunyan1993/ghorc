@@ -1,4 +1,4 @@
-# ghorc 2.0.15
+# ghorc 2.0.16
 
 [Русский](#русский) · [English](#english)
 
@@ -9,10 +9,10 @@ ghorc 2.0 — только для Windows 11. Фоновая служба ста
 
 ### Установка
 
-1. Запустите установщик этого же выпуска, `ghorc_2.0.15_x64-setup.exe`. Он не подписан: если SmartScreen
+1. Запустите установщик этого же выпуска, `ghorc_2.0.16_x64-setup.exe`. Он не подписан: если SmartScreen
    предупреждает, нажмите «Подробнее → Выполнить в любом случае».
 2. Из каталога `%LOCALAPPDATA%\Programs\ghorc-app` выполните `.\ghorc.exe install`, затем
-   `schtasks /run /tn ghorc-daemon` и проверьте `.\ghorc.exe hello`: `daemon_version` должна быть 2.0.15.
+   `schtasks /run /tn ghorc-daemon` и проверьте `.\ghorc.exe hello`: `daemon_version` должна быть 2.0.16.
 3. Добавьте маркетплейс `ghorc-v2`: `claude plugin marketplace add gagharutyunyan1993/ghorc#release/2.0`,
    затем `claude plugin install ghorc@ghorc-v2`.
 
@@ -123,10 +123,10 @@ ghorc 2.0 is for Windows 11 only. A background service queues, starts and watche
 
 ### Install
 
-1. Run the installer of this same release, `ghorc_2.0.15_x64-setup.exe`. It is not signed: if SmartScreen warns
+1. Run the installer of this same release, `ghorc_2.0.16_x64-setup.exe`. It is not signed: if SmartScreen warns
    you, choose "More info → Run anyway".
 2. In `%LOCALAPPDATA%\Programs\ghorc-app` run `.\ghorc.exe install`, then `schtasks /run /tn ghorc-daemon`, and check
-   with `.\ghorc.exe hello` that `daemon_version` is 2.0.15.
+   with `.\ghorc.exe hello` that `daemon_version` is 2.0.16.
 3. Add the marketplace `ghorc-v2`: `claude plugin marketplace add gagharutyunyan1993/ghorc#release/2.0`,
    then `claude plugin install ghorc@ghorc-v2`.
 
