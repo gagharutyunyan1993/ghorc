@@ -216,7 +216,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                     && matches!(run.rec.outcome, Some(Outcome::StartFailed { .. }))
                 {
                     let (name, at) = (storm_name(&head), run.finished_ms.unwrap_or(now));
-                    self.edit_holds(|h| h.storm.hit(&name, at))?;
+                    self.edit_holds(|h| h.storm.hit(&name, &run_id, at))?;
                 }
                 match run.map(|r| (r.rec.state, r.rec.outcome)) {
                     Some((RunState::Finished, Some(Outcome::Succeeded))) => {

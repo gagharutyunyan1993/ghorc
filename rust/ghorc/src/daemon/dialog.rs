@@ -137,7 +137,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             );
             return Err(ErrorBody::new(ErrorCode::Conflict, why));
         }
-        self.edit_holds(|h| h.storm.hit(&a.title, now))?;
+        self.edit_holds(|h| h.storm.hit(&a.title, &a.pane, now))?;
         self.expects.retain(|_, e| e.kept(now));
         if self.expects.len() >= KEPT && !self.expects.contains_key(&a.pane) {
             let oldest = (self.expects.iter())
