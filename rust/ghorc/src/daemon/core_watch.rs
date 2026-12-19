@@ -161,6 +161,10 @@ impl<S: Store, E: Executor> Core<S, E> {
                     continue;
                 };
                 row.reported_ms = Some(now);
+                // The lead has been told: the ladder does not tell it again.
+                if let Some(l) = row.ladder.as_mut() {
+                    l.escalated = true;
+                }
                 s.put_session(&row)?;
                 report::add(s, now, info)?;
             }
@@ -305,8 +309,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             }
         }
         for s in self.store.sessions()? {
-            // Only a ladder that typed its lines rings.
-            let spent = s.ladder.as_ref().filter(|l| l.exhausted && !l.would);
+            // Only a ladder that typed a line rings.
+            let spent = s.ladder.as_ref().filter(|l| l.exhausted && l.lines > 0);
             if let Some(l) = spent {
                 let name = s.info.title.as_deref().unwrap_or(&s.info.session_id);
                 out.push(Alert {

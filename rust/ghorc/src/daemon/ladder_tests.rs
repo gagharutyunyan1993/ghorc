@@ -418,19 +418,126 @@ fn a_ladder_that_is_switched_off_is_dropped() {
 #[test]
 fn steps_that_only_were_counted_start_over_when_lines_go() {
     let (core, fake) = stopped(1);
-    core.lock().unwrap().opts.ladder_max = 1;
     round(&core, &fake, T0 + FIRST);
-    let mut c = core.lock().unwrap();
-    c.watch_alerts(T0 + FIRST).unwrap();
-    // Counted only: no alarm.
-    assert!(c.store.alerts().unwrap().is_empty());
-    c.opts.ladder = 2;
-    c.opts.ladder_max = 8;
-    drop(c);
+    core.lock().unwrap().opts.ladder = 2;
     round(&core, &fake, T0 + HOUR);
     assert!(lines(&fake).is_empty());
     round(&core, &fake, T0 + HOUR + FIRST);
     assert_eq!(lines(&fake), [text(1)]);
+}
+
+/// A look every half minute, with the old 10 minute rule, from `from` to `to`.
+fn run(core: &Tested, fake: &Fake, from: u64, to: u64) {
+    for tick in 0..(to - from) / (30 * SEC) {
+        let now = T0 + from + tick * 30 * SEC;
+        round(core, fake, now);
+        core.lock().unwrap().observe(now, false).unwrap();
+    }
+}
+
+fn press(core: &Tested, on: bool) {
+    core.lock().unwrap().screen.screen_act = on;
+}
+
+#[test]
+fn a_while_as_mode_one_gives_no_line_over_the_most_and_no_second_silent() {
+    // (lines before it, the lines in all): the would-steps count only after a typed line.
+    for (before, in_all) in [(12 * MIN, 7), (0, 8)] {
+        let (core, fake) = stopped(2);
+        run(&core, &fake, 0, before);
+        press(&core, false);
+        // The old rule tells the lead at 10 minutes, the would-steps go on.
+        run(&core, &fake, before, 23 * MIN);
+        assert_eq!(silents(&core), 1, "{before}");
+        press(&core, true);
+        run(&core, &fake, 23 * MIN, 10 * HOUR);
+        assert_eq!(lines(&fake).len(), in_all, "{before}");
+        assert_eq!(silents(&core), 1, "{before}");
+    }
+}
+
+#[test]
+fn what_the_ladder_has_told_stays_over_a_while_as_mode_one() {
+    // A draft: nothing is typed and the ladder itself tells the lead.
+    let (core, fake) = stopped(2);
+    *fake.screen.borrow_mut() = "❯ my draft\n".into();
+    round(&core, &fake, T0 + FIRST);
+    round(&core, &fake, T0 + FIRST + 10 * MIN);
+    assert_eq!(silents(&core), 1);
+    press(&core, false);
+    round(&core, &fake, T0 + 13 * MIN);
+    press(&core, true);
+    *fake.screen.borrow_mut() = EMPTY.into();
+    run(&core, &fake, 14 * MIN, 2 * HOUR);
+    assert!(!lines(&fake).is_empty());
+    assert_eq!(silents(&core), 1);
+}
+
+#[test]
+fn the_old_rule_does_not_tell_again_of_a_turn_that_answered_a_line() {
+    let (core, fake) = stopped(2);
+    run(&core, &fake, 0, 23 * MIN);
+    assert_eq!((lines(&fake).len(), silents(&core)), (4, 1));
+    // The fourth line comes back as a prompt, and its turn ends with nothing said.
+    let sent = T0 + 22 * MIN + 30 * SEC;
+    hooked(&mut core.lock().unwrap(), sent + SEC, "UserPromptSubmit");
+    hooked(&mut core.lock().unwrap(), sent + 2 * SEC, "Stop");
+    press(&core, false);
+    core.lock()
+        .unwrap()
+        .observe(sent + 11 * MIN, false)
+        .unwrap();
+    assert_eq!(silents(&core), 1);
+}
+
+#[test]
+fn a_ladder_spent_while_as_mode_one_stays_spent() {
+    // Only would-steps: no line in this turn and no alarm.
+    let (core, fake) = stopped(1);
+    core.lock().unwrap().opts.ladder_max = 1;
+    round(&core, &fake, T0 + FIRST);
+    core.lock().unwrap().opts.ladder = 2;
+    core.lock().unwrap().opts.ladder_max = 8;
+    run(&core, &fake, HOUR, 2 * HOUR);
+    assert!(lines(&fake).is_empty());
+    core.lock().unwrap().watch_alerts(T0 + 2 * HOUR).unwrap();
+    assert!(core.lock().unwrap().store.alerts().unwrap().is_empty());
+
+    // The last step is a would one, after a typed line: the alarm rings all the same.
+    let (core, fake) = stopped(2);
+    core.lock().unwrap().opts.ladder_max = 2;
+    round(&core, &fake, T0 + FIRST);
+    press(&core, false);
+    round(&core, &fake, T0 + HOUR);
+    press(&core, true);
+    run(&core, &fake, 2 * HOUR, 3 * HOUR);
+    assert_eq!(lines(&fake), [text(1)]);
+    core.lock().unwrap().watch_alerts(T0 + 3 * HOUR).unwrap();
+    assert_eq!(core.lock().unwrap().store.alerts().unwrap().len(), 1);
+}
+
+#[test]
+fn a_prompt_soon_after_a_would_step_is_progress() {
+    let (core, fake) = stopped(1);
+    round(&core, &fake, T0 + FIRST);
+    let now = T0 + FIRST + 10 * SEC;
+    hooked(&mut core.lock().unwrap(), now, "UserPromptSubmit");
+    assert_eq!(ladder_of(&core), None);
+    assert!(events(&core).contains(&(1, LadderAction::Reset)));
+}
+
+#[test]
+fn an_enter_that_fails_moves_no_step_time_and_its_prompt_is_still_the_echo() {
+    let (core, fake) = stopped(2);
+    *fake.broken.borrow_mut() = Some("pane send-keys");
+    round(&core, &fake, T0 + FIRST);
+    *fake.screen.borrow_mut() = format!("❯ {}\n", text(1));
+    round(&core, &fake, T0 + FIRST + MIN);
+    assert_eq!(ladder_of(&core).unwrap().last_ms, None);
+    // Someone presses Enter for it: the line comes back.
+    let now = T0 + FIRST + MIN + 10 * SEC;
+    hooked(&mut core.lock().unwrap(), now, "UserPromptSubmit");
+    assert!(ladder_of(&core).is_some());
 }
 
 #[test]

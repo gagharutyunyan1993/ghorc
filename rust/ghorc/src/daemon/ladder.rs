@@ -90,11 +90,14 @@ pub(super) fn decide(row: &SessionRow, at: When) -> (Option<LadderRow>, Action) 
     if std::mem::take(&mut l.frozen) {
         l.due_ms = l.due_ms.max(at.now.saturating_add(FIRST_MS));
     }
-    // Steps that typed nothing do not count once lines go.
-    if at.mode == 2 && l.would {
+    // Steps that typed nothing do not count once lines go, unless a line has gone before them.
+    // What the lead has been told and a spent ladder stay.
+    if at.mode == 2 && l.would && l.lines == 0 {
         l = LadderRow {
             since_ms: l.since_ms,
             due_ms: at.now.saturating_add(FIRST_MS),
+            escalated: l.escalated,
+            exhausted: l.exhausted,
             prompt_ms: l.prompt_ms,
             ..LadderRow::default()
         };
@@ -124,6 +127,7 @@ pub(super) fn stepped(l: &LadderRow, now: u64, max: u32, would: bool) -> LadderR
     let step = l.step.saturating_add(1);
     LadderRow {
         step,
+        lines: l.lines.saturating_add(u32::from(!would)),
         last_ms: Some(now),
         due_ms: now.saturating_add(gap(step)),
         exhausted: step >= max,
@@ -157,7 +161,7 @@ pub(super) fn after_session(
     if a.hook_event.as_deref() == Some("UserPromptSubmit") {
         // A line comes back as a prompt; anything else is someone who wrote.
         let echo = |at: u64| now < at.saturating_add(ECHO_MS);
-        ladder = ladder.filter(|l| !l.closed && l.last_ms.is_some_and(echo));
+        ladder = ladder.filter(|l| !l.closed && l.tried_ms.is_some_and(echo));
     }
     if !turn.ended {
         return ladder;
@@ -361,7 +365,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         Ok(due)
     }
 
-    /// The last look before a key: the step is still due. The moment is written first, so that
+    /// The last look before a key: the step is still due. The try is written first, so that
     /// the prompt the line makes is known as its echo.
     fn ladder_going(&mut self, now: u64, d: &Due) -> Result<bool> {
         if self.ladder_mode() != 2 || self.store.holds()?.frozen(now) {
@@ -374,7 +378,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         let Some(l) = row.ladder.as_mut().filter(waits) else {
             return Ok(false);
         };
-        l.last_ms = Some(now);
+        l.tried_ms = Some(now);
         self.store.atomic(|s| s.put_session(&row))?;
         Ok(true)
     }

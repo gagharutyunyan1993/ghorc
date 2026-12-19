@@ -285,8 +285,12 @@ pub struct LadderRow {
     pub since_ms: u64,
     /// Steps taken.
     pub step: u32,
+    /// The lines typed among them.
+    pub lines: u32,
     /// When the last step was taken.
     pub last_ms: Option<u64>,
+    /// When a line was last tried: a prompt soon after it is its echo.
+    pub tried_ms: Option<u64>,
     /// When the next one is due.
     pub due_ms: u64,
     pub escalated: bool,

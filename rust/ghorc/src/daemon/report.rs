@@ -107,7 +107,9 @@ pub(super) fn silent_report(
     let quiet = row
         .stopped_ms
         .is_some_and(|at| now >= at.saturating_add(SILENT_MS));
-    let said = (row.reported_ms).is_some_and(|at| at >= row.prompt_ms.unwrap_or(0));
+    // The ladder has told the lead: a turn that only answered its line is not a new silence.
+    let said = (row.reported_ms).is_some_and(|at| at >= row.prompt_ms.unwrap_or(0))
+        || row.ladder.as_ref().is_some_and(|l| l.escalated);
     let project = i.project.as_ref()?;
     let laddered = ladder_types && row.ladder.is_some() && i.pane.is_some();
     if !worker || taken || !quiet || said || laddered || i.status != SessionStatus::Idle {
