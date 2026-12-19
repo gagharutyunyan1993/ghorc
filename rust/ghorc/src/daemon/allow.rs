@@ -35,10 +35,20 @@ fn sha256_of(path: &Path) -> std::io::Result<String> {
     run::sha256(std::fs::File::open(path)?)
 }
 
-/// The file of `program` as it is now: the full path resolved as a run resolves `cmd[0]`, but
-/// now and once. `path` replaces the `PATH` of the service (tests).
+/// The file of `program` as it is now, found as a run of the service finds `cmd[0]`: the
+/// `PATH` is the machine's plus the folder of ghorc (`elev::trusted_env`), never the account's.
+/// `path` replaces it (tests).
 pub(super) fn resolve(program: &str, path: Option<&str>) -> std::result::Result<PathBuf, String> {
-    let mut daemon: Vec<(String, String)> = std::env::vars().collect();
+    resolve_in(program, path, &std::env::vars().collect::<Vec<_>>())
+}
+
+/// [`resolve`] with `daemon` as the environment of the service.
+fn resolve_in(
+    program: &str,
+    path: Option<&str>,
+    daemon: &[(String, String)],
+) -> std::result::Result<PathBuf, String> {
+    let mut daemon = crate::elev::trusted_env(daemon);
     if let Some(path) = path {
         daemon.retain(|(k, _)| !k.eq_ignore_ascii_case("PATH"));
         daemon.push(("PATH".into(), path.to_string()));
@@ -46,6 +56,10 @@ pub(super) fn resolve(program: &str, path: Option<&str>) -> std::result::Result<
     let env = build_env(None, "ghorc", "approve", &daemon);
     resolve_program(program, &env).map_err(|e| match e {
         StartFailure::BatchFile => format!("{program}: not an .exe file"),
+        StartFailure::ProgramNotFound if !program.contains(['\\', '/', ':']) => format!(
+            "{program}: not in the PATH of the service (the machine's PATH and the folder of \
+             ghorc, never the account's): write its full path in ghorc.json"
+        ),
         e => format!("{program}: {e:?}"),
     })
 }
@@ -247,6 +261,22 @@ mod tests {
         };
         assert!(said(r"C:\p\git.exe") && said(r"C:\p\Claude.EXE") && said(r"C:\p\python3.exe"));
         assert!(!said(r"C:\p\gitk.exe") && !said(r"C:\p\sweep.exe"));
+    }
+
+    /// A name that only the `PATH` of the account has is not found: the full path is asked for.
+    #[test]
+    fn a_name_of_the_path_of_the_account_alone_is_refused() {
+        let dir = std::env::temp_dir().join(format!("ghorc-own-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ghorc-only-mine.exe");
+        std::fs::write(&file, b"x").unwrap();
+        let daemon = [("Path".to_string(), dir.display().to_string())];
+        let why = resolve_in("ghorc-only-mine", None, &daemon).unwrap_err();
+        assert!(why.contains("full path in ghorc.json"), "{why}");
+        let full = file.display().to_string();
+        assert_eq!(resolve_in(&full, None, &daemon), Ok(file));
+        assert!(resolve_in("cmd", None, &daemon).is_ok(), "of the machine");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

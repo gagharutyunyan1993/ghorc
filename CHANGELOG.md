@@ -31,6 +31,8 @@
 - An approval is per command, not of the whole `orders` array: a command that differs waits alone. Old approvals are
   dropped at the first start, with `orders_changed`: run `ghorc orders approve P` again.
 - `reactions.review_cmd` needs `ghorc orders approve P` too; without it no review runs and `orders_changed` says so.
+- `orders approve` and `alarm test` look a bare program name up in the service's `PATH` (the machine's and the
+  directory of ghorc), never the account's: a program of the profile (`claude`, ...) is written with its full path.
 - A run starts only an `.exe` (`batch_file` for anything else, not only `.cmd` and `.bat`), judged by the name the file
   system gives the file.
 

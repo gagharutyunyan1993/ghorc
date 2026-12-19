@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use serde_json::json;
 
 use super::alarm::due;
+use super::allow;
 use super::check::{Reply, invalid, now_ms, rfc3339, to_value};
 use super::core::{Core, Executor};
 use super::core_watch::{kind_name, ready};
@@ -18,7 +19,6 @@ use super::nudge::{
 };
 use super::store::*;
 use crate::proto::*;
-use crate::run;
 
 /// Passes a line may fail to go before it is given up.
 const TRIES: u32 = 10;
@@ -285,14 +285,9 @@ impl<S: Store, E: Executor> Core<S, E> {
         let notify = match self.alarm_cmd.first() {
             _ if !a.notify => "off",
             None => "not_configured",
-            Some(program) => {
-                let daemon: Vec<(String, String)> = std::env::vars().collect();
-                let env = run::build_env(None, "ghorc", "alarm", &daemon);
-                match run::resolve_program(program, &env) {
-                    Ok(_) => "sent",
-                    Err(_) => "failed",
-                }
-            }
+            // Found as the alarm itself is started: by the `PATH` of the service.
+            Some(program) if allow::resolve(program, None).is_ok() => "sent",
+            Some(_) => "failed",
         };
         if notify == "sent" {
             self.outbox.push(
