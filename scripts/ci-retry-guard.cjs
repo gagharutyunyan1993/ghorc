@@ -194,7 +194,9 @@ function infraExempt(input, entries, reasonFile, now, infraMax) {
   const used = entries.filter((e) => e.infra);
   if (used.length >= infraMax) return null;
   const m = mtime(reasonFile);
-  const last = entries.length ? entries[entries.length - 1].t : 0;
+  // one note may name several ids: only a counted restart makes it stale, an infra line does not
+  const counted = entries.filter((e) => !e.infra);
+  const last = counted.length ? counted[counted.length - 1].t : 0;
   if (m === null || m < now - REASON_FRESH_MS || m <= last) return null;
   const target = infraTarget(input);
   if (!target || used.some((e) => e.id === target.id)) return null;
@@ -248,10 +250,10 @@ if (require.main === module) {
     const n = times.length;
     const head = `ci-retry-guard: ${n} CI restart(s) in the last ${lim.windowHours} h (free ${lim.freeRetries}, hard cap ${lim.hardCap}).`;
     const exception =
-      `Exception, not counted: a failed runner or other CI infrastructure. Write a line "infra: <signature> job <id>" (or ` +
-      `"pipeline <id>") into ${reasonFile}, then restart that id alone, as the only command. The signature is a failure_reason ` +
-      `(${[...INFRA_REASONS].join(', ')}) or the quoted log line of a broken runner, never script_failure. Once per id, at ` +
-      `most ${lim.infraMax} per window.`;
+      `Exception, not counted: a failed runner or other CI infrastructure. In a fresh ${reasonFile} (at most 30 minutes old, ` +
+      `written after the last counted restart) put one line "infra: <signature> job <id>" (or "pipeline <id>") per restart, ` +
+      `then restart each id alone, as the only command; each id once, at most ${lim.infraMax} per window. The signature is a ` +
+      `failure_reason (${[...INFRA_REASONS].join(', ')}) or the quoted log line of a broken runner, never script_failure.`;
 
     if (n >= lim.hardCap) {
       const frees = new Date(times[n - lim.hardCap] + windowMs).toISOString();

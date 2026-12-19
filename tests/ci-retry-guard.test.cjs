@@ -191,7 +191,8 @@ test('19:25: three jobs of a broken runner, each restarted once with an infra no
   const r = guard(bash(cwd, 'glab ci retry 14'));
   assert.match(reason(r), /hard cap/);
   assert.match(reason(r), /infra: <signature> job <id>/);
-  assert.match(reason(r), /Once per id, at most 6 per window/);
+  assert.match(reason(r), /written after the last counted restart/);
+  assert.match(reason(r), /each id once, at most 6 per window/);
 });
 
 test('the same job a second time, a script_failure note and a note naming another id are counted as before', () => {
@@ -233,7 +234,26 @@ test('a stale or already used note does not make a restart uncounted', () => {
   assert.equal(isDeny(guard(bash(cwd, 'glab ci retry 1'))), true);
   fs.utimesSync(reasonOf(cwd), new Date(), new Date());
   assert.equal(isDeny(guard(bash(cwd, 'glab ci retry 1'))), false);
-  assert.equal(isDeny(guard(bash(cwd, 'glab ci retry 2'))), true, 'written before the last restart');
+  writeLedger(cwd, [3, 2, 0]);
+  const before = new Date(Date.now() - 60000);
+  fs.utimesSync(reasonOf(cwd), before, before);
+  assert.equal(isDeny(guard(bash(cwd, 'glab ci retry 2'))), true, 'written before the last counted restart');
+});
+
+test('one note with three infra lines covers three restarts at the cap, each id once', () => {
+  const cwd = tmpProject(ON);
+  writeLedger(cwd, [3, 2, 1]);
+  fs.writeFileSync(reasonOf(cwd), [11, 12, 13].map((id) => note(id)).join('\n') + '\n');
+  for (const id of [11, 12, 13]) assert.equal(isDeny(guard(bash(cwd, `glab ci retry ${id}`))), false, String(id));
+  assert.equal(isDeny(guard(bash(cwd, 'glab ci retry 14'))), true, 'not in the note');
+  assert.equal(isDeny(guard(bash(cwd, 'glab ci retry 11'))), true, 'already exempted');
+  assert.equal(infra(cwd).length, 3);
+  assert.equal(counted(cwd), 3);
+  const free = tmpProject(ON);
+  assert.equal(restart(free, bash(free, 'glab ci retry 11'), note(11)), true);
+  assert.equal(isDeny(guard(bash(free, 'glab ci retry 11'))), false, 'the free restart');
+  assert.equal(infra(free).length, 1);
+  assert.equal(counted(free), 1);
 });
 
 test('pipeline retry by API, gh rerun and MCP tools take the id they restart', () => {

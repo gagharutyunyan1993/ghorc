@@ -690,8 +690,9 @@ counts); one command line with several restarts counts once.
 
 **Infrastructure failures are not counted.** A restart passes and is recorded with `infra: true` (also `kind: "infra"`,
 the `signature`, the `target` and the `id`), outside `n`, even at the hard cap, when all of this holds:
-- the reason file is fresh (modified within the last 30 minutes and after the last recorded restart) and has a line
-  `infra: <signature> job <id>` or `infra: <signature> pipeline <id>`;
+- the reason file is fresh (modified within the last 30 minutes and after the last counted restart) and has one line
+  `infra: <signature> job <id>` or `infra: <signature> pipeline <id>` per restart, so one note covers several; each id
+  is exempt once, at most `ciRetry.infraMax` per window;
 - the signature is a GitLab `failure_reason` (`runner_system_failure`, `scheduler_failure`, `stuck_or_timeout_failure`,
   `api_failure`, `data_integrity_failure`, `runner_unsupported`) or a quoted job log line holding
   `Cannot connect to the Docker daemon`, `error during connect`,
