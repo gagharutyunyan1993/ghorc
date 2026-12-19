@@ -21,6 +21,7 @@ pub mod host;
 mod ladder;
 pub mod limit;
 pub mod logs;
+pub(crate) mod migrate;
 pub mod notice;
 pub mod nudge;
 mod orders;

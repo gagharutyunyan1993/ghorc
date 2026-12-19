@@ -32,7 +32,7 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// A service whose log ends with its start line this young is still starting, not dead.
 const STARTING_MS: u64 = 60 * 1000;
 const CHECK_EVERY: &str = "PT5M";
-const USAGE: &str = "usage: ghorc install|uninstall|doctor [--prefix NAME] [--home DIR] [--pipe NAME] [--alarm-cmd JSON_ARRAY]\n  doctor [--alarm]; uninstall [--force]; install [--herdr PATH]; --prefix names the tasks <NAME>-daemon, <NAME>-check\n  and <NAME>-window (default ghorc); another prefix than ghorc needs --home, --pipe and --alarm-cmd";
+const USAGE: &str = "usage: ghorc install|uninstall|doctor [--prefix NAME] [--home DIR] [--pipe NAME] [--alarm-cmd JSON_ARRAY]\n  doctor [--alarm]; uninstall [--force]; install [--herdr PATH] [--migrate-from OLD_HOME]; --prefix names the tasks <NAME>-daemon, <NAME>-check\n  and <NAME>-window (default ghorc); another prefix than ghorc needs --home, --pipe and --alarm-cmd";
 /// Tests only: `install` takes a program outside Program Files. An argument, never a variable:
 /// the environment of a task of the owner cannot turn it on, and only another prefix than
 /// `ghorc` takes it.
@@ -57,7 +57,7 @@ pub fn main(args: &[String]) -> i32 {
         return 1;
     }
     let (mut prefix, mut alarm, mut force) = ("ghorc".to_string(), false, false);
-    let (mut anywhere, mut herdr) = (false, None);
+    let (mut anywhere, mut herdr, mut from) = (false, None, None);
     let (mut passed, mut it) = (Vec::new(), rest.iter());
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -65,6 +65,9 @@ pub fn main(args: &[String]) -> i32 {
             "--force" if verb == "uninstall" => force = true,
             TEST_EXE_ANYWHERE if verb == "install" => anywhere = true,
             "--herdr" if verb == "install" => herdr = Some(it.next().cloned().unwrap_or_default()),
+            "--migrate-from" if verb == "install" => {
+                from = Some(it.next().cloned().unwrap_or_default());
+            }
             "--prefix" => prefix = it.next().cloned().unwrap_or_default(),
             _ => passed.push(a.clone()),
         }
@@ -75,7 +78,15 @@ pub fn main(args: &[String]) -> i32 {
         return 2;
     };
     let result = match verb.as_str() {
-        "install" => install(&prefix, &passed, &o, anywhere, herdr.as_deref()).inspect(|()| {
+        "install" => install(
+            &prefix,
+            &passed,
+            &o,
+            anywhere,
+            herdr.as_deref(),
+            from.as_deref(),
+        )
+        .inspect(|()| {
             if let Some(warning) = no_alarm_warning(&o) {
                 eprintln!("ghorc install: {warning}");
             }
@@ -347,6 +358,7 @@ fn install(
     o: &ServerOptions,
     anywhere: bool,
     herdr: Option<&str>,
+    from: Option<&str>,
 ) -> Result<(), String> {
     check_prefix(prefix, passed, anywhere)?;
     let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
@@ -373,6 +385,10 @@ fn install(
         return Err(format!("{} is not beside this program", exe.display()));
     }
     make_home(o)?;
+    // Before the tasks are registered: the service does not start on a half-filled directory.
+    if let Some(from) = from {
+        crate::daemon::migrate::run(Path::new(from), &o.home)?;
+    }
     match prefix {
         "ghorc" => copy_herdr(herdr).unwrap_or_else(|e| {
             eprintln!("ghorc install: warning: no copy of herdr ({e}): the service will raise herdr_unverified")
@@ -414,7 +430,28 @@ fn install(
             app.display()
         );
     }
+    if let Some(from) = from {
+        println!(
+            "{}",
+            hooks_line(Path::new(from), &exe.with_file_name("ghorc.exe"))
+        );
+    }
     Ok(())
+}
+
+/// What the owner changes in the hooks after a migration: the path of the old program (the
+/// installer of 2.1 put it beside the old state directory) for the new one, as JSON writes them.
+fn hooks_line(from: &Path, new: &Path) -> String {
+    let old = from
+        .parent()
+        .unwrap_or(from)
+        .join(r"Programs\ghorc-app\ghorc.exe");
+    let json = |p: &Path| p.display().to_string().replace('\\', r"\\");
+    format!(
+        "hooks: in %USERPROFILE%\\.claude\\settings.json replace {} with {} in every hook (ghorc does not change the file)",
+        json(&old),
+        json(new)
+    )
 }
 
 /// The program of a task and its arguments, as `register` wrote them.
