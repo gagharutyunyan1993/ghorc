@@ -423,6 +423,14 @@ fn a_receipt_is_written_by_the_service_and_read_without_the_pipe() {
     assert_eq!(code(&broken), 2, "{}", err(&broken));
     let list = svc.ghorc(&["receipts", "--project", "vids", "--home", &home]);
     assert_eq!(code(&list), 2);
+    // Nor is a policy written by hand that `policy set` would refuse.
+    for never in [json!([]), json!([r"src\money"])] {
+        let hand = json!({"project": "vids", "never": never, "received_ms": 1, "client": "c"});
+        std::fs::write(&policy, hand.to_string()).unwrap();
+        let got = svc.check(&repo, sha, &[]);
+        assert_eq!(code(&got), 2, "{never}: {}", err(&got));
+        assert!(err(&got).contains("never:"), "{}", err(&got));
+    }
     std::fs::write(&policy, b"not json").unwrap();
     let broken = svc.check(&repo, sha, &[]);
     assert_eq!(code(&broken), 2, "{}", err(&broken));
@@ -513,6 +521,35 @@ fn what_the_change_touches_decides_whether_a_receipt_counts() {
         "{}",
         err(&no_ref)
     );
+}
+
+/// A submodule bump lists only the submodule, so no glob sees the files changed inside it.
+#[test]
+fn a_changed_submodule_is_never_counted() {
+    let svc = Svc::start("rcpt-submodule");
+    let repo = Repo::new("rcpt-submodule");
+    assert_eq!(code(&svc.set_policy(&["*.sql"])), 0);
+    // Any commit stands for the one of the submodule; its folder is not checked out.
+    let pin = |to: &str| {
+        std::fs::create_dir_all(repo.dir.join("vendor/db")).unwrap();
+        let entry = format!("160000,{to},vendor/db");
+        git(&repo.dir, &["update-index", "--add", "--cacheinfo", &entry]);
+        git(&repo.dir, &["commit", "-q", "-m", "pin"]);
+        git(&repo.dir, &["rev-parse", "HEAD"])
+    };
+    let refused = |sha: &str| {
+        assert_eq!(code(&svc.put(sha, "passed")), 0);
+        let got = svc.check(&repo, sha, &[]);
+        assert_eq!(code(&got), 1, "{}", err(&got));
+        let why = "a submodule changed: vendor/db";
+        assert!(err(&got).contains(why), "{}", err(&got));
+    };
+    let first = repo.sha.clone();
+    refused(&pin(&first));
+    git(&repo.dir, &["checkout", "-q", "main"]);
+    let pinned = pin(&first);
+    git(&repo.dir, &["checkout", "-q", "-b", "bumped"]);
+    refused(&pin(&pinned));
 }
 
 /// What a checkout may carry to have git run a program: none of it runs, and a `git.exe` of

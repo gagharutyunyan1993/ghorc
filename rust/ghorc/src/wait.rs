@@ -48,9 +48,10 @@ pub fn exit_of(outcome: &Outcome) -> i32 {
     match outcome {
         Outcome::Succeeded => exit::OK,
         // Windows codes are 32 bits. A shell that keeps 8 of them must not see a 0, and a code
-        // of the program must not read as one of this command's own.
+        // of the program must not read as one of this command's own: both are judged on the
+        // low byte.
         Outcome::Failed { exit_code } => match *exit_code as i32 {
-            n if n & 0xff == 0 || OWN_CODES.contains(&n) => exit::FAILED,
+            n if n & 0xff == 0 || OWN_CODES.contains(&(n & 0xff)) => exit::FAILED,
             n => n,
         },
         Outcome::StartFailed { .. } => code::START_FAILED,
@@ -203,6 +204,8 @@ mod tests {
         assert_eq!(failed(3), 3);
         assert_eq!(failed(0xC000_0005), 0xC000_0005_u32 as i32);
         assert_eq!(failed(256), 1);
+        // 380 is 124 (`timed_out`) to a shell that keeps the low byte.
+        assert_eq!(failed(380), 1);
         for own in [75, 120, 121, 122, 123, 124, 125] {
             assert_eq!(failed(own), 1, "{own}");
         }

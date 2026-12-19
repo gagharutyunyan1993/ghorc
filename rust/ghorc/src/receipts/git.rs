@@ -20,12 +20,17 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 const OUTPUT_MAX: usize = 8 << 20;
 /// A history with more merge bases than this is not judged.
 const BASES_MAX: usize = 8;
+/// The mode of a gitlink in a tree.
+const GITLINK: &str = "160000";
 
 /// Paths relative to the root of the repository, in the order of their names.
 #[derive(Debug, PartialEq)]
 pub struct Changes {
     /// Changed between a merge base and the commit; empty: the commit is in the base.
     pub own: Vec<String>,
+    /// Those of `own` that are a submodule (a gitlink) before or after: what changed inside one
+    /// is not listed here.
+    pub submodules: Vec<String>,
     /// Changed between a merge base and the base.
     pub base: Vec<String>,
 }
@@ -162,13 +167,19 @@ impl Git {
         Ok(hex)
     }
 
-    /// The files that differ between two commits; a rename is both of its names.
-    fn changed(&self, from: &str, to: &str, into: &mut BTreeSet<String>) -> Result<(), String> {
+    /// The files that differ between two commits; a rename is both of its names. Those that are
+    /// a gitlink on either side go into `links` too.
+    fn changed(
+        &self,
+        from: &str,
+        to: &str,
+        into: &mut BTreeSet<String>,
+        links: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
         let args = [
             "diff-tree",
             "-r",
             "-z",
-            "--name-only",
             "--no-renames",
             "--no-ext-diff",
             "--no-textconv",
@@ -181,8 +192,18 @@ impl Git {
         if said.code != 0 {
             return Err(format!("git diff-tree: {}", said.err));
         }
-        for name in said.out.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+        // `:<mode> <mode> <object> <object> <status>` and the name, each ended by a zero.
+        let mut fields = said.out.split(|&b| b == 0).filter(|n| !n.is_empty());
+        while let Some(meta) = fields.next() {
+            let meta = std::str::from_utf8(meta).ok();
+            let modes = meta.and_then(|m| m.strip_prefix(':'));
+            let (Some(modes), Some(name)) = (modes, fields.next()) else {
+                return Err("git diff-tree: an answer that cannot be read".into());
+            };
             let name = std::str::from_utf8(name).map_err(|_| "a file name that is not UTF-8")?;
+            if modes.split(' ').take(2).any(|mode| mode == GITLINK) {
+                links.insert(name.to_string());
+            }
             into.insert(name.to_string());
         }
         Ok(())
@@ -246,12 +267,15 @@ pub fn changes(repo: &Path, sha: &str, base: &str) -> Result<Changes, String> {
         return Err(format!("over {BASES_MAX} merge bases"));
     }
     let (mut own, mut of_base) = (BTreeSet::new(), BTreeSet::new());
+    let (mut links, mut of_base_links) = (BTreeSet::new(), BTreeSet::new());
     for from in bases {
-        git.changed(from, &sha, &mut own)?;
-        git.changed(from, &base, &mut of_base)?;
+        git.changed(from, &sha, &mut own, &mut links)?;
+        // A gitlink of the base is in `of_base` as every path is.
+        git.changed(from, &base, &mut of_base, &mut of_base_links)?;
     }
     Ok(Changes {
         own: own.into_iter().collect(),
+        submodules: links.into_iter().collect(),
         base: of_base.into_iter().collect(),
     })
 }

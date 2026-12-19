@@ -12,8 +12,11 @@
 - Receipt policy: `ghorc receipt policy set|show` keeps in the service, not in the branch, the globs of the files a
   receipt never covers. A receipt does not count without a policy, when the commit touches such a file or a file the
   base changed too, when it changes nothing against the base, or without `--tests-from-diff`.
+- A receipt does not count for a commit that changes a submodule: the files inside it cannot be held against the
+  globs.
+- A policy file whose globs `policy set` would refuse (none, `\`, `..`, too many or too long) is exit 2, not a policy.
 - `ghorc submit --wait`: waits for the attempt and exits with its exit code (fixed codes 120-125 for the other ends;
-  a failed program's own 75 or 120-125 is reported as 1).
+  a failed program's nonzero code whose low byte is 0, 75 or 120-125 is reported as 1).
 - Heavy places: a check before a merge takes `priority: 10`, background work 0 (engine guide 3).
 
 ### Fixed

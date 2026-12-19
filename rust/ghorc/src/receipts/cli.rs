@@ -301,6 +301,10 @@ fn not_covered(never: &[String], changes: &git::Changes) -> Option<String> {
     if changes.own.is_empty() {
         return Some("the commit changes nothing against the base".into());
     }
+    // The files inside a submodule cannot be held against the globs.
+    if let Some(path) = changes.submodules.first() {
+        return Some(format!("a submodule changed: {path}"));
+    }
     if let Some((path, glob)) = policy::first_match(never, &changes.own) {
         return Some(format!("{path} matches the never glob {glob}"));
     }

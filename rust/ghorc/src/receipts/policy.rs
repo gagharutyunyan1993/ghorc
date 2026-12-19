@@ -142,6 +142,8 @@ pub fn load(home: &Path, project: &str) -> Result<Option<Policy>, String> {
     if policy.project != project {
         return Err(format!("{} is of another project", path.display()));
     }
+    // Written by hand, it may be one `policy set` refuses: a list that would never match.
+    check_globs(&policy.never).map_err(|why| format!("{}: {why}", path.display()))?;
     Ok(Some(policy))
 }
 
