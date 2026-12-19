@@ -1,5 +1,32 @@
 # Changelog
 
+## 2.4.0
+
+### Added
+- The stage engine acts (protocol 4.16, engine guide 12). With limit `flow` 2, project mode `act` and item driver
+  `controller`, a start writes the step `intended`, then submits `flow:<key>` from the approved formula, with no
+  shell; the key `item:stage:SHA:attempt` is never run twice, also across a restart. `ghorc config set flow 2`
+  allows it; `ghorc flow mode P act` asks for it.
+- Retries with backoff, `once`, `on_fail`, `gate: main_green` (a queued run of a gated command, a retry too, is
+  cancelled while main is red, with no retry spent), and `on_main_red` run once per red head.
+- The subscription limit is a state: flow runs that use claude wait in the queue, the item waits
+  `subscription_limit`.
+- Storm and quarantine for flow actions (`<project>/flow:<item>:<stage>`), and a brake: more than 12 flow starts of a
+  project in 10 min pause it, alert `flow_storm`; `ghorc flow resume P` lifts it.
+- Claims with a generation: a `claim` stage keeps one pool run per waiting item, and hands the oldest ready item to a
+  run when it starts, in the same write as `starting` (`GHORC_CLAIM` names the claim file). A worker session takes
+  one with `ghorc flow claim P` and reports with `ghorc flow done P ITEM --generation N --outcome W [--head-sha S]`;
+  a second worker gets `conflict`, a result of an old generation `stale_generation`. Claims expire (the run's
+  timeout; a session 30 min after its last heartbeat); `ghorc flow release P ITEM` frees one.
+- `needs_push`: the move waits until the probe sees the named head on the branch; 15 min without it is `not_pushed`.
+- Rollback in three steps (item `driver lead`, project `mode shadow`, machine `flow 0`): a running step lives on, and
+  its result moves nothing (step `void`).
+
+### Changed
+- `flow` limit range 0-2 (was 0-1).
+- The hook and the CLI keep `flow resume|release` for the lead and the owner's console; `flow claim|done` are open to
+  a worker session.
+
 ## 2.3.3 - 2026-12-19
 
 ### Added

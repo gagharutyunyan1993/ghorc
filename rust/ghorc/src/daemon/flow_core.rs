@@ -57,11 +57,16 @@ pub(super) struct FlowState {
     pruned_ms: u64,
     /// The folder of the result files; `None`: `flow` in the home of the service.
     pub(super) result_dir: Option<PathBuf>,
+    /// The item being decided is acted on: its journal lines are of `act`.
+    acting: bool,
 }
 
 /// A wait shows as `held` when the stage time does not run during it.
 fn holds_time(reason: &str) -> bool {
-    matches!(reason, "main_red" | "subscription_limit")
+    matches!(
+        reason,
+        "main_red" | "subscription_limit" | "storm" | "flow_storm"
+    )
 }
 
 fn cut(text: &str, max: usize) -> String {
@@ -90,7 +95,8 @@ impl<S: Store, E: Executor> Core<S, E> {
     /// One pass of the flow: at most once in `PASS_MS`, sooner when an event came.
     pub fn run_flow(&mut self, now: u64) -> Result<()> {
         if self.opts.flow == 0 {
-            return Ok(());
+            // Off: nothing is decided or started; a step that ran is closed, moving nothing.
+            return self.flow_off(now);
         }
         let cursor = self.store.holds()?.flow.cursor.unwrap_or(0);
         let fresh = self.store.latest_seq()? > cursor;
@@ -126,14 +132,19 @@ impl<S: Store, E: Executor> Core<S, E> {
             {
                 self.start_probes(now, &project, root, f)?;
             }
-            self.pass_items(now, &project, ready.map(|(_, f)| f))?;
+            let f = ready.as_ref().map(|(_, f)| f.clone());
+            self.judge_steps(now, &project, f.as_ref())?;
+            self.pass_items(now, &project, f.clone())?;
+            if let Some(f) = &f {
+                self.fill_pools(now, &project, f)?;
+            }
         }
         self.prune_flow(now)
     }
 
     /// The formula of `project` with its root, when it may act: read without fault, approved as
     /// it is and not found changed since. The programs are hashed where a run starts.
-    fn flow_ready(&self, project: &str) -> Result<Option<(PathBuf, Formula)>> {
+    pub(super) fn flow_ready(&self, project: &str) -> Result<Option<(PathBuf, Formula)>> {
         let Some((root, f)) = self.flow_of(project) else {
             return Ok(None);
         };
@@ -153,9 +164,9 @@ impl<S: Store, E: Executor> Core<S, E> {
         Ok((row.and_then(|p| p.flow_mode)).unwrap_or_else(|| SHADOW.into()))
     }
 
-    /// One line of the journal. In 2.3.0 every line is of the shadow: nothing was done.
+    /// One line of the journal, of `act` while the item decided is acted on.
     #[allow(clippy::too_many_arguments)]
-    fn journal(
+    pub(super) fn journal(
         &mut self,
         now: u64,
         project: &str,
@@ -165,6 +176,38 @@ impl<S: Store, E: Executor> Core<S, E> {
         cause: &str,
         text: &str,
     ) -> Result<()> {
+        self.journal_line(now, project, item, (from, to), cause, text, false)
+    }
+
+    /// A line of something done in the world: an action started, a claim handed out.
+    pub(super) fn journal_done(
+        &mut self,
+        now: u64,
+        project: &str,
+        item: &str,
+        stage: &str,
+        cause: &str,
+        text: &str,
+    ) -> Result<()> {
+        self.journal_line(now, project, item, (stage, stage), cause, text, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn journal_line(
+        &mut self,
+        now: u64,
+        project: &str,
+        item: &str,
+        (from, to): (&str, &str),
+        cause: &str,
+        text: &str,
+        applied: bool,
+    ) -> Result<()> {
+        let mode = if applied || self.flow.acting {
+            "act"
+        } else {
+            SHADOW
+        };
         self.store.atomic(|s| {
             let seq = s.next_order()?;
             s.put_flow_line(&JournalRow {
@@ -175,8 +218,8 @@ impl<S: Store, E: Executor> Core<S, E> {
                 from: from.to_string(),
                 to: to.to_string(),
                 cause: cut(cause, TEXT_MAX),
-                mode: SHADOW.into(),
-                applied: false,
+                mode: mode.into(),
+                applied,
                 text: cut(text, TEXT_MAX),
             })
         })
@@ -359,7 +402,21 @@ impl<S: Store, E: Executor> Core<S, E> {
             && fails >= RED_FAILS
         {
             let key = format!("{project}|main:{sha}");
-            if self.store.flow_step(&key)?.is_none() {
+            if self.store.flow_step(&key)?.is_none() && self.project_acts(project)? {
+                // Act: the command of the project starts, once on this head (its key).
+                let mut step = StepRow {
+                    key: key.clone(),
+                    project: project.to_string(),
+                    item: None,
+                    command: cmd.to_string(),
+                    run_id: Some(run_id_of(&key)),
+                    state: INTENDED.into(),
+                    at_ms: now,
+                    ..StepRow::default()
+                };
+                self.store.atomic(|s| s.put_flow_step(&step))?;
+                self.submit_main(now, project, sha, &mut step)?;
+            } else if self.store.flow_step(&key)?.is_none() {
                 let step = StepRow {
                     key: key.clone(),
                     project: project.to_string(),
@@ -399,12 +456,12 @@ impl<S: Store, E: Executor> Core<S, E> {
 
     // ------------------------------------------------------------ probes
 
-    fn result_dir(&self) -> PathBuf {
+    pub(super) fn result_dir(&self) -> PathBuf {
         (self.flow.result_dir.clone()).unwrap_or_else(|| Path::new(&self.opts.home).join("flow"))
     }
 
     /// The result file of a run: in the home of the service, one per run id.
-    fn result_file(&self, run_id: &str) -> PathBuf {
+    pub(super) fn result_file(&self, run_id: &str) -> PathBuf {
         let hash = super::allow::sha256(run_id.as_bytes()).unwrap_or_default();
         self.result_dir()
             .join(format!("{}.json", &hash[..hash.len().min(32)]))
@@ -742,6 +799,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             Some("drain")
         } else if ready.is_none() {
             Some("formula_changed")
+        } else if self.flow_paused(project)? {
+            Some("flow_storm")
         } else {
             None
         };
@@ -761,6 +820,8 @@ impl<S: Store, E: Executor> Core<S, E> {
                 if !open(&item.state) || item.wait_reason.as_deref() == Some("cancelled") {
                     break;
                 }
+                let act = self.item_acts(&item)?;
+                self.flow.acting = act;
                 let decision = match &formula {
                     None => Decision::Wait("formula_changed"),
                     Some(f) => {
@@ -773,6 +834,23 @@ impl<S: Store, E: Executor> Core<S, E> {
                         });
                         let ci = on_head.and_then(|h| h.ci.clone());
                         let step = self.store.flow_step(&step_key(project, &item))?;
+                        // The step runs while the limit of the subscription stands: its run waits
+                        // in the queue for the reset, and the item is held, its time stopped.
+                        let in_flight = step
+                            .as_ref()
+                            .filter(|s| matches!(s.state.as_str(), INTENDED | SUBMITTED));
+                        let uses = in_flight
+                            .and_then(|s| f.command(&s.command))
+                            .is_some_and(|c| c.uses_claude);
+                        let queued_for_limit = match in_flight.and_then(|s| s.run_id.as_deref()) {
+                            Some(id) => (self.store.run(project, id)?).is_some_and(|r| {
+                                r.rec.state == RunState::Queued
+                                    && r.rec.wait_reason == Some(WaitReason::SubscriptionLimit)
+                            }),
+                            None => false,
+                        };
+                        let step_limited = queued_for_limit || (limit && uses);
+                        let storm = act && self.item_stormy(&item, now)?;
                         decide(&Input {
                             formula: f,
                             item: &item,
@@ -783,11 +861,16 @@ impl<S: Store, E: Executor> Core<S, E> {
                             off,
                             main_red,
                             limit,
+                            act,
+                            step_limited,
+                            storm,
                             now,
                         })
                     }
                 };
-                if !self.apply(now, project, item, decision)? {
+                let more = self.apply(now, project, item, decision);
+                self.flow.acting = false;
+                if !more? {
                     break;
                 }
             }
@@ -875,6 +958,14 @@ impl<S: Store, E: Executor> Core<S, E> {
                 self.journal(now, project, &name, &from, &to, &cause, &text)?;
                 to != NEEDS_DECISION
             }
+            Decision::Again => {
+                unhold(&mut item);
+                item.attempt += 1;
+                (item.state, item.wait_reason) = (ACTIVE.into(), None);
+                let text = format!("attempt {}, the last never ran", item.attempt);
+                self.journal(now, project, &name, &from, &from, "again", &text)?;
+                true
+            }
             Decision::Retry { spend } => {
                 unhold(&mut item);
                 item.attempt += 1;
@@ -919,9 +1010,15 @@ impl<S: Store, E: Executor> Core<S, E> {
                     self.store.atomic(|s| s.put_flow_item(&item))?;
                     return Ok(false);
                 }
+                if self.flow.acting {
+                    let claim = (self.flow_of(project))
+                        .and_then(|(_, f)| f.stage(&item.stage).map(|s| s.claim))
+                        .unwrap_or(false);
+                    return self.act_start(now, project, item, &command, claim);
+                }
                 (item.state, item.wait_reason) = (ACTIVE.into(), None);
                 let key = step_key(project, &item);
-                // 2.3.0 never starts an action: the step says what would have started.
+                // In the shadow no action starts: the step says what would have started.
                 let step = StepRow {
                     key: key.clone(),
                     project: project.to_string(),
@@ -1243,8 +1340,9 @@ impl<S: Store, E: Executor> Core<S, E> {
             let mode = a.mode.as_deref().ok_or_else(|| need("mode"))?;
             match mode {
                 "shadow" => {}
+                "act" if self.opts.flow >= 2 => {}
                 "act" => {
-                    let why = "act needs the limit flow 2, which this version has not: the flow \
+                    let why = "act needs the limit flow 2 (ghorc config set flow 2): the flow \
                                stays in the shadow";
                     return Err(invalid(why, "mode"));
                 }
@@ -1255,6 +1353,9 @@ impl<S: Store, E: Executor> Core<S, E> {
             self.store.atomic(|s| s.put_project(&row))?;
             self.journal(now, p, "", "", "", "owner", &format!("mode {mode}"))?;
             return Ok(json!({ "project": p, "mode": mode }));
+        }
+        if matches!(a.op.as_str(), "resume" | "release" | "claim" | "done") {
+            return self.flow_act_edit(now, &a);
         }
         let name = a.item.as_deref().ok_or_else(|| need("item"))?;
         let Some((_, f)) = self.flow_of(p).map(|(r, f)| (r, f.clone())) else {
@@ -1322,11 +1423,14 @@ impl<S: Store, E: Executor> Core<S, E> {
                 self.journal(now, p, name, &stage, &stage, "owner", &text)?;
                 to_value(&self.item_info(&row))
             }
-            _ => Err(invalid("op is add, set, driver or mode", "op")),
+            _ => Err(invalid(
+                "op is add, set, driver, mode, resume, release, claim or done",
+                "op",
+            )),
         }
     }
 
-    fn item_or_404(&self, project: &str, item: &str) -> Reply<ItemRow> {
+    pub(super) fn item_or_404(&self, project: &str, item: &str) -> Reply<ItemRow> {
         self.store
             .flow_item(&item_id(project, item))?
             .ok_or_else(|| {

@@ -47,6 +47,9 @@ fn on<'a>(f: &'a Formula, item: &'a ItemRow) -> Input<'a> {
         main_red: false,
         limit: false,
         now: NOW,
+        act: false,
+        step_limited: false,
+        storm: false,
     }
 }
 

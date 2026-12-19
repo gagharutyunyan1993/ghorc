@@ -997,6 +997,7 @@ fn writes_need_atomic<S: Store>(make: Make<S>) {
         pin: None,
         report: false,
         result_file: None,
+        claim_file: None,
     };
     let ev = Event {
         seq: 1,
@@ -1573,7 +1574,7 @@ fn a_refused_write_changes_nothing<S: Store>(make: Make<S>) {
         (json!({"min_free_memory_mib": 1}), "min_free_memory_mib"),
         (json!({"slots": 8, "slotz": 1}), "args"),
         (json!({"slots": -1}), "args"),
-        (json!({"flow": 2}), "flow"),
+        (json!({"flow": 3}), "flow"),
     ] {
         let r = call(&mut c, 1, "set_limits", args.clone());
         assert_eq!(r["error"]["code"], "invalid_request", "{args}: {r}");

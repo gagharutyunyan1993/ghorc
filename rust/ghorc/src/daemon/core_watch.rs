@@ -476,6 +476,18 @@ impl<S: Store, E: Executor> Core<S, E> {
             let w = of_project(SessionQuarantined, name, project, message, q.since_ms);
             out.push(w);
         }
+        for (project, since) in &holds.flow.paused {
+            let message = format!(
+                "the flow of {project} started more than 12 actions in 10 minutes: it is paused until `ghorc flow resume {project}`"
+            );
+            out.push(of_project(
+                FlowStorm,
+                project,
+                Some(project),
+                message,
+                *since,
+            ));
+        }
         for (project, idle) in &holds.idle_starts {
             let Some(since) = idle.since_ms else {
                 continue;

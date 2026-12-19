@@ -1003,7 +1003,7 @@ pub struct StepRow {
     pub command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
-    /// `intended`, `submitted`, `finished` or `would`.
+    /// `intended`, `submitted`, `finished`, `would` or `void`.
     pub state: String,
     /// The word of the outcome of the run, or `no_result`, `refused`, `not_listed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1012,12 +1012,26 @@ pub struct StepRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
     pub at_ms: u64,
+    /// The head the result says was pushed (a stage with `needs_push`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    /// The generation of the claim the step was taken with (2.3.1): a result of another one
+    /// moves nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    /// Who holds the claim of the step: `run:<run_id>` or `session:<id>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
 }
 
 pub(super) const INTENDED: &str = "intended";
 pub(super) const SUBMITTED: &str = "submitted";
 pub(super) const FINISHED: &str = "finished";
 pub(super) const WOULD: &str = "would";
+/// A step that ran while the item was acted on, and ended after the flow stepped back to the
+/// shadow (`driver lead`, `mode shadow`, the limit 0): its result is in the journal and moves
+/// nothing.
+pub(super) const VOID: &str = "void";
 
 /// One decision of the flow.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

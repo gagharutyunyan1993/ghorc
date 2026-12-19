@@ -199,6 +199,10 @@ pub struct RunRow {
     /// service, given to the process as `GHORC_RESULT`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_file: Option<String>,
+    /// A worker of a pool of a flow: the file of the claim it was handed at its start, given to
+    /// the process as `GHORC_CLAIM` (protocol 4.16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_file: Option<String>,
 }
 
 /// What is remembered about a key forever (section 5.3): its fingerprint, and whether it was
@@ -1033,6 +1037,7 @@ pub trait Store: Sized {
                 pin: None,
                 report: false,
                 result_file: None,
+                claim_file: None,
             };
             s.put_run(&row)?;
             Ok(Submit::Created)

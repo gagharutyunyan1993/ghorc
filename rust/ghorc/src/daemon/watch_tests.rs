@@ -202,6 +202,7 @@ fn add(c: &mut Tested, now: u64, item: &str, stage: Option<&str>) {
         state: None,
         driver: None,
         mode: None,
+        ..FlowEditArgs::default()
     };
     c.flow_edit(now, a).unwrap();
 }
@@ -222,6 +223,7 @@ fn a_step_nothing_moves_for_10_min_is_a_stalled_flow() {
         outcome: None,
         result: None,
         at_ms: T0,
+        ..Default::default()
     };
     c.store.atomic(|s| s.put_flow_step(&step)).unwrap();
     pass(&mut c, T0 + 10 * MIN - SEC);
@@ -566,6 +568,7 @@ fn would(c: &mut Tested, item: &str, at: u64) {
         outcome: None,
         result: None,
         at_ms: at,
+        ..Default::default()
     };
     c.store.atomic(|s| s.put_flow_step(&step)).unwrap();
 }

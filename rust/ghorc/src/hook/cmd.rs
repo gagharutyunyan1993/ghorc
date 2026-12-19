@@ -1796,7 +1796,7 @@ pub(crate) static AGENT_START: LazyLock<Vec<Gated>> = LazyLock::new(|| {
         ("wtcli", format!(r"{wtcli}(?:new-tab|send-keys|kill-pane)\b")),
         ("wt", format!(r"{wt}(?:new-tab|nt|split-pane|sp)\b")),
         ("warp", r"^.*\bwarp(?:preview)?:\/\/".to_string()),
-        ("ghorc", format!(r"{ghorc}(?:submit|cancel|drain|daemon|expect|set_screen|clear|config\s+(?:--json\s+)*set|wake|wake_done|order_run|order\s+run|orders_approve|orders\s+approve|alarm_test|alarm\s+test|ack|flow_edit|flow\s+(?:add|set|driver|mode)|fact\s+--|reports(?:\s+\S+)*\s+--(?:take|args))\b")),
+        ("ghorc", format!(r"{ghorc}(?:submit|cancel|drain|daemon|expect|set_screen|clear|config\s+(?:--json\s+)*set|wake|wake_done|order_run|order\s+run|orders_approve|orders\s+approve|alarm_test|alarm\s+test|ack|flow_edit|flow\s+(?:add|set|driver|mode|resume|release)|fact\s+--|reports(?:\s+\S+)*\s+--(?:take|args))\b")),
     ]
     .into_iter()
     .map(|(word, src)| Gated { gate: Gate::word(word), src, re: Default::default() })
@@ -1814,7 +1814,7 @@ pub(crate) static CLEAR: LazyLock<Gated> = LazyLock::new(|| Gated {
 /// (protocol 4.14, 4.5, 4.16, 4.18).
 pub(crate) static ORDERS_APPROVE: LazyLock<Gated> = LazyLock::new(|| {
     let src = format!(
-        r"{}(?:orders_approve|orders\s+approve|alarm_test|alarm\s+test|ack|flow_edit|flow\s+(?:add|set|driver|mode))\b",
+        r"{}(?:orders_approve|orders\s+approve|alarm_test|alarm\s+test|ack|flow_edit|flow\s+(?:add|set|driver|mode|resume|release))\b",
         prog("ghorc")
     );
     Gated {

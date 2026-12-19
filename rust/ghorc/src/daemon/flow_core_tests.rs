@@ -131,6 +131,7 @@ fn add<S: Store>(c: &mut Tested<S>, now: u64, item: &str, stage: Option<&str>) {
         state: None,
         driver: None,
         mode: None,
+        ..FlowEditArgs::default()
     };
     c.flow_edit(now, a).unwrap();
 }
@@ -676,6 +677,7 @@ fn the_diff_says_what_the_lead_did_after_each_would() {
         state: None,
         driver: None,
         mode: None,
+        ..FlowEditArgs::default()
     };
     c.flow_edit(T0 + 40 * MIN, a).unwrap();
     let diff = view(&mut c, T0 + 41 * MIN, "diff", None);
@@ -874,6 +876,7 @@ fn the_edits_of_the_flow_are_checked_and_journaled() {
         state: None,
         driver: None,
         mode: None,
+        ..FlowEditArgs::default()
     };
     c.flow_edit(T0, edit("add")).unwrap();
     assert_eq!(
@@ -952,7 +955,7 @@ fn the_edits_of_the_flow_are_checked_and_journaled() {
     c.run_flow(T0 + MIN).unwrap();
     assert!(runs(&c).is_empty());
     let (lo, hi) = crate::daemon::core::limit_range("flow", 1, 1);
-    assert_eq!((lo, hi), (0, 1), "no act yet");
+    assert_eq!((lo, hi), (0, 2), "2 is act");
     done(&dir);
 }
 

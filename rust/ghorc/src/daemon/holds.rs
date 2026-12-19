@@ -90,6 +90,12 @@ pub struct FlowHolds {
     pub cursor: Option<u64>,
     /// By project: the main branch is red.
     pub main_red: std::collections::BTreeMap<String, MainRed>,
+    /// By project: the moments the flow started an action, the last 10 minutes.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub starts: std::collections::BTreeMap<String, Vec<u64>>,
+    /// By project: paused by a storm of the flow since then, until `flow resume`.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub paused: std::collections::BTreeMap<String, u64>,
 }
 
 /// The main branch of a project is red since `since_ms`, on `sha`.

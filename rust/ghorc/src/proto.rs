@@ -23,6 +23,9 @@ pub const PIPE_PREFIX: &str = r"\\.\pipe\ghorc-";
 pub const ENV_PIPE: &str = "GHORC_PIPE";
 /// The file a run of a flow writes its result to (section 4.16); set by the service only.
 pub const ENV_RESULT: &str = "GHORC_RESULT";
+/// The file of the claim a worker of a flow was handed at its start (section 4.16); set by the
+/// service only.
+pub const ENV_CLAIM: &str = "GHORC_CLAIM";
 /// Overrides the state directory (default `%LOCALAPPDATA%\ghorc\`).
 pub const ENV_HOME: &str = "GHORC_HOME";
 /// Largest frame in bytes, newline included.
@@ -1728,6 +1731,9 @@ pub enum AlertKind {
     MergeWaiting,
     /// Watch: an approved order has not run for two of its periods.
     OrderMissed,
+    /// The flow started more than 12 actions of a project in 10 minutes: the project is paused
+    /// until `flow resume` (section 4.16).
+    FlowStorm,
     /// Watch: a metric of a probe is out of the bounds of `watch.slo`.
     Slo,
     /// An alarm command failed: alarms do not reach the owner.
@@ -2034,7 +2040,7 @@ pub struct FlowArgs {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct FlowEditArgs {
     pub project: String,
-    /// `add`, `set`, `driver` or `mode`.
+    /// `add`, `set`, `driver`, `mode`, `resume`, `release`, `claim` or `done`.
     pub op: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,
@@ -2053,6 +2059,24 @@ pub struct FlowEditArgs {
     /// `shadow` or `act`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// Of `claim` and `done`: the session that holds the claim; the CLI fills `pane` instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<String>,
+    /// Of `claim`: the claim of `item` is held on, not taken.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub renew: bool,
+    /// Of `done`: the generation of the claim, as `claim` gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    /// Of `done`: the word of the result, and the head the worker pushed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// One item of a flow, as `status` and `flow` show it.
