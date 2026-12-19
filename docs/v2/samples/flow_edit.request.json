@@ -1,0 +1,12 @@
+{
+  "proto": 1,
+  "id": "c-0032",
+  "cmd": "flow_edit",
+  "args": {
+    "project": "demo",
+    "op": "add",
+    "item": "pkg-19",
+    "branch": "feat/pkg-19",
+    "label": "artem"
+  }
+}

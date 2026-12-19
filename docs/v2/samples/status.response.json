@@ -167,6 +167,31 @@
         "approved": true
       }
     ],
+    "flow": {
+      "limit": 1,
+      "projects": [
+        {
+          "project": "demo",
+          "mode": "shadow",
+          "main_red": "2026-12-11T09:30:00.000Z",
+          "cards_open": 0
+        }
+      ],
+      "items": [
+        {
+          "project": "demo",
+          "item": "pkg-18",
+          "branch": "feat/pkg-18",
+          "stage": "merge",
+          "sha": "4f2a9c1e",
+          "attempt": 1,
+          "driver": "lead",
+          "state": "held",
+          "wait_reason": "main_red",
+          "since": "2026-12-11T09:40:00.000Z"
+        }
+      ]
+    },
     "latest_seq": 1210,
     "epoch": "db-7f3a91c2",
     "limit": {

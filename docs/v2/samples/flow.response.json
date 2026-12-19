@@ -1,0 +1,29 @@
+{
+  "proto": 1,
+  "id": "c-0031",
+  "ok": true,
+  "result": {
+    "diff": [
+      {
+        "seq": 1302,
+        "at": "2026-12-11T09:12:00.000Z",
+        "item": "pkg-17",
+        "stage": "review",
+        "command": "review",
+        "verdict": "matched",
+        "minutes": 34,
+        "by": "observed:approved"
+      },
+      {
+        "seq": 1340,
+        "at": "2026-12-11T09:40:00.000Z",
+        "item": "pkg-18",
+        "stage": "merge",
+        "command": "merge",
+        "verdict": "nothing",
+        "minutes": null,
+        "by": null
+      }
+    ]
+  }
+}
