@@ -36,6 +36,31 @@
 - The hook and the CLI keep `flow resume|release` for the lead and the owner's console; `flow claim|done` are open to
   a worker session.
 
+## 2.3.4 - 2026-12-20
+
+### Added
+- The service finds the processes that dead Claude sessions left behind (protocol 4.20). The hook names the
+  `claude.exe` of its session (`claude_pid`, `claude_created_at` in `session`, at `SessionStart` and
+  `UserPromptSubmit`); the service checks it in its own process table (the image, the creation time, and that it is
+  the nearest `claude.exe` above the hook) and keeps it in a new table `claudes`.
+- A session counts as in herdr only if the hook sends a pane and the service sees a `herdr.exe` above its `claude.exe`
+  (at most 4 steps up). Every report is checked again, also for a known `claude.exe`; a failed check changes nothing
+  and is logged once per `claude.exe`. Mode 0 records nothing.
+- Each pass remembers, in memory, the children of every live recorded `claude.exe` (at most 256 each). Once that
+  `claude.exe` is dead, the candidates are those remembered children that still run with the same PID and creation
+  time, and their descendants; the PID of a dead `claude.exe` alone never picks one. A restart of the service forgets
+  what it saw, so it only misses processes. Never: a session outside herdr, a process of an attempt's Job, the service
+  and what runs under it, herdr, any `claude.exe`, PIDs 0 and 4, another account or Windows session, anything older
+  than the `claude.exe`, nor a process with one of those under it. A record is forgotten when its `claude.exe` is dead
+  and none of its remembered children runs, and at once when it was created before the boot.
+- The limit `sweep`: 0 off, 1 report only (the default), 2 kill. A pass every 5 minutes. Mode 2 ends only what the
+  previous pass of mode 2 listed too (the first pass after a start or a change to 2 ends nothing), the tree from the
+  bottom up, one `service.log` line and one `sweep_killed` event per process. No command line is read, kept or logged.
+- `ghorc sweep [--json]` and `status.sweep` list the candidates (pid, image, age, session id and title, rule).
+  `ghorc sweep --orphans` also lists `node.exe`, `cmd.exe`, `powershell.exe` and `pwsh.exe` whose parent is gone, as
+  the sessions before 2.3.4 left them: report only, never killed.
+- Rollback to 2.3.3 is safe: the schema stays version 1, 2.3.3 ignores the new table, fields and limit.
+
 ## 2.3.3 - 2026-12-19
 
 ### Added

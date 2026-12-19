@@ -158,6 +158,10 @@ impl SqliteStore {
         db(conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS gates(id TEXT PRIMARY KEY, data TEXT NOT NULL);",
         ))?;
+        // Added in 2.3.4: the `claude.exe` of the sessions, for the sweep (protocol 4.20).
+        db(conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS claudes(id TEXT PRIMARY KEY, data TEXT NOT NULL);",
+        ))?;
         crash_point();
         Ok(SqliteStore {
             conn,

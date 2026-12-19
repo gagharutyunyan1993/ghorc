@@ -101,8 +101,25 @@ pub fn plan(
             status,
             hook_event: Some(event.to_string()),
             message: message.map(str::to_string),
+            claude_pid: None,
+            claude_created_at: None,
         },
     })
+}
+
+/// Whether the report names the `claude.exe` of the session (protocol 4.20): the events that
+/// carry the title, off the hot path.
+fn names_claude(event: &str) -> bool {
+    matches!(event, "SessionStart" | "UserPromptSubmit")
+}
+
+/// The `claude.exe` above this hook (its parent, or above a shell), by the image name in the
+/// process table: PID and creation time. `None`: not found, and nothing is named.
+fn own_claude() -> Option<(u32, u64)> {
+    let procs = crate::procs::snapshot()?;
+    let depth = crate::daemon::sweep::CLAUDE_DEPTH;
+    let claude = crate::procs::claude_above(&procs, std::process::id(), depth)?;
+    Some((claude.pid, claude.created_ms))
 }
 
 fn status_name(s: SessionStatus) -> String {
@@ -184,7 +201,13 @@ pub fn send(r: &Report, tmp: &Path) {
         return;
     }
     if super::write_private(&file, name.as_bytes()).is_ok() || !hot {
-        transmit(&r.args, if hot { TOTAL_HOT } else { TOTAL });
+        let mut args = r.args.clone();
+        if names_claude(&r.event)
+            && let Some((pid, created)) = own_claude()
+        {
+            (args.claude_pid, args.claude_created_at) = (Some(pid), Some(created));
+        }
+        transmit(&args, if hot { TOTAL_HOT } else { TOTAL });
     }
     // only the file of this module: the other records of the session (`confine-on.json`, read counters)
     // keep working if the session is resumed

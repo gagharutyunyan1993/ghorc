@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::daemon::screen;
 use crate::proto::{
     Command, ErrorBody, ErrorCode, GateState, GateTakeResult, LIMITS, LimitSource, LimitsResult,
-    MAX_FRAME_BYTES, PROTO, exit,
+    MAX_FRAME_BYTES, PROTO, SweepResult, exit,
 };
 use crate::transport;
 
@@ -72,6 +72,8 @@ the watch of the flow: watch [--project P] | ack ALERT-ID [--by WHO] (stops the 
 lead or the owner's console)\n\
 gates of the owner: gate ask --project P --gate G --subject S [--reason R] (the owner answers in Telegram) | \
 gate take --project P --gate G --subject S (0: a grant, used now; 1: none; 2: cannot tell) | gates [--project P]\n\
+processes of dead sessions: sweep [--orphans] (reads only; --orphans: also those of sessions before 2.3.4, never killed)\n\
+config set sweep 0|1|2: the sweep of the processes of dead sessions: off, report only (default), kill\n\
 facts of a project: fact --project P --branch B --head-sha S --kind ci|review --state X \
 [--check C --url U --log-file F --owner-title T --draft] | fact show ID\n\
 reports of workers: report --state checkpoint|needs_input|stuck|blocked|done|waiting --text T | \
@@ -246,6 +248,10 @@ fn print(
             print_limits(&limits, stdout);
             return exit::OK;
         }
+        if let ("sweep", Ok(sweep)) = (inv.cmd.as_str(), SweepResult::deserialize(result)) {
+            print_sweep(&sweep, stdout);
+            return exit::OK;
+        }
         let _ = writeln!(
             stdout,
             "{}",
@@ -268,6 +274,49 @@ fn print(
     match v.pointer("/error/retry").and_then(Value::as_str) {
         Some("never") => exit::FAILED,
         _ => exit::LATER,
+    }
+}
+
+/// `sweep` (section 4.20): one line a process.
+fn print_sweep(r: &SweepResult, out: &mut dyn Write) {
+    let mode = ["off", "report only", "kill"]
+        .get(r.limit as usize)
+        .unwrap_or(&"?");
+    let last = r.last_pass_at.as_deref().unwrap_or("none yet");
+    let _ = writeln!(out, "sweep {} ({mode}), last pass {last}", r.limit);
+    if let Some(n) = r.killed {
+        let _ = writeln!(out, "killed since the start: {n}");
+    }
+    let _ = writeln!(out, "candidates: {}", r.candidates.len());
+    for c in &r.candidates {
+        let rule = serde_json::to_value(c.rule).unwrap_or_default();
+        let title = c.title.as_deref().unwrap_or("-");
+        let _ = writeln!(
+            out,
+            "  pid {} {} age {}s session {} ({title}) rule {}",
+            c.pid,
+            c.image,
+            c.age_s,
+            c.session_id,
+            rule.as_str().unwrap_or("?")
+        );
+    }
+    if let Some(orphans) = &r.orphans {
+        let _ = writeln!(
+            out,
+            "orphans (report only, never killed): {}",
+            orphans.len()
+        );
+        for o in orphans {
+            let _ = writeln!(
+                out,
+                "  pid {} {} age {}s parent {} gone",
+                o.pid, o.image, o.age_s, o.ppid
+            );
+        }
+    }
+    if r.truncated == Some(true) {
+        let _ = writeln!(out, "(more than shown)");
     }
 }
 
@@ -627,6 +676,8 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
         } else if cmd == "ack" && flag == "--by" {
             let name = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
             flags.push(("by", json!(name)));
+        } else if cmd == "sweep" && flag == "--orphans" {
+            flags.push(("orphans", json!(true)));
         } else if cmd == "alarm_test" && flag == "--notify" {
             flags.push(("notify", json!(true)));
         // `clear` has flags of its own: `--limit` is no number there.
@@ -718,6 +769,35 @@ mod tests {
     fn parse_err(argv: &[&str]) -> String {
         let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
         parse(&argv, &mut std::io::empty()).err().expect("fails")
+    }
+
+    #[test]
+    fn sweep_reads_and_names_the_orphans_only_when_asked() {
+        let inv = parse_ok(&["sweep"]);
+        assert_eq!((inv.cmd.as_str(), inv.args.len()), ("sweep", 0));
+        let inv = parse_ok(&["sweep", "--orphans", "--json"]);
+        assert!(inv.json);
+        assert_eq!(Value::Object(inv.args), json!({"orphans": true}));
+        parse_err(&["status", "--orphans"]);
+        assert!(Command::READS.contains(&"sweep"));
+        let r: SweepResult = serde_json::from_value(json!({
+            "limit": 1, "candidates": [{"pid": 7, "image": "node.exe", "age_s": 9,
+            "session_id": "s1", "title": "lead-a", "rule": "claude_gone"}],
+            "orphans": [{"pid": 8, "image": "cmd.exe", "age_s": 3, "ppid": 2}]
+        }))
+        .unwrap();
+        let mut out = Vec::new();
+        print_sweep(&r, &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("report only"), "{text}");
+        assert!(
+            text.contains("pid 7 node.exe age 9s session s1 (lead-a) rule claude_gone"),
+            "{text}"
+        );
+        assert!(
+            text.contains("pid 8 cmd.exe age 3s parent 2 gone"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -342,7 +342,7 @@ fn open_checked(pid: u32) -> io::Result<OwnedHandle> {
     })
 }
 
-fn creation_of(h: &impl AsRawHandle) -> Option<u64> {
+pub fn creation_of(h: &impl AsRawHandle) -> Option<u64> {
     let (mut c, mut e, mut k, mut u) = (
         FILETIME::default(),
         FILETIME::default(),

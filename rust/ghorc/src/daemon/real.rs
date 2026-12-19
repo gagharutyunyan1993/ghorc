@@ -244,6 +244,11 @@ impl Executor for RealExec {
         true
     }
 
+    fn holds_process(&self, pid: u32) -> bool {
+        // Cannot be told (gone, an attempt being started): held, so never swept.
+        self.exec.runs_in_attempt(pid).unwrap_or(true)
+    }
+
     fn read_logs(&self, a: &LogsArgs, db: LogState) -> Option<Reply<LogsResult>> {
         let key = Key::new(&a.project, &a.run_id);
         let state = self.exec.log_state(&key).unwrap_or(db);

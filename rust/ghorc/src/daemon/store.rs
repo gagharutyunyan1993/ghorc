@@ -572,6 +572,8 @@ pub enum Doc {
     FlowClaims,
     Watch,
     Gates,
+    /// The `claude.exe` of the sessions, for the sweep (protocol 4.20).
+    Claudes,
 }
 
 impl Doc {
@@ -597,6 +599,7 @@ impl Doc {
             Doc::FlowClaims => "flow_claims",
             Doc::Watch => "watch",
             Doc::Gates => "gates",
+            Doc::Claudes => "claudes",
         }
     }
 }
@@ -844,6 +847,15 @@ pub trait Store: Sized {
         gates,
         put_gate,
         remove_gate
+    );
+    typed_docs!(
+        Doc::Claudes,
+        super::sweep::ClaudeRow,
+        |r: &super::sweep::ClaudeRow| r.id(),
+        claude,
+        claudes,
+        put_claude,
+        remove_claude
     );
     typed_docs!(
         Doc::Projects,

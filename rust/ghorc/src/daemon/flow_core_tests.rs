@@ -717,7 +717,7 @@ fn an_attempt_may_read_the_flow_and_not_edit_it() {
     let answer: Value = serde_json::from_slice(&answer).unwrap();
     let why = answer["error"]["message"].as_str().unwrap();
     assert!(
-        why.contains("orders, flow, watch, gates): flow_edit is refused"),
+        why.contains("orders, flow, watch, gates, sweep): flow_edit is refused"),
         "{why}"
     );
     assert!(c.store.flow_items().unwrap().is_empty());

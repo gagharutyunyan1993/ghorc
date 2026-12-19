@@ -130,7 +130,7 @@ ghorc не знает предмета работы проекта. `project`, `
 | `heartbeat` | движок | `{project, engine?, interval_s, ready, running, state?}` | `{received_at}` |
 | `drain` | владелец, обновление | `{}` | `{state, running, queued}` |
 | `status` | табло, `ghorc doctor` | `{}` | раздел 4.4 |
-| `session` | хук интерактивной сессии | `{session_id, cwd, project?, title?, pane?, status, hook_event?, message?}` | `{}` |
+| `session` | хук интерактивной сессии | `{session_id, cwd, project?, title?, pane?, status, hook_event?, message?, claude_pid?, claude_created_at?}` | `{}` |
 | `hold` | обёртка тяжёлой команды | `{class, label, pid, pid_created_at?, key}` | `{lease}` |
 | `unhold` | обёртка тяжёлой команды | `{key}` | `{unheld}` |
 | `limits` | окно, `ghorc config`, движок | `{}` | раздел 4.8 |
@@ -156,6 +156,7 @@ ghorc не знает предмета работы проекта. `project`, `
 | `gate_ask` | все, и процесс попытки | `{project, gate, subject, reason?}` | `{ask, created}`, раздел 4.19 |
 | `gate_take` | все, и процесс попытки | `{project, gate, subject}` | `{taken, ask?}`, раздел 4.19 |
 | `gates` | все | `{project?}` | `{gates, truncated?}`, раздел 4.19 |
+| `sweep` | все | `{orphans?}` | `{limit, last_pass_at?, candidates, killed?, orphans?, truncated?}`, раздел 4.20 |
 
 `epoch` — идентификатор базы демона (непрозрачная строка). Он меняется, только когда база создана заново; номера
 событий (`seq`) имеют смысл только вместе с ним (раздел 6).
@@ -253,6 +254,8 @@ ghorc не знает предмета работы проекта. `project`, `
   или `again`; `next_fresh_at` — когда пройдёт следующий `expect`, нет — проходит сейчас.
 - `flow?` — `{limit, projects, items, truncated?}`: поток стадий (раздел 4.16); нет, пока ни у одного проекта нет
   `flow` и пакетов нет.
+- `sweep?` — `{limit, last_pass_at?, candidates, killed?, truncated?}`: что нашёл последний проход подметания
+  процессов мёртвых сессий (раздел 4.20); нет при пределе `sweep` 0.
 - `herdr?` — `{version?, verified, failing_since?}`: версия herdr и начало серии сбоев (раздел 4.13); нет ни того,
   ни другого — нет поля.
   `notified` —
@@ -315,6 +318,8 @@ ghorc не знает предмета работы проекта. `project`, `
 поле `session_title` из stdin хука (своё имя сессии: `--name` или `/rename`), без него — переменная среды
 `HERDR_PANE_ID`, затем `HC_TERMINAL_ID`; пустая строка — то же, что отсутствие. `session` без `title` оставляет
 прежний; смена одного `title` событием не является.
+`claude_pid`, `claude_created_at` (необязательные, 2.3.4) — `claude.exe` сессии и его время создания (Unix мс), только на
+`SessionStart` и `UserPromptSubmit`; что служба с ними делает — раздел 4.20.
 `pane` (необязательное) — панель herdr: переменная среды `HERDR_PANE_ID`, в каждом `session`; без поля или с пустой
 строкой прежняя стирается: сессия, продолженная вне herdr, ушла из панели.
 `terminal` (необязательное) — терминал hc: переменная среды `HC_TERMINAL_ID`, в каждом `session`, не наследуется; по
@@ -551,6 +556,7 @@ pane}], blocked?, reason?, notify}`: при `screen_act` 0 или непрове
 | `ladder_max` | 8 | 1–24 | Сколько ступеней лестницы у одной сессии |
 | `run_reports` | 1 | 0–1 | 0 — конец попытки не даёт отчёта лиду (раздел 4.10) |
 | `flow` | 1 | 0–2 | поток стадий: 0 — нет, 1 — тень, 2 — act разрешён (раздел 4.16) |
+| `sweep` | 1 | 0–2 | процессы мёртвых сессий (раздел 4.20): 0 — нет, 1 — только отчёт, 2 — завершать |
 
 - Обе команды отвечают `{limits, memory_total_mib?, warning?, screen?}`, `screen` — настройки нажатий (ниже). `limits` — объект «имя → `{value, source}`» с именами таблицы; `value` — действующее значение, `source` — `default`, `saved` или `flag`.
 - Старшинство: флаг старта службы (`--slots`, `--min-free-memory-mib`, `--max-processes`, `--max-spawn-ms`) >
@@ -1521,6 +1527,82 @@ id — положительное число: кнопка считается, �
 **Откат** на 2.3.1 безопасен: схема та же (версия 1), таблицу `gates` он не читает, новое поле `status.gates_open`
 необязательно, незнакомые события читаются как `unknown`.
 
+### 4.20. `sweep`: процессы мёртвых сессий (2.3.4)
+
+Сессии Claude Code оставляют после себя процессы: серверы MCP (`node.exe`), оболочки и скрипты, переживающие свой
+`claude.exe`. Служба их находит и, если владелец включил, завершает.
+
+**Права.** Служба идёт с наивысшими правами на общей машине. Поэтому она завершает процесс только по правилам 2 и 3
+ниже — никогда по одному имени образа или командной строке — и ничего не трогает у живой сессии, у сессии владельца вне
+herdr и у того, что запустила не сессия Claude. Командную строку процесса служба не читает, не хранит и не пишет в
+журнал: в ней бывают токены.
+
+**Запись.** Хук на `SessionStart` и `UserPromptSubmit` ищет в таблице процессов свой `claude.exe`: родителя хука или
+процесс выше (между ними бывает оболочка), не дальше 4 шагов, по имени образа; каждый шаг вверх должен быть создан не
+позже нижнего (PID, занятый новым процессом, родителем не считается). Найден — `session` несёт `claude_pid` и
+`claude_created_at` (Unix мс); нет — поля не шлются. Служба проверяет сама, по своей таблице процессов: PID с этим
+временем создания есть, его образ — `claude.exe`, и это ближайший `claude.exe` над клиентом канала (самим хуком).
+Тогда она хранит запись в таблице `claudes` (схема базы та же, версия 1; таблица добавлена): PID, время создания,
+последний `session_id` (после `/clear` в том же процессе он новый), `title`, сеанс Windows и учётную запись (SID)
+`claude.exe`, и признак herdr — **все** `session` от этого `claude.exe` пришли с `pane` **и** служба при каждой из них
+видит `herdr.exe` над `claude.exe` в своей таблице (не дальше 4 шагов вверх, каждый шаг старше нижнего; на машине
+владельца цепочка `claude.exe` ← `powershell.exe` ← `herdr.exe` ← `herdr.exe`). Проверка идёт на каждом `session`, и для
+уже известного `claude.exe`: не прошла — запись не создаётся и не меняется, причина — строка
+`sweep: claude pid=… of session … not recorded: …` в `service.log`, одна на `claude.exe` (`pid:created`). При пределе
+`sweep` 0 служба не записывает ничего. Сессия без `pane` или без `herdr.exe` выше (сессия владельца вне herdr) не
+подметается никогда.
+
+**Увиденное живым.** На каждом проходе (режимы 1 и 2) служба для каждого записанного `claude.exe` сессии в herdr,
+который жив (PID называет процесс записанного времени создания), запоминает его прямых детей — `(pid, время
+создания)`, созданных не раньше него, не больше 256 на запись, — и время прохода (`last_alive_ms`). Только в памяти:
+перезапуск службы это забывает, и тогда служба лишь пропускает процессы, лишнего не завершает. При 0 проходов нет —
+ничего не запоминается, и завершить потом нечего.
+
+**Правила — контракт:**
+
+> 2. The `claude.exe` of a session in herdr is dead: its PID names no process, or names one with another creation
+>    time. The roots are the children a pass saw while that `claude.exe` was alive (same PID and creation time as
+>    remembered, created at or after it and not after the last pass that saw it alive). Nothing else: once the
+>    `claude.exe` is dead, its PID says nothing about who started a process, and never picks a root. Then the
+>    descendants of a root, each created at or after its parent. Never match by image name or command line alone.
+> 3. Never touch: a process in a Job of a service attempt, the service's own processes, herdr, any `claude.exe`, PIDs
+>    0/4, a process of another user or session id (Windows session), and anything created before the recorded claude;
+>    nor a process whose subtree holds one of those (a live `claude.exe`, herdr, `ghorcd.exe`, a Job process, the
+>    service), nor its subtree.
+
+Уточнения к ним: процессы службы — сама служба и всё под ней (по родителю и времени создания), и любой `ghorcd.exe`;
+herdr — образ `herdr.exe`; учётная запись, которую не удалось прочитать, — чужая; процесс, про который нельзя сказать,
+в Job ли он попытки, — в Job. Под процессом, который трогать нельзя, не трогается и ничего. Правило кандидата в
+ответе: `claude_gone` (PID `claude.exe` не называет процесса), `claude_pid_reused` (называет другой) или
+`descendant`.
+
+**Режимы** — предел `sweep` (раздел 4.8): 0 — выключено, 1 — только отчёт (по умолчанию), 2 — завершать. Проход раз в
+5 минут, первый — на первом такте после старта службы; при 0 проходов нет и `status.sweep` нет.
+- Режим 2 завершает только то, что предыдущий проход режима 2 (не дальше 10 минут назад) тоже перечислил с тем же PID
+  и временем создания: первый проход после старта службы или после перехода на 2 только перечисляет. Дерево — снизу
+  вверх (сначала самые глубокие) через `TerminateProcess`, и только если PID ещё называет процесс того же времени
+  создания (время читается на том же дескрипторе, которым процесс завершается). На каждый процесс — строка `sweep: killed pid=… image=… session=…` в
+  `service.log` и событие `sweep_killed`; неудача — строка `sweep: not killed …`, следующий проход попробует снова.
+- Запись `claudes` забывается, когда её `claude.exe` мёртв и ни один из запомненных детей не жив, и сразу, если
+  `claude.exe` создан раньше загрузки машины. Пока `claude.exe` жив, запись остаётся.
+
+**Отчёт.** `sweep {orphans?}` — чтение: считает заново по таблице процессов и ничего не завершает, в любом режиме.
+Ответ `{limit, last_pass_at?, candidates, killed?, orphans?, truncated?}`; `candidates` — `{pid, image, age_s,
+session_id, title?, rule}`, не больше 64, старые первыми; `killed` — сколько процессов завершили проходы с последнего
+старта. `status.sweep` — то же по последнему проходу, без `orphans`. `truncated: true` — показаны не все.
+
+**Наследие.** Процессы сессий, записанных до 2.3.4 (их `claude.exe` служба не знает), правилом 2 не находятся.
+`orphans: true` добавляет отчёт: процессы с образом `node.exe`, `cmd.exe`, `powershell.exe` или `pwsh.exe`, чей
+родитель мёртв (PID родителя не называет процесса, созданного не позже), — `{pid, image, age_s, ppid}`, не больше 256,
+старые первыми. Они **только показываются**: ни проход, ни команда их не завершают.
+
+**CLI.** `ghorc sweep [--orphans] [--json]`. Включить завершение — `ghorc config set sweep 2`, вернуть отчёт —
+`ghorc config set sweep 1`, выключить — `0`.
+
+**Откат** на 2.3.3 безопасен: схема та же (версия 1), таблицу `claudes` он не читает, поля `claude_pid` и
+`claude_created_at` в `session` пропускает, сохранённый предел `sweep` не знает и не применяет, `status.sweep`
+необязательно, событие `sweep_killed` читается как `unknown`. После отката не подметается ничего.
+
 ## 5. Попытка
 
 ### 5.1. Запрос попытки (`submit.args`)
@@ -1771,6 +1853,7 @@ queued ──> starting ──> running ──exit/limit/deadline/cancel──> 
 | `fact_received` | `id`, `project`, `branch`, `fact_kind`, `state` |
 | `ladder_step` | `session_id`, `project`, `step`, `action` — `nudge`, `would`, `escalate`, `exhausted` или `reset` (раздел 4.15) |
 | `gate_asked`, `gate_granted`, `gate_refused`, `gate_used`, `gate_expired` | `id`, `project`, `gate`, `subject` (раздел 4.19) |
+| `sweep_killed` | `pid`, `image`, `session_id`, `rule` (раздел 4.20; командной строки нет) |
 
 ## 7. CLI
 
@@ -1798,6 +1881,7 @@ queued ──> starting ──> running ──exit/limit/deadline/cancel──> 
 - `ghorc config set herdr_verified 0.9.5,0.9.6` (`-` — очистить) — тоже `set_screen`.
 - `ghorc watch [--project P]` и `ghorc ack <alert id> [--by <who>]` — раздел 4.18.
 - `ghorc gate ask`, `ghorc gate take` (свои коды выхода) и `ghorc gates [--project P]` — раздел 4.19.
+- `ghorc sweep [--orphans]` — раздел 4.20.
 - `ghorc clear [--limit [--screen]] [--probe] [--storm ИМЯ]` — это `clear`; панель — всегда вызывающего (раздел 4.12).
 - `ghorc screen classify <файл>` — разбор сохранённого экрана (раздел 4.9), службу не зовёт.
 - `ghorc report --state S --text T`, `ghorc reports [--take]`, `ghorc wake done --outcome O --reason R` (это
@@ -1891,7 +1975,7 @@ queued ──> starting ──> running ──exit/limit/deadline/cancel──> 
   запрещает хук (строка 12 таблицы 2.2 сводного плана). Попытки идут с правами службы, поэтому против попытки всё
   ниже — ремень безопасности, а не граница.
 - Клиенту из Job идущей попытки (вложенные Job тоже) демон разрешает только чтение: `hello`, `get`, `list`,
-  `status`, `logs`, `events`, `limits`, `reports` без `take`, `fact_show`, `orders`, `flow`, `watch`, `gates`, и ещё `gate_ask` и `gate_take` (раздел 4.19: спросить владельца и
+  `status`, `logs`, `events`, `limits`, `reports` без `take`, `fact_show`, `orders`, `flow`, `watch`, `gates`, `sweep`, и ещё `gate_ask` и `gate_take` (раздел 4.19: спросить владельца и
   взять его ответ); любая другая команда получает `invalid_request` (`details.field` = `cmd`). Так же
   отвечает клиенту, которого проверить не удалось (нет PID, процесс уже вышел), и пишет причину в журнал. Процесс вне
   Job попытки этим не ограничен. Кадры, коды и `proto` не меняются.

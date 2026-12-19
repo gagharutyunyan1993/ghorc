@@ -253,6 +253,7 @@ pub enum Command {
     GateAsk(GateAskArgs),
     GateTake(GateTakeArgs),
     Gates(GatesArgs),
+    Sweep(SweepArgs),
 }
 
 /// Why `cmd` and `args` do not make a command of this version.
@@ -277,7 +278,7 @@ impl std::fmt::Display for CommandError {
 
 impl Command {
     /// Wire names of the commands of this version.
-    pub const NAMES: [&'static str; 36] = [
+    pub const NAMES: [&'static str; 37] = [
         "hello",
         "submit",
         "get",
@@ -314,10 +315,11 @@ impl Command {
         "gate_ask",
         "gate_take",
         "gates",
+        "sweep",
     ];
 
     /// The commands that change nothing; `reports` with `take` is not one of them.
-    pub const READS: [&str; 13] = [
+    pub const READS: [&str; 14] = [
         "hello",
         "get",
         "list",
@@ -331,6 +333,7 @@ impl Command {
         "flow",
         "watch",
         "gates",
+        "sweep",
     ];
 
     /// Commands that change something and that a process of an attempt may send all the same
@@ -376,6 +379,7 @@ impl Command {
             Command::GateAsk(_) => "gate_ask",
             Command::GateTake(_) => "gate_take",
             Command::Gates(_) => "gates",
+            Command::Sweep(_) => "sweep",
         }
     }
 
@@ -1071,6 +1075,13 @@ pub enum EventBody {
         gate: String,
         subject: String,
     },
+    /// The sweep ended a process of a dead session (section 4.20). No command line.
+    SweepKilled {
+        pid: u32,
+        image: String,
+        session_id: String,
+        rule: SweepRule,
+    },
     /// An event of a later version, met in its database.
     #[serde(other)]
     Unknown,
@@ -1180,7 +1191,7 @@ pub struct DrainResult {
 // ---------------------------------------------------------------- limits
 
 /// The limits of the service that can be changed while it runs.
-pub const LIMITS: [&str; 12] = [
+pub const LIMITS: [&str; 13] = [
     "slots",
     "heavy_slots",
     "heavy_reserve",
@@ -1193,6 +1204,7 @@ pub const LIMITS: [&str; 12] = [
     "ladder_max",
     "run_reports",
     "flow",
+    "sweep",
 ];
 /// Largest `slots`.
 pub const SLOTS_MAX: u32 = 256;
@@ -1486,6 +1498,9 @@ pub struct StatusResult {
     /// Asks of the owner gates without an answer (section 4.19); absent: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gates_open: Option<u32>,
+    /// The sweep of the processes of dead sessions (section 4.20); absent: it is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep: Option<SweepResult>,
     /// `true`: more sessions, alerts, heavy holders or nudge lines exist than are shown (the
     /// caps of section 4.4). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2382,6 +2397,11 @@ pub struct SessionArgs {
     pub hook_event: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// The `claude.exe` of the session (section 4.20): its PID and creation time (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_created_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2540,4 +2560,67 @@ impl Retry {
             Retry::Never => exit::FAILED,
         }
     }
+}
+
+// ---------------------------------------------------------------- sweep
+
+/// `sweep` (section 4.20): reads only, never kills.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SweepArgs {
+    /// Also the processes of sessions recorded before 2.3.4: report only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub orphans: bool,
+}
+
+/// Why a process is a candidate of the sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SweepRule {
+    /// A child of a recorded `claude.exe` whose PID names no process now.
+    ClaudeGone,
+    /// A child of a recorded `claude.exe` whose PID now names another, younger process.
+    ClaudePidReused,
+    /// A descendant of a candidate.
+    Descendant,
+}
+
+/// A process the sweep would end (mode 1) or ends (mode 2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SweepCandidate {
+    pub pid: u32,
+    pub image: String,
+    pub age_s: u64,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub rule: SweepRule,
+}
+
+/// A process whose parent is gone, of an image MCP servers and scripts run as: report only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SweepOrphan {
+    pub pid: u32,
+    pub image: String,
+    pub age_s: u64,
+    pub ppid: u32,
+}
+
+/// `sweep` and `status.sweep`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SweepResult {
+    /// The limit `sweep`: 0 off, 1 report only, 2 kill.
+    pub limit: u64,
+    /// When the last pass ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pass_at: Option<String>,
+    /// At most 64, the oldest first.
+    pub candidates: Vec<SweepCandidate>,
+    /// Processes the passes of this start have ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub killed: Option<u64>,
+    /// With `orphans` only; at most 256, the oldest first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orphans: Option<Vec<SweepOrphan>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
 }

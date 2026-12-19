@@ -1,0 +1,8 @@
+{
+  "proto": 1,
+  "id": "c-0037",
+  "cmd": "sweep",
+  "args": {
+    "orphans": true
+  }
+}

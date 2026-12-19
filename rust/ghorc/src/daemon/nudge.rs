@@ -922,6 +922,8 @@ pub mod tests {
             status,
             hook_event: Some(event.into()),
             message: None,
+            claude_pid: None,
+            claude_created_at: None,
         };
         let count = |a: &SessionArgs, after: u64| count_after(a, Some(&known), NOW + after);
         let working = report(SessionStatus::Working, "UserPromptSubmit");

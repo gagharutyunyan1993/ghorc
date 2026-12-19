@@ -51,6 +51,8 @@ fn hook_of(
         status,
         hook_event: Some(event.into()),
         message: (event == "StopFailure").then(|| "rate_limit".into()),
+        claude_pid: None,
+        claude_created_at: None,
     };
     c.session(now, a).unwrap();
 }
