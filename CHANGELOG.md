@@ -11,8 +11,11 @@
   line, `ghorc clear --limit` or 70 quiet minutes close it.
 - Alarm `starts_idle:<project>`: 3 new workers in 30 minutes that took no work in 5 minutes. The service only tells.
 - `session_quarantined` and `starts_idle` also go as one line into the panes of `lead-*` and `talk-*`.
-- Shared types of the ladder of silent workers (event `ladder_step`, `status.sessions[].ladder`, alarm
-  `ladder_exhausted`, limits `ladder` (default 1) and `ladder_max` (default 8)); the ladder itself is not in yet.
+- Ladder of silent workers: a worker whose turn ended with no report is due a line 90 s after the `Stop`, then 3, 6, 12,
+  24, 48, 60 and 60 minutes apart, up to `ladder_max` (default 8). `ladder` 1 (default) only records `ladder_step`
+  events and logs "would type the line"; 2 types the line into the worker's pane; 0 is off. A report, a turn of 10
+  minutes or a prompt of its own starts the count over; herdr failing, a subscription limit, a limit episode or a
+  quarantine freeze it. `status.sessions[].ladder`, alarm `ladder_exhausted:<session_id>`.
 
 ### Changed
 - After a guessed or screen limit, `expect` passes once in 30 minutes while the episode is open. A guess (`guess`, two
@@ -21,6 +24,8 @@
   episode): no agent is started, the empty tab is closed, the code is `held`. A dispatcher of a project's own has to do
   the same. Any other error of `expect` lets the start go on.
 - The `starts_idle` watch does not depend on herdr: an open breaker no longer stops its count.
+- With `ladder` 2 the `silent` report of a worker comes when the 4th step of its ladder is due (about 22 minutes), or
+  when a line has not gone for 10 minutes, not 10 minutes after the `Stop`.
 - Rollback to 2.0.16 is safe: it skips the new fields of the `holds` and session records and the saved `ladder` limits,
   and reads the new alarm kinds and the event `ladder_step` as `unknown`.
 
