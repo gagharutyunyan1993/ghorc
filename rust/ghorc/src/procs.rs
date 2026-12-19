@@ -18,6 +18,8 @@ use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 
 /// The image of Claude Code on Windows.
 pub const CLAUDE: &str = "claude.exe";
+/// The image of the herdr multiplexer.
+pub const HERDR: &str = "herdr.exe";
 
 /// One process of the table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,7 +110,34 @@ pub fn claude_above(procs: &[Proc], pid: u32, depth: usize) -> Option<&Proc> {
     None
 }
 
+/// Whether a `herdr.exe` stands above `pid` (a herdr pane runs a shell that runs claude), at most
+/// `depth` steps up, each step older than the one below.
+pub fn herdr_above(procs: &[Proc], pid: u32, depth: usize) -> bool {
+    let Some(mut me) = procs.iter().find(|p| p.pid == pid) else {
+        return false;
+    };
+    for _ in 0..depth {
+        let Some(up) = procs
+            .iter()
+            .find(|p| p.pid == me.ppid && p.pid != me.pid && p.created_ms <= me.created_ms)
+        else {
+            return false;
+        };
+        if up.is(HERDR) {
+            return true;
+        }
+        me = up;
+    }
+    false
+}
+
 struct Handle(HANDLE);
+
+impl std::os::windows::io::AsRawHandle for Handle {
+    fn as_raw_handle(&self) -> std::os::windows::io::RawHandle {
+        self.0
+    }
+}
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -117,7 +146,8 @@ impl Drop for Handle {
     }
 }
 
-/// Opens `pid` only if it still is the process created at `created_ms`.
+/// Opens `pid` only if it still is the process created at `created_ms`: the creation time is
+/// read on the handle returned, so the PID cannot name another process in between.
 fn open_same(pid: u32, created_ms: u64, access: u32) -> Option<Handle> {
     // SAFETY: plain OpenProcess.
     let h = unsafe { OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
@@ -125,7 +155,7 @@ fn open_same(pid: u32, created_ms: u64, access: u32) -> Option<Handle> {
         return None;
     }
     let h = Handle(h);
-    let ft = crate::run::creation_time(pid)?;
+    let ft = crate::run::creation_of(&h)?;
     (crate::daemon::host::filetime_to_unix_ms(ft) == created_ms).then_some(h)
 }
 
@@ -220,6 +250,26 @@ mod tests {
         let reused = [p(10, 1, 250, "claude.exe"), t[1].clone(), t[2].clone()];
         assert_eq!(claude_above(&reused, 30, 3), None);
         assert_eq!(claude_above(&t, 99, 3), None);
+    }
+
+    #[test]
+    fn herdr_is_seen_above_a_claude_only_through_older_parents() {
+        // claude.exe <- powershell.exe <- herdr.exe <- herdr.exe, as on the owner's machine.
+        let t = [
+            p(1, 0, 10, "herdr.exe"),
+            p(2, 1, 20, "herdr.exe"),
+            p(3, 2, 30, "powershell.exe"),
+            p(4, 3, 40, "claude.exe"),
+        ];
+        assert!(herdr_above(&t, 4, 4));
+        assert!(!herdr_above(&t, 4, 1), "one step: only the shell");
+        let reused = [p(2, 1, 35, "herdr.exe"), t[2].clone(), t[3].clone()];
+        assert!(
+            !herdr_above(&reused, 4, 4),
+            "a younger herdr.exe is not a parent"
+        );
+        let none = [p(3, 9, 30, "explorer.exe"), t[3].clone()];
+        assert!(!herdr_above(&none, 4, 4));
     }
 
     #[test]

@@ -240,6 +240,11 @@ pub trait Host {
     fn user_of(&self, _pid: u32, _created_ms: u64) -> Option<String> {
         None
     }
+    /// When the machine booted (Unix ms; `now_ms` is the present); `None`: unknown. A recorded
+    /// `claude.exe` created before it is gone (protocol 4.20).
+    fn boot_ms(&self, _now_ms: u64) -> Option<u64> {
+        None
+    }
     /// Ends process `pid` if it still is the one created at `created_ms`.
     fn terminate(&self, pid: u32, _created_ms: u64) -> std::result::Result<(), String> {
         Err(format!("this host ends no process ({pid})"))

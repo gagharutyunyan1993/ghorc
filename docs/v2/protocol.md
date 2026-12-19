@@ -1457,33 +1457,47 @@ herdr и у того, что запустила не сессия Claude. Ком
 временем создания есть, его образ — `claude.exe`, и это ближайший `claude.exe` над клиентом канала (самим хуком).
 Тогда она хранит запись в таблице `claudes` (схема базы та же, версия 1; таблица добавлена): PID, время создания,
 последний `session_id` (после `/clear` в том же процессе он новый), `title`, сеанс Windows и учётную запись (SID)
-`claude.exe`, и признак herdr — **все** `session` от этого `claude.exe` пришли с `pane`. Проверка не прошла — записи нет,
-причина — строка `sweep: claude pid=… of session … not recorded: …` в `service.log`. Сессия без `pane` (сессия
-владельца вне herdr) не подметается никогда.
+`claude.exe`, и признак herdr — **все** `session` от этого `claude.exe` пришли с `pane` **и** служба при каждой из них
+видит `herdr.exe` над `claude.exe` в своей таблице (не дальше 4 шагов вверх, каждый шаг старше нижнего; на машине
+владельца цепочка `claude.exe` ← `powershell.exe` ← `herdr.exe` ← `herdr.exe`). Проверка идёт на каждом `session`, и для
+уже известного `claude.exe`: не прошла — запись не создаётся и не меняется, причина — строка
+`sweep: claude pid=… of session … not recorded: …` в `service.log`, одна на `claude.exe` (`pid:created`). При пределе
+`sweep` 0 служба не записывает ничего. Сессия без `pane` или без `herdr.exe` выше (сессия владельца вне herdr) не
+подметается никогда.
 
-**Правила — контракт** (дословно):
+**Увиденное живым.** На каждом проходе (режимы 1 и 2) служба для каждого записанного `claude.exe` сессии в herdr,
+который жив (PID называет процесс записанного времени создания), запоминает его прямых детей — `(pid, время
+создания)`, созданных не раньше него, не больше 256 на запись, — и время прохода (`last_alive_ms`). Только в памяти:
+перезапуск службы это забывает, и тогда служба лишь пропускает процессы, лишнего не завершает. При 0 проходов нет —
+ничего не запоминается, и завершить потом нечего.
 
-> 2. Candidate = a process X with ParentProcessId = P, where P is the recorded claude pid of a session with a pane,
->    and claude is dead: P is not alive, or P is alive with a creation time different from the recorded one (pid
->    reused). X must be created at or after the recorded claude creation, and, when P is alive again as another
->    process, before that new process's creation. Then X's descendants (same rule against X). Never match by image
->    name or command line alone.
+**Правила — контракт:**
+
+> 2. The `claude.exe` of a session in herdr is dead: its PID names no process, or names one with another creation
+>    time. The roots are the children a pass saw while that `claude.exe` was alive (same PID and creation time as
+>    remembered, created at or after it and not after the last pass that saw it alive). Nothing else: once the
+>    `claude.exe` is dead, its PID says nothing about who started a process, and never picks a root. Then the
+>    descendants of a root, each created at or after its parent. Never match by image name or command line alone.
 > 3. Never touch: a process in a Job of a service attempt, the service's own processes, herdr, any `claude.exe`, PIDs
->    0/4, a process of another user or session id (Windows session), and anything created before the recorded claude.
+>    0/4, a process of another user or session id (Windows session), and anything created before the recorded claude;
+>    nor a process whose subtree holds one of those (a live `claude.exe`, herdr, `ghorcd.exe`, a Job process, the
+>    service), nor its subtree.
 
 Уточнения к ним: процессы службы — сама служба и всё под ней (по родителю и времени создания), и любой `ghorcd.exe`;
 herdr — образ `herdr.exe`; учётная запись, которую не удалось прочитать, — чужая; процесс, про который нельзя сказать,
 в Job ли он попытки, — в Job. Под процессом, который трогать нельзя, не трогается и ничего. Правило кандидата в
-ответе: `claude_gone` (PID `claude.exe` не называет процесса), `claude_pid_reused` (называет другой, более новый) или
+ответе: `claude_gone` (PID `claude.exe` не называет процесса), `claude_pid_reused` (называет другой) или
 `descendant`.
 
 **Режимы** — предел `sweep` (раздел 4.8): 0 — выключено, 1 — только отчёт (по умолчанию), 2 — завершать. Проход раз в
 5 минут, первый — на первом такте после старта службы; при 0 проходов нет и `status.sweep` нет.
-- Режим 2 завершает дерево снизу вверх (сначала самые глубокие) через `TerminateProcess`, и только если PID ещё
-  называет процесс того же времени создания. На каждый процесс — строка `sweep: killed pid=… image=… session=…` в
+- Режим 2 завершает только то, что предыдущий проход режима 2 (не дальше 10 минут назад) тоже перечислил с тем же PID
+  и временем создания: первый проход после старта службы или после перехода на 2 только перечисляет. Дерево — снизу
+  вверх (сначала самые глубокие) через `TerminateProcess`, и только если PID ещё называет процесс того же времени
+  создания (время читается на том же дескрипторе, которым процесс завершается). На каждый процесс — строка `sweep: killed pid=… image=… session=…` в
   `service.log` и событие `sweep_killed`; неудача — строка `sweep: not killed …`, следующий проход попробует снова.
-- Запись `claudes` забывается, когда её `claude.exe` мёртв и под ним не осталось кандидатов. Пока `claude.exe` жив,
-  запись остаётся.
+- Запись `claudes` забывается, когда её `claude.exe` мёртв и ни один из запомненных детей не жив, и сразу, если
+  `claude.exe` создан раньше загрузки машины. Пока `claude.exe` жив, запись остаётся.
 
 **Отчёт.** `sweep {orphans?}` — чтение: считает заново по таблице процессов и ничего не завершает, в любом режиме.
 Ответ `{limit, last_pass_at?, candidates, killed?, orphans?, truncated?}`; `candidates` — `{pid, image, age_s,

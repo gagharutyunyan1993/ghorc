@@ -43,8 +43,39 @@ fn row(pid: u32, created_ms: u64, herdr: bool) -> ClaudeRow {
     }
 }
 
+/// A pass at `at` saw the claude of each row alive, with `table` running beside it.
+fn seen_alive(rows: &[ClaudeRow], table: &[Proc], at: u64) -> BTreeMap<String, Seen> {
+    let mut all: Vec<Proc> = (rows.iter())
+        .map(|r| p(r.pid, 1, r.created_ms, "claude.exe"))
+        .collect();
+    all.extend(table.iter().cloned());
+    let mut memory = BTreeMap::new();
+    remember(&all, rows, &mut memory, at);
+    memory
+}
+
+fn guard_me() -> Guard<'static> {
+    fn free(_: u32) -> bool {
+        false
+    }
+    fn mine(_: &Proc) -> Option<String> {
+        Some(ME.into())
+    }
+    Guard {
+        own_pid: std::process::id(),
+        held: &free,
+        user: &mine,
+    }
+}
+
 /// Every process belongs to `ME` but those named in `others`.
-fn found_with(procs: &[Proc], rows: &[ClaudeRow], held: &[u32], others: &[u32]) -> Vec<u32> {
+fn found_with(
+    procs: &[Proc],
+    rows: &[ClaudeRow],
+    memory: &BTreeMap<String, Seen>,
+    held: &[u32],
+    others: &[u32],
+) -> Vec<u32> {
     let held = |pid: u32| held.contains(&pid);
     let user = |x: &Proc| Some(if others.contains(&x.pid) { OTHER } else { ME }.to_string());
     let g = Guard {
@@ -52,7 +83,7 @@ fn found_with(procs: &[Proc], rows: &[ClaudeRow], held: &[u32], others: &[u32]) 
         held: &held,
         user: &user,
     };
-    let mut pids: Vec<u32> = candidates(procs, rows, &g)
+    let mut pids: Vec<u32> = candidates(procs, rows, memory, &g)
         .iter()
         .map(|f| f.proc.pid)
         .collect();
@@ -60,36 +91,38 @@ fn found_with(procs: &[Proc], rows: &[ClaudeRow], held: &[u32], others: &[u32]) 
     pids
 }
 
-fn found(procs: &[Proc], rows: &[ClaudeRow]) -> Vec<u32> {
-    found_with(procs, rows, &[], &[])
+fn found(procs: &[Proc], rows: &[ClaudeRow], memory: &BTreeMap<String, Seen>) -> Vec<u32> {
+    found_with(procs, rows, memory, &[], &[])
 }
 
 /// a) The PID of a dead `claude.exe` is reused by an unrelated process: the children of the new
-/// one are not candidates, those of the old one are, with their descendants.
+/// one are not candidates, those of the old one (seen while it was alive) are, with their
+/// descendants.
 #[test]
 fn a_reused_claude_pid_gives_only_the_children_of_the_old_claude() {
     let rows = [row(100, T0, true)];
-    let table = [
-        p(100, 1, T0 + 50 * SEC, "notepad.exe"),
+    let old = [
         p(201, 100, T0 + 10 * SEC, "node.exe"),
         p(202, 201, T0 + 11 * SEC, "node.exe"),
+    ];
+    let memory = seen_alive(&rows, &old, T0 + 20 * SEC);
+    let table = [
+        p(100, 1, T0 + 50 * SEC, "notepad.exe"),
+        old[0].clone(),
+        old[1].clone(),
         p(301, 100, T0 + 60 * SEC, "cmd.exe"),
         p(302, 301, T0 + 61 * SEC, "conhost.exe"),
     ];
-    assert_eq!(found(&table, &rows), [201, 202]);
-    let g = Guard {
-        own_pid: std::process::id(),
-        held: &|_| false,
-        user: &|_| Some(ME.into()),
-    };
-    let rules: BTreeMap<u32, SweepRule> = (candidates(&table, &rows, &g).iter())
+    assert_eq!(found(&table, &rows, &memory), [201, 202]);
+    let g = guard_me();
+    let rules: BTreeMap<u32, SweepRule> = (candidates(&table, &rows, &memory, &g).iter())
         .map(|f| (f.proc.pid, f.rule))
         .collect();
     assert_eq!(rules[&201], SweepRule::ClaudePidReused);
     assert_eq!(rules[&202], SweepRule::Descendant);
     // The PID names no process: the old children are candidates as `claude_gone`.
     let gone: Vec<Proc> = table[1..3].to_vec();
-    let f = candidates(&gone, &rows, &g);
+    let f = candidates(&gone, &rows, &memory, &g);
     assert!(
         f.iter()
             .any(|f| f.proc.pid == 201 && f.rule == SweepRule::ClaudeGone)
@@ -99,7 +132,34 @@ fn a_reused_claude_pid_gives_only_the_children_of_the_old_claude() {
         p(201, 100, T0 + 10 * SEC, "node.exe"),
         p(203, 201, T0 + 5 * SEC, "x.exe"),
     ];
-    assert_eq!(found(&reused_mid, &rows), [201]);
+    assert_eq!(found(&reused_mid, &rows, &memory), [201]);
+    // Nothing remembered (a restart of the service): nothing found.
+    assert!(found(&table, &rows, &BTreeMap::new()).is_empty());
+}
+
+/// Review P0: the claude is dead, its PID was reused by a process Q that has exited too, and a
+/// child of Q still runs. The PID says nothing about who started it: no candidate.
+#[test]
+fn a_dead_claude_pid_reused_by_a_process_that_also_exited_names_no_root() {
+    let rows = [row(100, T0, true)];
+    let table = [
+        p(301, 100, T0 + 60 * SEC, "cmd.exe"),
+        p(302, 301, T0 + 61 * SEC, "conhost.exe"),
+    ];
+    // The claude was seen alive with no child, or with one that has exited since.
+    let memory = seen_alive(&rows, &[], T0 + 20 * SEC);
+    assert!(found(&table, &rows, &memory).is_empty());
+    let memory = seen_alive(
+        &rows,
+        &[p(201, 100, T0 + 10 * SEC, "node.exe")],
+        T0 + 20 * SEC,
+    );
+    assert!(found(&table, &rows, &memory).is_empty());
+    // A remembered child's PID now names another process: not that child.
+    let reborn = [p(201, 100, T0 + 70 * SEC, "node.exe")];
+    assert!(found(&reborn, &rows, &memory).is_empty());
+    // Never seen alive at all.
+    assert!(found(&table, &rows, &BTreeMap::new()).is_empty());
 }
 
 /// b) A session without a pane, a live `claude.exe`, a process of an attempt's Job, herdr and
@@ -114,12 +174,15 @@ fn what_is_never_a_candidate() {
         ]
     };
     // No pane: never swept, even with its claude dead.
-    assert!(found(&dead(100), &[row(100, T0, false)]).is_empty());
+    let rows = [row(100, T0, false)];
+    let memory = seen_alive(&rows, &dead(100), T0 + 5 * SEC);
+    assert!(found(&dead(100), &rows, &memory).is_empty());
     // Alive: the same PID with the same creation time.
+    let rows = [row(100, T0, true)];
+    let memory = seen_alive(&rows, &dead(100), T0 + 5 * SEC);
     let mut live = dead(100).to_vec();
     live.push(p(100, 1, T0, "claude.exe"));
-    assert!(found(&live, &[row(100, T0, true)]).is_empty());
-    let rows = [row(100, T0, true)];
+    assert!(found(&live, &rows, &memory).is_empty());
     let table = [
         p(101, 100, T0 + SEC, "node.exe"),
         p(102, 101, T0 + 2 * SEC, "node.exe"),
@@ -137,23 +200,47 @@ fn what_is_never_a_candidate() {
         p(0, 100, T0 + SEC, "Idle"),
         p(4, 100, T0 + SEC, "System"),
     ];
+    let memory = seen_alive(&rows, &table, T0 + 5 * SEC);
     // 101 is held by an attempt's Job: it and 102 under it stay; 150 is of another account.
-    assert_eq!(found_with(&table, &rows, &[101], &[150]), [140]);
-    assert_eq!(found_with(&table, &rows, &[], &[150]), [101, 102, 140]);
+    assert_eq!(found_with(&table, &rows, &memory, &[101], &[150]), [140]);
+    assert_eq!(
+        found_with(&table, &rows, &memory, &[], &[150]),
+        [101, 102, 140]
+    );
     // An unreadable account keeps the process.
     let g = Guard {
         own_pid: std::process::id(),
         held: &|_| false,
         user: &|_| None,
     };
-    assert!(candidates(&table, &rows, &g).is_empty());
+    assert!(candidates(&table, &rows, &memory, &g).is_empty());
     // The service and everything under it.
     let me = std::process::id();
     let mine = [
         p(me, 100, T0 + SEC, "x.exe"),
         p(170, me, T0 + 2 * SEC, "node.exe"),
     ];
-    assert!(found(&mine, &rows).is_empty());
+    let memory = seen_alive(&rows, &mine, T0 + 5 * SEC);
+    assert!(found(&mine, &rows, &memory).is_empty());
+}
+
+/// Review P2: dead claude A -> bash.exe -> live claude.exe B (a background print-mode claude).
+/// bash.exe has a kept process under it: it stays, with all under it.
+#[test]
+fn a_process_with_a_live_claude_under_it_is_kept() {
+    let rows = [row(100, T0, true)];
+    let table = [
+        p(101, 100, T0 + SEC, "bash.exe"),
+        p(102, 101, T0 + 2 * SEC, "claude.exe"),
+        p(103, 102, T0 + 3 * SEC, "node.exe"),
+        p(104, 101, T0 + 2 * SEC, "node.exe"),
+        p(105, 100, T0 + SEC, "cmd.exe"),
+        p(106, 105, T0 + 2 * SEC, "conhost.exe"),
+    ];
+    let memory = seen_alive(&rows, &table, T0 + 5 * SEC);
+    assert_eq!(found(&table, &rows, &memory), [105, 106]);
+    // A process of an attempt's Job under cmd.exe keeps cmd.exe too.
+    assert!(found_with(&table, &rows, &memory, &[106], &[]).is_empty());
 }
 
 /// c) A process with the PID of the claude as its parent, but older than the recorded claude,
@@ -166,7 +253,9 @@ fn a_process_older_than_the_claude_is_not_its_child() {
         p(102, 101, T0 + SEC, "node.exe"),
         p(103, 100, T0, "node.exe"),
     ];
-    assert_eq!(found(&table, &rows), [103]);
+    let memory = seen_alive(&rows, &table, T0 + 5 * SEC);
+    assert_eq!(memory[&rows[0].id()].children, [(103, T0)]);
+    assert_eq!(found(&table, &rows, &memory), [103]);
 }
 
 #[test]
@@ -191,6 +280,7 @@ fn the_orphans_are_the_scripts_whose_parent_is_gone() {
 #[derive(Clone, Default)]
 struct Table {
     procs: Arc<Mutex<Vec<Proc>>>,
+    boot: Arc<Mutex<Option<u64>>>,
     others: Arc<Mutex<BTreeSet<u32>>>,
     killed: Arc<Mutex<Vec<u32>>>,
 }
@@ -224,6 +314,9 @@ impl Host for Table {
             .find(|p| p.pid == pid && p.created_ms == created_ms)?;
         let other = self.others.lock().unwrap().contains(&pid);
         Some(if other { OTHER } else { ME }.into())
+    }
+    fn boot_ms(&self, _now_ms: u64) -> Option<u64> {
+        *self.boot.lock().unwrap()
     }
     fn terminate(&self, pid: u32, created_ms: u64) -> std::result::Result<(), String> {
         let mut procs = self.procs.lock().unwrap();
@@ -275,7 +368,11 @@ fn call(c: &mut Tested, at: u64, cmd: &str, args: Value) -> Value {
 
 /// The hook of session `sid` reports from under `CLAUDE_PID`, with or without a pane.
 fn report(c: &mut Tested, at: u64, sid: &str, pane: bool, claude: (u32, u64)) {
-    c.client = Some(HOOK);
+    report_from(c, HOOK, at, sid, pane, claude);
+}
+
+fn report_from(c: &mut Tested, client: u32, at: u64, sid: &str, pane: bool, claude: (u32, u64)) {
+    c.client = Some(client);
     let mut args = json!({"session_id": sid, "cwd": "C:/w/p", "status": "started",
         "hook_event": "SessionStart", "title": "lead-p",
         "claude_pid": claude.0, "claude_created_at": claude.1});
@@ -285,10 +382,14 @@ fn report(c: &mut Tested, at: u64, sid: &str, pane: bool, claude: (u32, u64)) {
     call(c, at, "session", args);
 }
 
-/// A claude under a shell, the hook under that, and an MCP server with its child.
+/// A claude in a herdr pane (claude.exe <- powershell.exe <- herdr.exe <- herdr.exe), a shell
+/// under it, the hook under that, and an MCP server with its child.
 fn machine() -> Vec<Proc> {
     vec![
-        p(CLAUDE_PID, 1, T0, "claude.exe"),
+        p(9_000_001, 1, T0 - 20 * SEC, "herdr.exe"),
+        p(9_000_002, 9_000_001, T0 - 10 * SEC, "herdr.exe"),
+        p(9_000_003, 9_000_002, T0 - 5 * SEC, "powershell.exe"),
+        p(CLAUDE_PID, 9_000_003, T0, "claude.exe"),
         p(9_000_150, CLAUDE_PID, T0 + SEC, "bash.exe"),
         p(HOOK, 9_000_150, T0 + 2 * SEC, "ghorc.exe"),
         p(9_000_300, CLAUDE_PID, T0 + SEC, "cmd.exe"),
@@ -323,6 +424,57 @@ fn the_service_keeps_only_a_claude_it_has_checked() {
     assert!(lines.contains("not the claude above the client"), "{lines}");
 }
 
+/// Review P2: `HERDR_PANE_ID` is set (the client sends a pane) but no herdr.exe stands above the
+/// claude: a terminal started from a pane. Never swept.
+#[test]
+fn a_pane_without_a_herdr_exe_above_the_claude_is_not_herdr() {
+    let table = Table::default();
+    let mut m = machine();
+    m.retain(|p| !p.is("herdr.exe"));
+    table.set(m);
+    let mut c = boot(&table, 1);
+    report(&mut c, T0 + 5 * SEC, "s1", true, (CLAUDE_PID, T0));
+    let rows = c.store.claudes().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].herdr);
+}
+
+/// Review P3: a known record reported by a client that is not under its claude changes nothing;
+/// the `not recorded` line is written once per claude.
+#[test]
+fn a_known_record_reported_by_a_wrong_client_is_unchanged() {
+    let table = Table::default();
+    let mut m = machine();
+    m.push(p(9_000_900, 1, T0 + SEC, "ghorc.exe"));
+    table.set(m);
+    let mut c = boot(&table, 1);
+    report(&mut c, T0 + 5 * SEC, "s1", true, (CLAUDE_PID, T0));
+    let before = c.store.claudes().unwrap();
+    report_from(
+        &mut c,
+        9_000_900,
+        T0 + 6 * SEC,
+        "evil",
+        false,
+        (CLAUDE_PID, T0),
+    );
+    report_from(
+        &mut c,
+        9_000_900,
+        T0 + 7 * SEC,
+        "evil",
+        false,
+        (CLAUDE_PID, T0),
+    );
+    assert_eq!(c.store.claudes().unwrap(), before);
+    assert_eq!(before[0].session_id, "s1");
+    assert!(before[0].herdr);
+    let lines: Vec<&String> = (c.lines.iter())
+        .filter(|l| l.contains("not recorded"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+}
+
 #[test]
 fn mode_one_reports_and_kills_nothing() {
     let table = Table::default();
@@ -349,7 +501,11 @@ fn mode_one_reports_and_kills_nothing() {
     assert_eq!(listed[1]["rule"], "descendant");
     assert_eq!(status["sweep"]["limit"], 1);
     assert!(table.killed.lock().unwrap().is_empty());
-    assert_eq!(table.procs.lock().unwrap().len(), 2);
+    assert_eq!(
+        table.procs.lock().unwrap().len(),
+        5,
+        "the herdr chain and the two candidates"
+    );
     // The command reads the same, and the orphans on request; it ends nothing either.
     let r = call(&mut c, at, "sweep", json!({"orphans": true}));
     assert_eq!(r["candidates"].as_array().map(Vec::len), Some(2));
@@ -361,8 +517,10 @@ fn mode_one_reports_and_kills_nothing() {
     assert_eq!(c.store.claudes().unwrap().len(), 1);
 }
 
+/// Review P1: the first pass of mode 2 lists and ends nothing; the next ends what it listed,
+/// from the bottom, and then forgets the claude.
 #[test]
-fn mode_two_ends_the_tree_from_the_bottom_and_then_forgets_the_claude() {
+fn mode_two_first_pass_lists_and_ends_nothing_the_second_ends() {
     let table = Table::default();
     let mut tree = machine();
     tree.push(p(9_000_400, CLAUDE_PID, T0 + SEC, "node.exe"));
@@ -370,28 +528,98 @@ fn mode_two_ends_the_tree_from_the_bottom_and_then_forgets_the_claude() {
     let mut c = boot(&table, 2);
     c.exec.held.insert(9_000_400);
     report(&mut c, T0 + 5 * SEC, "s1", true, (CLAUDE_PID, T0));
+    // Alive: the pass remembers its children.
+    c.sweep_pass(T0 + 10 * SEC).unwrap();
     for pid in [CLAUDE_PID, HOOK, 9_000_150] {
         table.remove(pid);
     }
-    c.sweep_pass(T0 + 10 * SEC).unwrap();
+    let second = T0 + 10 * SEC + PASS_EVERY_MS;
+    c.sweep_pass(second).unwrap();
+    assert!(table.killed.lock().unwrap().is_empty(), "listed first");
+    assert_eq!(c.sweep.candidates.len(), 2);
+    let third = second + PASS_EVERY_MS;
+    c.sweep_pass(third).unwrap();
     assert_eq!(*table.killed.lock().unwrap(), [9_000_301, 9_000_300]);
     let lines = c.lines.join("\n");
     assert!(
         lines.contains("sweep: killed pid=9000301 image=node.exe session=s1"),
         "{lines}"
     );
-    let events = call(&mut c, T0 + 10 * SEC, "events", json!({"after": 0}));
+    let events = call(&mut c, third, "events", json!({"after": 0}));
     let killed: Vec<&Value> = (events["events"].as_array().unwrap().iter())
         .filter(|e| e["kind"] == "sweep_killed")
         .collect();
     assert_eq!(killed.len(), 2, "{events}");
     assert_eq!(killed[0]["pid"], 9_000_301);
-    // The process of the attempt stays; the claude has nothing left to show and is forgotten.
-    assert_eq!(table.procs.lock().unwrap().len(), 1);
+    // The process of the attempt stays, and keeps the record while it runs.
+    assert!(
+        table
+            .procs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.pid == 9_000_400)
+    );
+    assert_eq!(c.store.claudes().unwrap().len(), 1);
+    table.remove(9_000_400);
+    let fourth = third + PASS_EVERY_MS;
+    c.sweep_pass(fourth).unwrap();
     assert!(c.store.claudes().unwrap().is_empty());
-    let status = call(&mut c, T0 + 10 * SEC, "status", json!({}));
+    let status = call(&mut c, fourth, "status", json!({}));
     assert_eq!(status["sweep"]["killed"], 2);
     assert_eq!(status["sweep"]["candidates"], json!([]));
+}
+
+/// Review P1: after a change from mode 1 to 2 the first pass ends nothing, though mode 1 listed.
+#[test]
+fn mode_two_after_a_change_from_mode_one_waits_a_pass() {
+    let table = Table::default();
+    table.set(machine());
+    let mut c = boot(&table, 1);
+    report(&mut c, T0 + 5 * SEC, "s1", true, (CLAUDE_PID, T0));
+    c.sweep_pass(T0 + 10 * SEC).unwrap();
+    for pid in [CLAUDE_PID, HOOK, 9_000_150] {
+        table.remove(pid);
+    }
+    let mut at = T0 + 10 * SEC + PASS_EVERY_MS;
+    c.sweep_pass(at).unwrap();
+    assert_eq!(c.sweep.candidates.len(), 2);
+    call(&mut c, at, "set_limits", json!({"sweep": 2}));
+    at += PASS_EVERY_MS;
+    c.sweep_pass(at).unwrap();
+    assert!(table.killed.lock().unwrap().is_empty());
+    at += PASS_EVERY_MS;
+    c.sweep_pass(at).unwrap();
+    assert_eq!(table.killed.lock().unwrap().len(), 2);
+}
+
+/// Review P0: records left from before a reboot, or by weeks of mode 0 or a stopped service
+/// (no pass saw their claude alive), then mode 2: nothing is ended and they are forgotten.
+#[test]
+fn stale_records_after_a_reboot_or_weeks_of_mode_zero_end_nothing() {
+    let boot_at = T0 + 30 * 86_400 * SEC;
+    // Children of a process that took PID 100 after the boot, and has exited.
+    let after = vec![
+        p(301, 100, boot_at + 60 * SEC, "cmd.exe"),
+        p(302, 301, boot_at + 61 * SEC, "node.exe"),
+    ];
+    for reboot in [true, false] {
+        let table = Table::default();
+        table.set(after.clone());
+        *table.boot.lock().unwrap() = reboot.then_some(boot_at);
+        let mut c = boot(&table, 2);
+        c.store
+            .atomic(|s| s.put_claude(&row(100, T0, true)))
+            .unwrap();
+        let mut at = boot_at + 120 * SEC;
+        for _ in 0..3 {
+            c.sweep_pass(at).unwrap();
+            assert!(c.sweep.candidates.is_empty(), "reboot {reboot}");
+            at += PASS_EVERY_MS;
+        }
+        assert!(table.killed.lock().unwrap().is_empty(), "reboot {reboot}");
+        assert!(c.store.claudes().unwrap().is_empty(), "reboot {reboot}");
+    }
 }
 
 #[test]
@@ -400,6 +628,10 @@ fn mode_zero_has_no_pass_and_no_status() {
     table.set(machine());
     let mut c = boot(&table, 0);
     report(&mut c, T0 + 5 * SEC, "s1", true, (CLAUDE_PID, T0));
+    assert!(
+        c.store.claudes().unwrap().is_empty(),
+        "mode 0 records nothing"
+    );
     table.remove(CLAUDE_PID);
     c.sweep_pass(T0 + 10 * SEC).unwrap();
     assert!(c.sweep.last_pass_ms.is_none());
