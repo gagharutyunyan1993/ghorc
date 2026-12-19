@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.3.4
+## 2.3.4 - 2026-12-20
 
 ### Added
 - The service finds the processes that dead Claude sessions left behind (protocol 4.20). The hook names the
