@@ -387,3 +387,33 @@ test('tabs guard: a raw worker spawn never escapes and ignores the mode; a soft 
   assert.equal(run(cwd, s, soft).out, '');
   assert.equal(run(tmpProject({ guards: { tabs: { mode: 'off' } } }), sid(), soft).out, '');
 });
+
+// Hardness is decided per violation: the same text once soft and once hard makes the refusal hard.
+test('tabs guard: two agent starts without a name on one line never escape with worker clones on', () => {
+  const t = freshTmp();
+  const run = (cwd, s, command) =>
+    hook('tabs-guard.cjs', cwd, t, bash(s, command), { env: { GHORC_CAPACITY_HERDR_JSON: JSON.stringify({ result: { agents: [] } }), GHORC_CAPACITY_HC_JSON: JSON.stringify({ terminals: [] }), HERDR_ENV: '', HC_TERMINAL_ID: '' } });
+  const two = 'herdr agent start --pane w1:p1; herdr agent start --pane w1:p2';
+  const clones = tmpProject({ isolation: { workerProfile: true, clone: true } });
+  const s = sid();
+  for (let i = 1; i <= 4; i++) assert.ok(isDeny(run(clones, s, two)), `try ${i}`);
+  const plain = tmpProject();
+  const p = sid();
+  assert.ok(isDeny(run(plain, p, two)));
+  assert.ok(isDeny(run(plain, p, two)));
+  assert.equal(run(plain, p, two).out, '', 'two soft violations still escape');
+});
+
+test('tabs.isSoft: one text, soft for the first start and hard for the second, is a hard refusal', () => {
+  const tabs = require('../scripts/lib/tabs.cjs');
+  const root = tmpProject();
+  const check = (clone) =>
+    tabs.checkCommand('herdr agent start --pane w1:p1; herdr agent start --pane w1:p2', { s: Object.defineProperty({ ...tabs.settings({}) }, 'clone', { get: clone }), list: () => [], root, cwd: root });
+  const soft = check(() => false);
+  assert.equal(tabs.isSoft(soft), true);
+  // the config cannot differ between two commands, so the getter does: the first command reads `clone` twice
+  let reads = 0;
+  const mixed = check(() => ++reads > 2);
+  assert.equal(mixed, soft, 'the two refusals read alike');
+  assert.equal(tabs.isSoft(mixed), false);
+});

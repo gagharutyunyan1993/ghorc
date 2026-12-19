@@ -716,13 +716,14 @@ plain command; branch protection on the server is the real wall for the default 
 ## ci-retry-guard.cjs
 
 **When it fires.** PreToolUse on `Bash|PowerShell` and on MCP tools matching
-`mcp__.*(retry_pipeline|retry_job|play_job|play_pipeline_job|rerun|retry).*`. Off by default: without `ciRetry.enabled: true`
+`mcp__.*((retry_pipeline|retry_job|play_job|play_pipeline_job|rerun|retry).*|(trigger_pipeline|create_pipeline|play_pipeline_schedule)$)`. Off by default: without `ciRetry.enabled: true`
 ([configuration.md](configuration.md#ciretry)) it prints nothing and writes nothing. It counts every session alike.
 
 **What counts as a restart.** `glab ci|pipe|pipeline retry|run|trigger` (options such as `-R group/project` may stand
 before or after `ci`), `gh run rerun`, `gh workflow run`, `glab api` / `gh api` calls to a
 `.../pipelines|jobs|runs/<id>/retry|play|rerun|rerun-failed-jobs` endpoint, and every call of a matching MCP tool (a
-`play_pipeline_jobs` call counts once, however many `job_ids` it holds). A
+`play_pipeline_jobs` call counts once, however many `job_ids` it holds; `trigger_pipeline`, `create_pipeline` and
+`play_pipeline_schedule` start new CI and count, `create_pipeline_schedule` and `create_pipeline_trigger` do not). A
 command with `--help` or `-h` right after the verb is not counted (further on it may be an option value). Segments are cut like for the heavy-check guard (`cd app && glab ci retry 1`
 counts); one command line with several restarts counts once.
 
@@ -749,7 +750,7 @@ reason file let it through) to `<project root>/.claude/ghorc-out/ci-retry-ledger
 repository root (`CLAUDE_PROJECT_DIR`, else the parent of the git common dir), so worktrees, the lead and its workers
 share one ledger. With `n` = ledger lines without `infra` in the last `ciRetry.windowHours` (24):
 - `n < freeRetries` (1): allowed and recorded;
-- `freeRetries <= n < hardCap` (3): allowed and recorded only when `<project root>/.claude/ghorc-out/ci-retry-reason.md`
+- `freeRetries <= n < hardCap` (3, never more): allowed and recorded only when `<project root>/.claude/ghorc-out/ci-retry-reason.md`
   was modified within the last 30 minutes and after the last recorded restart (so each extra restart needs a new
   write); otherwise denied with the instruction to write there what failed, the error signature (the failing log line,
   quoted) and why a retry and not a fix;
@@ -764,18 +765,20 @@ answer), no program, or no answer within 8 s (the hook's own timeout is 20 s). T
 command to run, with a `--reason` to fill in. The owner taps the allow-once button in Telegram, the session runs the
 same restart again: one permission, one restart, 30 minutes. `guards.ciRetry.mode` and the escape do not apply.
 - `<P>` is the folder name of the main git checkout (also from a worktree), the name the service knows the project by.
-- `<S>` is `job <id>`, `pipeline <id>` or `run <id>` (a GitHub run) when the call names exactly one id, else `any`.
+- `<S>` is `job <id>`, `pipeline <id>` or `run <id>` (a GitHub run) when the call names exactly one id, else `any` (always
+  `any` for a tool that starts a new pipeline). A call that names a project (`-R`/`--repo`, an MCP `project_id`) adds
+  ` in <project>`: `job 5 in grp/other`.
 - The permission is used only for a restart that is the only command on the line and starts with `glab` or `gh`
-  (a leading `cd <dir> &&`, a trailing `2>&1` and a pipe into `head`, `tail` or `cat` are allowed), or for an MCP call.
-  A chain, loop, variable or wrapper, and a `play_pipeline_jobs` call without exactly one job id, is denied without a
+  (a trailing `2>&1` and a pipe into `head`, `tail` or `cat` are allowed), or for an MCP call.
+  A leading `cd`, a chain, loop, variable or wrapper, and a `play_pipeline_jobs` call without exactly one job id, is denied without a
   `gate take`.
-- The program is `%ProgramFiles%\ghorc\ghorc.exe` on Windows when it exists, else the first `ghorc` in an absolute
-  `PATH` entry. No project key changes it. It needs an elevated terminal.
+- On Windows the program is `%ProgramW6432%\ghorc\ghorc.exe` (else under `%ProgramFiles%`) and `PATH` is not searched;
+  elsewhere it is the first `ghorc` in an absolute `PATH` entry. No project key changes it. It needs an elevated terminal.
 
 **Limits.** The count is of permissions given, not of runs: a restart the owner then rejects in a permission prompt,
 or one that fails to start, still counts, and a permission of the owner it took is used up. The owner gate is not an
-access control either: a session that can change the hook's environment (`PATH`) or the service's files, or that raises
-`ciRetry.hardCap` or sets `ciRetry.enabled` to `false` in `.claude/ghorc.json`, is not held by it. The ledger and the reason file are plain files: nothing protects them, so a
+access control either: a session that can change the hook's environment (`ProgramW6432`, `PATH`) or the service's files,
+or that sets `ciRetry.enabled` to `false` or shortens `ciRetry.windowHours` in `.claude/ghorc.json`, is not held by it. The ledger and the reason file are plain files: nothing protects them, so a
 session can edit or delete the ledger to reset the count; the guard is a speed bump against blind retries, not an
 access control. Scripts that restart CI, the web UI and other tools are not seen. `.claude/ghorc-out/` is in the git
 exclude that `/ghorc:setup` (item `exclude`) writes.

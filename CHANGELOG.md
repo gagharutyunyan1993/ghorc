@@ -9,11 +9,22 @@
   line names the gate. Without the service the cap denies as before.
 - `ci-retry-guard` counts the MCP tools `play_pipeline_job` and `play_pipeline_jobs`, which it did not see before; at the
   cap a batch of several jobs never uses the owner's permission.
+- `ci-retry-guard` counts the MCP tools `trigger_pipeline`, `create_pipeline` and `play_pipeline_schedule` (subject
+  `any`): they start CI and were not seen.
+- At the hard cap, a restart that names a project (`-R`/`--repo`, an MCP `project_id`) carries it in the gate subject
+  (`job 5 in grp/other`), and a restart line with a leading `cd` is denied without a `gate take`.
 
 ### Changed
 - The `ci-retry-guard` hook timeout is 20 s (was 5 s), above the 8 s the `gate take` call may take.
+- `ciRetry.hardCap` can only lower the ceiling of 3: a higher value counts as 3. `ciRetry.enabled: false` still switches
+  the guard off.
+- On Windows the guard runs only the installed `ghorc.exe` in Program Files and does not search `PATH`.
 - `/ghorc:setup` `--apply denyRules --scope project` warns that the `//` rules put a path of this machine into the file,
   and `--check` says that `Edit(~/.claude/plugins/**)` also blocks the owner's own work on a local plugin.
+
+### Fixed
+- Tabs guard: whether a refusal is soft is decided per violation, not by its text, so a soft violation cannot make a hard
+  one with the same text escapable.
 
 ### Removed
 - `denyRules` no longer proposes `Write(~/.claude/plugins/**)`: a `Write` rule matches no call. An entry written by 1.1.8
