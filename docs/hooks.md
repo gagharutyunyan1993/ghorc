@@ -52,9 +52,9 @@ mode and never escapes. **Soft**: everything else.
 | Guard (mode name) | Hard | Soft |
 |---|---|---|
 | read-guard (`read`) | none | repeat reads, PDF, image and media budgets, who may read media |
-| heavy-check-guard (`heavyCheck`) | agent starts and prompts by a subagent or worker (`claude -p`, pane run, `hc send` to another session, ...), a heavy command of a subagent or worker | all slots taken, lead env, heavy commands under an invalid config |
+| heavy-check-guard (`heavyCheck`) | agent starts and prompts by a subagent or worker (`claude -p`, pane run, `hc send` to another session, ...), a heavy command of a subagent or worker | all slots taken, lead env, the lead's heavy commands under an invalid config (its `mode` is ignored) |
 | agent-guard (`agent`) | none | `fork`, a call without `model` |
-| context-guard (`context`) | subagent and worker-profile confinement, writes into `<tmp>/workers/`, a cancelled worker | handoff mode (new agents, edits, push guard), the handoff Stop block |
+| context-guard (`context`) | subagent and worker-profile confinement, writes into `<tmp>/workers/` and the escape counters, a cancelled worker | handoff mode (new agents, edits, push guard), the handoff Stop block |
 | capacity-guard (`capacity`) | none | the Stop block |
 | git-guard (`git`) | `--no-verify` and `git commit -n`, force push, push to a protected branch or without an explicit remote and branch, writing `core.hooksPath`, aliases or includes | none (`guards.git.mode` changes nothing) |
 | ci-retry-guard (`ciRetry`) | `ciRetry.hardCap` | a restart without a reason file |
@@ -74,7 +74,7 @@ whole guard off.
 attempt and every later one passes, and the denial log gets `escape session=<id> rule=<id> digest=<d>`. Identical means
 the same tool, the same calling agent and the same command (for `Bash` and `PowerShell` the command text, not its
 description) or the same input without `description`; a Stop block counts per rule and the state it reports. The counters
-are in `<tmp>/ghorc-<user>/<session>/escape/`. Without a session id there is no escape. This includes the sticky handoff
+are in `<tmp>/ghorc-<user>/<session>/escape/`; context-guard denies writes there to every session and agent. Without a session id there is no escape. This includes the sticky handoff
 Stop block: the third stop passes.
 
 ## read-guard.cjs
@@ -146,7 +146,8 @@ plugin (`claude plugin disable ghorc@ghorc`).
   parent session. With slots off the key does nothing: agents stay denied. `requireLeadEnv` does not apply to agents then.
   The lock is still `heavy-slot.cjs`: an agent should start its check through it.
 - If `.claude/ghorc.json` is invalid (JSON error, wrong type, bad regex), it denies every heavy command for everyone,
-  the lead too, using the valid configured patterns plus a built-in default list, and says why.
+  the lead too, using the valid configured patterns plus a built-in default list, and says why. A subagent or worker gets
+  no escape; the lead does, and the `guards.heavyCheck.mode` of the invalid file is ignored.
 - With no project config, or an empty `heavyCommands` (the default), it denies nothing except the agent starts above.
 
 **What it prints**, for example:

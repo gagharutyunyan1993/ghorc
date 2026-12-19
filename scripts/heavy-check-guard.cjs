@@ -1,8 +1,9 @@
 'use strict';
 // PreToolUse(Bash|PowerShell): heavy commands from heavyCommands are denied to subagents and workers.
 // Modes (lib/guard.cjs): hard are the built-in agent-start and hc send refusals (they start paid sessions or drive another
-// one) and a heavy command of a subagent or worker. The slot, lead-env and invalid-config refusals are soft and follow
-// guards.heavyCheck.mode with the escape.
+// one) and a heavy command of a subagent or worker (also under an invalid config). The slot and lead-env refusals are soft
+// and follow guards.heavyCheck.mode with the escape; the lead's invalid-config refusal is soft too, but an invalid config's
+// mode is not trusted: it is always enforce with the escape.
 const { deny, run } = require('./lib/hook-io.cjs');
 const { load, optedIn } = require('./lib/config.cjs');
 const { isWorker, isInterlocutor, isLead } = require('./lib/role.cjs');
@@ -25,9 +26,10 @@ if (process.argv.includes('--help')) {
       'heavyGuard.requireLeadEnv=true: also denies without GHORC_ROLE=lead. ' +
       'heavySlots.slots > 0: the lead is also denied a heavy command while every slot holds a live claim of another session (the holder is named; scripts/heavy-slot.cjs is the real lock; read errors fail open). ' +
       'heavyGuard.agentsWhenFree=true with heavySlots.slots > 0: a subagent or worker may start a heavy command while a slot is free and is denied only when all slots are taken. ' +
-      'The slot, lead-env and invalid-config denies follow guards.heavyCheck.mode (off, observe, enforce; default enforce) and pass ' +
-      'on the third identical try after two denials in a session. The agent-start and hc send denies, and the deny of a heavy ' +
-      'command of a subagent or worker, ignore both. ' +
+      'The slot and lead-env denies follow guards.heavyCheck.mode (off, observe, enforce; default enforce) and pass ' +
+      'on the third identical try after two denials in a session. The invalid-config deny of the lead passes the same way, but ' +
+      'ignores the mode (an invalid config cannot turn it off). The agent-start and hc send denies, and the deny of a heavy ' +
+      'command of a subagent or worker (also under an invalid config), ignore both. ' +
       'Every deny is appended to <tmp>/ghorc-<user>/denials.log. An invalid project config makes it deny the built-in default heavy commands, with the reason. No project config: nothing is denied.',
   );
   process.exit(0);
@@ -67,7 +69,10 @@ run((input) => {
 
   if (cfg.invalid) {
     if (matches(command, [...configured, ...DEFAULT_HEAVY], ps)) {
-      soft('invalid-config', `config invalid: ${cfg.invalid}. Heavy-command rules cannot be trusted: fix .claude/ghorc.json (node scripts/check-config.cjs).`);
+      const reason = `config invalid: ${cfg.invalid}. Heavy-command rules cannot be trusted: fix .claude/ghorc.json (node scripts/check-config.cjs).`;
+      if (sub) return deny(`${reason} Only the lead runs heavy checks.`); // hard: no mode, no escape
+      // the mode of an invalid file is not trusted either: cfg null is enforce with the escape
+      refuse(input, { guard: 'heavyCheck', rule: 'invalid-config', cfg: null, reason });
     }
     return;
   }

@@ -19,7 +19,14 @@
 - Git guard: `--no-verify` and `git commit -n` are hard (no escape, every mode): they also skip the pre-push leak guard.
   Every git guard rule is now hard, so `guards.git.mode` changes nothing. `denyRules` proposes deny entries for both.
 - Heavy-check guard: a subagent or worker that runs a heavy command is denied in every mode, with no escape. Still soft:
-  all slots taken, a lead without `GHORC_ROLE=lead`, and the default heavy list under an invalid config.
+  all slots taken, a lead without `GHORC_ROLE=lead`, and, for the lead only, the default heavy list under an invalid config.
+- Heavy-check guard under an invalid config: a subagent or worker is denied with no escape; `guards.heavyCheck.mode` of the
+  invalid file is ignored (the lead gets the refusal and the escape).
+- `denyRules` also proposes `//` absolute forms of the main checkout for the `.env*`, `data/`, hooks and settings entries
+  (a bare path is anchored to the session's directory, so a worktree session missed the main checkout), and
+  `Edit`/`Write(~/.claude/plugins/**)`.
+- Context guard: a write into the escape counter directory `<tmp>/ghorc-<user>/<session>/escape/` is denied to every
+  session and agent.
 
 ### Removed
 - Agent guard: the refusal of the built-in `Explore`, `Plan` and `general-purpose` agents and of a call without

@@ -74,8 +74,9 @@ if (process.argv.includes('--help')) {
       'flag, it only warns (fail-open). The transcript size and unread watchdog alerts are secondary signals ' +
       '(watchdog.warnMiB); they never block. Any internal error allows the call. ' +
       'The handoff denies and Stop blocks follow guards.context.mode (off, observe, enforce; default enforce) and pass on the ' +
-      'third identical try after two of them in a session; the confinement, the workers directory and the cancel of a worker ' +
-      'ignore both. ' +
+      'third identical try after two of them in a session; the confinement, the workers directory, the escape counters and the ' +
+      'cancel of a worker ignore both. A write into <tmp>/ghorc-<user>/<session>/escape/ (Write, Edit, or a shell write ' +
+      'command naming it) is denied to every session and agent. ' +
       'PreToolUse calls of a subagent (agent_id) are checked by subagent confinement when isolation.subagents is "on" ' +
       '(lib/confine.cjs; fail-closed). In a profiled worker session (GHORC_ROLE=worker and GHORC_PROFILE=1) every PreToolUse call, ' +
       'the session\'s own and its subagents\', is confined the same way whatever isolation.subagents says (texts with the prefix "worker profile: ").',
@@ -169,6 +170,26 @@ function workerStatus(input) {
 
 const WORKERS_WRITE_TOOLS = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'];
 
+// The escape counters of lib/guard.cjs live in <tmp>/ghorc-<user>/<session>/escape/: a session that writes one forges its own
+// escape, so no session and no agent writes there (the hooks write it with node:fs, not with a tool). A Write/Edit path is
+// compared in its canonical spelling; a shell command is read as text (a write verb or redirection, then a path into the
+// directory), so, like any text pattern, it can be written around.
+function writesEscapeCounter(input, cwd) {
+  const ti = input.tool_input || {};
+  if (WORKERS_WRITE_TOOLS.includes(input.tool_name)) {
+    const target = ti.file_path || ti.notebook_path;
+    if (typeof target !== 'string' || !target) return false;
+    const rel = path.relative(canonPath(tmp.tmpDir()), canonPath(path.resolve(cwd, target)));
+    const parts = rel.split(path.sep);
+    return !path.isAbsolute(rel) && parts[0] !== '..' && parts.length > 1 && parts[1].toLowerCase() === 'escape';
+  }
+  if ((input.tool_name !== 'Bash' && input.tool_name !== 'PowerShell') || typeof ti.command !== 'string') return false;
+  const base = path.basename(tmp.tmpDir()).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const write = String.raw`(?:\d*>>?\s*|\btee\b(?:\s+-\w+)*\s+|\b(?:cp|mv|rm|touch|ln|install|truncate|dd|Set-Content|Add-Content|Out-File|Clear-Content|Remove-Item|Copy-Item|Move-Item|New-Item)\b[^|;&\n]*?)`;
+  const dir = String.raw`(?:${base}|\$\{?(?:env:)?GHORC_TMP\}?["']?)[\\/]+[^\\/\s"'|;&]+[\\/]+escape(?![\w.-])`;
+  return new RegExp(`${write}["']?[^\\s"'|;&]*?${dir}`, 'i').test(ti.command);
+}
+
 run(refusing((input) => {
   const status = workerStatus(input);
   if (status && status.deny) return deny(status.deny); // the one JSON of this call
@@ -181,6 +202,9 @@ run(refusing((input) => {
     if (typeof target === 'string' && inWorkersDir(target) && (input.agent_id || isWorker({ sessionId: input.session_id }))) {
       return deny('ghorc: the worker status directory (<tmp>/workers/) is written by the hooks and by worker.cjs only. Write your report to the report path from the brief instead.');
     }
+  }
+  if (input.hook_event_name === 'PreToolUse' && writesEscapeCounter(input, input.cwd || process.cwd())) {
+    return deny('ghorc: the escape counters (<tmp>/<session>/escape/) are written by the hooks only.'); // hard: no mode, no escape
   }
   if (input.agent_id) {
     // guardWatched: a confined call is judged in a worker thread and refused when the decision is not ready 3 s after this process

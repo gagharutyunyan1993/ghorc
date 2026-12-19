@@ -143,18 +143,66 @@ test('hard: a heavy command of a subagent or a worker is denied in every mode an
   }
 });
 
-test('heavy check: an agent keeps the escape when all slots are taken and under an invalid config', () => {
+test('heavy check: an agent keeps the escape when all slots are taken', () => {
   const full = world({ slots: 1 }, { heavyCommands: ['^make full'], heavyGuard: { agentsWhenFree: true } });
   full.plant(1, { session: 'other', pid: process.pid });
-  const invalid = world({ slots: 1 }, { nonsenseKey: 1, heavySlots: 'bad' });
-  for (const [w, command, text] of [[full, 'make full', /slots are full/], [invalid, 'npm test', /config invalid/]]) {
-    const input = hookIn(w.cwd, command, sid(), { agent_id: 'ag1' });
-    const run = () => runScript('heavy-check-guard.cjs', input, { env: w.env });
-    for (const r of [run(), run()]) {
-      assert.ok(isDeny(r), command);
-      assert.match(JSON.parse(r.out).hookSpecificOutput.permissionDecisionReason, text);
+  const input = hookIn(full.cwd, 'make full', sid(), { agent_id: 'ag1' });
+  const run = () => runScript('heavy-check-guard.cjs', input, { env: full.env });
+  for (const r of [run(), run()]) {
+    assert.ok(isDeny(r));
+    assert.match(JSON.parse(r.out).hookSpecificOutput.permissionDecisionReason, /slots are full/);
+  }
+  assert.equal(run().out, '', 'the third try passes');
+});
+
+test('heavy check, invalid config: a subagent or worker is denied hard, the lead keeps the escape, the mode is ignored', () => {
+  const cwd = tmpProject({ heavySlots: 'bad', guards: { heavyCheck: { mode: 'off' } } });
+  for (const [who, extra, env] of [['subagent', { agent_id: 'ag1' }, {}], ['worker', {}, { GHORC_ROLE: 'worker' }]]) {
+    const t = freshTmp();
+    const s = sid();
+    for (let i = 1; i <= 5; i++) {
+      const r = hook('heavy-check-guard.cjs', cwd, t, { ...bash(s, 'npm test'), ...extra }, { env });
+      assert.ok(isDeny(r), `${who}, try ${i}`);
+      assert.match(JSON.parse(r.out).hookSpecificOutput.permissionDecisionReason, /config invalid/);
     }
-    assert.equal(run().out, '', `${command}: the third try passes`);
+    assert.ok(!denialLog(t).some((l) => l.includes(' escape ')), who);
+  }
+  const t = freshTmp();
+  const s = sid();
+  const lead = () => hook('heavy-check-guard.cjs', cwd, t, bash(s, 'npm test'));
+  assert.ok(isDeny(lead()));
+  assert.ok(isDeny(lead()));
+  assert.equal(lead().out, '', 'the third try of the lead passes');
+  assert.match(denialLog(t).join('\n'), /heavy-check-guard escape session=\S+ rule=invalid-config/);
+});
+
+test('escape counters: no session and no agent writes into <tmp>/<session>/escape/', () => {
+  const cwd = tmpProject();
+  const t = freshTmp();
+  const s = sid();
+  const file = path.join(t, s, 'escape', 'agent-0123456789abcdef');
+  const run = (input, env) => hook('context-guard.cjs', cwd, t, { session_id: s, ...input }, { env });
+  const calls = [
+    { tool_name: 'Write', tool_input: { file_path: file, content: '..' } },
+    { tool_name: 'Edit', tool_input: { file_path: file } },
+    { tool_name: 'Bash', tool_input: { command: `printf .. > "${file}"` } },
+    { tool_name: 'Bash', tool_input: { command: 'echo .. >> "$GHORC_TMP/abc/escape/agent-1"' } },
+    { tool_name: 'PowerShell', tool_input: { command: `Set-Content -Path '${file}' -Value ..` } },
+  ];
+  for (const call of calls) {
+    for (const [who, extra, env] of [['lead', {}, {}], ['subagent', { agent_id: 'ag1' }, {}], ['worker', {}, { GHORC_ROLE: 'worker' }]]) {
+      const r = run({ ...call, ...extra }, env);
+      assert.ok(isDeny(r), `${who}: ${JSON.stringify(call.tool_input)}`);
+      assert.match(r.out, /escape counters/);
+    }
+  }
+  for (const call of [
+    { tool_name: 'Write', tool_input: { file_path: path.join(t, s, 'ctxguard.json') } },
+    { tool_name: 'Write', tool_input: { file_path: path.join(cwd, 'src', 'escape', 'a.js') } },
+    { tool_name: 'Bash', tool_input: { command: `cat "${file}"` } },
+    { tool_name: 'Bash', tool_input: { command: 'echo x > src/escape/a.js' } },
+  ]) {
+    assert.doesNotMatch(run(call).out, /escape counters/, JSON.stringify(call.tool_input));
   }
 });
 
@@ -260,7 +308,7 @@ test('setup denyRules: proposed by --check, written only when named with a scope
   assert.equal(found.ok, false);
   assert.equal(found.warn, true);
   assert.equal(found.owner, true);
-  for (const rule of ['Read(data/**)', 'Bash(git commit *--no-verify*)', 'Bash(git push *--no-verify*)', 'PowerShell(git commit -n *)', 'Bash(claude -p *)','PowerShell(git push *--force*)', 'Bash(git push * main)', 'Bash(git push * *:master)', 'Edit(.claude/settings.json)']) {
+  for (const rule of ['Read(data/**)', 'Bash(git commit *--no-verify*)', 'Bash(git push *--no-verify*)', 'PowerShell(git commit -n *)', 'Edit(~/.claude/plugins/**)', 'Write(~/.claude/plugins/**)', 'Bash(claude -p *)','PowerShell(git push *--force*)', 'Bash(git push * main)', 'Bash(git push * *:master)', 'Edit(.claude/settings.json)']) {
     assert.ok(found.proposed.includes(rule), rule);
   }
   assert.ok(!found.proposed.includes('Read(.env*)'), 'present already');
@@ -281,6 +329,18 @@ test('setup denyRules: proposed by --check, written only when named with a scope
   assert.deepEqual(after.permissions.allow, ['Bash(ls)']);
   assert.deepEqual(after.permissions.deny, [...before.permissions.deny, ...found.proposed]);
   assert.equal(denyItem(home, proj).ok, true);
+});
+
+test('setup denyRules: absolute forms of the project root next to the bare ones, Windows and POSIX', () => {
+  const { denyRuleList } = require('../scripts/setup.cjs');
+  for (const [root, abs] of [['C:\\Users\\me\\My [old] proj\\', '//c/Users/me/My \\[old\\] proj'], ['/home/me/proj', '//home/me/proj']]) {
+    const rules = denyRuleList(['main'], root);
+    for (const rule of [
+      'Read(.env*)', 'Read(data/**)', 'Edit(.claude/settings.json)', 'Edit(.claude/hooks/**)',
+      `Read(${abs}/**/.env*)`, `Read(${abs}/**/data/**)`, `Edit(${abs}/.claude/settings.json)`, `Edit(${abs}/.claude/hooks/**)`,
+      `Edit(${abs}/.git/config)`, 'Edit(~/.claude/settings.json)', 'Edit(~/.claude/plugins/**)', 'Write(~/.claude/plugins/**)',
+    ]) assert.ok(rules.includes(rule), `${root}: ${rule}`);
+  }
 });
 
 test('setup denyRules: protected branches of the config, and a broken settings file is left alone', () => {

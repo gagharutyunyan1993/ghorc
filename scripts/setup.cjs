@@ -4,7 +4,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { cliRoot, git, gitDirs } = require('./lib/root.cjs');
+const { cliRoot, git, gitCommonRoot, gitDirs } = require('./lib/root.cjs');
 const cmdlib = require('./lib/cmd.cjs');
 const { slotConfig } = require('./lib/slots.cjs');
 
@@ -52,7 +52,17 @@ function pctPlan(root) {
 // of "all", and --apply denyRules --scope <project|local|user> writes them after the owner's yes. Claude Code merges the deny
 // lists of every scope, so a rule counts as present wherever it is. They hold for every session, the lead's too.
 const DENY_SCOPES = ['project', 'local', 'user'];
-function denyRuleList(branches) {
+// A bare path in a deny rule is anchored to the session's current directory, so a worktree session would miss the main
+// checkout. `//<path>` is absolute from the filesystem root; on Windows C:\a is matched as /c/a.
+function absRulePath(root) {
+  const posix = String(root)
+    .replace(/\\/g, '/')
+    .replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`)
+    .replace(/\/+$/, '')
+    .replace(/[*?[\]]/g, '\\$&'); // gitignore syntax: a literal bracket of a directory name
+  return `/${posix}`;
+}
+function denyRuleList(branches, root) {
   const names = (Array.isArray(branches) ? branches : []).filter((b) => typeof b === 'string' && /^[A-Za-z0-9._/-]+$/.test(b));
   const commands = [
     // paid calls
@@ -74,12 +84,20 @@ function denyRuleList(branches) {
     // push to a protected branch
     ...names.flatMap((b) => [`git push * ${b}`, `git push * ${b} *`, `git push * *:${b}`, `git push * *:${b} *`, `git push * refs/heads/${b}`]),
   ];
+  const abs = absRulePath(root);
+  const secrets = ['.env*', 'data/**'];
+  const guarded = ['.claude/settings.json', '.claude/settings.local.json', '.claude/hooks/**', '.claude/ghorc.json', '.git/hooks/**', '.git/config'];
   return [
-    'Read(.env*)',
-    'Read(data/**)',
+    ...secrets.map((p) => `Read(${p})`),
+    ...secrets.map((p) => `Read(${abs}/**/${p})`), // an anchored pattern needs **/ to match at any depth, like the bare one
     ...commands.flatMap((c) => [`Bash(${c})`, `PowerShell(${c})`]),
     // hooks and settings
-    ...['.claude/settings.json', '.claude/settings.local.json', '.claude/hooks/**', '.claude/ghorc.json', '.git/hooks/**', '.git/config', '~/.claude/settings.json'].map((p) => `Edit(${p})`),
+    ...guarded.map((p) => `Edit(${p})`),
+    ...guarded.map((p) => `Edit(${abs}/${p})`),
+    'Edit(~/.claude/settings.json)',
+    // the installed plugins, ghorc's own hook scripts among them; Claude Code checks edits against Edit() rules only
+    'Edit(~/.claude/plugins/**)',
+    'Write(~/.claude/plugins/**)',
   ];
 }
 // The settings file of a scope; userFile is the user's settings.json of this run.
@@ -1116,7 +1134,7 @@ function check(cwd, opts = {}) {
     } catch {
       /* defaults */
     }
-    const rules = denyRuleList(branches);
+    const rules = denyRuleList(branches, gitCommonRoot(root) || root); // the main checkout, also from a worktree
     const have = new Set(DENY_SCOPES.flatMap((s) => denyListOf(readJson(denyFile(root, settingsFile, s)))));
     const missing = rules.filter((r) => !have.has(r));
     add({
@@ -1130,7 +1148,7 @@ function check(cwd, opts = {}) {
       recommended: missing.length
         ? `show the list to the owner, then on their yes --apply denyRules --scope <${DENY_SCOPES.join('|')}>`
         : 'as it is',
-      why: 'the hard rules as harness deny entries: paid claude -p calls, reading .env* and data/, force-push and push to a protected branch, editing hooks and settings. They bind every session, the lead too; a Bash pattern can be written around, so the guards stay',
+      why: 'the hard rules as harness deny entries: paid claude -p calls, reading .env* and data/, force-push and push to a protected branch, editing hooks, settings and installed plugins. They bind every session, the lead too; a Bash pattern can be written around, so the guards stay. For .env* and data/ reads the deny entry is the only layer: no guard covers them, and a Read deny is best-effort inside Bash',
       ok: !missing.length,
       proposed: missing,
     });
@@ -1504,7 +1522,7 @@ function statusBlock(cwd) {
   return out;
 }
 
-module.exports = { check, apply, restoreStatusLine, statusBlock, findRoot, proposeHeavy, findDupMethods, featuresScreen, applyFeatures, secretShape, normRemote, MARKER };
+module.exports = { check, apply, restoreStatusLine, statusBlock, findRoot, proposeHeavy, findDupMethods, featuresScreen, applyFeatures, secretShape, normRemote, denyRuleList, MARKER };
 
 if (require.main === module) {
   const args = process.argv.slice(2);
