@@ -414,26 +414,33 @@ fn within(what: &str, n: u64, (min, max): (u64, u64)) -> Result<u64, String> {
 // ---------------------------------------------------------------- parse and check
 
 /// The formula of the text of a `ghorc.json`. `Ok(None)`: the file has no `flow`.
+/// The formula of the text of `.claude/ghorc.json`; `None` when it has no `flow`. A file with a
+/// flow is at most `FILE_MAX_BYTES` long; one without is the business of the orders alone.
 pub(super) fn parse_text(text: &str) -> Result<Option<Formula>, String> {
+    #[derive(Deserialize)]
+    struct Has {
+        #[serde(default)]
+        flow: Option<serde::de::IgnoredAny>,
+    }
+    let text = text.trim_start_matches('\u{feff}');
+    let flow_err = |e: serde_json::Error| {
+        let e = e.to_string();
+        format!("flow: {}", clip(&e))
+    };
+    let has: Has = serde_json::from_str(text).map_err(flow_err)?;
+    if has.flow.is_none() {
+        return Ok(None);
+    }
     if text.len() as u64 > FILE_MAX_BYTES {
         return Err(format!("the file is longer than {FILE_MAX_BYTES} bytes"));
     }
-    let text = text.trim_start_matches('\u{feff}');
-    let raw: RawFile = serde_json::from_str(text).map_err(|e| {
-        let e = e.to_string();
-        format!("flow: {}", clip(&e))
-    })?;
+    let raw: RawFile = serde_json::from_str(text).map_err(flow_err)?;
     raw.flow.map(check).transpose()
 }
 
-/// The formula of the file at `file`: read whole only when it is not too long.
+/// The formula of the file at `file`, read whole as the orders read it.
 pub(super) fn parse_file(file: &Path) -> Result<Option<Formula>, String> {
-    let mut f = std::fs::File::open(file).map_err(|e| e.to_string())?;
-    let mut text = String::new();
-    (&mut f)
-        .take(FILE_MAX_BYTES + 1)
-        .read_to_string(&mut text)
-        .map_err(|e| e.to_string())?;
+    let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
     parse_text(&text)
 }
 
