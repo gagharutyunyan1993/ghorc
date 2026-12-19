@@ -744,15 +744,16 @@ fn a_restart_keeps_what_holds_and_rings_nothing_twice() {
     ];
     {
         let mut c = starts(open());
+        // Before the guess: its episode would let only one `expect` through.
+        for pane in ["p1", "p2", "p3"] {
+            expect(&mut c, T0, pane);
+        }
         ran(&mut c, "a", T0, SEC);
         ran(&mut c, "b", T0 + 2 * SEC, SEC);
         for i in 0..6 {
             let mut row = session(&format!("s{i}"), &format!("a{i}"), None);
             row.last_ms = T0 - STALE;
             c.store.atomic(|s| s.put_session(&row)).unwrap();
-        }
-        for pane in ["p1", "p2", "p3"] {
-            expect(&mut c, T0 + 4 * SEC, pane);
         }
         let core = Mutex::new(c);
         herdr::check_version(&core, &Says::new(Ok(running!("0.9.6"))), T0, &|_| {});
@@ -783,6 +784,338 @@ fn a_restart_keeps_what_holds_and_rings_nothing_twice() {
     assert_eq!(source(&c), Some(ResetSource::Guess));
     let refused = expect(&mut c, T0 + 3 * MIN + SEC, "p4");
     assert_eq!(refused["error"]["code"], "conflict", "{refused}");
+    drop(c);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- 2.1: quarantine, episode, starts
+
+const QUARANTINE: &str = "session_quarantined:a9";
+const EPISODE: &str = "limit_episode";
+const IDLE_STARTS: &str = "starts_idle:p";
+
+/// One `session` report of a session of project `p`.
+fn session_event<S: Store, E: Executor>(
+    c: &mut Core<S, E>,
+    now: u64,
+    id: &str,
+    status: &str,
+    event: &str,
+    extra: Value,
+) {
+    let mut args = json!({"session_id": id, "cwd": "C:/w", "project": "p",
+                          "status": status, "hook_event": event});
+    for (key, value) in extra.as_object().unwrap() {
+        args[key] = value.clone();
+    }
+    let said = send(c, now, "session", args);
+    assert_eq!(said["ok"], true, "{said}");
+    // The clock of the daemon: the alarms follow.
+    c.tick(now).unwrap();
+}
+
+/// The first report of a new session.
+fn started<S: Store, E: Executor>(c: &mut Core<S, E>, now: u64, id: &str, title: &str) {
+    let extra = json!({"title": title, "pane": format!("pane-{id}")});
+    session_event(c, now, id, "started", "SessionStart", extra);
+}
+
+fn refused<S: Store, E: Executor>(c: &mut Core<S, E>, now: u64, id: &str) {
+    let extra = json!({"message": "rate_limit"});
+    session_event(c, now, id, "error", "StopFailure", extra);
+}
+
+fn status_of<S: Store, E: Executor>(c: &mut Core<S, E>, now: u64) -> Value {
+    send(c, now, "status", json!({}))["result"].clone()
+}
+
+fn conflict(said: &Value, words: &str) {
+    assert_eq!(said["error"]["code"], "conflict", "{said}");
+    let message = said["error"]["message"].as_str().unwrap();
+    assert!(message.contains(words), "{message}");
+}
+
+#[test]
+fn the_sixth_start_of_a_name_in_an_hour_is_a_quarantine() {
+    let mut c = memory();
+    for n in 0..5 {
+        let said = expect(&mut c, T0 + n * 11 * MIN, &format!("p{n}"));
+        assert_eq!(said["ok"], true, "{n}: {said}");
+    }
+    assert!(!burns(&c, QUARANTINE));
+    conflict(&expect(&mut c, T0 + 55 * MIN, "p5"), "quarantine until");
+    assert_eq!(raised(&c, QUARANTINE), 1);
+    assert!(!burns(&c, "spawn_storm:a9"));
+    conflict(&expect(&mut c, T0 + 56 * MIN, "p6"), "quarantine until");
+    // The first start is an hour old: there is room for one more.
+    assert_eq!(expect(&mut c, T0 + 60 * MIN, "p6")["ok"], true);
+    assert!(!burns(&c, QUARANTINE));
+    conflict(&expect(&mut c, T0 + 61 * MIN, "p7"), "quarantine until");
+    let said = send(&mut c, T0 + 62 * MIN, "clear", json!({"storm": "a9"}));
+    assert_eq!(said["result"]["storm"], true, "{said}");
+    assert!(!burns(&c, QUARANTINE));
+    assert_eq!(expect(&mut c, T0 + 63 * MIN, "p7")["ok"], true);
+}
+
+#[test]
+fn a_worker_counts_by_its_sessions_and_the_expect_of_its_pane_once() {
+    let mut c = memory();
+    assert_eq!(expect(&mut c, T0, "pane-s1")["ok"], true);
+    // The session of that expect, and the same one after `/compact`.
+    started(&mut c, T0 + SEC, "s1", "a9");
+    started(&mut c, T0 + 2 * SEC, "s1", "a9");
+    for n in 2..=5 {
+        started(&mut c, T0 + n * 11 * MIN, &format!("s{n}"), "a9");
+    }
+    assert!(!burns(&c, QUARANTINE), "five starts");
+    // A lead clears and starts again as often as it likes.
+    for n in 0..8 {
+        started(&mut c, T0 + 56 * MIN, &format!("l{n}"), "lead-a");
+    }
+    assert!(!burns(&c, "session_quarantined:lead-a"));
+    started(&mut c, T0 + 58 * MIN, "s6", "a9");
+    let alerts = c.store.alerts().unwrap();
+    let alert = alerts.iter().find(|a| a.id == QUARANTINE).unwrap();
+    assert_eq!(alert.project.as_deref(), Some("p"));
+    conflict(&expect(&mut c, T0 + 58 * MIN, "p7"), "quarantine until");
+}
+
+#[test]
+fn two_refusals_close_together_open_the_episode() {
+    let mut c = memory();
+    refused(&mut c, T0, "s1");
+    refused(&mut c, T0 + 11 * MIN, "s2");
+    assert!(!burns(&c, EPISODE), "too far apart");
+    refused(&mut c, T0 + 16 * MIN, "s3");
+    assert!(burns(&c, EPISODE));
+    let shown = status_of(&mut c, T0 + 16 * MIN);
+    assert_eq!(shown["episode"]["source"], "sessions", "{shown}");
+
+    // One session: twice with no turn that ended well between them.
+    let mut c = memory();
+    refused(&mut c, T0, "s1");
+    session_event(&mut c, T0 + MIN, "s1", "idle", "Stop", json!({}));
+    refused(&mut c, T0 + 20 * MIN, "s1");
+    assert!(!burns(&c, EPISODE));
+    session_event(
+        &mut c,
+        T0 + 30 * MIN,
+        "s1",
+        "working",
+        "UserPromptSubmit",
+        json!({}),
+    );
+    refused(&mut c, T0 + 40 * MIN, "s1");
+    assert!(burns(&c, EPISODE));
+    let shown = status_of(&mut c, T0 + 40 * MIN);
+    assert_eq!(shown["episode"]["source"], "again", "{shown}");
+}
+
+#[test]
+fn an_episode_lets_one_expect_through_in_thirty_minutes_and_ends_when_quiet() {
+    let mut c = memory();
+    refused(&mut c, T0, "s1");
+    refused(&mut c, T0 + 5 * MIN, "s2");
+    assert_eq!(expect(&mut c, T0 + 6 * MIN, "p1")["ok"], true);
+    conflict(
+        &expect(&mut c, T0 + 7 * MIN, "p2"),
+        "limit episode, next start at",
+    );
+    // A repeat of the one that passed.
+    assert_eq!(expect(&mut c, T0 + 8 * MIN, "p1")["ok"], true);
+    let shown = status_of(&mut c, T0 + 8 * MIN);
+    assert!(shown["episode"]["next_fresh_at"].is_string(), "{shown}");
+    assert_eq!(expect(&mut c, T0 + 36 * MIN, "p2")["ok"], true);
+    c.tick(T0 + 75 * MIN - 1).unwrap();
+    assert!(burns(&c, EPISODE));
+    c.tick(T0 + 75 * MIN).unwrap();
+    assert!(!burns(&c, EPISODE));
+    assert_eq!(raised(&c, EPISODE), 1);
+    assert_eq!(status_of(&mut c, T0 + 75 * MIN)["episode"], Value::Null);
+}
+
+#[test]
+fn a_limit_of_the_subscription_is_an_episode_that_clear_limit_closes() {
+    let mut c = memory();
+    c.screen_limit(T0 + 3 * HOUR).unwrap();
+    c.tick(T0).unwrap();
+    assert_eq!(status_of(&mut c, T0)["episode"]["source"], "limit");
+    // Quiet for over 70 minutes, but the limit stands.
+    c.tick(T0 + 2 * HOUR).unwrap();
+    assert!(burns(&c, EPISODE));
+    let said = send(&mut c, T0 + 2 * HOUR, "clear", json!({"limit": true}));
+    let result = &said["result"];
+    assert_eq!(
+        (&result["limit"], &result["episode"]),
+        (&json!(false), &json!(true)),
+        "{said}"
+    );
+    // The limit read on the screen stands, and opens nothing again.
+    c.tick(T0 + 2 * HOUR + SEC).unwrap();
+    assert!(!burns(&c, EPISODE));
+    assert_eq!(expect(&mut c, T0 + 2 * HOUR + SEC, "p1")["ok"], true);
+    assert_eq!(expect(&mut c, T0 + 2 * HOUR + 2 * SEC, "p2")["ok"], true);
+}
+
+#[test]
+fn the_turn_of_the_continue_line_that_ends_well_closes_the_episode() {
+    let mut c = memory();
+    refused(&mut c, T0, "s1");
+    refused(&mut c, T0 + MIN, "s2");
+    c.edit_holds(|h| h.line_went("s1", T0 + 2 * MIN)).unwrap();
+    session_event(&mut c, T0 + 3 * MIN, "s2", "idle", "Stop", json!({}));
+    assert!(burns(&c, EPISODE), "not the continue line");
+    session_event(&mut c, T0 + 4 * MIN, "s1", "idle", "Stop", json!({}));
+    assert!(!burns(&c, EPISODE));
+}
+
+/// Three new workers of `p`, `apart` from one another.
+fn three_starts<S: Store, E: Executor>(c: &mut Core<S, E>, at: u64, apart: u64) {
+    for n in 0..3 {
+        started(c, at + n * apart, &format!("w{n}"), &format!("w-{n}"));
+    }
+}
+
+#[test]
+fn three_starts_with_no_work_ring_until_a_new_session_takes_work() {
+    let mut c = memory();
+    three_starts(&mut c, T0, 3 * MIN);
+    c.tick(T0 + 11 * MIN - 1).unwrap();
+    assert!(!burns(&c, IDLE_STARTS));
+    c.tick(T0 + 11 * MIN).unwrap();
+    assert!(burns(&c, IDLE_STARTS));
+    c.tick(T0 + 12 * MIN).unwrap();
+    assert_eq!(raised(&c, IDLE_STARTS), 1);
+    started(&mut c, T0 + 13 * MIN, "w9", "w-9");
+    let prompt = "UserPromptSubmit";
+    session_event(&mut c, T0 + 14 * MIN, "w9", "working", prompt, json!({}));
+    c.tick(T0 + 14 * MIN + SEC).unwrap();
+    assert!(!burns(&c, IDLE_STARTS));
+
+    // One that was counted and takes work after all ends it too.
+    let mut c = memory();
+    three_starts(&mut c, T0, 3 * MIN);
+    c.tick(T0 + 11 * MIN).unwrap();
+    session_event(&mut c, T0 + 12 * MIN, "w0", "working", prompt, json!({}));
+    c.tick(T0 + 12 * MIN + SEC).unwrap();
+    assert!(!burns(&c, IDLE_STARTS));
+
+    // Half an hour with no empty start.
+    let mut c = memory();
+    three_starts(&mut c, T0, 3 * MIN);
+    c.tick(T0 + 11 * MIN).unwrap();
+    c.tick(T0 + 36 * MIN).unwrap();
+    assert!(!burns(&c, IDLE_STARTS));
+}
+
+#[test]
+fn starts_close_together_or_with_work_ring_nothing() {
+    let mut c = memory();
+    three_starts(&mut c, T0, 30 * SEC);
+    c.tick(T0 + 10 * MIN).unwrap();
+    assert!(!burns(&c, IDLE_STARTS), "one stall");
+
+    // A report is work, with no prompt that the service saw.
+    let mut c = memory();
+    three_starts(&mut c, T0, 3 * MIN);
+    let report = json!({"session_id": "w2", "state": "checkpoint", "text": "on it"});
+    assert_eq!(send(&mut c, T0 + 7 * MIN, "report", report)["ok"], true);
+    c.tick(T0 + 12 * MIN).unwrap();
+    assert!(!burns(&c, IDLE_STARTS));
+
+    // Waiting for a permission is no empty start.
+    let mut c = memory();
+    three_starts(&mut c, T0, 3 * MIN);
+    let asks = "PermissionRequest";
+    session_event(
+        &mut c,
+        T0 + 7 * MIN,
+        "w2",
+        "waiting_permission",
+        asks,
+        json!({}),
+    );
+    c.tick(T0 + 12 * MIN).unwrap();
+    assert!(!burns(&c, IDLE_STARTS));
+}
+
+#[test]
+fn a_frozen_service_counts_no_start() {
+    let mut c = memory();
+    three_starts(&mut c, T0, 3 * MIN);
+    c.screen_limit(T0 + HOUR).unwrap();
+    for n in 7..20 {
+        c.tick(T0 + n * MIN).unwrap();
+    }
+    assert!(!burns(&c, IDLE_STARTS));
+    let holds = c.store.holds().unwrap();
+    let counted = holds.idle_starts.get("p").map_or(0, |p| p.starts.len());
+    // The first one was past its 5 minutes before the limit came.
+    assert_eq!(counted, 1, "{holds:?}");
+}
+
+#[test]
+fn the_keys_of_the_ladder_have_their_bounds() {
+    let mut c = memory();
+    let limits = send(&mut c, T0, "limits", json!({}));
+    let value = |said: &Value, name: &str| said["result"]["limits"][name]["value"].clone();
+    assert_eq!(
+        (value(&limits, "ladder"), value(&limits, "ladder_max")),
+        (json!(1), json!(8))
+    );
+    let said = send(
+        &mut c,
+        T0,
+        "set_limits",
+        json!({"ladder": 2, "ladder_max": 24}),
+    );
+    assert_eq!(
+        (value(&said, "ladder"), value(&said, "ladder_max")),
+        (json!(2), json!(24)),
+        "{said}"
+    );
+    assert_eq!((c.opts.ladder, c.opts.ladder_max), (2, 24));
+    for bad in [
+        json!({"ladder": 3}),
+        json!({"ladder_max": 0}),
+        json!({"ladder_max": 25}),
+    ] {
+        let said = send(&mut c, T0, "set_limits", bad);
+        assert_eq!(said["error"]["code"], "invalid_request", "{said}");
+    }
+}
+
+#[test]
+fn a_restart_keeps_the_quarantine_the_episode_and_the_empty_starts() {
+    let dir = std::env::temp_dir().join(format!("ghorc-21-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("ghorc.db");
+    let _ = std::fs::remove_file(&db);
+    let open = || SqliteStore::open(&db, 64, T0).unwrap();
+    let ids = [QUARANTINE, EPISODE, IDLE_STARTS];
+    {
+        let mut c = starts(open());
+        for n in 0..5 {
+            let at = T0 + (20 + n * 11) * MIN;
+            assert_eq!(expect(&mut c, at, &format!("p{n}"))["ok"], true, "{n}");
+        }
+        three_starts(&mut c, T0 + 65 * MIN, 3 * MIN);
+        c.tick(T0 + 76 * MIN).unwrap();
+        conflict(&expect(&mut c, T0 + 76 * MIN, "p5"), "quarantine");
+        refused(&mut c, T0 + 77 * MIN, "s1");
+        refused(&mut c, T0 + 77 * MIN, "s2");
+        for id in ids {
+            assert_eq!(raised(&c, id), 1, "{id}");
+        }
+    }
+    // Not `starts`: its clock would be an hour back, and that shortens every hold.
+    let opts = CoreOptions::default();
+    let mut c = Core::new(open(), Starts, Box::new(NoHost), opts, T0 + 78 * MIN).unwrap();
+    for id in ids {
+        assert!(burns(&c, id), "{id}");
+        assert_eq!(raised(&c, id), 1, "{id}");
+    }
+    conflict(&expect(&mut c, T0 + 78 * MIN, "p6"), "quarantine");
     drop(c);
     let _ = std::fs::remove_dir_all(&dir);
 }

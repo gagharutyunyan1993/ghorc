@@ -411,13 +411,15 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 
     /// Everything that depends on the passage of time or on the machine: ends, expiry, leases of
-    /// dead wrappers (`advance`), then the queue (`schedule`: a slot, memory or a lease freed), then the watchers
-    /// (`watch_alerts`).
+    /// dead wrappers (`advance`), then the queue (`schedule`: a slot, memory or a lease freed), then the
+    /// limit episode and the empty starts, then the watchers (`watch_alerts`).
     /// The daemon calls it on every request and from its clock.
     pub fn tick(&mut self, now_ms: u64) -> Result<()> {
         self.clamp_holds(now_ms)?;
         let queued = self.advance_view(now_ms)?;
         self.schedule_at(now_ms, false, queued)?;
+        self.edit_holds(|h| h.pass_episode(now_ms))?;
+        self.watch_starts(now_ms)?;
         self.watch_alerts(now_ms)
     }
 

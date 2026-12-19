@@ -1,4 +1,4 @@
-//! A `queue_stuck` or `engine_idle` alert as one line in the panes of the lead (`lead-*`) and of
+//! A `queue_stuck`, `engine_idle`, `session_quarantined` or `starts_idle` alert as one line in the panes of the lead (`lead-*`) and of
 //! the companion (`talk-*`) of its project (protocol 4.5). The line goes by the rules of a nudge,
 //! and only into an empty input: a draft of the owner is not touched. The memory of what was said
 //! is per alert and session, repeats as the alarm command does, and is lost with a restart.
@@ -50,6 +50,16 @@ pub(super) struct Waiting {
     pub(super) notice: Notice,
     pub(super) cwd: String,
     pub(super) prompt_ms: Option<u64>,
+}
+
+/// The alarms a lead is told of in its pane; the others reach the owner only, or the lead
+/// could not act on them.
+fn told_in_panes(kind: AlertKind) -> bool {
+    use AlertKind::*;
+    matches!(
+        kind,
+        QueueStuck | EngineIdle | SessionQuarantined | StartsIdle
+    )
 }
 
 /// The projects an alert is about. `queue_stuck` names none: those of the queued runs that
@@ -123,7 +133,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         log: &mut Vec<String>,
     ) -> Result<Vec<Waiting>> {
         let alerts: Vec<Alert> = (self.store.alerts()?.into_iter())
-            .filter(|a| matches!(a.kind, AlertKind::QueueStuck | AlertKind::EngineIdle))
+            .filter(|a| told_in_panes(a.kind))
             .collect();
         let burning: BTreeSet<&str> = alerts.iter().map(|a| a.id.as_str()).collect();
         for ((alert, _), n) in &mut self.notices {
@@ -456,6 +466,42 @@ mod tests {
             .map(|w| w.notice.shown.pane.as_str())
             .collect();
         assert_eq!(panes, ["p1", "p2"]);
+    }
+
+    #[test]
+    fn a_quarantine_and_empty_starts_are_told_to_the_lead_in_one_short_line() {
+        for (kind, name, told) in [
+            (
+                AlertKind::SessionQuarantined,
+                "w-a-very-long-name-of-a-worker",
+                true,
+            ),
+            (AlertKind::StartsIdle, "vids", true),
+            (AlertKind::LimitEpisode, "x", false),
+            (AlertKind::LadderExhausted, "s9", false),
+        ] {
+            let (core, fake) = one();
+            {
+                let mut c = core.lock().unwrap();
+                c.store.clear_alert("engine_idle:vids", now_ms()).unwrap();
+                let alert = Alert {
+                    id: format!("{}:{name}", kind_name(kind)),
+                    kind,
+                    message: format!("{name}: something went on for quite a while here"),
+                    ..idle_alert()
+                };
+                c.store.raise_alert(&alert, now_ms()).unwrap();
+            }
+            round(&core, &fake, HOUR);
+            let typed = fake.typed();
+            assert_eq!(typed.len(), if told { 2 } else { 0 }, "{kind:?}: {typed:?}");
+            if let Some(text) = typed.first() {
+                let line = text.strip_prefix("pane send-text p ").unwrap();
+                let start = format!("[ghorc] {} vids: ", kind_name(kind));
+                assert!(line.starts_with(&start), "{line}");
+                assert!(line.chars().count() <= LINE_CHARS, "{line}");
+            }
+        }
     }
 
     #[test]

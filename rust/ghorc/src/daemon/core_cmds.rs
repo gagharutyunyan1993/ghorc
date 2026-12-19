@@ -13,6 +13,7 @@ use super::ladder;
 use super::limit::LimitRow;
 use super::logs::LogState;
 use super::nudge;
+use super::starts;
 use super::store::*;
 use crate::proto::*;
 
@@ -371,6 +372,29 @@ impl<S: Store, E: Executor> Core<S, E> {
         }
         let project =
             (a.project.clone()).or_else(|| known.as_ref().and_then(|k| k.info.project.clone()));
+        let new_worker = (known.is_none() && a.status != SessionStatus::Ended)
+            .then(|| starts::watched(&a))
+            .flatten();
+        let idle_since_ms = match &known {
+            Some(k) => k.idle_since_ms,
+            None => new_worker
+                .filter(|_| a.status == SessionStatus::Started)
+                .map(|_| now),
+        };
+        let ended_well = a.hook_event.as_deref() == Some("Stop");
+        self.edit_holds(|h| {
+            if let Some(project) = new_worker
+                && let Some(title) = &a.title
+            {
+                let pane = a.pane.as_deref().or(a.terminal.as_deref());
+                (h.storm).session_start(title, pane, &a.session_id, now, Some(project));
+            }
+            if stop_failed && limited {
+                h.refusal(&a.session_id, now);
+            } else if ended_well {
+                h.turn_ended(&a.session_id, now);
+            }
+        })?;
         if let Some(name) = &a.project {
             self.note_project(now, name, &a.cwd)?;
         }
@@ -413,7 +437,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                     terminal: a.terminal.clone().filter(|p| !p.is_empty()),
                     lost: false,
                     ladder: ladder::after_session(&a, known.as_ref(), now),
-                    idle_since_ms: None,
+                    idle_since_ms,
                 })?;
             }
             if changed {
@@ -613,7 +637,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             limit,
             herdr: self.herdr_info(&holds.herdr),
             orders,
-            episode: None,
+            episode: holds.episode.as_ref().map(|e| e.view(now)),
             truncated,
         };
         // The other parts at their caps leave a few KiB of the frame: the reactions give way.

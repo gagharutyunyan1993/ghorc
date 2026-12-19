@@ -28,6 +28,7 @@ pub mod real;
 pub mod report;
 pub mod screen;
 pub mod server;
+mod starts;
 pub mod store;
 pub mod store_memory;
 pub mod store_sqlite;

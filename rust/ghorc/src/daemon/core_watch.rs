@@ -421,6 +421,37 @@ impl<S: Store, E: Executor> Core<S, E> {
             );
             want(SpawnStorm, Some(name), message, *since);
         }
+        if let Some(e) = &holds.episode {
+            let message = "a limit episode: one continue line and one expect in 30 min (`ghorc clear --limit`)";
+            want(LimitEpisode, None, message.into(), e.since_ms);
+        }
+        // These two are about a project, whose lead is told (`notice`).
+        let of_project = |kind, name: &str, project: Option<&str>, message, since| Alert {
+            id: format!("{}:{name}", kind_name(kind)),
+            kind,
+            since: rfc3339(since),
+            project: project.map(str::to_string),
+            run_id: None,
+            message,
+            notified: None,
+        };
+        for (name, q) in &holds.storm.quarantine {
+            let message = format!(
+                "{name}: over 5 starts in an hour, refused until {} (`ghorc clear --storm {name}`)",
+                rfc3339(q.until_ms)
+            );
+            let project = q.project.as_deref();
+            let w = of_project(SessionQuarantined, name, project, message, q.since_ms);
+            out.push(w);
+        }
+        for (project, idle) in &holds.idle_starts {
+            let Some(since) = idle.since_ms else {
+                continue;
+            };
+            let message = format!("{} sessions started and took no work", idle.starts.len());
+            let w = of_project(StartsIdle, project, Some(project), message, since);
+            out.push(w);
+        }
         Ok(out)
     }
 }

@@ -32,6 +32,16 @@ fn no_worker(title: &str) -> bool {
     NOT_WORKERS.iter().any(|p| title.starts_with(p))
 }
 
+/// The name of a worker: not `lead-*` or `talk-*`, and not the id of its pane or terminal, which
+/// is what a tab without a name of its own has as its title: that is the owner's.
+pub(super) fn worker_name<'a>(
+    title: Option<&'a str>,
+    pane: Option<&str>,
+    terminal: Option<&str>,
+) -> Option<&'a str> {
+    title.filter(|&t| pane != Some(t) && terminal != Some(t) && !no_worker(t))
+}
+
 /// Whether a report waits for the next wake and does not make one.
 pub(super) fn held(state: ReportState) -> bool {
     matches!(state, ReportState::Checkpoint | ReportState::Waiting)
@@ -82,12 +92,12 @@ pub(super) fn silent_report(
     now: u64,
 ) -> Option<ReportInfo> {
     let SessionRow { info: i, .. } = row;
-    // A tab without a name of its own has the id of its pane as its title: that is the owner's,
-    // not a worker.
-    let worker = i.title.as_deref().is_some_and(|t| {
-        let own = i.pane.as_deref() != Some(t) && row.terminal.as_deref() != Some(t);
-        own && !no_worker(t)
-    });
+    let worker = worker_name(
+        i.title.as_deref(),
+        i.pane.as_deref(),
+        row.terminal.as_deref(),
+    )
+    .is_some();
     // Another session holds the pane: this one is gone, its end was not reported.
     let taken = i.pane.is_some()
         && (sessions.iter()).any(|o| o.info.pane == i.pane && o.last_ms > row.last_ms);

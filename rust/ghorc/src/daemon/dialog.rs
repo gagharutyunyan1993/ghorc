@@ -129,15 +129,43 @@ impl<S: Store, E: Executor> Core<S, E> {
             let why = format!("ttl_s must be from 1 to {EXPECT_TTL_MAX_S}");
             return Err(invalid(why, "ttl_s"));
         }
-        // A storm of starts of one title (section 4.13).
-        if self.store.holds()?.storm.blocked.contains_key(&a.title) {
-            let why = format!(
+        // A storm of starts of one title and the quarantine (section 4.13), then the limit
+        // episode (section 4.12).
+        let holds = self.store.holds()?;
+        let conflict = |why: String| Err(ErrorBody::new(ErrorCode::Conflict, why));
+        if holds.storm.blocked.contains_key(&a.title) {
+            return conflict(format!(
                 "a storm of starts of {}: refused until `ghorc clear --storm`",
                 clip(&a.title)
-            );
-            return Err(ErrorBody::new(ErrorCode::Conflict, why));
+            ));
         }
-        self.edit_holds(|h| h.storm.hit(&a.title, &a.pane, now))?;
+        let quarantine = |until: u64| {
+            conflict(format!(
+                "{} was started more than 5 times in an hour: quarantine until {} (`ghorc clear --storm`)",
+                clip(&a.title),
+                rfc3339(until)
+            ))
+        };
+        if let Some(until) = holds.storm.quarantined(&a.title, now) {
+            return quarantine(until);
+        }
+        if let Some(why) = (holds.episode.as_ref()).and_then(|e| e.expect_held(&a.pane, now)) {
+            return conflict(why);
+        }
+        let project = self.project_of(&a.title, &a.cwd)?;
+        let mut refused = None;
+        self.edit_holds(|h| {
+            let project = project.as_deref();
+            if h.storm.expect_start(&a.title, &a.pane, now, project) {
+                h.expect_passed(&a.pane, now);
+            } else {
+                refused = h.storm.quarantined(&a.title, now);
+            }
+        })?;
+        if let Some(until) = refused {
+            self.watch_alerts(now)?;
+            return quarantine(until);
+        }
         self.expects.retain(|_, e| e.kept(now));
         if self.expects.len() >= KEPT && !self.expects.contains_key(&a.pane) {
             let oldest = (self.expects.iter())
@@ -164,6 +192,23 @@ impl<S: Store, E: Executor> Core<S, E> {
         to_value(&ExpectResult {
             until: rfc3339(until_ms),
         })
+    }
+
+    /// The project of a session that is about to start: that of the last session of its name,
+    /// else the project whose root holds its folder. For the lead that a quarantine tells.
+    fn project_of(&self, title: &str, cwd: &str) -> super::store::Result<Option<String>> {
+        let named = (self.store.sessions()?.into_iter())
+            .filter(|s| s.info.title.as_deref() == Some(title))
+            .max_by_key(|s| s.last_ms)
+            .and_then(|s| s.info.project);
+        if named.is_some() {
+            return Ok(named);
+        }
+        let held = |root: &String| under_roots(cwd, std::slice::from_ref(root));
+        Ok((self.store.projects()?.into_iter())
+            .filter(|p| held(&p.root))
+            .max_by_key(|p| p.root.len())
+            .map(|p| p.project))
     }
 
     pub(super) fn has_expects(&self) -> bool {
@@ -515,6 +560,33 @@ mod tests {
         assert_eq!(start.shown().state, ExpectState::Answered);
         assert_eq!(start.shown().dialog.as_deref(), Some("trust"));
         assert_eq!(start.alarm(), None);
+    }
+
+    #[test]
+    fn a_session_at_a_dialog_is_no_empty_start() {
+        let start = Start::new("Do you want to proceed?\n\u{276f} 1. Yes\n  2. No\n");
+        let now = now_ms();
+        start.with(|c| {
+            let mut new = row("s1", SessionStatus::Started, 0);
+            new.info.project = Some("p".into());
+            new.info.pane = Some("p".into());
+            (new.prompt_ms, new.idle_since_ms) = (None, Some(now));
+            c.store.atomic(|s| s.put_session(&new)).unwrap();
+        });
+        start.rounds();
+        assert!(start.alarm().is_some());
+        let since =
+            |c: &Core<MemoryStore, Idle>| c.store.session("s1").unwrap().unwrap().idle_since_ms;
+        start.with(|c| {
+            c.watch_starts(now + 360_000).unwrap();
+            assert_eq!(since(c), Some(now + 360_000));
+            assert!(c.store.holds().unwrap().idle_starts.is_empty());
+            // The dialog is gone: the 5 minutes run out.
+            c.expects.clear();
+            c.watch_starts(now + 660_000).unwrap();
+            assert_eq!(since(c), None);
+            assert_eq!(c.store.holds().unwrap().idle_starts["p"].starts.len(), 1);
+        });
     }
 
     #[test]
