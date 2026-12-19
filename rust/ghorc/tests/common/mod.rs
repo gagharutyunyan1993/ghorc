@@ -208,7 +208,23 @@ impl Receiver {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Answers each request with what `reply` makes of it.
+    pub fn replying(reply: impl Fn(&str) -> String + Send + 'static) -> Receiver {
+        Self::serve(200, Duration::ZERO, false, Box::new(reply))
+    }
+
     fn spawn(status: u16, hold: Duration, until_released: bool, body: &str) -> Receiver {
+        let body = body.to_string();
+        let reply = move |_: &str| body.clone();
+        Self::serve(status, hold, until_released, Box::new(reply))
+    }
+
+    fn serve(
+        status: u16,
+        hold: Duration,
+        until_released: bool,
+        answer: Box<dyn Fn(&str) -> String + Send>,
+    ) -> Receiver {
         use std::io::{Read, Write};
         use std::sync::atomic::Ordering;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -217,7 +233,6 @@ impl Receiver {
         let keep = got.clone();
         let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let gate = released.clone();
-        let body = body.to_string();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut s) = stream else { continue };
@@ -236,9 +251,9 @@ impl Receiver {
                         break;
                     }
                 }
-                keep.lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(&buf).to_string());
+                let request = String::from_utf8_lossy(&buf).to_string();
+                let body = answer(&request);
+                keep.lock().unwrap().push(request);
                 if until_released {
                     let end = Instant::now() + hold;
                     while !gate.load(Ordering::SeqCst) && Instant::now() < end {

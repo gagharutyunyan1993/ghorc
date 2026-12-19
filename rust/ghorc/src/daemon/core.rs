@@ -411,8 +411,10 @@ impl<S: Store, E: Executor> Core<S, E> {
         // The list is of the reads: a new command is refused until it is named here.
         let reads =
             Command::READS.contains(&name) && !matches!(&command, Command::Reports(a) if a.take);
+        // An attempt may ask the owner and use the owner's answer; it cannot give one.
+        let open = reads || Command::FOR_ATTEMPTS.contains(&name);
         let result = match self.tick(now_ms) {
-            Ok(()) => match (!reads).then(may_control) {
+            Ok(()) => match (!open).then(may_control) {
                 Some(Err(who)) => Err(invalid(
                     format!(
                         "{who} may only read ({}): {name} is refused",
@@ -441,6 +443,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         self.schedule_at(now_ms, false, queued)?;
         self.edit_holds(|h| h.pass_episode(now_ms))?;
         self.watch_starts(now_ms)?;
+        self.expire_gates(now_ms)?;
         self.watch_alerts(now_ms)
     }
 
@@ -526,6 +529,9 @@ impl<S: Store, E: Executor> Core<S, E> {
             Command::ReceiptPolicy(a) => self.receipt_policy(now, a),
             Command::Ack(a) => self.ack(now, a),
             Command::Watch(a) => self.watch_cmd(a),
+            Command::GateAsk(a) => self.gate_ask(now, a),
+            Command::GateTake(a) => self.gate_take(now, a),
+            Command::Gates(a) => self.gates_cmd(a),
             Command::Get(r) => {
                 check_key(&r.project, &r.run_id)?;
                 let row = self.find(&r.project, &r.run_id)?;

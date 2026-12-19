@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.3.2
+
+### Added
+- Owner gates answered from the phone (protocol 4.19). `ghorc gate ask --project P --gate G --subject S [--reason R]`
+  sends the owner one Telegram message with the buttons «Разрешить один раз» and «Отказать»; `allow <id>` /
+  `deny <id>` may be typed instead. Only the stored private chat, tapped or written by that user, is heard.
+- A grant opens one gate and subject of one project, once, within 30 min of the tap. `ghorc gate take` exits 0 and
+  uses it, 1 when there is none, 2 when it cannot tell.
+- No pipe command, CLI option, file, environment variable or config key creates a grant; only the poll of Telegram
+  does. This is no boundary against an elevated process, which can read the token and write the database.
+- `ghorc gates`, `status.gates_open`, events `gate_asked`, `gate_granted`, `gate_refused`, `gate_used`,
+  `gate_expired`. An ask lives 2 h; at most 10 per project and 20 over all projects per hour. An attempt may ask and
+  take.
+- Only a project the service knows (from a session or a `submit` in its folder) may ask; another name is `not_found`
+  and nothing is sent.
+- At most 20 answers of one poll are read; the count of the dropped ones is written to `service.log`.
+
+### Changed
+- While an ask is open, Telegram is polled every 15 s (otherwise once a minute, as before).
+
 ## 2.3.1 - 2026-12-19
 
 ### Added

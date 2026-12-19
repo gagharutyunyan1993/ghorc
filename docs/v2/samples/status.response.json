@@ -192,6 +192,7 @@
         }
       ]
     },
+    "gates_open": 1,
     "latest_seq": 1210,
     "epoch": "db-7f3a91c2",
     "limit": {

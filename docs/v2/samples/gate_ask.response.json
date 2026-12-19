@@ -1,0 +1,17 @@
+{
+  "proto": 1,
+  "id": "c-0032",
+  "ok": true,
+  "result": {
+    "ask": {
+      "id": "k3v9q0ab7m",
+      "project": "demo",
+      "gate": "ci-retry",
+      "subject": "job 1",
+      "reason": "the runner lost its network twice",
+      "state": "open",
+      "asked_at": "2026-12-19T19:50:00.000Z"
+    },
+    "created": true
+  }
+}

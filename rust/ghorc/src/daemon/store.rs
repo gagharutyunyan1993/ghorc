@@ -564,6 +564,7 @@ pub enum Doc {
     FlowCards,
     FlowClaims,
     Watch,
+    Gates,
 }
 
 impl Doc {
@@ -588,6 +589,7 @@ impl Doc {
             Doc::FlowCards => "flow_cards",
             Doc::FlowClaims => "flow_claims",
             Doc::Watch => "watch",
+            Doc::Gates => "gates",
         }
     }
 }
@@ -826,6 +828,15 @@ pub trait Store: Sized {
         heads,
         put_head,
         remove_head
+    );
+    typed_docs!(
+        Doc::Gates,
+        super::gates::GateRow,
+        |r: &super::gates::GateRow| r.id.clone(),
+        gate,
+        gates,
+        put_gate,
+        remove_gate
     );
     typed_docs!(
         Doc::Projects,

@@ -617,6 +617,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         let flow = self.flow_status()?;
         let watch = self.watch_view(None)?;
         let watch = (watch.last_pass_at.is_some()).then_some(watch);
+        let gates_open = Some(self.gates_open()?).filter(|n| *n > 0);
         let mut status = StatusResult {
             daemon: DaemonInfo {
                 version: crate::VERSION.to_string(),
@@ -690,6 +691,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             episode: holds.episode.as_ref().map(|e| e.view(now)),
             flow,
             watch,
+            gates_open,
             truncated,
         };
         // The other parts at their caps leave a few KiB of the frame: the reactions give way.
