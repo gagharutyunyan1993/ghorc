@@ -6,7 +6,7 @@ default-members = ["ghorc"]
 
 [workspace.package]
 edition = "2024"
-version = "2.3.0"
+version = "2.3.1"
 license = "MIT"
 
 [workspace.dependencies]

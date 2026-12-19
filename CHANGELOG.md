@@ -16,7 +16,7 @@
 ### Changed
 - While an ask is open, Telegram is polled every 15 s (otherwise once a minute, as before).
 
-## 2.3.1
+## 2.3.1 - 2026-12-19
 
 ### Added
 - The watch of the flow (protocol 4.18): a project with `watch` in `.claude/ghorc.json` is looked at every 60 s.
