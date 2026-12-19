@@ -75,6 +75,8 @@ pub struct CoreOptions {
     pub ladder: u64,
     /// Nudges of one ladder before `ladder_exhausted`.
     pub ladder_max: u64,
+    /// 0: the outcome of an attempt makes no report (protocol 4.10).
+    pub run_reports: u64,
     /// Names of `LIMITS` given by a start flag: the saved value does not replace them.
     pub pinned: Vec<&'static str>,
 }
@@ -92,6 +94,7 @@ impl CoreOptions {
             "orders" => self.orders = value,
             "ladder" => self.ladder = value,
             "ladder_max" => self.ladder_max = value,
+            "run_reports" => self.run_reports = value,
             _ => {}
         }
     }
@@ -117,6 +120,7 @@ impl Default for CoreOptions {
             orders: 1,
             ladder: 1,
             ladder_max: 8,
+            run_reports: 1,
             pinned: Vec::new(),
         }
     }
@@ -129,7 +133,7 @@ pub(super) fn limit_range(name: &str, slots: u64, memory: u64) -> (u64, u64) {
         "min_free_memory_mib" => (0, memory),
         "max_processes" => (0, 1_000_000),
         "max_spawn_ms" => (0, super::host::PROBE_TIMEOUT.as_millis() as u64),
-        "orders" => (0, 1),
+        "orders" | "run_reports" => (0, 1),
         "ladder" => (0, 2),
         "ladder_max" => (1, 24),
         _ => (1, slots),

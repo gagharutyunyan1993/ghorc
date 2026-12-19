@@ -508,6 +508,7 @@ mod tests {
             env: None,
             stdin: None,
             pin: None,
+            report: false,
         }
     }
 
