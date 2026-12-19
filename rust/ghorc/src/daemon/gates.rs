@@ -63,7 +63,7 @@ pub struct GateRow {
 }
 
 impl GateRow {
-    fn info(&self) -> GateInfo {
+    fn to_info(&self) -> GateInfo {
         GateInfo {
             id: self.id.clone(),
             project: self.project.clone(),
@@ -210,7 +210,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         });
         if let Some(row) = standing {
             return to_value(&GateAskResult {
-                ask: row.info(),
+                ask: row.to_info(),
                 created: false,
             });
         }
@@ -261,7 +261,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             s.emit(now, event)
         })?;
         to_value(&GateAskResult {
-            ask: row.info(),
+            ask: row.to_info(),
             created: true,
         })
     }
@@ -287,7 +287,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             })?;
             return to_value(&GateTakeResult {
                 taken: true,
-                ask: Some(row.info()),
+                ask: Some(row.to_info()),
             });
         }
         // Why not: the open ask, else the record that changed last.
@@ -299,7 +299,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                     r.closed_ms.or(r.answered_ms).unwrap_or(r.asked_ms),
                 )
             })
-            .map(GateRow::info);
+            .map(GateRow::to_info);
         to_value(&GateTakeResult {
             taken: false,
             ask: why,
@@ -316,7 +316,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         let truncated = (rows.len() > SHOWN_MAX).then_some(true);
         rows.truncate(SHOWN_MAX);
         to_value(&GatesResult {
-            gates: rows.iter().map(GateRow::info).collect(),
+            gates: rows.iter().map(GateRow::to_info).collect(),
             truncated,
         })
     }
