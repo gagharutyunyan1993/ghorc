@@ -41,6 +41,7 @@ pub mod store_sqlite;
 mod storm;
 pub mod svclog;
 pub mod wake;
+pub mod watch;
 
 #[cfg(test)]
 mod core_tests;

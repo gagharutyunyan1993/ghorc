@@ -108,6 +108,7 @@ fn alert(id: &str) -> Alert {
         run_id: None,
         message: "stuck".into(),
         notified: None,
+        acked: None,
     }
 }
 

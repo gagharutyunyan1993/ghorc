@@ -26,6 +26,7 @@ use super::real::{self, RealExec};
 use super::store_sqlite::SqliteStore;
 use super::svclog::ServiceLog;
 use super::wake;
+use super::watch;
 use crate::pipe::Stop;
 use crate::proto::{Command, defaults};
 use crate::transport::{self, Conns, Handler, Incoming};
@@ -394,7 +395,8 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
     let alarm_cmd = alarm_cmd.unwrap_or_else(|| default_alarm_cmd(&o.home));
     let told_cmd = alarm_cmd.clone();
     let silent = alarm_cmd.is_empty();
-    let mut alarm = Alarm::new(alarm_cmd, o.home.join("alarm"), o.alarm_repeat_s * 1000);
+    let mut alarm =
+        Alarm::new(alarm_cmd, o.home.join("alarm"), o.alarm_repeat_s * 1000).with_poll();
     let mut awake = KeepAwake::new(system_call);
     // The restart pass (plan 1.7) runs inside `Core::new`, before the pipe exists.
     let mut core = Core::new(store, real, Box::new(host), opts, clock.now())
@@ -528,6 +530,8 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
                     last = Instant::now();
                     let pause = || std::thread::sleep(nudge::PAUSE);
                     let nudged = nudge::pass(&core, &guarded, &pause, &mut said, &say);
+                    // Before the lines: what it finds is told in this round.
+                    watch::pass(&core, &guarded, now_ms(), &say);
                     taken = notice::pass(&core, &guarded, repeat_ms, nudged, &say);
                     ladder::pass(&core, &guarded, now_ms(), &mut taken, &mut said, &say);
                 }

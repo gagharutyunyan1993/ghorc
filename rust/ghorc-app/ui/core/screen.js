@@ -167,16 +167,16 @@ function sessionRow(s, now, t) {
 /** A red row of the attention group that is not a run: a project or the service stands still. */
 function stallRow(p, now, t) {
   return {
-    key: `alert ${p.kind} ${p.project ?? ''}`,
+    key: `alert ${p.id ?? `${p.kind} ${p.project ?? ''}`}`,
     chip: state('stop', 'stop', t['state.stall']),
     project: p.project || t['cell.none'],
-    task: t[`row.${p.kind}`] ?? t['row.other'],
+    task: [t[`row.${p.kind}`] ?? t['row.other'], p.project ? p.subject : ''].filter(Boolean).join(' · '),
     number: t['cell.none'],
     duration: p.from ? `${fill(t['time.since'], { time: clock(p.from) })} · ${span(now - p.from, t)}` : t['cell.none'],
     cpu: t['cell.none'],
     memory: t['cell.none'],
     silent: t['cell.none'],
-    note: null,
+    note: p.acked ? fill(t['row.acked'], { by: p.acked.by }) : null,
   };
 }
 
@@ -316,6 +316,29 @@ function lostMachine(answer, t) {
   ];
 }
 
+/** One rule of the watch in words: what it is about, how it stands and its value. */
+function ruleText(rule, project, t) {
+  const kind = String(rule.id).split(':')[0];
+  const subject = String(rule.id).slice(kind.length + project.length + 2);
+  const name = kind.startsWith('slo_') ? kind.slice(4) : (t[`watch.${kind}`] ?? kind);
+  const number = rule.value === undefined || rule.value === null ? null : rule.value;
+  const value = number === null ? '' : kind.startsWith('slo_') ? String(number) : span(number * 1000, t);
+  const how = fill(t[`watch.state.${rule.state}`] ?? rule.state, { value });
+  return `${[name, subject].filter(Boolean).join(' ')}: ${how.trim()}`;
+}
+
+/** The engines' lines with the watch of each project (`status.watch`); a watched project with no engine gets its own. */
+function watched(lines, snapshot, t) {
+  for (const p of snapshot.watch?.projects ?? []) {
+    let line = lines.find((l) => l.project === p.project);
+    if (!line) lines.push((line = { project: p.project, text: '', chip: null, note: null }));
+    const rules = p.rules.map((r) => ruleText(r, p.project, t)).join(' · ');
+    line.note = [line.note, fill(t['watch.line'], { rules })].filter(Boolean).join(' ');
+    if (!line.chip && p.rules.some((r) => r.state === 'firing')) line.chip = state('bad', 'stop', t['watch.chip']);
+  }
+  return lines;
+}
+
 function projects(snapshot, runs, seen, now, t) {
   const draining = snapshot.daemon.state === 'draining';
   return (snapshot.engines ?? []).map((e) => {
@@ -423,7 +446,12 @@ function verdict(answer, stopped, attention, now, t) {
     // The design has no advice for a service that keeps falling, a queue that is stuck or a loaded machine.
     if (!['restarts', 'queue_stuck', 'machine_pressure'].includes(first.kind)) {
       card.button = { action: 'help', label: t['verdict.help'] };
-      card.help = fill(t[first.project ? 'verdict.helpProject' : 'verdict.helpService'], first);
+      // An alert of the watch is not a stopped program: it is looked at and acked.
+      const own = first.id === 'watch_stale' ? null : first.id;
+      const key = own
+        ? (first.kind === 'alarm_undelivered' ? 'verdict.helpUndelivered' : 'verdict.helpWatch')
+        : first.project ? 'verdict.helpProject' : 'verdict.helpService';
+      card.help = fill(t[key], first);
     }
   } else if (seen) {
     card.text = [sentence(seen, { stopped }, t), card.text].filter(Boolean).join(' ');
@@ -489,7 +517,7 @@ export function screen(poll, now, t) {
   };
   if (!snapshot) return model;
   model.machine = lost ? lostMachine(answer, t) : machine(snapshot, poll.drainingSince, t);
-  model.projects = projects(snapshot, runs, seen, at, t);
+  model.projects = watched(projects(snapshot, runs, seen, at, t), snapshot, t);
   if (lost) {
     model.projects = (snapshot.engines ?? []).map((e) => ({
       project: e.project, text: fill(t['project.wasSeen'], { time: clock(time(e.last_heartbeat_at)) }), chip: null, note: null,

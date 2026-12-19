@@ -163,6 +163,16 @@ project with `test` and `test:full` gets `test:full` proposed even when `npm tes
   the service starts only the `probes` and writes every decision to the journal (`ghorc flow journal <project>
   [--diff]`); a command with `paid: true` is never started.
 
+### watch
+- `watch` (absent): the watch of the flow (protocol 4.18). Every minute the ghorc service looks whether the `lead-*`
+  and `talk-*` sessions of the project are there and whether the work moves, and raises alarms; without `watch` nothing
+  new fires for the project. Fields, all optional, with their defaults: `grace_s` (180), `flow_stalled_s` (600),
+  `main_red_s` (1800), `main_red_2_s` (7200), `merge_waiting_s` (2700), `order_missed_periods` (2), `repeat_s` (900),
+  `slo` (`{"<metric>": {"min"?, "max"?, "for_s"?}}`). Read only from the main checkout's `.claude/ghorc.json` and
+  counted only as `ghorc orders approve <project>` recorded it: an edit or a removal changes nothing until the next
+  approval and raises `orders_changed`. `ghorc watch` shows each rule; `ghorc ack <alert id>` stops the repeats. How to
+  write one: `docs/v2/engine-guide.md`, section 12.
+
 ### ladder, ladder_max
 Not keys of `ghorc.json`: settings of the ghorc service on this machine, set with `ghorc config set NAME VALUE` and
 shown by `ghorc config` (protocol 4.8).
@@ -182,7 +192,7 @@ Not a key of `ghorc.json`: a setting of the service, as `ladder`.
 ### flow (setting of the service)
 Not a key of `ghorc.json`: a setting of the service, as `ladder`.
 - `flow` (1, 0 or 1): the flow of the stages (protocol 4.16). 0 off (no probe, no decision); 1 the shadow. `act` comes
-  with 2.3.1.
+  later.
 
 ### Check receipts and heavy priority
 Not keys of `ghorc.json`: commands of the ghorc service (protocol 4.17, engine guide 11). No setting switches them.

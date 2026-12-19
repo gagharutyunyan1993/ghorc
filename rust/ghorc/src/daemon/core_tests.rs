@@ -1439,7 +1439,13 @@ fn a_hung_command_is_killed_and_does_not_hold_the_next<S: Store>(make: Make<S>) 
         took > std::time::Duration::from_secs(1) && took < std::time::Duration::from_secs(10),
         "{took:?}"
     );
-    let n = c.store.alerts().unwrap()[0].notified.clone().unwrap();
+    // The killed command is an alert of its own too: the first one is found by its kind.
+    let beat = |c: &Core<S, Quiet>| {
+        let all = c.store.alerts().unwrap().into_iter();
+        let mut beat = all.filter(|a| a.kind == AlertKind::EngineHeartbeatMissed);
+        beat.next().unwrap().notified.unwrap()
+    };
+    let n = beat(&c);
     assert_eq!(
         (n.count, n.last_exit_code),
         (1, Some(-1)),
@@ -1447,14 +1453,7 @@ fn a_hung_command_is_killed_and_does_not_hold_the_next<S: Store>(make: Make<S>) 
     );
     // The next one is not held: an hour later it is called again.
     settle_alarm(&mut c, &mut alarm, T0 + 31_000 + 3_600_000);
-    assert_eq!(
-        c.store.alerts().unwrap()[0]
-            .notified
-            .as_ref()
-            .unwrap()
-            .count,
-        2
-    );
+    assert_eq!(beat(&c).count, 2);
 }
 
 fn a_failing_command_is_written_down<S: Store>(make: Make<S>) {

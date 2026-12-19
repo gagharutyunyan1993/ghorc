@@ -31,6 +31,8 @@ const ALARM_EVERY_MS: u64 = 60 * 60 * 1000;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// A service whose log ends with its start line this young is still starting, not dead.
 const STARTING_MS: u64 = 60 * 1000;
+/// The watch passes every minute: an older last pass means it has stopped.
+const PASS_STALE_MS: u64 = 3 * 60 * 1000;
 const CHECK_EVERY: &str = "PT5M";
 const USAGE: &str = "usage: ghorc install|uninstall|doctor [--prefix NAME] [--home DIR] [--pipe NAME] [--alarm-cmd JSON_ARRAY]\n  doctor [--alarm]; uninstall [--force]; install [--herdr PATH] [--migrate-from OLD_HOME]; --prefix names the tasks <NAME>-daemon, <NAME>-check\n  and <NAME>-window (default ghorc); another prefix than ghorc needs --home, --pipe and --alarm-cmd";
 /// Tests only: `install` takes a program outside Program Files. An argument, never a variable:
@@ -551,11 +553,38 @@ pub(crate) fn ask(pipe: &str, cmd: &str, args: Value) -> Result<Option<Value>, S
 
 /// `hello` and `status` of the service: its crashes in 24 hours and, for a service of another
 /// build, what to say of it.
-fn probe(pipe: &str) -> Result<(u64, Option<String>), String> {
+fn probe(pipe: &str) -> Result<Probed, String> {
     let get = |cmd| ask(pipe, cmd, json!({}))?.ok_or_else(|| CallError::NoDaemon.to_string());
     let other = crate::version_note(&get("hello")?);
-    let crashes = &get("status")?["daemon"]["restarts_24h"];
-    Ok((crashes.as_u64().unwrap_or(0), other))
+    Ok(probed(&get("status")?, other))
+}
+
+fn probed(status: &Value, other: Option<String>) -> Probed {
+    let time = |v: &Value| v.as_str().and_then(parse_rfc3339);
+    Probed {
+        crashes: status["daemon"]["restarts_24h"].as_u64().unwrap_or(0),
+        other,
+        started_ms: time(&status["daemon"]["started_at"]),
+        last_pass_ms: time(&status["watch"]["last_pass_at"]),
+    }
+}
+
+/// What `probe` asks the service.
+struct Probed {
+    crashes: u64,
+    /// The service is of another build.
+    other: Option<String>,
+    /// When it started.
+    started_ms: Option<u64>,
+    /// The last watch pass (protocol 4.18).
+    last_pass_ms: Option<u64>,
+}
+
+/// Whether the watch of a service that started at `started_ms` is not passing any more. One that
+/// has just started has had no time for a pass. A time that is not known counts as old.
+fn pass_stale(now: u64, last_pass_ms: Option<u64>, started_ms: Option<u64>) -> bool {
+    let late = |at: u64| now.saturating_sub(at) > PASS_STALE_MS;
+    last_pass_ms.is_none_or(late) && started_ms.is_none_or(late)
 }
 
 /// The lines of the log of the service (it holds no secrets), the cut-off part (`service.log.1`)
@@ -594,7 +623,9 @@ fn doctor(o: &ServerOptions, prefix: &str) -> Result<(), String> {
         }
     };
     match probe(&o.pipe) {
-        Ok((n, other)) => {
+        Ok(Probed {
+            crashes: n, other, ..
+        }) => {
             line(
                 n == 0,
                 format!("the service on {} answers; {n} crashes in 24 h", o.pipe),
@@ -697,6 +728,44 @@ fn call_alarm(o: &ServerOptions, kind: &str, why: &str) -> Result<(), String> {
     }
 }
 
+/// What the check rings for, and the number of crashes it tells; `None`: alive and calm, or down
+/// for a reason. The times of a service that answers come from the service only: its log rotates,
+/// and the start line goes with it.
+fn cause(
+    now: u64,
+    lines: &[String],
+    probe: Result<Probed, String>,
+) -> Option<(&'static str, String, u64)> {
+    match probe {
+        Err(e) => {
+            let drained = lines.last().is_some_and(|l| l.ends_with(" stop Drained"));
+            let young = last_start(lines)
+                .and_then(|i| lines[i].split_once(' '))
+                .and_then(|(t, _)| parse_rfc3339(t))
+                .is_some_and(|t| now.saturating_sub(t) < STARTING_MS);
+            let why = format!("the ghorc service does not answer: {e}");
+            (!drained && !young).then_some(("daemon_down", why, 0))
+        }
+        // The service answers, and nothing watches: that comes before the crashes.
+        Ok(p) if pass_stale(now, p.last_pass_ms, p.started_ms) => {
+            let why = format!(
+                "the ghorc service has made no watch pass for {} min",
+                PASS_STALE_MS / 60_000
+            );
+            // Not a number of crashes that was told: those are still to say.
+            Some(("watch_stale", why, 0))
+        }
+        Ok(p) if p.crashes > 0 => {
+            let why = format!(
+                "the ghorc service crashed {} time(s) in 24 hours",
+                p.crashes
+            );
+            Some(("daemon_restarts", why, p.crashes))
+        }
+        Ok(_) => None,
+    }
+}
+
 /// From the task of the check: nothing while the service is alive and calm; else the alarm
 /// command, once an hour at most (crashes: once per growth of their number). Silent
 /// too: a service that is starting (its last start line is younger than a minute, whatever it wrote
@@ -710,30 +779,12 @@ fn check_alarm(o: &ServerOptions, prefix: &str) -> Result<(), String> {
     let now = now_ms();
     let lines = log_lines(&o.home);
     let last = lines.last().cloned().unwrap_or_default();
-    let (kind, why, starts) = match probe(&o.pipe) {
-        Err(e) => {
-            let young = last_start(&lines)
-                .and_then(|i| lines[i].split_once(' '))
-                .and_then(|(t, _)| parse_rfc3339(t));
-            if last.ends_with(" stop Drained")
-                || young.is_some_and(|t| now.saturating_sub(t) < STARTING_MS)
-            {
-                return Ok(());
-            }
-            let _ = schtasks(&["/run", "/tn", &tasks(prefix)[0]]);
-            (
-                "daemon_down",
-                format!("the ghorc service does not answer: {e}"),
-                0,
-            )
-        }
-        Ok((n, _)) if n > 0 => (
-            "daemon_restarts",
-            format!("the ghorc service crashed {n} time(s) in 24 hours"),
-            n,
-        ),
-        Ok(_) => return Ok(()),
+    let Some((kind, why, starts)) = cause(now, &lines, probe(&o.pipe)) else {
+        return Ok(());
     };
+    if kind == "daemon_down" {
+        let _ = schtasks(&["/run", "/tn", &tasks(prefix)[0]]);
+    }
     // The stamp: the moment of the last call and the number of crashes it told. A moment in the
     // future (a clock set back, a broken file) is no stamp.
     // Not `doctor-alarm.txt` of 2.0.2: its number counts starts and would silence the crashes.
@@ -765,6 +816,38 @@ fn check_alarm(o: &ServerOptions, prefix: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_watch_pass_older_than_3_min_is_stale_unless_the_service_is_young() {
+        let now = 1_000_000_000;
+        let ago = |s: u64| Some(now - s * 1000);
+        assert!(!pass_stale(now, ago(180), ago(3600)));
+        assert!(pass_stale(now, ago(181), ago(3600)));
+        assert!(pass_stale(now, None, ago(181)));
+        assert!(!pass_stale(now, None, ago(100)));
+        assert!(!pass_stale(now, ago(9000), ago(10)));
+        // A time that is not known is not a fresh one.
+        assert!(pass_stale(now, None, None));
+        assert!(pass_stale(now, ago(9000), None));
+        assert!(!pass_stale(now, ago(10), None));
+    }
+
+    #[test]
+    fn a_log_with_no_start_line_does_not_hide_a_watch_that_stopped() {
+        let now = 1_800_000_000_000;
+        let ago = |s: u64| rfc3339(now - s * 1000);
+        // The start line has rotated away.
+        let lines = [format!("{} req status", ago(1))];
+        let rang = |status: Value| cause(now, &lines, Ok(probed(&status, None))).map(|c| c.0);
+        let status = |passed: u64| {
+            json!({"daemon": {"started_at": ago(90_000)},
+                   "watch": {"last_pass_at": ago(passed)}})
+        };
+        assert_eq!(rang(status(181)), Some("watch_stale"));
+        assert_eq!(rang(status(60)), None);
+        // A service that says neither time.
+        assert_eq!(rang(json!({})), Some("watch_stale"));
+    }
 
     #[test]
     fn arguments_are_quoted_for_the_command_line() {

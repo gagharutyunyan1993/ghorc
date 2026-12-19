@@ -780,7 +780,7 @@ fn a_tell_of_a_lead_goes_to_the_alarm_command() {
     assert!(log.contains("cmd=reports key=- -> ok"), "{log}");
 }
 
-const READS: [&str; 9] = [
+const READS: [&str; 10] = [
     "hello",
     "get",
     "list",
@@ -790,8 +790,9 @@ const READS: [&str; 9] = [
     "limits",
     "reports",
     "fact_show",
+    "watch",
 ];
-const CONTROLS: [&str; 15] = [
+const CONTROLS: [&str; 16] = [
     "fact",
     "heartbeat",
     "session",
@@ -806,6 +807,7 @@ const CONTROLS: [&str; 15] = [
     "take",
     "wake_done",
     "clear",
+    "ack",
     "drain",
 ];
 
@@ -830,6 +832,7 @@ fn client_requests(dir: &Path, name: &str) -> std::path::PathBuf {
         "fact" => json!({"project": "p", "branch": "b", "kind": "ci", "state": "passed"}),
         "fact_show" => json!({"id": "1"}),
         "clear" => json!({"limit": true}),
+        "ack" => json!({"alert_id": "lead_missing:p"}),
         "submit" => json!({
             "project": "p", "run_id": format!("from-{name}"), "cmd": [STUB, "sleep", "--ms", "1"],
             "cwd": dir.to_string_lossy(), "timeout_s": 30,
@@ -923,7 +926,11 @@ fn a_client_inside_an_attempt_may_only_read() {
         .iter()
         .zip(READS.iter().chain(&CONTROLS))
     {
-        assert_eq!(answer["ok"], true, "outside {cmd}: {answer}");
+        // No alert burns: `not_found` says that `ack` was let through to look for it.
+        match *cmd {
+            "ack" => assert_eq!(answer["error"]["code"], "not_found", "outside: {answer}"),
+            _ => assert_eq!(answer["ok"], true, "outside {cmd}: {answer}"),
+        }
     }
 }
 

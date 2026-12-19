@@ -615,6 +615,8 @@ impl<S: Store, E: Executor> Core<S, E> {
         let cut = cut_holders || cut_sessions || cut_lines || cut_reactions || cut_orders;
         let truncated = cut.then_some(true);
         let flow = self.flow_status()?;
+        let watch = self.watch_view(None)?;
+        let watch = (watch.last_pass_at.is_some()).then_some(watch);
         let mut status = StatusResult {
             daemon: DaemonInfo {
                 version: crate::VERSION.to_string(),
@@ -687,11 +689,14 @@ impl<S: Store, E: Executor> Core<S, E> {
             orders,
             episode: holds.episode.as_ref().map(|e| e.view(now)),
             flow,
+            watch,
             truncated,
         };
         // The other parts at their caps leave a few KiB of the frame: the reactions give way.
         while to_value(&status)?.to_string().len() > RESULT_BUDGET
-            && (status.reactions.pop().is_some() || status.orders.pop().is_some())
+            && (status.reactions.pop().is_some()
+                || status.orders.pop().is_some()
+                || (status.watch.as_mut()).is_some_and(|w| w.projects.pop().is_some()))
         {
             status.truncated = Some(true);
         }

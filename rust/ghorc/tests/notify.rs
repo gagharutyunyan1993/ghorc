@@ -173,3 +173,31 @@ fn the_environment_of_an_attempt_finds_the_state_directory() {
         said(&out)
     );
 }
+
+#[test]
+fn a_poll_brings_the_acks_of_the_chat_and_never_the_token() {
+    let home = profile("notify-poll", TOKEN, "-100777");
+    let api = Receiver::answering(
+        r#"{"ok":true,"result":[{"update_id":41,"message":{"date":1765500000,"chat":{"id":-100777},"text":"ack"}}]}"#,
+    );
+    let out = Command::new(GHORC)
+        .args(["notify", "telegram", "--poll", "--offset", "40", "--api"])
+        .arg(&api.url)
+        .arg("--home")
+        .arg(home.join(".ghorc"))
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .expect("ghorc");
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    let line: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        line,
+        serde_json::json!({"offset": 42, "acks": [{"at_ms": 1_765_500_000_000u64}]})
+    );
+    assert!(!said(&out).contains("T0KEN"), "{}", said(&out));
+    let got = api.got.lock().unwrap()[0].clone();
+    assert!(
+        got.starts_with(&format!("GET /bot{TOKEN}/getUpdates?offset=40")),
+        "{got}"
+    );
+}

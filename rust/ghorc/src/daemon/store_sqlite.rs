@@ -150,6 +150,10 @@ impl SqliteStore {
              CREATE TABLE IF NOT EXISTS flow_cards(id TEXT PRIMARY KEY, data TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS flow_claims(id TEXT PRIMARY KEY, data TEXT NOT NULL);",
         ))?;
+        // Added in 2.3.1: what the watch keeps (protocol 4.18).
+        db(conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS watch(id TEXT PRIMARY KEY, data TEXT NOT NULL);",
+        ))?;
         crash_point();
         Ok(SqliteStore {
             conn,

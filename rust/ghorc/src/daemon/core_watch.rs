@@ -207,6 +207,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 run_id,
                 message,
                 notified: None,
+                acked: None,
             }
         };
         // A condition that must hold for `after_s` first (it burns already: no wait).
@@ -321,6 +322,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                     run_id: None,
                     message: format!("{name}: {} ladder lines and no report", l.step),
                     notified: None,
+                    acked: None,
                 });
             }
             let Some((hit_ms, message)) =
@@ -336,6 +338,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 run_id: None,
                 message,
                 notified: None,
+                acked: None,
             });
         }
         for (pane, message, since) in self.dialog_alarms(now) {
@@ -347,6 +350,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 run_id: None,
                 message,
                 notified: None,
+                acked: None,
             });
         }
         for row in self.store.order_rows()? {
@@ -377,6 +381,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             out.push(want(OrdersChanged, [Some(p), None], message, now));
         }
         self.watch.seen = seen;
+        out.extend(self.watch_wanted()?);
         Ok(out)
     }
 
@@ -399,6 +404,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 run_id: None,
                 message,
                 notified: None,
+                acked: None,
             });
         };
         let guess = |l: &super::holds::SubLimit| l.source == ResetSource::Guess && now < l.until_ms;
@@ -459,6 +465,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             run_id: None,
             message,
             notified: None,
+            acked: None,
         };
         for (name, q) in &holds.storm.quarantine {
             let message = format!(

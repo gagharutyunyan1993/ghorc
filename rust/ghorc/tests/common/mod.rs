@@ -188,13 +188,18 @@ pub struct Receiver {
 
 impl Receiver {
     pub fn start(status: u16, hold: Duration) -> Receiver {
-        Self::spawn(status, hold, false)
+        Self::spawn(status, hold, false, "{\"ok\":true}")
+    }
+
+    /// Answers every request with `body`.
+    pub fn answering(body: &str) -> Receiver {
+        Self::spawn(200, Duration::ZERO, false, body)
     }
 
     /// Like `start`, but the answer is held until `release()` is called, not for a fixed time;
     /// `cap` only keeps a test that never releases from hanging for ever.
     pub fn start_until_released(status: u16, cap: Duration) -> Receiver {
-        Self::spawn(status, cap, true)
+        Self::spawn(status, cap, true, "{\"ok\":true}")
     }
 
     /// Lets the held answers go out now.
@@ -203,7 +208,7 @@ impl Receiver {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn spawn(status: u16, hold: Duration, until_released: bool) -> Receiver {
+    fn spawn(status: u16, hold: Duration, until_released: bool, body: &str) -> Receiver {
         use std::io::{Read, Write};
         use std::sync::atomic::Ordering;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -212,6 +217,7 @@ impl Receiver {
         let keep = got.clone();
         let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let gate = released.clone();
+        let body = body.to_string();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut s) = stream else { continue };
@@ -242,7 +248,8 @@ impl Receiver {
                     std::thread::sleep(hold);
                 }
                 let reply = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{{\"ok\":true}}"
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
                 );
                 let _ = s.write_all(reply.as_bytes());
             }
