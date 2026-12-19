@@ -9,8 +9,8 @@
   for 2 periods; not while orders are off or the service drains) and `slo_<name>`. Every threshold is set in `watch`, which counts only as `orders approve` recorded it.
 - `flow_stalled` and `merge_waiting` are one alert per project, naming at most 5 items (the longest waiting first, the
   others counted as `+N`); an item that joins ends the `ack` of the alert, which is then told again with the next repeat.
-- Where herdr does not answer, a `lead-*` / `talk-*` record counts as live only if it is not lost and, without a pane,
-  was heard from within `grace_s`.
+- Where herdr does not answer, a `lead-*` / `talk-*` record counts as live only if it is not lost; a record without a
+  pane (a session outside herdr) is judged by that alone, so an idle one raises no alert until it is marked lost.
 - Probe results may carry `metrics` (at most 16 numbers); their bounds come from the approved `watch.slo` only.
 - A watch alert goes to the `lead-*` and `talk-*` panes of the project, to the alarm command and to the window, and is
   repeated every 15 min until `ghorc ack <alert id>` (the lead or the owner; refused from an attempt, a subagent and a

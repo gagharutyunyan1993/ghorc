@@ -336,14 +336,12 @@ impl Rules<'_> {
 
 /// Whether a session of `project` whose name starts with `prefix` is there. `alive` is what
 /// herdr said of the panes; a session it said nothing of counts by its record: not one marked
-/// lost, and one without a pane only while it was heard from within `grace_ms`.
+/// lost. One without a pane has nothing more to ask: an idle session sends no hooks.
 fn live(
     sessions: &[SessionRow],
     alive: &BTreeMap<String, bool>,
     project: &str,
     prefix: &str,
-    now: u64,
-    grace_ms: u64,
 ) -> bool {
     sessions.iter().any(|s| {
         let i = &s.info;
@@ -356,7 +354,7 @@ fn live(
                     && !matches!(i.status, SessionStatus::Ended | SessionStatus::Lost)
                     && match i.pane {
                         Some(_) => live_pane(s, sessions).is_some(),
-                        None => now.saturating_sub(s.last_ms) < grace_ms,
+                        None => true,
                     }
             }
         }
@@ -418,7 +416,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             };
             for (prefix, kind) in PREFIXES {
                 let id = format!("{}:{name}", kind_name(kind));
-                if live(&sessions, alive, name, prefix, now, c.grace_s * 1000) {
+                if live(&sessions, alive, name, prefix) {
                     r.quiet(id, RuleState::Ok, None);
                     continue;
                 }

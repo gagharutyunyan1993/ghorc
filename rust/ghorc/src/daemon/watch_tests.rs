@@ -523,7 +523,7 @@ fn no_order_is_missed_while_orders_are_off_or_the_service_drains() {
 }
 
 #[test]
-fn with_herdr_silent_a_lost_or_long_unheard_record_is_no_lead() {
+fn with_herdr_silent_a_lost_record_is_no_lead_and_a_quiet_one_without_a_pane_is() {
     let (dir, mut c) = watched("lost", json!({}));
     staffed(&mut c);
     pass(&mut c, T0);
@@ -533,15 +533,19 @@ fn with_herdr_silent_a_lost_or_long_unheard_record_is_no_lead() {
     pass(&mut c, T0 + MIN);
     pass(&mut c, T0 + 4 * MIN);
     assert_eq!(burning(&c), ["lead_missing:p"]);
-    // Without a pane only a record heard from within the grace counts.
+    // Without a pane an hour of silence is an idle session, not a gone one.
     let mut talk = c.store.session("s2").unwrap().unwrap();
     talk.info.pane = None;
-    talk.last_ms = T0 + 4 * MIN;
+    talk.last_ms = T0;
     c.store.atomic(|s| s.put_session(&talk)).unwrap();
-    pass(&mut c, T0 + 6 * MIN);
+    pass(&mut c, T0 + HOUR);
+    pass(&mut c, T0 + HOUR + 4 * MIN);
     assert_eq!(state(&c, "talk_missing:p"), RuleState::Ok);
-    pass(&mut c, T0 + 8 * MIN);
-    pass(&mut c, T0 + 11 * MIN);
+    // Marked lost, it is gone.
+    talk.lost = true;
+    c.store.atomic(|s| s.put_session(&talk)).unwrap();
+    pass(&mut c, T0 + HOUR + 5 * MIN);
+    pass(&mut c, T0 + HOUR + 9 * MIN);
     assert_eq!(burning(&c), ["lead_missing:p", "talk_missing:p"]);
     done(&dir);
 }
