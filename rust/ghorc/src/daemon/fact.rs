@@ -99,7 +99,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         let facts = self.store.facts()?;
         let had = facts.iter().find(|f| same(&f.info.fact, &a));
         let repeated = had.is_some();
-        let head = self.head_after(now, &a, &facts)?;
+        let head = self.head_after(now, &a, &facts, source.is_some())?;
         // A shorter repeat keeps what the first one told. After the head: an old fact's owner
         // must not take the branch back.
         if let Some(FactRow { info, .. }) = had {
@@ -151,8 +151,16 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 
     /// The head of the branch as this fact leaves it. `None`: the fact names no head, or one the
-    /// branch has left already (a late result of an old pipeline).
-    fn head_after(&self, now: u64, a: &FactArgs, facts: &[FactRow]) -> Result<Option<HeadRow>> {
+    /// branch has left already (a late result of an old pipeline). A head a probe moves keeps no
+    /// owner, and a probe does not change whether a head is a draft: in the shadow a probe is the
+    /// only process the flow starts, so what it brings never starts `review_cmd`.
+    fn head_after(
+        &self,
+        now: u64,
+        a: &FactArgs,
+        facts: &[FactRow],
+        by_probe: bool,
+    ) -> Result<Option<HeadRow>> {
         let Some(sha) = &a.head_sha else {
             return Ok(None);
         };
@@ -170,7 +178,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 branch: a.branch.clone(),
                 sha: sha.clone(),
                 draft: false,
-                owner_title: old.and_then(|h| h.owner_title),
+                owner_title: old.and_then(|h| h.owner_title).filter(|_| !by_probe),
                 ci: None,
                 review: ReviewState::NeedsReview,
                 attempts: 0,
@@ -180,7 +188,10 @@ impl<S: Store, E: Executor> Core<S, E> {
                 at_ms: now,
             },
         };
-        (head.draft, head.at_ms) = (a.draft, now);
+        if !by_probe {
+            head.draft = a.draft;
+        }
+        head.at_ms = now;
         head.owner_title = a.owner_title.clone().or(head.owner_title);
         match a.kind {
             FactKind::Ci => head.ci = Some(a.state.clone()),

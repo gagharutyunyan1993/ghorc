@@ -319,6 +319,21 @@ fn spent_retries_follow_on_fail() {
         why: None,
     };
     assert_eq!(decide(&i), to);
+    // `succeeded` with no result word is `no_result`, not a failure named `succeeded`.
+    let s = step(FINISHED, Some("succeeded"), None);
+    let i = Input {
+        step: Some(&s),
+        ..on(&f, &it)
+    };
+    assert_eq!(
+        decide(&i),
+        Decision::Move {
+            to: "implement".into(),
+            cause: "fail:no_result".into(),
+            round: None,
+            why: None,
+        }
+    );
 }
 
 #[test]

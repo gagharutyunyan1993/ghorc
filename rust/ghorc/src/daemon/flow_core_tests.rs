@@ -374,6 +374,44 @@ fn a_bad_result_file_brings_nothing() {
 }
 
 #[test]
+fn a_probe_taken_out_of_the_formula_is_closed_and_its_file_never_read() {
+    let dir = folder("probegone", &formula());
+    let mut c = memory(&dir);
+    c.run_flow(T0).unwrap();
+    let fact = json!({"branch": "feat/x", "head_sha": A, "kind": "ci", "state": "running"});
+    let result = json!({"outcome": "ok", "facts": [fact]}).to_string();
+    let id = end_probe(&mut c, T0 + SEC, Some(result.as_bytes()));
+    let file = runs(&c)[0].result_file.clone().unwrap();
+    // The probe leaves the formula before its result is judged.
+    write(&dir, &quiet());
+    c.run_flow(T0 + 10 * SEC).unwrap();
+    let step = c
+        .store
+        .flow_step(&id.replacen("flow:", "", 1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (step.state.as_str(), step.outcome.as_deref()),
+        (FINISHED, Some("gone"))
+    );
+    assert!(!Path::new(&file).exists(), "the file of a gone probe stays");
+    let row = c.store.project("p").unwrap().unwrap();
+    assert!(row.flow_probes.is_empty());
+    // The same name comes back, approved again: a new run, and the old result is never taken.
+    write(&dir, &formula());
+    c.load_flows(T0 + 20 * SEC).unwrap();
+    let a = OrdersApproveArgs {
+        project: "p".into(),
+        expect: None,
+    };
+    c.orders_approve(T0 + 20 * SEC, a).unwrap();
+    c.run_flow(T0 + 20 * SEC).unwrap();
+    assert!(c.store.facts().unwrap().is_empty());
+    assert_eq!(running(&c).len(), 1);
+    done(&dir);
+}
+
+#[test]
 fn a_formula_changed_before_the_start_of_a_probe_starts_nothing() {
     let dir = folder("swapped", &formula());
     let mut c = memory(&dir);
@@ -488,6 +526,45 @@ fn a_red_main_holds_merges_and_would_revert_after_two_failures() {
 }
 
 #[test]
+fn a_retried_pipeline_on_the_red_head_turns_main_green() {
+    let dir = folder("retried", &quiet());
+    let mut c = memory(&dir);
+    c.run_flow(T0).unwrap();
+    fact(&mut c, T0 + SEC, "main", M1, FactKind::Ci, "failed");
+    c.run_flow(T0 + SEC).unwrap();
+    assert_eq!(c.store.holds().unwrap().flow.main_red["p"].sha, M1);
+    // The same SHA passes when its pipeline runs again: no new head is needed.
+    fact(&mut c, T0 + MIN, "main", M1, FactKind::Ci, "passed");
+    c.run_flow(T0 + MIN).unwrap();
+    assert!(c.store.holds().unwrap().flow.main_red.is_empty());
+    done(&dir);
+}
+
+#[test]
+fn a_red_main_whose_event_was_missed_is_seen_by_the_pass() {
+    let dir = folder("missed", &quiet());
+    let mut c = memory(&dir);
+    // Before the first pass: its event is behind the cursor and never read as an event.
+    fact(&mut c, T0, "main", M1, FactKind::Ci, "failed");
+    c.run_flow(T0 + SEC).unwrap();
+    let red = c.store.holds().unwrap().flow.main_red["p"].clone();
+    assert_eq!((red.sha.as_str(), red.fails), (M1, 1));
+    // Passes go on: the level does not count the same failure again.
+    c.run_flow(T0 + MIN).unwrap();
+    assert_eq!(c.store.holds().unwrap().flow.main_red["p"].fails, 1);
+    // A green main whose event is lost heals too: the event is read while the file gives no
+    // formula.
+    write(&dir, "{\"version\": 2}");
+    fact(&mut c, T0 + 2 * MIN, "main", M2, FactKind::Ci, "passed");
+    c.run_flow(T0 + 2 * MIN).unwrap();
+    assert!(c.store.holds().unwrap().flow.main_red.contains_key("p"));
+    write(&dir, &quiet());
+    c.run_flow(T0 + 3 * MIN).unwrap();
+    assert!(c.store.holds().unwrap().flow.main_red.is_empty());
+    done(&dir);
+}
+
+#[test]
 fn the_diff_says_what_the_lead_did_after_each_would() {
     let dir = folder("diff", &quiet());
     let mut c = memory(&dir);
@@ -552,30 +629,145 @@ fn the_diff_says_what_the_lead_did_after_each_would() {
 }
 
 #[test]
-fn a_bad_value_of_a_line_asks_instead_of_starting() {
+fn an_attempt_may_read_the_flow_and_not_edit_it() {
+    let dir = folder("attempt", &quiet());
+    let mut c = memory(&dir);
+    let attempt = || Err("a process of a running attempt");
+    let frame = |cmd: &str, args: Value| {
+        let f = json!({ "proto": PROTO, "id": "i", "cmd": cmd, "args": args });
+        serde_json::to_vec(&f).unwrap()
+    };
+    let add = json!({ "project": "p", "op": "add", "item": "pkg-1", "branch": "feat/pkg-1" });
+    let (_, answer) = c.handle_client(T0, &frame("flow_edit", add), attempt);
+    let answer: Value = serde_json::from_slice(&answer).unwrap();
+    let why = answer["error"]["message"].as_str().unwrap();
+    assert!(why.contains("orders, flow): flow_edit is refused"), "{why}");
+    assert!(c.store.flow_items().unwrap().is_empty());
+    let (_, answer) = c.handle_client(T0, &frame("flow", json!({ "project": "p" })), attempt);
+    let answer: Value = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    done(&dir);
+}
+
+#[test]
+fn the_reads_of_the_flow_are_bounded() {
+    let dir = folder("bounded", &quiet());
+    let mut c = memory(&dir);
+    let line = |seq: u64, item: &str, cause: &str| JournalRow {
+        seq,
+        at_ms: T0,
+        project: "p".into(),
+        item: item.into(),
+        from: "review".into(),
+        to: "review".into(),
+        cause: cause.into(),
+        mode: "shadow".into(),
+        applied: false,
+        text: String::new(),
+    };
+    c.store
+        .atomic(|s| {
+            s.put_flow_line(&line(1, "old", "would:review"))?;
+            for n in 0..DIFF_SCAN as u64 {
+                s.put_flow_line(&line(n + 2, "other", "wait:head"))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let diff = view(&mut c, T0, "diff", None);
+    assert_eq!(diff["diff"], json!([]), "a line older than the scan");
+    c.store
+        .atomic(|s| {
+            for n in 0..REPLY_ITEMS + 1 {
+                s.put_flow_item(&ItemRow {
+                    project: "p".into(),
+                    item: format!("i{n}"),
+                    branch: format!("feat/i{n}"),
+                    stage: "merged".into(),
+                    state: DONE.into(),
+                    ..ItemRow::default()
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let items = view(&mut c, T0, "items", None);
+    assert_eq!(items["items"].as_array().unwrap().len(), REPLY_ITEMS);
+    assert_eq!(items["truncated"], json!(true));
+    done(&dir);
+}
+
+#[test]
+fn a_missing_value_of_a_line_waits_and_a_bad_one_asks() {
     let dir = folder("badline", &quiet());
     let mut c = memory(&dir);
     c.run_flow(T0).unwrap();
-    // On steward with no cause: the line of steward has `{cause}`.
+    // On steward with a head and no cause: the line of steward has `{cause}`, not known yet.
+    fact(&mut c, T0, "feat/pkg-1", A, FactKind::Ci, "running");
     add(&mut c, T0, "pkg-1", Some("steward"));
     c.run_flow(T0 + 10 * SEC).unwrap();
     let it = item(&c, "pkg-1");
     assert_eq!(
         (it.state.as_str(), it.wait_reason.as_deref()),
-        (NEEDS_DECISION, Some("bad_line"))
+        (WAITING, Some("cause"))
     );
     assert!(c.store.flow_steps().unwrap().is_empty());
+    // On review before the first head: `{sha}` waits for the head, and the head starts it.
+    add(&mut c, T0, "pkg-3", Some("review"));
+    c.run_flow(T0 + 30 * SEC).unwrap();
+    let it = item(&c, "pkg-3");
+    assert_eq!(
+        (it.state.as_str(), it.wait_reason.as_deref()),
+        (WAITING, Some("head"))
+    );
+    c.run_flow(T0 + 40 * SEC).unwrap();
+    assert_eq!(
+        lines(&c).iter().filter(|l| l.item == "pkg-3").count(),
+        2,
+        "a wait is journaled once"
+    );
+    fact(
+        &mut c,
+        T0 + 50 * SEC,
+        "feat/pkg-3",
+        B,
+        FactKind::Ci,
+        "running",
+    );
+    c.run_flow(T0 + 50 * SEC).unwrap();
+    let it = item(&c, "pkg-3");
+    assert_eq!(
+        (
+            it.state.as_str(),
+            it.wait_reason.as_deref(),
+            it.sha.as_deref()
+        ),
+        (ACTIVE, None, Some(B))
+    );
+    let key = format!("p|pkg-3:review:{B}:1");
+    assert_eq!(c.store.flow_step(&key).unwrap().unwrap().state, WOULD);
+    // A value that breaks its rule asks: a head that is not hexadecimal.
+    add(&mut c, T0, "pkg-4", Some("review"));
+    let mut bad = item(&c, "pkg-4");
+    bad.sha = Some("not-a-sha".into());
+    c.store.atomic(|s| s.put_flow_item(&bad)).unwrap();
+    c.run_flow(T0 + 60 * SEC).unwrap();
+    let it = item(&c, "pkg-4");
+    assert_eq!(
+        (it.state.as_str(), it.wait_reason.as_deref()),
+        (NEEDS_DECISION, Some("bad_line"))
+    );
     // A move by a failed ci gives it its cause.
     add(&mut c, T0, "pkg-2", Some("ci"));
     fact(
         &mut c,
-        T0 + 20 * SEC,
+        T0 + 70 * SEC,
         "feat/pkg-2",
         A,
         FactKind::Ci,
         "failed",
     );
-    c.run_flow(T0 + 20 * SEC).unwrap();
+    c.run_flow(T0 + 70 * SEC).unwrap();
     let it = item(&c, "pkg-2");
     assert_eq!(
         (it.stage.as_str(), it.cause.as_deref()),

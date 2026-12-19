@@ -40,6 +40,10 @@ const DECISIONS_PER_PASS: usize = 4;
 /// Events read in one pass.
 const EVENTS_PER_PASS: usize = 1_000;
 const STATUS_ITEMS: usize = 32;
+/// Items in a reply of `flow` (`items`): an attempt may read it, so it is bounded.
+const REPLY_ITEMS: usize = 200;
+/// Journal lines of a project `flow journal --diff` looks through: the newest ones.
+const DIFF_SCAN: usize = 5_000;
 const LINES_DEFAULT: usize = 50;
 const LINES_MAX: usize = 500;
 /// `failed` facts on the red head before `on_main_red` would start: a blink is no red.
@@ -101,10 +105,15 @@ impl<S: Store, E: Executor> Core<S, E> {
             .chain(self.store.flow_items()?.into_iter().map(|i| i.project))
             .collect();
         for project in projects {
-            // A probe that went ends whatever became of the approval since.
-            if let Some((root, f)) = self.flow_of(&project).map(|(r, f)| (r, f.clone())) {
-                self.judge_probes(now, &project, &root, &f)?;
-            }
+            // A probe that went ends whatever became of the approval since; one that left the
+            // formula, or whose formula does not read, is closed unread.
+            let formula = self.flow_of(&project).map(|(r, f)| (r, f.clone()));
+            self.judge_probes(
+                now,
+                &project,
+                formula.as_ref().map(|(r, f)| (r.as_path(), f)),
+            )?;
+            self.main_level(now, &project)?;
             let ready = self.flow_ready(&project)?;
             if let Some((root, f)) = &ready
                 && !self.draining
@@ -239,8 +248,29 @@ impl<S: Store, E: Executor> Core<S, E> {
         Ok(())
     }
 
-    /// A `ci` fact of the main branch: `failed` on its head makes it red, `passed` on a newer
-    /// head makes it green again. A late fact of an older head changes nothing.
+    /// Red main as a level, not only by events: the last `ci` of the head of the main branch,
+    /// so an event read while the file gave no formula, or before the first pass, still counts.
+    fn main_level(&mut self, now: u64, project: &str) -> Result<()> {
+        let Some((_, f)) = self.flow_of(project) else {
+            return Ok(());
+        };
+        let (main, red_cmd) = (f.main.clone(), f.on_main_red.clone());
+        let Some(head) = self.store.head(&HeadRow::id(project, &main))? else {
+            return Ok(());
+        };
+        let red = self.store.holds()?.flow.main_red.get(project).cloned();
+        let state = match (head.ci.as_deref(), red) {
+            (Some("failed"), None) => "failed",
+            (Some("failed"), Some(r)) if r.sha != head.sha => "failed",
+            (Some("passed"), Some(_)) => "passed",
+            _ => return Ok(()),
+        };
+        self.main_fact(now, project, &head.sha, state, red_cmd.as_deref())
+    }
+
+    /// A `ci` fact of the main branch: `failed` on its head makes it red, `passed` on its head
+    /// makes it green again, on a newer head or on the red one (a pipeline run again). A late
+    /// fact of an older head changes nothing.
     fn main_fact(
         &mut self,
         now: u64,
@@ -282,7 +312,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                     &text,
                 )?;
             }
-            ("passed", Some(red)) if red.sha != sha => {
+            ("passed", Some(_)) => {
                 holds.flow.main_red.remove(project);
                 let text = format!("main is green at {}", short(sha));
                 self.journal(
@@ -356,31 +386,57 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 
     /// Takes over the outcomes of the probes that ended, and starts again a step that was
-    /// written and not submitted (a restart in between).
-    fn judge_probes(&mut self, now: u64, project: &str, root: &Path, f: &Formula) -> Result<()> {
+    /// written and not submitted (a restart in between). It walks the probes recorded for the
+    /// project, not those of the formula: a probe taken out of the formula (or of one that does
+    /// not read now) has its step closed and its result file removed unread once its run ended,
+    /// and its record goes, so a new probe of that name never reads an old file.
+    fn judge_probes(
+        &mut self,
+        now: u64,
+        project: &str,
+        formula: Option<(&Path, &Formula)>,
+    ) -> Result<()> {
         let Some(mut row) = self.store.project(project)? else {
             return Ok(());
         };
         let mut changed = false;
-        for probe in &f.probes {
-            let Some(key) = row
-                .flow_probes
-                .get(&probe.name)
-                .and_then(|p| p.step.clone())
-            else {
+        let names: Vec<String> = row.flow_probes.keys().cloned().collect();
+        for name in names {
+            let probe = formula.and_then(|(root, f)| {
+                let p = f.probes.iter().find(|p| p.name == name)?;
+                Some((root, f, p))
+            });
+            let Some(key) = row.flow_probes.get(&name).and_then(|p| p.step.clone()) else {
+                if probe.is_none() {
+                    row.flow_probes.remove(&name);
+                    changed = true;
+                }
                 continue;
             };
+            let forget = |row: &mut ProjectRow| match probe {
+                Some(_) => row.flow_probes.entry(name.clone()).or_default().step = None,
+                None => drop(row.flow_probes.remove(&name)),
+            };
             let Some(mut step) = self.store.flow_step(&key)? else {
-                row.flow_probes.entry(probe.name.clone()).or_default().step = None;
+                forget(&mut row);
                 changed = true;
                 continue;
             };
             if step.state == INTENDED {
-                self.submit_probe(now, project, root, probe, &mut step)?;
+                if let Some((root, _, p)) = probe {
+                    let p = p.clone();
+                    self.submit_probe(now, project, root, &p, &mut step)?;
+                } else {
+                    // Never submitted: nothing runs and no file is written.
+                    (step.state, step.outcome) = (FINISHED.into(), Some("gone".into()));
+                    self.store.atomic(|s| s.put_flow_step(&step))?;
+                    forget(&mut row);
+                    changed = true;
+                }
                 continue;
             }
             if step.state != SUBMITTED {
-                row.flow_probes.entry(probe.name.clone()).or_default().step = None;
+                forget(&mut row);
                 changed = true;
                 continue;
             }
@@ -392,6 +448,15 @@ impl<S: Store, E: Executor> Core<S, E> {
                 None => None,
             };
             let file = self.result_file(&run_id);
+            let Some((_, f, probe)) = probe else {
+                // Out of the formula: the run ended, its file goes unread.
+                let _ = std::fs::remove_file(&file);
+                (step.state, step.outcome) = (FINISHED.into(), Some("gone".into()));
+                self.store.atomic(|s| s.put_flow_step(&step))?;
+                forget(&mut row);
+                changed = true;
+                continue;
+            };
             let (word, result) = match &outcome {
                 Some(o) if super::orders::not_listed(o) => {
                     self.mark_differs(project, FLOW_DIFFERS)?;
@@ -797,8 +862,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             }
             Decision::Start { command } => {
                 unhold(&mut item);
-                // The line is made as it would be: a value that breaks its rule asks for a
-                // decision instead of a start.
+                // The line is made as it would be: a value not known yet (no head seen) waits
+                // for it; a value that breaks its rule asks for a decision instead of a start.
                 let template = self
                     .flow_of(project)
                     .and_then(|(_, f)| f.command(&command).map(|c| c.cmd.clone()));
@@ -810,6 +875,9 @@ impl<S: Store, E: Executor> Core<S, E> {
                     attempt: Some(item.attempt),
                     cause: item.cause.as_deref(),
                 };
+                if let Some(why) = template.as_ref().and_then(|t| missing_value(t, &vars)) {
+                    return self.apply(now, project, item, Decision::Wait(why));
+                }
                 if let Some(Err(why)) = template.map(|t| substitute(&t, &vars)) {
                     (item.state, item.wait_reason) =
                         (NEEDS_DECISION.into(), Some("bad_line".into()));
@@ -989,8 +1057,14 @@ impl<S: Store, E: Executor> Core<S, E> {
         match view {
             "items" => {
                 let items = self.item_infos(a.project.as_deref())?;
+                let (items, cut) = super::check::capped(items, REPLY_ITEMS);
                 let projects = self.project_infos(a.project.as_deref())?;
-                Ok(json!({ "limit": self.opts.flow, "projects": projects, "items": items }))
+                let mut reply =
+                    json!({ "limit": self.opts.flow, "projects": projects, "items": items });
+                if cut {
+                    reply["truncated"] = json!(true);
+                }
+                Ok(reply)
             }
             "show" => {
                 let project = a.project.as_deref().ok_or_else(|| need("project"))?;
@@ -1047,20 +1121,29 @@ impl<S: Store, E: Executor> Core<S, E> {
     /// it left the stage by what was seen done (the lead did that work); `other`: it left by
     /// the owner, a new head or the time; `nothing`: it is still there.
     fn journal_diff(&self, project: &str, limit: usize) -> Result<Vec<Value>> {
-        let lines: Vec<JournalRow> = (self.store.flow_journal()?.into_iter())
+        let mut lines: Vec<JournalRow> = (self.store.flow_journal()?.into_iter())
             .filter(|l| l.project == project)
             .collect();
+        // Bounded work: the newest `DIFF_SCAN` lines, read once from the end. Each would line
+        // is judged by the first move after it, which the walk back has seen last.
+        let skip = lines.len().saturating_sub(DIFF_SCAN);
+        lines.drain(..skip);
+        let mut first_left: BTreeMap<(&str, &str), &JournalRow> = BTreeMap::new();
         let mut out = Vec::new();
-        for (n, line) in lines.iter().enumerate() {
+        for line in lines.iter().rev() {
+            if line.to != line.from {
+                first_left.insert((line.item.as_str(), line.from.as_str()), line);
+                continue;
+            }
             let Some(command) = line.cause.strip_prefix("would:") else {
                 continue;
             };
             if line.item == "main" {
                 continue;
             }
-            let left = lines[n + 1..]
-                .iter()
-                .find(|l| l.item == line.item && l.from == line.from && l.to != l.from);
+            let left = first_left
+                .get(&(line.item.as_str(), line.from.as_str()))
+                .copied();
             let (verdict, minutes) = match left {
                 None => ("nothing", None),
                 Some(l) => {
@@ -1075,9 +1158,11 @@ impl<S: Store, E: Executor> Core<S, E> {
                 "stage": line.from, "command": command, "verdict": verdict,
                 "minutes": minutes, "by": left.map(|l| l.cause.clone()),
             }));
+            if out.len() >= limit {
+                break;
+            }
         }
-        let skip = out.len().saturating_sub(limit);
-        out.drain(..skip);
+        out.reverse();
         Ok(out)
     }
 

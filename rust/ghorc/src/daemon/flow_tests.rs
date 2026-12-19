@@ -138,6 +138,14 @@ fn unknown_fields_and_words_are_refused_whole() {
         (with(|v| v["decider"] = json!("review")), "decider"),
         (with(|v| v["decider"] = json!("nobody")), "decider"),
         (with(|v| v["on_main_red"] = json!("decider")), "on_main_red"),
+        (
+            with(|v| v["commands"]["revert"]["paid"] = json!(true)),
+            "on_main_red: command revert is paid",
+        ),
+        (
+            with(|v| v["commands"]["decider"]["paid"] = json!(true)),
+            "decider: command decider is paid",
+        ),
         (with(|v| v["probes"][0]["every_s"] = json!(59)), "every_s"),
         (
             with(|v| v["probes"][0]["timeout_s"] = json!(601)),
@@ -428,6 +436,12 @@ fn a_result_file_is_read_once_only_as_a_plain_file_of_its_size() {
     let sub = dir.join("folder.json");
     std::fs::create_dir_all(&sub).unwrap();
     assert!(matches!(read_result(&sub), ReadResult::Refused(w) if w.contains("plain")));
+    // A link is opened itself, never followed (where this account may make one).
+    std::fs::write(&file, b"{}").unwrap();
+    let link = dir.join("link.json");
+    if std::os::windows::fs::symlink_file(&file, &link).is_ok() {
+        assert!(matches!(read_result(&link), ReadResult::Refused(w) if w.contains("plain")));
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

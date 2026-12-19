@@ -12,12 +12,27 @@
 - Probes: project commands that bring facts and items in a result file (`GHORC_RESULT`, in the home of the service):
   at most 16 KiB, strict JSON, unknown fields refused; nothing of it reaches a command line or a pane.
 - A red main branch (a `failed` `ci` fact on its head) holds the commands with `gate: "main_green"`; after two
-  failures in a row on the same head `on_main_red` would start. The limit of the subscription holds what uses
+  failures in a row on the same head `on_main_red` would start. `passed` on the head of main clears it, on a newer
+  head or on the red one (a pipeline run again); each pass also reads the last `ci` of the head of main, so a missed
+  event heals. `on_main_red` and `decider` may not name a `paid` command.
+- A line whose value is not known yet (`{sha}` before a head is seen, `{cause}`) waits for it (`wait_reason` `head`
+  or the name); only a value that breaks its rule asks for a decision (`bad_line`). A step that succeeded with no
+  result word fails with the cause `no_result`.
+- A probe taken out of the formula is closed when its run ends: its result file is removed unread. The result file
+  is opened first (a link itself, never followed) and the open handle is checked. `flow` replies carry at most 200
+  items (`truncated`), and `flow journal --diff` looks through the newest 5 000 lines of the project. The limit of the subscription holds what uses
   `claude`; time held does not count for the stage.
 - `ghorc flow [P]`, `flow show|journal [--diff]|check`, `flow add|set|driver|mode` (the lead and the owner's console;
   `mode act` is refused until 2.3.1), `status.flow`, limit `flow` 0/1 (default 1).
 - Tables `flow_items`, `flow_steps`, `flow_journal`, `flow_cards`, `flow_claims` (the schema version stays 1: 2.2.1
   opens the database and reads none of them).
+
+### Changed
+- A head moved by a fact of a probe starts no `review_cmd`, and a probe does not change whether a head is a draft:
+  in the shadow the probes are the only processes of the flow.
+- `.claude/ghorc.json` longer than 1 MiB is not read at all (orders, flow, `review_cmd`); its length is checked on
+  the open file before the read.
+- The refusal of a command to an attempt lists every read, `flow` among them.
 
 ## 2.2.1
 

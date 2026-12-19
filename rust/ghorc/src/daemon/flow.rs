@@ -438,9 +438,9 @@ pub(super) fn parse_text(text: &str) -> Result<Option<Formula>, String> {
     raw.flow.map(check).transpose()
 }
 
-/// The formula of the file at `file`, read whole as the orders read it.
+/// The formula of the file at `file`, read as the orders read it (within `CONFIG_MAX_BYTES`).
 pub(super) fn parse_file(file: &Path) -> Result<Option<Formula>, String> {
-    let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+    let text = super::orders::read_config(file)?;
     parse_text(&text)
 }
 
@@ -499,6 +499,16 @@ fn check(raw: RawFlow) -> Result<Formula, String> {
         });
     }
     let exists = |name: &str| commands.iter().any(|c| c.name == name);
+    // What the flow runs by itself, outside a stage, never names a paid command: a stage with
+    // one asks the owner, these have no owner in the loop.
+    let paid = |name: &str| commands.iter().any(|c| c.name == name && c.paid);
+    for (what, name) in [("on_main_red", &raw.on_main_red), ("decider", &raw.decider)] {
+        if let Some(name) = name
+            && paid(name)
+        {
+            return Err(format!("{what}: command {} is paid", clip(name)));
+        }
+    }
     let card = |name: &str| commands.iter().any(|c| c.name == name && c.stdin_card);
     if let Some(d) = &raw.decider {
         if !exists(d) {
@@ -679,6 +689,22 @@ pub(super) struct Vars<'a> {
     pub cause: Option<&'a str>,
 }
 
+/// The first placeholder of `cmd` whose value is not known yet, as the wait it makes: `head`
+/// for `{sha}` (no head of the branch seen yet), else its name. Such a line waits for its value;
+/// only a value that breaks its rule asks for a decision.
+pub(super) fn missing_value(cmd: &[String], v: &Vars<'_>) -> Option<&'static str> {
+    cmd.iter()
+        .find_map(|arg| match placeholder(arg).ok().flatten()? {
+            "item" if v.item.is_none() => Some("item"),
+            "branch" if v.branch.is_none() => Some("branch"),
+            "sha" if v.sha.is_none() => Some("head"),
+            "stage" if v.stage.is_none() => Some("stage"),
+            "attempt" if v.attempt.is_none() => Some("attempt"),
+            "cause" if v.cause.is_none() => Some("cause"),
+            _ => None,
+        })
+}
+
 /// `cmd` with every placeholder replaced: a value that breaks its rule, or one that is not
 /// there, refuses the whole line.
 pub(super) fn substitute(cmd: &[String], v: &Vars<'_>) -> Result<Vec<String>, String> {
@@ -839,29 +865,48 @@ pub(super) enum ReadResult {
     Read(Vec<u8>),
 }
 
-/// Reads the result file once: only a plain file (no link, no folder) of at most
-/// `RESULT_MAX_BYTES` is read, through the handle that was checked.
+/// Reads the result file once: only a plain file (no link, no junction, no folder) of at most
+/// `RESULT_MAX_BYTES` is read. The path is opened first, a link itself and not what it points
+/// to, and what is checked is that handle: nothing can be put in its place between the check
+/// and the read.
 pub(super) fn read_result(path: &Path) -> ReadResult {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ReadResult::Missing,
-        Err(e) => return ReadResult::Refused(format!("cannot be read ({:?})", e.kind())),
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
     };
-    if !meta.file_type().is_file() {
+    let cannot =
+        |e: std::io::Error| ReadResult::Refused(format!("cannot be read ({:?})", e.kind()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path);
+    let file = match file {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ReadResult::Missing,
+        // A folder does not open as a file.
+        Err(e) => {
+            let why = format!("not a plain file, or cannot be read ({:?})", e.kind());
+            return ReadResult::Refused(why);
+        }
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(e) => return cannot(e),
+    };
+    let reparse = meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    if !meta.file_type().is_file() || reparse {
         return ReadResult::Refused("not a plain file".into());
     }
     if meta.len() > RESULT_MAX_BYTES {
         return ReadResult::Refused(format!("longer than {RESULT_MAX_BYTES} bytes"));
     }
     let mut bytes = Vec::new();
-    let read = std::fs::File::open(path)
-        .and_then(|f| f.take(RESULT_MAX_BYTES + 1).read_to_end(&mut bytes));
-    match read {
+    match file.take(RESULT_MAX_BYTES + 1).read_to_end(&mut bytes) {
         Ok(_) if bytes.len() as u64 > RESULT_MAX_BYTES => {
             ReadResult::Refused(format!("longer than {RESULT_MAX_BYTES} bytes"))
         }
         Ok(_) => ReadResult::Read(bytes),
-        Err(e) => ReadResult::Refused(format!("cannot be read ({:?})", e.kind())),
+        Err(e) => cannot(e),
     }
 }
 

@@ -228,8 +228,31 @@ pub(super) fn review_of(data: &Value) -> Option<Vec<String>> {
 /// `Err`: the file is unreadable.
 type Parsed = (Vec<Order>, Vec<String>, Option<Vec<String>>);
 
+/// `.claude/ghorc.json` is at most this long (1 MiB, far above any real file): a longer one is
+/// not read at all, for the orders, the flow and `review_cmd` alike.
+pub(super) const CONFIG_MAX_BYTES: u64 = 1024 * 1024;
+
+/// The text of `.claude/ghorc.json`: its length is checked on the open handle before the read,
+/// and the read stops past the cap whatever the length said.
+pub(super) fn read_config(file: &Path) -> std::result::Result<String, String> {
+    use std::io::Read;
+    let f = std::fs::File::open(file).map_err(|e| e.to_string())?;
+    let long = || format!("the file is longer than {CONFIG_MAX_BYTES} bytes");
+    if f.metadata().map_err(|e| e.to_string())?.len() > CONFIG_MAX_BYTES {
+        return Err(long());
+    }
+    let mut text = String::new();
+    (f.take(CONFIG_MAX_BYTES + 1))
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() as u64 > CONFIG_MAX_BYTES {
+        return Err(long());
+    }
+    Ok(text)
+}
+
 fn parse_file(file: &Path) -> std::result::Result<Parsed, String> {
-    let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+    let text = read_config(file)?;
     let data: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("not JSON: {e}"))?;
     let raw = (data.get("orders").cloned()).unwrap_or_else(|| Value::Array(Vec::new()));

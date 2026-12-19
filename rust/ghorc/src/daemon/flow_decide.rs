@@ -152,7 +152,11 @@ pub(super) fn decide(i: &Input<'_>) -> Decision {
                     (Some("interrupted"), _) => return Decision::Retry { spend: false },
                     (Some("timed_out" | "killed"), _) if once => return ask("unclear_once"),
                     (outcome, _) => {
-                        let why = outcome.unwrap_or("no_result");
+                        // `succeeded` here had no result word: the file was missing or refused.
+                        let why = match outcome {
+                            None | Some("succeeded") => "no_result",
+                            Some(o) => o,
+                        };
                         if item.failures < stage.retries {
                             return retry_after(item, step, i.now);
                         }

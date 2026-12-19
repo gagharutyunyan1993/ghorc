@@ -412,8 +412,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             Ok(()) => match (!reads).then(may_control) {
                 Some(Err(who)) => Err(invalid(
                     format!(
-                        "{who} may only read (hello, get, list, status, logs, events, limits, reports, fact_show, orders): \
-                         {name} is refused"
+                        "{who} may only read ({}): {name} is refused",
+                        Command::READS.join(", ")
                     ),
                     "cmd",
                 )),
