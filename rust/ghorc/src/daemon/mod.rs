@@ -5,6 +5,7 @@
 
 pub mod acl;
 pub mod alarm;
+mod allow;
 pub mod awake;
 pub mod check;
 pub mod core;

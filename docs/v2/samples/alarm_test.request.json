@@ -1,0 +1,9 @@
+{
+  "proto": 1,
+  "id": "c-0025",
+  "cmd": "alarm_test",
+  "args": {
+    "project": "demo",
+    "notify": true
+  }
+}

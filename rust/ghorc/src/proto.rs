@@ -229,6 +229,7 @@ pub enum Command {
     Orders(OrdersArgs),
     OrderRun(OrderRunArgs),
     OrdersApprove(OrdersApproveArgs),
+    AlarmTest(AlarmTestArgs),
 }
 
 /// Why `cmd` and `args` do not make a command of this version.
@@ -253,7 +254,7 @@ impl std::fmt::Display for CommandError {
 
 impl Command {
     /// Wire names of the commands of this version.
-    pub const NAMES: [&'static str; 26] = [
+    pub const NAMES: [&'static str; 27] = [
         "hello",
         "submit",
         "get",
@@ -280,6 +281,7 @@ impl Command {
         "orders",
         "order_run",
         "orders_approve",
+        "alarm_test",
     ];
 
     /// The commands that change nothing; `reports` with `take` is not one of them.
@@ -325,6 +327,7 @@ impl Command {
             Command::Orders(_) => "orders",
             Command::OrderRun(_) => "order_run",
             Command::OrdersApprove(_) => "orders_approve",
+            Command::AlarmTest(_) => "alarm_test",
         }
     }
 
@@ -1402,6 +1405,8 @@ pub enum NudgeLineKind {
     Report,
     /// The line that sends a failed CI check back to the session of the branch.
     Ci,
+    /// The line of `alarm_test`: no alert stands behind it.
+    Test,
 }
 
 /// A line of the service for one pane.
@@ -1594,8 +1599,22 @@ pub struct OrderInfo {
     pub last_result: Option<String>,
     /// Failed runs in a row.
     pub failures: u32,
-    /// `false`: the orders of the project wait for `orders_approve`.
+    /// `false`: the order waits for `orders_approve`.
     pub approved: bool,
+}
+
+/// One command `orders_approve` put on the list (section 4.14).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AllowedInfo {
+    /// `order:<name>` or `review`.
+    pub kind: String,
+    pub argv: Vec<String>,
+    /// The full path of the program that will be started.
+    pub program: String,
+    pub sha256: String,
+    /// Files of the command that can be changed without administrator rights.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1614,6 +1633,9 @@ pub struct OrdersResult {
     pub orders: Vec<OrderInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
+    /// The answer of `orders_approve` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed: Option<Vec<AllowedInfo>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1625,6 +1647,37 @@ pub struct OrderRunArgs {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OrderRunResult {
     pub run_id: String,
+}
+
+// ---------------------------------------------------------------- alarm_test
+
+/// Types one test line into the panes of the lead and the companion of `project` (section 4.5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AlarmTestArgs {
+    pub project: String,
+    /// Also call the alarm command.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notify: bool,
+}
+
+/// A session the test line is queued for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TestTarget {
+    pub session_id: String,
+    pub title: String,
+    pub pane: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AlarmTestResult {
+    pub line: String,
+    /// Empty: no `lead-*` or `talk-*` session of the project has a pane, or `blocked`.
+    pub sessions: Vec<TestTarget>,
+    /// Why no line is typed at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+    /// The alarm command was asked for.
+    pub notify: bool,
 }
 
 // ---------------------------------------------------------------- fact, fact_show

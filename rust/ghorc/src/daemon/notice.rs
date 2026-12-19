@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use serde_json::json;
 
 use super::alarm::due;
-use super::check::{now_ms, rfc3339};
+use super::check::{Reply, invalid, now_ms, rfc3339, to_value};
 use super::core::{Core, Executor};
 use super::core_watch::{kind_name, ready};
 use super::herdr::{self, Trouble};
@@ -28,7 +28,11 @@ const GONE: &str = "the alert is gone";
 /// first screen line only.
 pub(super) const LINE_CHARS: usize = 70;
 
-/// The id of the alert (or `reports:<project>`, `wake`) and the id of the session.
+/// The line of `alarm_test`, and the first part of the key of such a line.
+const TEST_LINE: &str = "ghorc: alarm test, nothing to do";
+const TEST: &str = "alarm_test";
+
+/// The id of the alert (or `reports:<project>`, `wake`, `alarm_test`) and the id of the session.
 type Key = (String, String);
 
 #[derive(Debug, Clone)]
@@ -118,9 +122,12 @@ impl<S: Store, E: Executor> Core<S, E> {
     fn keep_notices(&mut self, burning: &BTreeSet<&str>, sessions: &[SessionRow]) {
         self.notices.retain(|(alert, id), n| {
             // Report and CI lines are kept by `wake` and `react`.
-            n.shown.kind != NudgeLineKind::Alert
-                || burning.contains(alert.as_str())
-                    && sessions.iter().any(|s| s.info.session_id == *id)
+            let here = || sessions.iter().any(|s| s.info.session_id == *id);
+            match n.shown.kind {
+                NudgeLineKind::Alert => burning.contains(alert.as_str()) && here(),
+                NudgeLineKind::Test => here(),
+                _ => true,
+            }
         });
     }
 
@@ -213,7 +220,8 @@ impl<S: Store, E: Executor> Core<S, E> {
         }
         let waiting = (self.notices.iter())
             .filter(|(_, n)| {
-                n.shown.kind == NudgeLineKind::Alert && n.shown.state == NudgeLineState::Waiting
+                matches!(n.shown.kind, NudgeLineKind::Alert | NudgeLineKind::Test)
+                    && n.shown.state == NudgeLineState::Waiting
             })
             .map(|(key, n)| {
                 let row = sessions.iter().find(|s| s.info.session_id == key.1);
@@ -226,6 +234,62 @@ impl<S: Store, E: Executor> Core<S, E> {
             })
             .collect();
         Ok(waiting)
+    }
+
+    /// Queues the test line for the sessions an alert of `project` would reach; it goes by the
+    /// rules of every alert line. No alert is recorded, so no order `on: alert_raised` wakes.
+    /// With `screen_act` off or herdr not verified nothing is queued and the answer says why.
+    pub(super) fn alarm_test(&mut self, now: u64, a: AlarmTestArgs) -> Reply<serde_json::Value> {
+        if a.project.is_empty() || a.project.len() > defaults::PROJECT_MAX_BYTES {
+            return Err(invalid("project must be 1 to 128 bytes", "project"));
+        }
+        let blocked = match (self.screen.screen_act, self.may_press()) {
+            (false, _) => Some(OFF),
+            (true, false) => Some("herdr is not verified"),
+            (true, true) => None,
+        };
+        let mut told = Vec::new();
+        let rows = self.store.sessions()?;
+        let projects = BTreeSet::from([a.project.clone()]);
+        for s in rows.iter().filter(|_| blocked.is_none()) {
+            let Some(pane) = pane_of(s, &rows, &projects) else {
+                continue;
+            };
+            let key = (TEST.to_string(), s.info.session_id.clone());
+            let notice = Notice {
+                shown: NudgeLine {
+                    kind: NudgeLineKind::Test,
+                    pane: pane.to_string(),
+                    state: NudgeLineState::Waiting,
+                    tries: 0,
+                    error: None,
+                    at: rfc3339(now),
+                },
+                text: TEST_LINE.to_string(),
+                count: self.notices.get(&key).map_or(0, |n| n.count) + 1,
+                queued_ms: now,
+                upto: String::new(),
+                typed: false,
+            };
+            self.notices.insert(key, notice);
+            told.push(TestTarget {
+                session_id: s.info.session_id.clone(),
+                title: s.info.title.clone().unwrap_or_default(),
+                pane: pane.to_string(),
+            });
+        }
+        if a.notify {
+            self.outbox.push(
+                json!({"kind": TEST, "project": a.project, "message": TEST_LINE,
+                                    "since": rfc3339(now), "count": 1}),
+            );
+        }
+        to_value(&AlarmTestResult {
+            line: TEST_LINE.to_string(),
+            sessions: told,
+            blocked: blocked.map(str::to_string),
+            notify: a.notify,
+        })
     }
 }
 
@@ -362,7 +426,8 @@ pub(super) fn send<S: Store, E: Executor>(
             Err(e) if herdr::classify(&e) == Trouble::Link => Some(short(e)),
             Err(e) => {
                 n.shown.tries = n.shown.tries.saturating_add(1);
-                if kind == NudgeLineKind::Alert && n.shown.tries >= TRIES {
+                let limited = matches!(kind, NudgeLineKind::Alert | NudgeLineKind::Test);
+                if limited && n.shown.tries >= TRIES {
                     n.shown.state = NudgeLineState::GaveUp;
                     log(&format!("{who} given up after {TRIES} tries: {e}"));
                 }
@@ -848,6 +913,100 @@ mod tests {
             core.lock().unwrap().screen.screen_act = true;
             round(&core, &fake, HOUR);
             assert!(fake.typed().len() > before.len(), "{text_in_pane}");
+        }
+    }
+
+    fn test_of(project: &str, notify: bool) -> AlarmTestArgs {
+        AlarmTestArgs {
+            project: project.into(),
+            notify,
+        }
+    }
+
+    /// A core with one lead `s1`, its pane, and no alert.
+    fn quiet() -> (Tested, Fake) {
+        let (core, fake) = one();
+        (core.lock().unwrap().store)
+            .clear_alert("engine_idle:vids", now_ms())
+            .unwrap();
+        (core, fake)
+    }
+
+    fn ask(core: &Tested, args: AlarmTestArgs) -> serde_json::Value {
+        core.lock().unwrap().alarm_test(now_ms(), args).unwrap()
+    }
+
+    #[test]
+    fn the_test_line_goes_to_the_lead_and_the_companion_and_records_no_alert() {
+        assert!(TEST_LINE.chars().count() <= LINE_CHARS);
+        assert!(TEST_LINE.is_ascii());
+        let core = core(&[
+            session("s1", "lead-x", "vids", Some("p1")),
+            session("s2", "talk-x", "vids", Some("p2")),
+            session("s3", "lead-y", "other", Some("p3")),
+            session("s4", "a1-implementer", "vids", Some("p4")),
+        ]);
+        core.lock()
+            .unwrap()
+            .store
+            .clear_alert("engine_idle:vids", now_ms())
+            .unwrap();
+        let said = ask(&core, test_of("vids", false));
+        let panes: Vec<&str> = (said["sessions"].as_array().unwrap().iter())
+            .map(|s| s["pane"].as_str().unwrap())
+            .collect();
+        assert_eq!(panes, ["p1", "p2"]);
+        let mut c = core.lock().unwrap();
+        assert!(c.outbox.is_empty(), "the command only with --notify");
+        assert!(c.store.alerts().unwrap().is_empty());
+        let waiting = c.queue_notices(now_ms(), HOUR, &mut Vec::new()).unwrap();
+        assert_eq!(waiting.len(), 2);
+        drop(c);
+        ask(&core, test_of("vids", true));
+        assert_eq!(core.lock().unwrap().outbox[0]["message"], TEST_LINE);
+    }
+
+    #[test]
+    fn the_test_line_goes_over_a_grey_suggestion_and_never_over_a_draft() {
+        for (screen, goes) in [
+            ("● done\n❯\u{a0}\u{1b}[2mTry \"fix it\"\u{1b}[0m\n", true),
+            ("● done\n❯ my draft\n", false),
+        ] {
+            let (core, fake) = quiet();
+            *fake.screen.borrow_mut() = screen.into();
+            ask(&core, test_of("vids", false));
+            round(&core, &fake, HOUR);
+            assert_eq!(!fake.typed().is_empty(), goes, "{screen:?}");
+            let shown = line(&core);
+            assert_eq!(shown.kind, NudgeLineKind::Test);
+            if goes {
+                assert_eq!(shown.state, NudgeLineState::Sent);
+                let want = format!("pane send-text p {TEST_LINE}");
+                assert_eq!(fake.typed()[0], want);
+            }
+        }
+    }
+
+    #[test]
+    fn with_screen_act_off_or_herdr_not_verified_nothing_is_queued_and_the_answer_says_why() {
+        for off in [true, false] {
+            let (core, fake) = quiet();
+            {
+                let mut c = core.lock().unwrap();
+                if off {
+                    c.screen.screen_act = false;
+                } else {
+                    c.screen.herdr_verified = vec!["0.0.1".into()];
+                    c.edit_holds(|h| h.herdr.version = Some("9.9.9".into()))
+                        .unwrap();
+                }
+            }
+            let said = ask(&core, test_of("vids", false));
+            assert!(said["blocked"].as_str().is_some(), "{said}");
+            assert_eq!(said["sessions"], json!([]));
+            round(&core, &fake, HOUR);
+            assert!(fake.typed().is_empty(), "{off}");
+            assert!(core.lock().unwrap().nudge_lines().0.is_empty());
         }
     }
 }

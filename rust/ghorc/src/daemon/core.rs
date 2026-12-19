@@ -501,6 +501,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             Command::Orders(a) => self.orders_cmd(now, a),
             Command::OrderRun(a) => self.order_run(now, a),
             Command::OrdersApprove(a) => self.orders_approve(now, a),
+            Command::AlarmTest(a) => self.alarm_test(now, a),
             Command::Get(r) => {
                 check_key(&r.project, &r.run_id)?;
                 let row = self.find(&r.project, &r.run_id)?;

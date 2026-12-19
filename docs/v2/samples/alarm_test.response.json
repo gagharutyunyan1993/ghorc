@@ -1,0 +1,16 @@
+{
+  "proto": 1,
+  "id": "c-0025",
+  "ok": true,
+  "result": {
+    "line": "ghorc: alarm test, nothing to do",
+    "sessions": [
+      {
+        "session_id": "3f0c9a1e-5b2d-4c7a-9e1f-2a6b8d4c0e11",
+        "title": "lead-demo",
+        "pane": "w1:p2"
+      }
+    ],
+    "notify": true
+  }
+}

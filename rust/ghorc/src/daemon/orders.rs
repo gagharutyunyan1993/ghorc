@@ -4,16 +4,16 @@
 //!
 //! `orders` comes from `.claude/ghorc.json` of the main checkout of a project the service has
 //! seen (the `cwd` of a session or a `submit`); a linked worktree or a branch never chooses it.
-//! One folder is one project, and nothing runs before `orders_approve` recorded the hash of the
-//! project, the folder and the array.
+//! One folder is one project, and nothing runs before `orders_approve` recorded the command in
+//! the list of allowed ones (`allow`): what runs is the entry of that list.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde_json::Value;
-use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 
+use super::allow::{self, REVIEW, order_kind};
 use super::check::{Reply, invalid, rfc3339, to_value};
 use super::core::{Core, Executor};
 use super::limit::utc_offset_ms;
@@ -85,8 +85,10 @@ struct Loaded {
     /// Modification time and length of the file; `None`: no file.
     stamp: Option<(SystemTime, u64)>,
     orders: Vec<Order>,
-    /// Of (project, root, the `orders` array); `None`: no file was read.
-    hash: Option<String>,
+    /// `reactions.review_cmd` of the file.
+    review: Option<Vec<String>>,
+    /// A file was there and was read.
+    read: bool,
 }
 
 /// What the core remembers between rounds; a restart forgets it.
@@ -101,6 +103,8 @@ pub(super) struct OrdersState {
     /// The last look at the `on` orders, and the last cleanup of runs.
     on_ms: u64,
     pruned_ms: u64,
+    /// Replaces the `PATH` the programs of an approval are looked up in (tests).
+    pub(super) path: Option<String>,
 }
 
 fn parse_order(v: &Value) -> std::result::Result<Order, String> {
@@ -166,9 +170,16 @@ fn minute_of(text: &str) -> Option<u32> {
     (h < 24 && m < 60).then_some(h * 60 + m)
 }
 
-/// The orders of `file`, a line for each that is left out, and the array as it is written.
+/// `reactions.review_cmd` of the data of a `ghorc.json`, when it is a list of words.
+pub(super) fn review_of(data: &Value) -> Option<Vec<String>> {
+    let cmd = data.pointer("/reactions/review_cmd")?.clone();
+    let cmd: Vec<String> = serde_json::from_value(cmd).ok()?;
+    cmd.first().is_some_and(|p| !p.is_empty()).then_some(cmd)
+}
+
+/// The orders of `file`, a line for each that is left out, and its `review_cmd`.
 /// `Err`: the file is unreadable.
-type Parsed = (Vec<Order>, Vec<String>, Value);
+type Parsed = (Vec<Order>, Vec<String>, Option<Vec<String>>);
 
 fn parse_file(file: &Path) -> std::result::Result<Parsed, String> {
     let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
@@ -186,29 +197,7 @@ fn parse_file(file: &Path) -> std::result::Result<Parsed, String> {
             Err(why) => lines.push(format!("order #{i}: {why}")),
         }
     }
-    Ok((orders, lines, raw))
-}
-
-/// SHA-256 in hex: whoever can edit the file must not be able to make another array pass for the
-/// approved one.
-fn sha256(data: &[u8]) -> Result<String> {
-    let mut out = [0u8; 32];
-    // SAFETY: both buffers live for the call and are given with their own lengths.
-    let status = unsafe {
-        BCryptHash(
-            BCRYPT_SHA256_ALG_HANDLE,
-            std::ptr::null(),
-            0,
-            data.as_ptr(),
-            data.len() as u32,
-            out.as_mut_ptr(),
-            out.len() as u32,
-        )
-    };
-    if status != 0 {
-        return Err(StoreError(format!("BCryptHash failed: {status:#x}")));
-    }
-    Ok(out.iter().map(|b| format!("{b:02x}")).collect())
+    Ok((orders, lines, review_of(&data)))
 }
 
 pub(super) fn fresh(now: u64, seen_ms: u64) -> bool {
@@ -321,7 +310,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             Some(p) if fresh(now, p.seen_ms) && Path::new(&p.root).is_dir() => return Ok(()),
             // The approval was given to the folder it had.
             Some(p) => ProjectRow {
-                changed: p.changed || p.approved.is_some(),
+                changed: p.changed || p.approved.is_some() || self.listed(project)?,
                 root,
                 seen_ms: now,
                 ..p
@@ -332,6 +321,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 seen_ms: now,
                 approved: None,
                 changed: false,
+                differs: Vec::new(),
             },
         };
         self.store.atomic(|s| s.put_project(&row))
@@ -370,7 +360,16 @@ impl<S: Store, E: Executor> Core<S, E> {
 
     /// Reads the files that changed. Rows of orders that left their file are dropped.
     fn load_orders(&mut self, now: u64) -> Result<()> {
-        for p in self.store.projects()? {
+        for mut p in self.store.projects()? {
+            // An approval by the hash of the array does not carry over to the list of commands.
+            if p.approved.take().is_some() {
+                p.changed = true;
+                self.store.atomic(|s| s.put_project(&p))?;
+                self.lines.push(format!(
+                    "orders of {0}: the approval of the old form is dropped: ghorc orders approve {0}",
+                    p.project
+                ));
+            }
             if !fresh(now, p.seen_ms) {
                 if self.orders.stale.insert(p.project.clone()) {
                     let loaded = self.orders.loaded.remove(&p.project);
@@ -404,8 +403,8 @@ impl<S: Store, E: Executor> Core<S, E> {
                 None => Ok(None),
             };
             let name = p.project.clone();
-            let (orders, hash) = match parsed {
-                Ok(Some((orders, lines, raw))) => {
+            let (orders, review, read) = match parsed {
+                Ok(Some((orders, lines, review))) => {
                     let lines = lines.into_iter();
                     (self.lines).extend(lines.map(|l| format!("{name}: {l}")));
                     for row in self.store.order_rows()? {
@@ -415,27 +414,32 @@ impl<S: Store, E: Executor> Core<S, E> {
                             self.store.atomic(|s| s.remove_order_row(&id))?;
                         }
                     }
-                    let hash = sha256(&serde_json::to_vec(&(&name, &p.root, &raw))?)?;
-                    let changed = p.approved.as_ref().is_some_and(|a| *a != hash);
-                    if changed != p.changed {
-                        let row = ProjectRow { changed, ..p };
+                    let differs = self.differing(&name, &p.root, &orders, review.as_deref())?;
+                    let changed = p.changed && !self.listed(&name)?;
+                    if differs != p.differs || changed != p.changed {
+                        let row = ProjectRow {
+                            differs,
+                            changed,
+                            ..p
+                        };
                         self.store.atomic(|s| s.put_project(&row))?;
                     }
-                    (orders, Some(hash))
+                    (orders, review, true)
                 }
                 // A missing file says nothing: a checkout may lose it for a moment.
-                Ok(None) => (Vec::new(), None),
+                Ok(None) => (Vec::new(), None, false),
                 Err(why) => {
                     let line = format!("{name}: orders are not read: {why}");
                     self.lines.push(line);
-                    (Vec::new(), None)
+                    (Vec::new(), None, false)
                 }
             };
             let loaded = Loaded {
                 root,
                 stamp,
                 orders,
-                hash,
+                review,
+                read,
             };
             self.orders.loaded.insert(name, loaded);
         }
@@ -512,10 +516,90 @@ impl<S: Store, E: Executor> Core<S, E> {
         Ok(())
     }
 
-    /// Whether the orders of `project` as read are the ones `orders_approve` recorded.
-    fn approved(&self, project: &str, loaded: &Loaded) -> Result<bool> {
-        let row = self.store.project(project)?;
-        Ok(loaded.hash.is_some() && row.is_some_and(|r| r.approved == loaded.hash))
+    /// Whether anything of `project` is on the list.
+    fn listed(&self, project: &str) -> Result<bool> {
+        Ok((self.store.allowed_rows()?.iter()).any(|r| r.project == project))
+    }
+
+    fn entry(&self, project: &str, kind: &str) -> Result<Option<AllowedRow>> {
+        self.store.allowed_row(&format!("{project}\n{kind}"))
+    }
+
+    /// The entry of `order` in `root`, when it says what the file says.
+    fn allowed_order(
+        &self,
+        project: &str,
+        root: &str,
+        order: &Order,
+    ) -> Result<Option<AllowedRow>> {
+        let row = self.entry(project, &order_kind(&order.name))?;
+        Ok(row.filter(|r| {
+            r.root == root
+                && r.argv == order.cmd
+                && r.trigger.as_deref() == Some(order.trigger_text().as_str())
+                && (r.cooldown_s, r.timeout_s) == (order.cooldown_s, order.timeout_s)
+        }))
+    }
+
+    /// What of the file differs from the list, as the alarm names it. A project that was never
+    /// approved says nothing of its orders; a `review_cmd` that is not listed is always said.
+    fn differing(
+        &self,
+        project: &str,
+        root: &str,
+        orders: &[Order],
+        review: Option<&[String]>,
+    ) -> Result<Vec<String>> {
+        let listed = self.listed(project)?;
+        let mut out = Vec::new();
+        for order in orders {
+            let same = self.allowed_order(project, root, order)?;
+            if listed && !same.is_some_and(|r| allow::unchanged(&r)) {
+                out.push(format!("order {}", order.name));
+            }
+        }
+        if let Some(cmd) = review
+            && self.allowed_review(project, root, cmd)?.is_none()
+        {
+            out.push("review_cmd".to_string());
+        }
+        Ok(out)
+    }
+
+    /// The entry of `review_cmd` of `project`, when `cmd` of `root` is what it lists and its
+    /// program has not changed.
+    pub(super) fn allowed_review(
+        &self,
+        project: &str,
+        root: &str,
+        cmd: &[String],
+    ) -> Result<Option<AllowedRow>> {
+        let row = self.entry(project, REVIEW)?;
+        Ok(row.filter(|r| r.root == root && r.argv == cmd && allow::unchanged(r)))
+    }
+
+    /// `what` is not on the list: nothing of it starts until `orders_approve`, and the alarm
+    /// `orders_changed` says so.
+    pub(super) fn mark_differs(&mut self, project: &str, what: &str) -> Result<()> {
+        let Some(mut row) = self.store.project(project)? else {
+            return Ok(());
+        };
+        if row.differs.iter().any(|d| d == what) {
+            return Ok(());
+        }
+        row.differs.push(what.to_string());
+        self.lines.push(format!(
+            "{project}: {what} differs from the approved list: ghorc orders approve {project}"
+        ));
+        self.store.atomic(|s| s.put_project(&row))
+    }
+
+    /// Whether `order` is on the list as it was read, and nothing was found wrong with it.
+    fn approved(&self, project: &str, root: &Path, order: &Order) -> Result<bool> {
+        let root = root.display().to_string();
+        let what = format!("order {}", order.name);
+        let differs = (self.store.project(project)?).is_some_and(|p| p.differs.contains(&what));
+        Ok(!differs && self.allowed_order(project, &root, order)?.is_some())
     }
 
     /// One round of the clock: outcomes first, then every approved order that is due starts.
@@ -534,12 +618,13 @@ impl<S: Store, E: Executor> Core<S, E> {
         }
         let mut due: Vec<(String, PathBuf, Order)> = Vec::new();
         for (p, l) in &self.orders.loaded {
-            if !self.approved(p, l)? {
-                continue;
-            }
             let looked =
                 (l.orders.iter()).filter(|o| on_pass || !matches!(o.trigger, Trigger::On(_)));
-            due.extend(looked.map(|o| (p.clone(), l.root.clone(), o.clone())));
+            for o in looked {
+                if self.approved(p, &l.root, o)? {
+                    due.push((p.clone(), l.root.clone(), o.clone()));
+                }
+            }
         }
         for (project, root, order) in due {
             self.run_order(now, &project, &root, &order)?;
@@ -658,7 +743,30 @@ impl<S: Store, E: Executor> Core<S, E> {
         Ok(())
     }
 
+    /// The entry of the list that `order` may start as: the file is read again, and the program
+    /// is looked at. `None`: it may not, and a difference is written down.
+    fn checked(&mut self, project: &str, root: &Path, name: &str) -> Result<Option<AllowedRow>> {
+        let file = root.join(".claude").join("ghorc.json");
+        // A file that is not there for a moment says nothing.
+        let Ok((orders, ..)) = parse_file(&file) else {
+            return Ok(None);
+        };
+        let Some(order) = orders.iter().find(|o| o.name == name) else {
+            return Ok(None);
+        };
+        let root = root.display().to_string();
+        let row = self.allowed_order(project, &root, order)?;
+        match row.filter(allow::unchanged) {
+            Some(row) => Ok(Some(row)),
+            None => {
+                self.mark_differs(project, &format!("order {name}"))?;
+                Ok(None)
+            }
+        }
+    }
+
     /// The row is written before the run is asked for: a restart in between repeats nothing.
+    /// What runs is the entry of the list, not the line of the file.
     fn start_order(
         &mut self,
         now: u64,
@@ -667,6 +775,17 @@ impl<S: Store, E: Executor> Core<S, E> {
         mut row: OrderRow,
         slice: &str,
     ) -> Result<std::result::Result<String, ErrorBody>> {
+        let Some(allowed) = self.checked(&row.project, root, &order.name)? else {
+            let why = format!(
+                "order {} is not approved: ghorc orders approve {}",
+                order.name, row.project
+            );
+            return Ok(Err(invalid(why, "name")));
+        };
+        let mut cmd = allowed.argv;
+        if let Some(program) = cmd.first_mut() {
+            *program = allowed.program;
+        }
         let id = run_id(&row.project, &order.name, slice);
         row.last_ms = Some(now);
         row.run_id = Some(id.clone());
@@ -676,12 +795,12 @@ impl<S: Store, E: Executor> Core<S, E> {
             project: row.project.clone(),
             run_id: id.clone(),
             task: Some("order".into()),
-            cmd: order.cmd.clone(),
-            cwd: root.display().to_string(),
+            cmd,
+            cwd: allowed.root,
             stdin: None,
             env: None,
             limits: None,
-            timeout_s: order.timeout_s,
+            timeout_s: allowed.timeout_s,
             start_within_s: None,
             silence_s: None,
             slot: None,
@@ -712,7 +831,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         if self.opts.orders == 0 {
             return Err(invalid("orders are off: config set orders 1", "name"));
         }
-        if !self.approved(&a.project, loaded)? {
+        if !self.approved(&a.project, &loaded.root, order)? {
             let why = format!(
                 "the orders of {0} are not approved: ghorc orders approve {0}",
                 a.project
@@ -732,29 +851,83 @@ impl<S: Store, E: Executor> Core<S, E> {
         to_value(&OrderRunResult { run_id })
     }
 
-    /// Records what is read now as approved; the runs start from here on.
+    /// Records every command of the file as it is read now (`orders` and `review_cmd`) with the
+    /// full path and the hash of its program: the runs start from here on. One command that
+    /// cannot be resolved refuses the whole approval.
     pub(super) fn orders_approve(&mut self, now: u64, a: OrdersApproveArgs) -> Reply<Value> {
+        // Read again, not as the last round saw it.
+        self.orders.loaded.remove(&a.project);
         self.load_orders(now)?;
-        let read = self.orders.loaded.get(&a.project).and_then(|l| {
-            let ids = l.orders.iter().map(|o| row_id(&a.project, &o.name));
-            Some((l.hash.clone()?, ids.collect::<Vec<_>>()))
-        });
-        let (Some((hash, ids)), Some(mut row)) = (read, self.store.project(&a.project)?) else {
+        let none = || {
             let why = format!(
                 "no orders of {} to approve: the service has read no .claude/ghorc.json of it",
                 a.project
             );
-            return Err(ErrorBody::new(ErrorCode::NotFound, why));
+            ErrorBody::new(ErrorCode::NotFound, why)
         };
-        row.approved = Some(hash);
-        row.changed = false;
-        self.store.atomic(|s| s.put_project(&row))?;
+        let loaded = (self.orders.loaded.get(&a.project))
+            .filter(|l| l.read)
+            .ok_or_else(none)?;
+        let root = loaded.root.display().to_string();
+        let entry = |kind: String, argv: &[String]| AllowedRow {
+            project: a.project.clone(),
+            kind,
+            root: root.clone(),
+            argv: argv.to_vec(),
+            ..AllowedRow::default()
+        };
+        let mut rows: Vec<AllowedRow> = (loaded.orders.iter())
+            .map(|o| AllowedRow {
+                trigger: Some(o.trigger_text()),
+                cooldown_s: o.cooldown_s,
+                timeout_s: o.timeout_s,
+                ..entry(order_kind(&o.name), &o.cmd)
+            })
+            .collect();
+        rows.extend(loaded.review.as_deref().map(|c| entry(REVIEW.into(), c)));
+        let ids: Vec<String> = (loaded.orders.iter())
+            .map(|o| row_id(&a.project, &o.name))
+            .collect();
+        for row in &mut rows {
+            allow::resolve(&row.argv[0], self.orders.path.as_deref())
+                .and_then(|program| allow::pin(row, &program))
+                .map_err(|why| invalid(format!("{}: {why}", row.kind), "project"))?;
+        }
+        let mut project = self.store.project(&a.project)?.ok_or_else(none)?;
+        (project.approved, project.changed) = (None, false);
+        project.differs.clear();
+        let old: Vec<String> = (self.store.allowed_rows()?.into_iter())
+            .filter(|r| r.project == a.project)
+            .map(|r| format!("{}\n{}", r.project, r.kind))
+            .collect();
+        self.store.atomic(|s| {
+            for id in &old {
+                s.remove_allowed_row(id)?;
+            }
+            for row in &rows {
+                s.put_allowed_row(row)?;
+            }
+            s.put_project(&project)
+        })?;
         // An `at` whose time passed while the orders waited is missed, not run now.
         for id in ids {
             self.orders.since.remove(&id);
         }
-        let project = Some(a.project);
-        self.orders_cmd(now, OrdersArgs { project })
+        let (orders, cut) = self.order_infos(now, Some(&a.project))?;
+        let allowed = (rows.into_iter())
+            .map(|row| AllowedInfo {
+                warnings: allow::warnings(&row),
+                kind: row.kind,
+                argv: row.argv,
+                program: row.program,
+                sha256: row.sha256,
+            })
+            .collect();
+        to_value(&OrdersResult {
+            orders,
+            truncated: cut.then_some(true),
+            allowed: Some(allowed),
+        })
     }
 
     /// The orders as `status` and `orders` show them, those of `project` only when named.
@@ -768,8 +941,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             if project.is_some_and(|p| p != name) {
                 continue;
             }
-            let approved = self.approved(name, loaded)?;
             for order in &loaded.orders {
+                let approved = self.approved(name, &loaded.root, order)?;
                 let row = self.order_row_of(name, &order.name)?;
                 let next = match order.trigger {
                     Trigger::Every(every) => Some(row.last_ms.map_or(now, |at| {
@@ -808,6 +981,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         to_value(&OrdersResult {
             orders,
             truncated: cut.then_some(true),
+            allowed: None,
         })
     }
 }

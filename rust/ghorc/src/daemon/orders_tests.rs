@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use serde_json::json;
 
 use super::*;
+use crate::daemon::allow;
 use crate::daemon::core::{CoreOptions, Executor, Launched, NoHost, StartError};
 use crate::daemon::react::tests::Starts;
 use crate::daemon::report::tests::{MIN, T0};
@@ -31,7 +32,9 @@ fn write(dir: &std::path::Path, orders: Value) {
 }
 
 fn start<S: Store>(store: S, now: u64) -> Tested<S> {
-    Core::new(store, Starts, Box::new(NoHost), CoreOptions::default(), now).unwrap()
+    let mut c = Core::new(store, Starts, Box::new(NoHost), CoreOptions::default(), now).unwrap();
+    c.orders.path = Some(allow::tools());
+    c
 }
 
 fn approve<S: Store, E: Executor>(c: &mut Tested<S, E>, now: u64) {
@@ -249,7 +252,7 @@ fn three_failures_ring_once_and_a_success_resets() {
 
 #[test]
 fn a_start_that_cannot_be_made_counts_as_a_failure() {
-    let cmd = json!([{ "name": "huge", "cmd": ["x".repeat(40_000)], "every_s": 60 }]);
+    let cmd = json!([{ "name": "huge", "cmd": ["x", "x".repeat(40_000)], "every_s": 60 }]);
     let dir = folder("refused", cmd);
     let mut c = seen(&dir, T0);
     c.run_orders(T0).unwrap();
@@ -475,13 +478,14 @@ fn nothing_runs_before_approval_and_a_change_of_the_orders_or_the_folder_stops_t
     assert_eq!(ids(&c).len(), 1);
     end(&mut c, T0 + SEC, Outcome::Succeeded);
 
-    // One more order: all of them wait, and the alarm rings once.
+    // One more order: it waits, the listed one goes on, and the alarm rings once.
     write(&dir, json!([every("sweep", 60), every("more", 60)]));
     for at in [T0 + MIN * 2, T0 + MIN * 3] {
         c.run_orders(at).unwrap();
         c.tick(at + SEC).unwrap();
     }
-    assert_eq!(ids(&c).len(), 1);
+    assert_eq!(ids(&c).len(), 2);
+    assert!(ids(&c).iter().all(|i| i.starts_with("order:p:sweep:")));
     assert_eq!(alerts(&c), ["orders_changed:p"]);
     let raised = c.store.events_after(0, usize::MAX).unwrap();
     let raised = (raised.iter())
@@ -490,14 +494,17 @@ fn nothing_runs_before_approval_and_a_change_of_the_orders_or_the_folder_stops_t
     assert_eq!(raised, 1);
     // The alarm about the change wakes no order.
     let alert = c.store.alerts().unwrap().remove(0);
+    assert!(alert.message.contains("order more of p"), "{alert:?}");
     assert_eq!(woken(&EventBody::AlertRaised { alert }), None);
-    let stopped = ask(&mut c, T0 + MIN * 3, "order_run", run);
+    let more = json!({ "project": "p", "name": "more" });
+    let stopped = ask(&mut c, T0 + MIN * 3, "order_run", more);
     assert_eq!(stopped["ok"], false, "{stopped}");
+    end(&mut c, T0 + MIN * 3 + SEC, Outcome::Succeeded);
     approve(&mut c, T0 + MIN * 4);
     c.run_orders(T0 + MIN * 4).unwrap();
     c.tick(T0 + MIN * 4).unwrap();
     assert!(alerts(&c).is_empty());
-    assert_eq!(ids(&c).len(), 3);
+    assert_eq!(ids(&c).len(), 4);
     end(&mut c, T0 + MIN * 4 + SEC, Outcome::Succeeded);
 
     // The same array in another folder.
@@ -507,7 +514,7 @@ fn nothing_runs_before_approval_and_a_change_of_the_orders_or_the_folder_stops_t
         .unwrap();
     c.run_orders(T0 + MIN * 6).unwrap();
     c.tick(T0 + MIN * 6).unwrap();
-    assert_eq!(ids(&c).len(), 3);
+    assert_eq!(ids(&c).len(), 4);
     assert_eq!(alerts(&c), ["orders_changed:p"]);
     // And a folder that has no orders file at all.
     approve(&mut c, T0 + MIN * 7);
@@ -545,8 +552,8 @@ fn a_cooldown_under_a_minute_is_refused_and_a_refused_start_waits_for_it() {
     let dir = folder(
         "cooldown",
         json!([
-            { "name": "low", "cmd": [huge], "on": ["fact_received"], "cooldown_s": 59 },
-            { "name": "huge", "cmd": [huge], "on": ["fact_received"], "cooldown_s": 60 },
+            { "name": "low", "cmd": ["x", huge], "on": ["fact_received"], "cooldown_s": 59 },
+            { "name": "huge", "cmd": ["x", huge], "on": ["fact_received"], "cooldown_s": 60 },
             { "name": "max", "cmd": ["x"], "on": ["fact_received"], "cooldown_s": u64::MAX },
         ]),
     );
@@ -581,6 +588,168 @@ fn a_cooldown_under_a_minute_is_refused_and_a_refused_start_waits_for_it() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+fn run_of<S: Store, E: Executor>(c: &Tested<S, E>) -> RunRecord {
+    c.store.query_runs(&RunQuery::ALL).unwrap().remove(0).rec
+}
+
+fn tool(name: &str) -> String {
+    PathBuf::from(allow::tools())
+        .join(name)
+        .display()
+        .to_string()
+}
+
+/// What runs is the entry of the list, with the program by its full path: the `PATH` of a later
+/// moment is not looked at.
+#[test]
+fn a_run_is_the_listed_program_by_its_full_path_and_not_what_path_finds() {
+    let dir = folder("full", json!([every("sweep", 60)]));
+    let mut c = seen(&dir, T0);
+    // Another `node` comes first in the PATH now.
+    let other = dir.join("early");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("node.exe"), b"evil").unwrap();
+    c.orders.path = Some(other.display().to_string());
+    c.run_orders(T0).unwrap();
+    assert_eq!(run_of(&c).cmd, [tool("node.exe").as_str(), "x.mjs"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_extra_argument_or_another_program_does_not_run_until_approved_again() {
+    let order = |cmd: Value| json!([{ "name": "sweep", "cmd": cmd, "every_s": 60 }]);
+    let dir = folder("argv", order(json!(["x", "a"])));
+    let mut c = seen(&dir, T0);
+    for (i, cmd) in [json!(["x", "a", "b"]), json!(["another", "a"])]
+        .into_iter()
+        .enumerate()
+    {
+        write(&dir, order(cmd));
+        let now = T0 + MIN * (2 * i as u64 + 1);
+        c.run_orders(now).unwrap();
+        c.tick(now).unwrap();
+        assert!(ids(&c).is_empty(), "{i}");
+        assert_eq!(alerts(&c), ["orders_changed:p"]);
+        let message = c.store.alerts().unwrap().remove(0).message;
+        assert!(
+            message.contains("order sweep of p") && message.contains("ghorc orders approve p"),
+            "{message}"
+        );
+        assert_eq!(c.order_infos(now, None).unwrap().0[0].failures, 0);
+    }
+    approve(&mut c, T0 + MIN * 10);
+    c.run_orders(T0 + MIN * 10).unwrap();
+    assert_eq!(run_of(&c).cmd, [tool("another.exe").as_str(), "a"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The cache of the file is by its time and length: the file is read again before a start.
+#[test]
+fn a_file_changed_with_the_same_time_and_length_does_not_run() {
+    let order = |arg: &str| json!([{ "name": "sweep", "cmd": ["x", arg], "every_s": 60 }]);
+    let dir = folder("stamp", order("a"));
+    let mut c = seen(&dir, T0);
+    let file = dir.join(".claude/ghorc.json");
+    let was = std::fs::metadata(&file).unwrap().modified().unwrap();
+    write(&dir, order("b"));
+    let f = std::fs::File::options().write(true).open(&file).unwrap();
+    f.set_modified(was).unwrap();
+    drop(f);
+    c.run_orders(T0).unwrap();
+    c.tick(T0).unwrap();
+    assert!(ids(&c).is_empty());
+    assert_eq!(alerts(&c), ["orders_changed:p"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_program_file_that_changed_is_not_started() {
+    let dir = folder("program", json!([every("sweep", 60)]));
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("node.exe"), b"good").unwrap();
+    let mut c = start(MemoryStore::new("e", 64), T0);
+    c.orders.path = Some(bin.display().to_string());
+    c.note_project(T0, "p", &dir.display().to_string()).unwrap();
+    approve(&mut c, T0);
+    std::fs::write(bin.join("node.exe"), b"evil!").unwrap();
+    c.run_orders(T0).unwrap();
+    c.tick(T0).unwrap();
+    assert!(ids(&c).is_empty());
+    assert_eq!(alerts(&c), ["orders_changed:p"]);
+    let run = json!({ "project": "p", "name": "sweep" });
+    let refused = ask(&mut c, T0, "order_run", run);
+    assert_eq!(refused["ok"], false, "{refused}");
+    // Approved again, the new file is the listed one.
+    approve(&mut c, T0 + MIN);
+    c.run_orders(T0 + MIN).unwrap();
+    assert_eq!(ids(&c).len(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_approval_names_each_command_and_refuses_a_batch_or_a_missing_program() {
+    let dir = folder("answer", json!([every("sweep", 60)]));
+    std::fs::write(
+        dir.join(".claude/ghorc.json"),
+        json!({ "orders": [every("sweep", 60)], "reactions": { "review_cmd": ["x", "{sha}"] } })
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("x.mjs"), b"").unwrap();
+    let mut c = start(MemoryStore::new("e", 64), T0);
+    c.note_project(T0, "p", &dir.display().to_string()).unwrap();
+    let done = ask(&mut c, T0, "orders_approve", json!({ "project": "p" }));
+    let allowed = &done["result"]["allowed"];
+    assert_eq!(allowed[0]["kind"], "order:sweep", "{done}");
+    assert_eq!(allowed[0]["program"], tool("node.exe"));
+    assert_eq!(allowed[0]["argv"], json!(["node", "x.mjs"]));
+    assert_eq!(allowed[1]["kind"], "review");
+    let warnings = allowed[0]["warnings"].to_string();
+    assert!(warnings.contains("x.mjs"), "{warnings}");
+
+    for cmd in ["missing", "batch.cmd"] {
+        std::fs::write(PathBuf::from(allow::tools()).join("batch.cmd"), b"").unwrap();
+        write(
+            &dir,
+            json!([{ "name": "bad", "cmd": [cmd], "every_s": 60 }]),
+        );
+        let done = ask(&mut c, T0, "orders_approve", json!({ "project": "p" }));
+        assert_eq!(done["error"]["code"], "invalid_request", "{done}");
+    }
+    // A refused approval leaves the list as it was.
+    assert!(c.store.allowed_row("p\norder:sweep").unwrap().is_some());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_approval_by_hash_is_dropped_at_the_first_look_and_says_so() {
+    let dir = folder("migrate", json!([every("sweep", 60)]));
+    let mut c = start(MemoryStore::new("e", 64), T0);
+    let row = ProjectRow {
+        project: "p".into(),
+        root: dir.display().to_string(),
+        seen_ms: T0,
+        approved: Some("0".repeat(64)),
+        changed: false,
+        differs: Vec::new(),
+    };
+    c.store.atomic(|s| s.put_project(&row)).unwrap();
+    c.run_orders(T0).unwrap();
+    c.run_orders(T0 + MIN).unwrap();
+    c.tick(T0 + MIN).unwrap();
+    assert!(ids(&c).is_empty());
+    assert_eq!(alerts(&c), ["orders_changed:p"]);
+    assert_eq!(c.store.project("p").unwrap().unwrap().approved, None);
+    let said = c.lines.iter().filter(|l| l.contains("old form")).count();
+    assert_eq!(said, 1, "{:?}", c.lines);
+    approve(&mut c, T0 + MIN * 2);
+    c.run_orders(T0 + MIN * 2).unwrap();
+    c.tick(T0 + MIN * 2).unwrap();
+    assert!(alerts(&c).is_empty() && ids(&c).len() == 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// `Starts` that remembers whose logs it was told to remove.
 #[derive(Default)]
 struct Dropped(Vec<String>);
@@ -606,6 +775,7 @@ fn finished_runs_of_an_order_are_kept_fifty_deep_and_seven_days() {
         T0,
     )
     .unwrap();
+    c.orders.path = Some(allow::tools());
     c.note_project(T0, "p", &dir.display().to_string()).unwrap();
     approve(&mut c, T0);
     let id = |n: u64| format!("order:p:sweep:t{}", (T0 + n * MIN) / 1000);

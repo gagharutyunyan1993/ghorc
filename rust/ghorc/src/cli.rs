@@ -45,10 +45,12 @@ const USAGE: &str = "usage: ghorc <cmd> [--json] [--args FILE|-] [--project P] [
 [--after N] [--limit N] [--stream S] [--offset N] [--tail N] [--pane P --cwd D --title T \
 [--session-id ID] [--ttl S]]\n\
 cmd: hello submit get list cancel logs events heartbeat drain status session hold unhold limits set_limits \
-set_screen expect report reports wake_done fact clear orders\n\
+set_screen expect report reports wake_done fact clear orders alarm\n\
 let go of what holds the service: clear [--limit [--screen]] [--probe] [--storm TITLE-OR-KEY] (the lead or the owner)\n\
 orders of projects: orders [--project P] | order run PROJECT NAME | orders approve PROJECT (the \
 lead or the owner's console)\n\
+a test line into the panes of the lead: alarm test --project P [--notify] (the lead or the \
+owner's console)\n\
 facts of a project: fact --project P --branch B --head-sha S --kind ci|review --state X \
 [--check C --url U --log-file F --owner-title T --draft] | fact show ID\n\
 reports of workers: report --state checkpoint|needs_input|stuck|blocked|done|waiting --text T | \
@@ -163,16 +165,20 @@ pub fn run(
     }
 }
 
-/// `orders approve` is for the lead and the owner's console: a session with another
+/// `orders approve` and `alarm test` are for the lead and the owner's console: a session with another
 /// `GHORC_ROLE` (a worker, say) is refused before the service is asked (protocol 4.14).
 fn refused_here(cmd: &str, var: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let role = var("GHORC_ROLE")
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    (cmd == "orders_approve" && !matches!(role.as_str(), "" | "lead")).then(|| {
-        format!("orders approve is for the lead and the owner's console, not GHORC_ROLE={role}")
-    })
+    let what = match cmd {
+        "orders_approve" => "orders approve",
+        "alarm_test" => "alarm test",
+        _ => return None,
+    };
+    (!matches!(role.as_str(), "" | "lead"))
+        .then(|| format!("{what} is for the lead and the owner's console, not GHORC_ROLE={role}"))
 }
 
 /// Prints the response and returns the exit code derived from it. `raw` is the frame to print
@@ -352,6 +358,7 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
     // `wake done` is the command `wake_done`, `fact show ID` is `fact_show`.
     let (joined, shows) = (String::from("wake_done"), String::from("fact_show"));
     let (orders, approve) = (String::from("order_run"), String::from("orders_approve"));
+    let alarm = String::from("alarm_test");
     let mut shown = Vec::new();
     let cmd = match (cmd.as_str(), rest.split_first()) {
         ("wake", Some((done, after))) if done == "done" => {
@@ -372,6 +379,10 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
                 after,
             );
             &orders
+        }
+        ("alarm", Some((word, after))) if word == "test" => {
+            rest = after;
+            &alarm
         }
         ("orders", Some((word, after))) if word == "approve" => {
             let (project, after) = after
@@ -396,6 +407,8 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
             flags.push(("take", json!(true)));
         } else if flag == "--draft" {
             flags.push(("draft", json!(true)));
+        } else if cmd == "alarm_test" && flag == "--notify" {
+            flags.push(("notify", json!(true)));
         // `clear` has flags of its own: `--limit` is no number there.
         } else if cmd == "clear" && flag == "--limit" {
             flags.push(("limit", json!(true)));
@@ -496,6 +509,14 @@ mod tests {
         }
         assert_eq!(refused_here("orders_approve", &|_: &str| None), None);
         assert_eq!(refused_here("orders", &role("worker")), None);
+        let inv = parse_ok(&["alarm", "test", "--project", "vids", "--notify"]);
+        assert_eq!(inv.cmd, "alarm_test");
+        assert_eq!(
+            Value::Object(inv.args),
+            json!({"project": "vids", "notify": true})
+        );
+        assert!(refused_here("alarm_test", &role("worker")).is_some());
+        assert_eq!(refused_here("alarm_test", &role("lead")), None);
     }
 
     #[test]

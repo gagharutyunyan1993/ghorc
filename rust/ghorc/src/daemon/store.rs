@@ -360,12 +360,40 @@ pub struct ProjectRow {
     pub project: String,
     pub root: String,
     pub seen_ms: u64,
-    /// The hash of (project, root, `orders`) that `orders_approve` recorded.
+    /// The hash of (project, root, `orders`) of an approval before the list of commands
+    /// (`AllowedRow`): read only to be dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved: Option<String>,
-    /// The orders or the root are not what was approved.
+    /// An approval was lost: the old form of it, or the root has moved.
     #[serde(default)]
     pub changed: bool,
+    /// What of the file of the project is not on the list: `order NAME`, `review_cmd`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub differs: Vec<String>,
+}
+
+/// One command of a project that the service may run (protocol 4.14), as `orders_approve`
+/// recorded it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AllowedRow {
+    pub project: String,
+    /// `order:<name>` or `review`.
+    pub kind: String,
+    pub root: String,
+    /// `cmd` as the file wrote it.
+    pub argv: Vec<String>,
+    /// The full path of `argv[0]` at the moment of the approval; it is what is started.
+    pub program: String,
+    pub sha256: String,
+    pub len: u64,
+    pub mtime_ns: u64,
+    /// Orders only: the trigger as `orders` shows it, and the times of the order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    #[serde(default)]
+    pub cooldown_s: u64,
+    #[serde(default)]
+    pub timeout_s: u64,
 }
 
 /// What the service remembers of one order.
@@ -465,6 +493,7 @@ pub enum Doc {
     Holds,
     Projects,
     Orders,
+    Allowed,
 }
 
 impl Doc {
@@ -482,6 +511,7 @@ impl Doc {
             Doc::Holds => "holds",
             Doc::Projects => "projects",
             Doc::Orders => "orders",
+            Doc::Allowed => "allowed",
         }
     }
 }
@@ -728,6 +758,15 @@ pub trait Store: Sized {
         order_rows,
         put_order_row,
         remove_order_row
+    );
+    typed_docs!(
+        Doc::Allowed,
+        AllowedRow,
+        |r: &AllowedRow| format!("{}\n{}", r.project, r.kind),
+        allowed_row,
+        allowed_rows,
+        put_allowed_row,
+        remove_allowed_row
     );
     typed_docs!(
         Doc::Leases,

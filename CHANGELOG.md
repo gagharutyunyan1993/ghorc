@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `ghorc alarm test --project P [--notify]` (command `alarm_test`): one test line into the panes of the `lead-*` and
+  `talk-*` sessions of the project, by the rules of an alert line; no alert is recorded.
+- `orders approve` answers with `allowed`: each command, the full path and SHA-256 of its program, and a warning when
+  the program or a file it is given can be changed without administrator rights.
+
+### Changed
+- An approval is per command, not of the whole `orders` array: a command that differs waits alone. Old approvals are
+  dropped at the first start, with `orders_changed`: run `ghorc orders approve P` again.
+- `reactions.review_cmd` needs `ghorc orders approve P` too; without it no review runs and `orders_changed` says so.
+
+### Security
+- The service runs only listed commands out of a project's files: `argv` word for word, the program by its full path
+  taken at approval (not looked up in `PATH`), its file checked before each start. A branch that starts with `-` or a
+  `sha` that is not hex starts no review.
+
 ## 2.1.0 - 2026-12-19
 
 ### Added
