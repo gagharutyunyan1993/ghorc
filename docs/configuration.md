@@ -109,7 +109,7 @@ Since 1.0.0 every key below is part of the stable surface ([stability.md](stabil
     "interlocutorNamePrefix": "talk-"
   },
   "git": { "guard": false, "protectedBranches": ["main", "master"] },
-  "ciRetry": { "enabled": false, "freeRetries": 1, "hardCap": 3, "windowHours": 24 },
+  "ciRetry": { "enabled": false, "freeRetries": 1, "hardCap": 3, "windowHours": 24, "infraMax": 6 },
   "methods": { "enabled": true },
   "commentTone": { "enabled": false, "mode": "" }
 }
@@ -499,7 +499,9 @@ The CI retry guard (`scripts/ci-retry-guard.cjs`, [hooks.md](hooks.md#ci-retry-g
 without a reason. `hardCap` (3, 1..100, not below `freeRetries`): from this many restarts in the window every restart
 is denied (report to the owner). `windowHours` (24, above 0 and at most 720): the rolling window. Between the two a
 restart needs `<project root>/.claude/ghorc-out/ci-retry-reason.md` written within 30 minutes and after the last
-restart. The ledger is not protected from edits.
+restart. `infraMax` (6, 0..6: it can be lowered, not raised): restarts of an infrastructure failure in the window that
+are not counted (an `infra:` line in the reason file, once per job or pipeline id; [hooks.md](hooks.md#ci-retry-guardcjs)).
+The ledger is not protected from edits.
 
 ### methods
 The decision methods and the red-team critic that ship with ghorc: the skill `ghorc:methodology-driven-thinking`, `/ghorc:method`,

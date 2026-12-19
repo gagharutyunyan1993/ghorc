@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.7 - 2026-12-19
+
+### Changed
+- `ci-retry-guard`: a restart of an infrastructure failure does not count toward the cap. It needs a fresh
+  `ci-retry-reason.md` with a line `infra: <signature> job|pipeline <id>` (a runner `failure_reason` or log line, never
+  `script_failure`) naming the id the command restarts, and the restart alone on the line. Once per id, at most
+  `ciRetry.infraMax` (new key, 6; can only be lowered) per window. The ledger marks such lines `infra: true`.
+
 ## 1.1.6 - 2026-12-19
 
 ### Changed
