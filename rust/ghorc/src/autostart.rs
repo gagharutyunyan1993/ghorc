@@ -48,6 +48,14 @@ pub fn main(args: &[String]) -> i32 {
         eprintln!("ghorc {verb}: {}", crate::elev::NEED_ADMIN);
         return 1;
     }
+    // What they make (the state directory, the copy of herdr, the files of the tasks) is owned
+    // by Administrators, also from a terminal of Git Bash.
+    if matches!(verb.as_str(), "install" | "uninstall")
+        && let Err(m) = crate::elev::own_or_refuse(&format!("ghorc {verb}"))
+    {
+        eprintln!("{m}");
+        return 1;
+    }
     let (mut prefix, mut alarm, mut force) = ("ghorc".to_string(), false, false);
     let (mut anywhere, mut herdr) = (false, None);
     let (mut passed, mut it) = (Vec::new(), rest.iter());
@@ -103,8 +111,8 @@ fn tasks(prefix: &str) -> [String; 3] {
     ]
 }
 
-/// `schtasks.exe` of the system directory, by API: never one of PATH.
-fn schtasks_exe() -> PathBuf {
+/// `schtasks.exe` of the system directory, by API: never one of PATH or beside this program.
+pub(crate) fn schtasks_exe() -> PathBuf {
     crate::elev::system_root()
         .join("System32")
         .join("schtasks.exe")
@@ -208,6 +216,11 @@ fn register(task: &str, text: &str, home: &Path) -> Result<(), String> {
     let mut bytes = vec![0xff, 0xfe];
     bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
     std::fs::write(&file, bytes).map_err(|e| format!("cannot write the task file: {e}"))?;
+    // What `schtasks` reads must be the file of an administrator.
+    if let Err(e) = crate::daemon::acl::check_file_owner(&file) {
+        let _ = std::fs::remove_file(&file);
+        return Err(e);
+    }
     let made = schtasks(&[
         "/create",
         "/tn",
@@ -245,22 +258,13 @@ pub(crate) fn in_plugin_cache(exe: &Path) -> bool {
         .any(|w| w[0] == "plugins" && w[1] == "cache")
 }
 
-/// Makes the state directory, owned by Administrators and protected; `C:\ProgramData\ghorc`
-/// above the default one must be owned by Administrators or SYSTEM.
+/// Makes the state directory, owned by Administrators and protected from the first moment; the
+/// default one with `C:\ProgramData\ghorc` above it (`acl::make_default_home`).
 fn make_home(o: &ServerOptions) -> Result<(), String> {
-    if !o.home_named
-        && let Some(root) = o.home.parent()
-    {
-        let made = !root.exists();
-        std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
-        crate::daemon::acl::check_owner(root)?;
-        if made {
-            crate::daemon::acl::secure_dir(root, true)?;
-        }
+    match (o.home_named, o.home.parent()) {
+        (false, Some(root)) => crate::daemon::acl::make_default_home(root, &o.home),
+        _ => crate::daemon::acl::make_named_home(&o.home),
     }
-    let created = !o.home.exists();
-    std::fs::create_dir_all(&o.home).map_err(|e| format!("{}: {e}", o.home.display()))?;
-    crate::daemon::acl::secure_dir(&o.home, created)
 }
 
 /// SHA-256 of `data`, as hex.
@@ -309,12 +313,28 @@ fn copy_herdr(from: Option<&str>) -> Result<(), String> {
     let bytes = std::fs::read(&from).map_err(|e| format!("{}: {e}", from.display()))?;
     std::fs::create_dir_all(to.parent().unwrap_or(&to)).map_err(|e| format!("{e}"))?;
     std::fs::write(&to, &bytes).map_err(|e| format!("{}: {e}", to.display()))?;
+    // The service runs the copy with the highest rights: owned and written by administrators.
+    crate::daemon::acl::check_trusted_program(&to)?;
     println!(
         "herdr: {} -> {} sha256 {}",
         from.display(),
         to.display(),
         sha256_hex(&bytes)
     );
+    Ok(())
+}
+
+/// A test prefix must not reach the real home: its alarm command is the real Telegram one. The
+/// names of tasks are compared without case, so `GHORC` is `ghorc`.
+fn check_prefix(prefix: &str, passed: &[String], anywhere: bool) -> Result<(), String> {
+    let own = prefix.eq_ignore_ascii_case("ghorc");
+    let flags = ["--home", "--pipe", "--alarm-cmd"];
+    if !own && !flags.iter().all(|f| passed.chunks(2).any(|p| p[0] == *f)) {
+        return Err(format!("prefix {prefix} needs {}", flags.join(", ")));
+    }
+    if anywhere && own {
+        return Err(format!("{TEST_EXE_ANYWHERE} is for a test prefix only"));
+    }
     Ok(())
 }
 
@@ -328,14 +348,7 @@ fn install(
     anywhere: bool,
     herdr: Option<&str>,
 ) -> Result<(), String> {
-    // A test prefix must not reach the real home: its alarm command is the real Telegram one.
-    let flags = ["--home", "--pipe", "--alarm-cmd"];
-    if prefix != "ghorc" && !flags.iter().all(|f| passed.chunks(2).any(|p| p[0] == *f)) {
-        return Err(format!("prefix {prefix} needs {}", flags.join(", ")));
-    }
-    if anywhere && prefix == "ghorc" {
-        return Err(format!("{TEST_EXE_ANYWHERE} is for a test prefix only"));
-    }
+    check_prefix(prefix, passed, anywhere)?;
     let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
     // Also where a junction leads.
     let real = exe.canonicalize().unwrap_or_else(|_| exe.clone());
@@ -350,6 +363,10 @@ fn install(
             "{} is not under Program Files, where only an administrator writes: run the ghorc installer",
             exe.display()
         ));
+    }
+    // Under Program Files is not enough: a folder there may be open to writing.
+    if !anywhere && let Some(dir) = real.parent() {
+        crate::daemon::acl::check_programs(dir)?;
     }
     let exe = exe.with_file_name("ghorcd.exe");
     if !exe.exists() {
@@ -563,7 +580,8 @@ fn doctor(o: &ServerOptions, prefix: &str) -> Result<(), String> {
             Err(_) => line(false, format!("task {task}")),
         }
     }
-    let home = crate::daemon::acl::check_home(&o.home);
+    let root = o.home.parent().filter(|_| !o.home_named);
+    let home = crate::daemon::acl::check_home(root, &o.home);
     line(
         home.is_ok(),
         format!(
@@ -586,15 +604,24 @@ fn doctor(o: &ServerOptions, prefix: &str) -> Result<(), String> {
         ),
     );
     let herdr = crate::elev::herdr_copy().unwrap_or_default();
+    let trusted = crate::daemon::acl::check_trusted_program(&herdr);
     line(
-        herdr.is_file(),
-        format!("copy of herdr {}", herdr.display()),
+        herdr.is_file() && trusted.is_ok(),
+        format!(
+            "copy of herdr {}{}",
+            herdr.display(),
+            trusted.err().map(|e| format!(": {e}")).unwrap_or_default()
+        ),
     );
     for file in ["telegram-token.txt", "telegram-chat-id.txt"] {
         line(
             o.home.join(file).is_file(),
             format!("{file} is in the state directory"),
         );
+    }
+    // The database and the token: owned by Administrators or SYSTEM, else the service refuses.
+    if let Err(e) = crate::daemon::acl::check_trusted_files(&o.home) {
+        line(false, e);
     }
     for w in warnings(&o.home) {
         line(false, format!("service warning: {w}"));
@@ -640,6 +667,8 @@ fn call_alarm(o: &ServerOptions, kind: &str, why: &str) -> Result<(), String> {
 /// not when it ends with a failure (checked on this machine), so another dead service is started
 /// again from here by running its task.
 fn check_alarm(o: &ServerOptions, prefix: &str) -> Result<(), String> {
+    // The stamp and the files of the alarm command belong to Administrators where it can.
+    let _ = crate::elev::own_as_administrators();
     let now = now_ms();
     let lines = log_lines(&o.home);
     let last = lines.last().cloned().unwrap_or_default();
@@ -764,6 +793,21 @@ mod tests {
         crate::elev::force(None);
         assert!(!home.exists());
         assert!(!exists(&format!("{prefix}-daemon")));
+    }
+
+    /// `--prefix GHORC` names the tasks of `ghorc` (their names have no case): no program
+    /// from anywhere for it.
+    #[test]
+    fn the_own_prefix_in_any_case_takes_no_program_from_anywhere() {
+        let passed: Vec<String> = ["--home", "H", "--pipe", "P", "--alarm-cmd", "[]"]
+            .map(String::from)
+            .to_vec();
+        for prefix in ["ghorc", "GHORC", "Ghorc"] {
+            assert!(check_prefix(prefix, &passed, true).is_err(), "{prefix}");
+            assert!(check_prefix(prefix, &[], false).is_ok(), "{prefix}");
+        }
+        assert!(check_prefix("ghorc-test", &passed, true).is_ok());
+        assert!(check_prefix("ghorc-test", &[], false).is_err());
     }
 
     #[test]

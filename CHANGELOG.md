@@ -49,6 +49,18 @@
   starts no review. The list does not cover what a program reads and runs by itself (project config, script files, DLLs
   in the project root, `PATH` of the child).
 - A worker session and a subagent may not run `alarm test`.
+- `install`, `uninstall`, `update` and the service first make Administrators the default owner of what they create
+  (`TokenOwner`; a terminal of Git Bash makes the account the owner otherwise); when that fails they refuse, code 1.
+- `C:\ProgramData\ghorc` and the state directory are opened without following a reparse point: a junction or link
+  there, or an existing one that is not owned by Administrators or SYSTEM with the protected DACL, refuses `install`,
+  the start of the service and `doctor` ("remove C:\ProgramData\ghorc from an administrator terminal and run install
+  again"); nothing is repaired. New ones are made by `CreateDirectoryW` with `O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`
+  at once; the access of a state directory is never changed down its tree.
+- The service refuses to start (a line in `service.log`) and `doctor` says FAIL when `ghorc.db` (and its journal), the
+  Telegram token or chat id, or the copy of herdr is owned by another account, or the copy or its directory may be
+  written by one; the task XML is checked the same way before `schtasks` reads it.
+- `update` runs `schtasks.exe` of System32, never one beside it; `install` compares the prefix without case
+  (`--prefix GHORC` is `ghorc`) and requires the directory of its program to be written by administrators only.
 
 ## 2.1.0 - 2026-12-19
 
