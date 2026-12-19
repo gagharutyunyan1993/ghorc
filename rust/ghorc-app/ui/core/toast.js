@@ -29,7 +29,7 @@ export function actionTypes(t) {
 }
 
 const sessionName = (s) => s.project || String(s.cwd).split(/[\\/]/).filter(Boolean).pop() || s.session_id;
-// An alert of the watch has an id of its own: two items of one project are two stalls.
+// An alert of the watch has an id of its own: two alerts of one project are two stalls.
 const keyOf = (p) => p.id ?? `${p.kind} ${p.project}`;
 
 /** No toast while the owner looks at the window. */

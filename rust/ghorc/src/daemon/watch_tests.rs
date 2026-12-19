@@ -82,7 +82,8 @@ fn session<S: Store>(c: &mut Tested<S>, id: &str, title: &str, status: SessionSt
     let mut r = row(id, status, 0);
     r.info.title = Some(title.into());
     r.info.project = Some("p".into());
-    r.info.pane = None;
+    // A pane herdr says nothing of: the record stands for the session.
+    r.info.pane = Some(format!("w1:{id}"));
     // Heard from at the start of the test's clock, not the machine's.
     r.last_ms = T0;
     c.store.atomic(|s| s.put_session(&r)).unwrap();
@@ -225,7 +226,9 @@ fn a_step_nothing_moves_for_10_min_is_a_stalled_flow() {
     pass(&mut c, T0 + 10 * MIN - SEC);
     assert!(burning(&c).is_empty());
     pass(&mut c, T0 + 10 * MIN);
-    assert_eq!(burning(&c), ["flow_stalled:p:t1"]);
+    assert_eq!(burning(&c), ["flow_stalled:p"]);
+    let message = alert(&c, "flow_stalled:p").message;
+    assert_eq!(message, "waiting for a step: t1 (implement)");
     // Moved on: the step belongs to the stage the item was at.
     let mut moved = item.clone();
     moved.stage = "review".into();
@@ -246,7 +249,9 @@ fn an_item_at_the_gate_of_main_for_45_min_waits_for_its_merge() {
     pass(&mut c, T0 + 45 * MIN - SEC);
     assert!(burning(&c).is_empty());
     pass(&mut c, T0 + 45 * MIN);
-    assert_eq!(burning(&c), ["merge_waiting:p:t1"]);
+    assert_eq!(burning(&c), ["merge_waiting:p"]);
+    let message = alert(&c, "merge_waiting:p").message;
+    assert_eq!(message, "waiting for a merge: t1");
     let mut item = c.store.flow_items().unwrap().into_iter();
     let mut t1 = item.find(|i| i.item == "t1").unwrap();
     t1.stage = "merged".into();
@@ -431,26 +436,211 @@ fn ack_is_for_the_lead_and_the_owner_and_never_from_an_attempt() {
     done(&dir);
 }
 
+fn sent(id: Option<&str>, at_ms: u64) -> PolledAck {
+    PolledAck {
+        id: id.map(String::from),
+        at_ms,
+    }
+}
+
 #[test]
-fn a_poll_of_telegram_acks_what_burnt_before_the_message() {
+fn a_poll_of_telegram_acks_only_what_was_told_before_the_message() {
     let (dir, mut c) = watched("poll", json!({}));
     pass(&mut c, T0);
     pass(&mut c, T0 + 180 * SEC);
-    let at = |id: Option<&str>, at_ms| PolledAck {
-        id: id.map(String::from),
-        at_ms,
-    };
-    // Sent before the alert burnt: it is about another burn.
-    c.polled(T0 + 200 * SEC, 7, &[at(None, T0 - MIN)]).unwrap();
-    assert_eq!(alert(&c, "lead_missing:p").acked, None);
-    let one = at(Some("talk_missing:p"), T0 + 190 * SEC);
-    c.polled(T0 + 200 * SEC, 9, &[one]).unwrap();
-    assert_eq!(alert(&c, "lead_missing:p").acked, None);
-    assert_eq!(alert(&c, "talk_missing:p").acked.unwrap().by, "telegram");
-    c.polled(T0 + 201 * SEC, 3, &[at(None, T0 + 190 * SEC)])
+    let (lead, talk) = ("lead_missing:p", "talk_missing:p");
+    // Burning, and told to nobody: the message is about something else.
+    c.polled(T0 + 181 * SEC, 7, &[sent(None, T0 + 181 * SEC)])
         .unwrap();
-    assert!(alert(&c, "lead_missing:p").acked.is_some());
+    assert_eq!(alert(&c, lead).acked, None);
+    // Nor has a command that failed told anybody.
+    settle(&mut c, &mut exits("3", &dir), T0 + 182 * SEC);
+    c.polled(T0 + 183 * SEC, 8, &[sent(None, T0 + 183 * SEC)])
+        .unwrap();
+    assert_eq!(alert(&c, lead).acked, None);
+    let mut alarm = exits("0", &dir);
+    let first = T0 + 182 * SEC + 15 * MIN;
+    settle(&mut c, &mut alarm, first);
+    // Sent after the condition began and before the alert was raised and told.
+    c.polled(first + SEC, 9, &[sent(None, T0 + MIN)]).unwrap();
+    assert_eq!(alert(&c, lead).acked, None);
+    c.polled(first + SEC, 9, &[sent(Some(talk), first + SEC)])
+        .unwrap();
+    assert_eq!(alert(&c, lead).acked, None);
+    assert_eq!(alert(&c, talk).acked.unwrap().by, "telegram");
+    // What counts is the first call, not the last repeat.
+    settle(&mut c, &mut alarm, first + 15 * MIN);
+    assert_eq!(told(&c, lead), 3);
+    c.polled(first + 16 * MIN, 3, &[sent(None, first + MIN)])
+        .unwrap();
+    assert!(alert(&c, lead).acked.is_some());
     assert_eq!(c.poll_offset().unwrap(), 9, "the offset never goes back");
+    done(&dir);
+}
+
+#[test]
+fn ack_refuses_an_alert_that_does_not_wait_for_one() {
+    let (dir, mut c) = watched("kinds", json!({}));
+    staffed(&mut c);
+    c.delivery(T0, 3, true).unwrap();
+    pass(&mut c, T0);
+    let id = "alarm_undelivered:3";
+    let a = AckArgs {
+        alert_id: id.into(),
+        by: None,
+    };
+    let refused = c.ack(T0 + SEC, a).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert!(refused.message.contains("alarm_undelivered"), "{refused:?}");
+    c.polled(T0 + 2 * SEC, 1, &[sent(Some(id), T0 + SEC)])
+        .unwrap();
+    assert_eq!(alert(&c, id).acked, None);
+    done(&dir);
+}
+
+#[test]
+fn no_order_is_missed_while_orders_are_off_or_the_service_drains() {
+    let orders = json!([{ "name": "sweep", "cmd": ["node", "x.mjs"], "every_s": 600 }]);
+    let dir = folder("off", json!({}), orders);
+    let mut c = seen(MemoryStore::new("e", 256), &dir, T0);
+    staffed(&mut c);
+    let limit = c.opts.orders;
+    c.opts.orders = 0;
+    pass(&mut c, T0);
+    pass(&mut c, T0 + HOUR);
+    assert!(burning(&c).is_empty(), "orders off");
+    c.opts.orders = limit;
+    c.draining = true;
+    pass(&mut c, T0 + 2 * HOUR);
+    pass(&mut c, T0 + 3 * HOUR);
+    assert!(burning(&c).is_empty(), "draining");
+    // Counted again from the first pass that may start it.
+    c.draining = false;
+    pass(&mut c, T0 + 4 * HOUR);
+    pass(&mut c, T0 + 4 * HOUR + 21 * MIN);
+    assert_eq!(burning(&c), ["order_missed:p:sweep"]);
+    done(&dir);
+}
+
+#[test]
+fn with_herdr_silent_a_lost_or_long_unheard_record_is_no_lead() {
+    let (dir, mut c) = watched("lost", json!({}));
+    staffed(&mut c);
+    pass(&mut c, T0);
+    let mut lead = c.store.session("s1").unwrap().unwrap();
+    lead.lost = true;
+    c.store.atomic(|s| s.put_session(&lead)).unwrap();
+    pass(&mut c, T0 + MIN);
+    pass(&mut c, T0 + 4 * MIN);
+    assert_eq!(burning(&c), ["lead_missing:p"]);
+    // Without a pane only a record heard from within the grace counts.
+    let mut talk = c.store.session("s2").unwrap().unwrap();
+    talk.info.pane = None;
+    talk.last_ms = T0 + 4 * MIN;
+    c.store.atomic(|s| s.put_session(&talk)).unwrap();
+    pass(&mut c, T0 + 6 * MIN);
+    assert_eq!(state(&c, "talk_missing:p"), RuleState::Ok);
+    pass(&mut c, T0 + 8 * MIN);
+    pass(&mut c, T0 + 11 * MIN);
+    assert_eq!(burning(&c), ["lead_missing:p", "talk_missing:p"]);
+    done(&dir);
+}
+
+/// An item whose step would have started at `at`.
+fn would(c: &mut Tested, item: &str, at: u64) {
+    add(c, at, item, None);
+    let mut all = c.store.flow_items().unwrap().into_iter();
+    let row = all.find(|i| i.item == item).unwrap();
+    let step = flow::StepRow {
+        key: flow::step_key("p", &row),
+        project: "p".into(),
+        item: Some(item.into()),
+        command: "implement".into(),
+        run_id: None,
+        state: flow::WOULD.into(),
+        outcome: None,
+        result: None,
+        at_ms: at,
+    };
+    c.store.atomic(|s| s.put_flow_step(&step)).unwrap();
+}
+
+#[test]
+fn the_items_of_a_project_are_one_alarm_and_a_new_one_ends_its_ack() {
+    let (dir, mut c) = watched("group", json!({}));
+    staffed(&mut c);
+    let mut alarm = exits("0", &dir);
+    for i in 1..=7 {
+        would(&mut c, &format!("t{i}"), T0 + i * SEC);
+    }
+    let id = "flow_stalled:p";
+    let named = |from: u64| {
+        let items: Vec<String> = (from..from + 5)
+            .map(|i| format!("t{i} (implement)"))
+            .collect();
+        format!("waiting for a step: {}", items.join(", "))
+    };
+    pass(&mut c, T0 + 11 * MIN);
+    assert_eq!(burning(&c), [id]);
+    assert_eq!(alert(&c, id).since, rfc3339(T0 + SEC));
+    assert_eq!(alert(&c, id).message, format!("{} +2", named(1)));
+    settle(&mut c, &mut alarm, T0 + 11 * MIN);
+    assert_eq!(told(&c, id), 1);
+    let ack = AckArgs {
+        alert_id: id.into(),
+        by: None,
+    };
+    c.ack(T0 + 12 * MIN, ack).unwrap();
+
+    // One item gone: the rest is the same list, still acked.
+    let mut all = c.store.flow_items().unwrap().into_iter();
+    let mut t1 = all.find(|i| i.item == "t1").unwrap();
+    t1.stage = "review".into();
+    c.store.atomic(|s| s.put_flow_item(&t1)).unwrap();
+    would(&mut c, "t8", T0 + 12 * MIN);
+    pass(&mut c, T0 + 13 * MIN);
+    assert!(alert(&c, id).acked.is_some());
+    assert_eq!(alert(&c, id).message, format!("{} +1", named(2)));
+    assert_eq!(alert(&c, id).since, rfc3339(T0 + 2 * SEC));
+
+    // One more: told again with the next repeat, not before.
+    pass(&mut c, T0 + 23 * MIN);
+    assert_eq!(alert(&c, id).acked, None);
+    assert_eq!(alert(&c, id).message, format!("{} +2", named(2)));
+    settle(&mut c, &mut alarm, T0 + 23 * MIN);
+    assert_eq!(told(&c, id), 1, "not before 15 min");
+    // An `ack` sent before the new list was told is not about it.
+    c.polled(T0 + 24 * MIN, 1, &[sent(Some(id), T0 + 24 * MIN)])
+        .unwrap();
+    assert_eq!(alert(&c, id).acked, None);
+    settle(&mut c, &mut alarm, T0 + 26 * MIN);
+    assert_eq!(told(&c, id), 2);
+    c.polled(T0 + 28 * MIN, 2, &[sent(Some(id), T0 + 27 * MIN)])
+        .unwrap();
+    assert!(alert(&c, id).acked.is_some());
+    done(&dir);
+}
+
+#[test]
+fn a_new_burn_of_the_watch_is_told_at_once() {
+    let (dir, mut c) = watched("again", json!({}));
+    session(&mut c, "s2", "talk-x", SessionStatus::Idle);
+    let mut alarm = exits("0", &dir);
+    let id = "lead_missing:p";
+    pass(&mut c, T0);
+    pass(&mut c, T0 + 3 * MIN);
+    settle(&mut c, &mut alarm, T0 + 3 * MIN);
+    assert_eq!(told(&c, id), 1);
+    session(&mut c, "s1", "lead-x", SessionStatus::Idle);
+    pass(&mut c, T0 + 4 * MIN);
+    settle(&mut c, &mut alarm, T0 + 4 * MIN);
+    assert!(burning(&c).is_empty());
+    session(&mut c, "s1", "lead-x", SessionStatus::Ended);
+    pass(&mut c, T0 + 5 * MIN);
+    pass(&mut c, T0 + 7 * MIN);
+    // 4 min after the last call of this id: its 15 min are of the burn that ended.
+    settle(&mut c, &mut alarm, T0 + 7 * MIN);
+    assert_eq!(told(&c, id), 1);
     done(&dir);
 }
 

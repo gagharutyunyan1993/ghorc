@@ -187,10 +187,10 @@ test('the tray says what became of the alarm command; a failed one keeps all its
 const killed = (more = {}) => ({ id: 'lead_missing:vids', kind: 'lead_missing', project: 'vids', since: ago(3), message: 'm', ...more });
 
 test('an alert of the watch is a stall with its own id and subject; an old pass is one too', () => {
-  const stuck = { id: 'flow_stalled:vids:t1', kind: 'flow_stalled', project: 'vids', since: ago(12), message: 'm' };
+  const stuck = { id: 'flow_stalled:vids', kind: 'flow_stalled', project: 'vids', since: ago(12), message: 'waiting for a step: t1 (implement), t2 (review) +3' };
   const { l } = at(snapshot({ alerts: [killed(), stuck] }));
   assert.equal(l.level, 'stall');
-  assert.deepEqual(l.seen.problems.map((p) => [p.id, p.subject]), [['lead_missing:vids', ''], ['flow_stalled:vids:t1', 't1']]);
+  assert.deepEqual(l.seen.problems.map((p) => [p.id, p.subject]), [['lead_missing:vids', ''], ['flow_stalled:vids', 't1 (implement), t2 (review) +3']]);
   const lost = { id: 'alarm_undelivered:3', kind: 'alarm_undelivered', since: ago(1), message: 'm' };
   assert.equal(at(snapshot({ alerts: [lost] })).l.seen.problems[0].subject, '3');
 

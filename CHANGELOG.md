@@ -6,12 +6,18 @@
 - The watch of the flow (protocol 4.17): a project with `watch` in `.claude/ghorc.json` is looked at every 60 s.
   Alerts `lead_missing`, `talk_missing` (no live session of that name for `grace_s`), `flow_stalled` (a step not taken
   for 10 min), `main_red` (30 min, again at 2 h), `merge_waiting` (45 min at the gate of main), `order_missed` (no run
-  for 2 periods) and `slo_<name>`. Every threshold is set in `watch`, which counts only as `orders approve` recorded it.
+  for 2 periods; not while orders are off or the service drains) and `slo_<name>`. Every threshold is set in `watch`, which counts only as `orders approve` recorded it.
+- `flow_stalled` and `merge_waiting` are one alert per project, naming at most 5 items (the longest waiting first, the
+  others counted as `+N`); an item that joins ends the `ack` of the alert, which is then told again with the next repeat.
+- Where herdr does not answer, a `lead-*` / `talk-*` record counts as live only if it is not lost and, without a pane,
+  was heard from within `grace_s`.
 - Probe results may carry `metrics` (at most 16 numbers); their bounds come from the approved `watch.slo` only.
 - A watch alert goes to the `lead-*` and `talk-*` panes of the project, to the alarm command and to the window, and is
   repeated every 15 min until `ghorc ack <alert id>` (the lead or the owner; refused from an attempt, a subagent and a
   worker) or a Telegram reply `ack` / `ack <id>` of the stored chat (`ghorc notify telegram --poll`, a short process
-  the service starts only while an alert waits and a token exists).
+  the service starts only while an alert waits and a token exists). A Telegram reply stops only what the alarm command
+  had told before it was sent. `ack` refuses an alert that does not wait for one. A condition that cleared and came back
+  is told at once.
 - An alarm command that fails is an alarm of its own, `alarm_undelivered`, told in the panes and the window at most once
   an hour per reason.
 - `ghorc watch`, `status.watch`; the window shows each rule of each watched project, and toasts the alerts of the watch.

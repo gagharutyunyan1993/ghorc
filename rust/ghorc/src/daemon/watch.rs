@@ -42,6 +42,8 @@ pub(super) const TOLD_EVERY_MS: u64 = 3_600_000;
 const BY_MAX: usize = 64;
 const ID_MAX: usize = 256;
 const DAY_MS: u64 = 24 * 3600 * 1000;
+/// Items the message of `flow_stalled` and `merge_waiting` names; the others are counted.
+pub(super) const LISTED_MAX: usize = 5;
 
 /// `watch` as `orders_approve` recorded it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -71,6 +73,26 @@ pub struct WatchRow {
     pub told: BTreeMap<String, u64>,
     /// The next update the poll of Telegram asks for.
     pub poll_offset: u64,
+    /// By alert id: when the alarm command first told this burn. A Telegram `ack` sent before
+    /// that is about something else.
+    pub first_told: BTreeMap<String, u64>,
+    /// By id of an alert that lists items (`flow_stalled`, `merge_waiting`).
+    pub groups: BTreeMap<String, Group>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Group {
+    pub items: BTreeSet<String>,
+    /// When the newest of them joined.
+    pub joined_ms: u64,
+}
+
+/// An item that waits, for the alert of its project.
+struct Waiter {
+    item: String,
+    since: u64,
+    /// How the message names it.
+    label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -274,6 +296,35 @@ impl Rules<'_> {
         });
     }
 
+    /// One rule and one alert for all the items of `kind`: the message names those that have
+    /// waited `after_ms`, the longest first. Returns the id and the names of those.
+    fn listed(
+        &mut self,
+        kind: AlertKind,
+        mut items: Vec<Waiter>,
+        after_ms: u64,
+        what: &str,
+    ) -> (String, BTreeSet<String>) {
+        let id = format!("{}:{}", kind_name(kind), self.project);
+        items.sort_by(|a, b| (a.since, &a.item).cmp(&(b.since, &b.item)));
+        let Some(oldest) = items.first().map(|i| i.since) else {
+            self.quiet(id.clone(), RuleState::Ok, None);
+            return (id, BTreeSet::new());
+        };
+        items.retain(|i| self.now.saturating_sub(i.since) >= after_ms);
+        let named: Vec<&str> = (items.iter().take(LISTED_MAX))
+            .map(|i| i.label.as_str())
+            .collect();
+        let mut message = format!("{what}: {}", named.join(", "));
+        let more = items.len() - named.len();
+        if more > 0 {
+            message = format!("{message} +{more}");
+        }
+        let secs = self.now.saturating_sub(oldest) / 1000;
+        self.holds(id.clone(), kind, oldest, after_ms, secs as f64, message);
+        (id, items.into_iter().map(|i| i.item).collect())
+    }
+
     /// The rule of `kind` found nothing: one `ok` entry under the name of the project.
     fn calm(&mut self, kind: AlertKind, had: usize) {
         if self.out.len() == had {
@@ -284,12 +335,15 @@ impl Rules<'_> {
 }
 
 /// Whether a session of `project` whose name starts with `prefix` is there. `alive` is what
-/// herdr said of the panes; a session it said nothing of counts by its record.
+/// herdr said of the panes; a session it said nothing of counts by its record: not one marked
+/// lost, and one without a pane only while it was heard from within `grace_ms`.
 fn live(
     sessions: &[SessionRow],
     alive: &BTreeMap<String, bool>,
     project: &str,
     prefix: &str,
+    now: u64,
+    grace_ms: u64,
 ) -> bool {
     sessions.iter().any(|s| {
         let i = &s.info;
@@ -298,8 +352,12 @@ fn live(
         ours && match alive.get(&i.session_id) {
             Some(alive) => *alive,
             None => {
-                !matches!(i.status, SessionStatus::Ended | SessionStatus::Lost)
-                    && (i.pane.is_none() || live_pane(s, sessions).is_some())
+                !s.lost
+                    && !matches!(i.status, SessionStatus::Ended | SessionStatus::Lost)
+                    && match i.pane {
+                        Some(_) => live_pane(s, sessions).is_some(),
+                        None => now.saturating_sub(s.last_ms) < grace_ms,
+                    }
             }
         }
     })
@@ -341,6 +399,9 @@ impl<S: Store, E: Executor> Core<S, E> {
         let mut rules = Vec::new();
         let mut firing = BTreeMap::new();
         let mut kept = BTreeSet::new();
+        let mut groups = BTreeMap::new();
+        // Off or draining: no order is started, so none is missed.
+        let ordering = self.opts.orders > 0 && !self.draining;
         let sessions = self.store.sessions()?;
         let holds = self.store.holds()?;
         let items = self.store.flow_items()?;
@@ -357,7 +418,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             };
             for (prefix, kind) in PREFIXES {
                 let id = format!("{}:{name}", kind_name(kind));
-                if live(&sessions, alive, name, prefix) {
+                if live(&sessions, alive, name, prefix, now, c.grace_s * 1000) {
                     r.quiet(id, RuleState::Ok, None);
                     continue;
                 }
@@ -385,7 +446,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 }
                 None => r.calm(AlertKind::MainRed, r.out.len()),
             }
-            let had = r.out.len();
+            let mut stalled = Vec::new();
             for item in items.iter().filter(|i| i.project == name) {
                 if item.state != flow::ACTIVE {
                     continue;
@@ -394,41 +455,51 @@ impl<S: Store, E: Executor> Core<S, E> {
                 let Some(step) = step.filter(|s| s.state == flow::WOULD) else {
                     continue;
                 };
-                let secs = now.saturating_sub(step.at_ms) / 1000;
-                let message = format!(
-                    "{} has waited {} min for {}",
-                    item.item,
-                    secs / 60,
-                    step.command
-                );
-                let id = format!("{}:{name}:{}", kind_name(AlertKind::FlowStalled), item.item);
-                let after = c.flow_stalled_s * 1000;
-                let kind = AlertKind::FlowStalled;
-                r.holds(id, kind, step.at_ms, after, secs as f64, message);
+                stalled.push(Waiter {
+                    item: item.item.clone(),
+                    since: step.at_ms,
+                    label: format!("{} ({})", item.item, step.command),
+                });
             }
-            r.calm(AlertKind::FlowStalled, had);
-            let had = r.out.len();
-            for item in items.iter().filter(|i| i.project == name) {
-                if matches!(item.state.as_str(), flow::DONE | flow::FAILED)
-                    || !gates.contains(&item.stage)
-                {
+            let at_gate = (items.iter())
+                .filter(|i| i.project == name && gates.contains(&i.stage))
+                .filter(|i| !matches!(i.state.as_str(), flow::DONE | flow::FAILED))
+                .map(|i| Waiter {
+                    item: i.item.clone(),
+                    since: i.entered_at_ms,
+                    label: i.item.clone(),
+                })
+                .collect();
+            for (kind, waiting, after_s, what) in [
+                (
+                    AlertKind::FlowStalled,
+                    stalled,
+                    c.flow_stalled_s,
+                    "waiting for a step",
+                ),
+                (
+                    AlertKind::MergeWaiting,
+                    at_gate,
+                    c.merge_waiting_s,
+                    "waiting for a merge",
+                ),
+            ] {
+                let (id, listed) = r.listed(kind, waiting, after_s * 1000, what);
+                if listed.is_empty() {
                     continue;
                 }
-                let secs = now.saturating_sub(item.entered_at_ms) / 1000;
-                let message = format!(
-                    "{} has waited {} min at {}",
-                    item.item,
-                    secs / 60,
-                    item.stage
-                );
-                let kind = AlertKind::MergeWaiting;
-                let id = format!("{}:{name}:{}", kind_name(kind), item.item);
-                let after = c.merge_waiting_s * 1000;
-                r.holds(id, kind, item.entered_at_ms, after, secs as f64, message);
+                let joined_ms = (row.groups.get(&id))
+                    .filter(|g| listed.is_subset(&g.items))
+                    .map_or(now, |g| g.joined_ms);
+                let group = Group {
+                    items: listed,
+                    joined_ms,
+                };
+                groups.insert(id, group);
             }
-            r.calm(AlertKind::MergeWaiting, had);
             let had = r.out.len();
-            for allowed in self.store.allowed_rows()? {
+            let allowed_rows = self.store.allowed_rows()?;
+            for allowed in allowed_rows.into_iter().filter(|_| ordering) {
                 let Some(order) = allowed.kind.strip_prefix("order:") else {
                     continue;
                 };
@@ -494,11 +565,49 @@ impl<S: Store, E: Executor> Core<S, E> {
         row.since = since;
         row.firing = firing;
         row.rules = rules;
+        // A burn that ended, or a list an item has joined, has not been told yet.
+        row.first_told.retain(|id, _| {
+            row.firing.contains_key(id) && groups.get(id).is_none_or(|g| g.joined_ms < now)
+        });
+        row.groups = groups;
         row.metrics.retain(|k, _| kept.contains(k));
         row.told
             .retain(|_, at| now < at.saturating_add(TOLD_EVERY_MS));
         self.store.atomic(|s| s.put_watch(&row))?;
-        self.watch_alerts(now)
+        self.watch_alerts(now)?;
+        self.relist(now, &row)
+    }
+
+    /// An alert that lists items says those of this pass. Its ack covered the ones listed then:
+    /// with one more it is told again, with the next repeat.
+    fn relist(&mut self, now: u64, row: &WatchRow) -> Result<()> {
+        for (id, group) in &row.groups {
+            let (Some(f), Some(had)) = (row.firing.get(id), self.store.alert(id)?) else {
+                continue;
+            };
+            let mut a = had.clone();
+            a.message.clone_from(&f.message);
+            a.since = rfc3339(f.since_ms);
+            if group.joined_ms == now {
+                a.acked = None;
+            }
+            if a != had {
+                self.store.atomic(|s| s.put_alert(&a))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The alarm command started at `at` has told the alert `id`.
+    pub(super) fn told(&mut self, id: &str, at: u64) -> Result<()> {
+        let mut row = self.store.watch()?;
+        // A command started before the newest item joined did not name it.
+        let early = row.groups.get(id).is_some_and(|g| at < g.joined_ms);
+        if early || row.first_told.contains_key(id) {
+            return Ok(());
+        }
+        row.first_told.insert(id.to_string(), at);
+        self.store.atomic(|s| s.put_watch(&row))
     }
 
     /// The numbers a probe of `project` brought; only those `watch.slo` asks for are kept.
@@ -618,20 +727,29 @@ impl<S: Store, E: Executor> Core<S, E> {
         Ok(self.store.watch()?.poll_offset)
     }
 
-    /// The `ack`s the poll found. A message acks only what burnt before it was sent.
+    /// The `ack`s the poll found. A message acks only what had been told before it was sent.
     pub(super) fn polled(&mut self, now: u64, offset: u64, acks: &[PolledAck]) -> Result<()> {
         let mut row = self.store.watch()?;
         row.poll_offset = offset.max(row.poll_offset);
         self.store.atomic(|s| s.put_watch(&row))?;
         for ack in acks {
             for mut a in self.store.alerts()? {
-                let asked = match &ack.id {
-                    Some(id) => *id == a.id,
-                    None => waits_for_ack(a.kind),
-                };
+                let named = ack.id.as_ref().is_none_or(|id| *id == a.id);
+                if !named || a.acked.is_some() {
+                    continue;
+                }
+                if !waits_for_ack(a.kind) {
+                    if ack.id.is_some() {
+                        let kind = kind_name(a.kind);
+                        let why = format!("{kind} does not wait for an ack");
+                        self.lines
+                            .push(format!("ack {} by telegram refused: {why}", a.id));
+                    }
+                    continue;
+                }
                 // Telegram counts whole seconds.
-                let burnt = parse_rfc3339(&a.since).is_some_and(|s| s <= ack.at_ms + 999);
-                if asked && burnt && a.acked.is_none() {
+                let told = row.first_told.get(&a.id);
+                if told.is_some_and(|&at| at <= ack.at_ms + 999) {
                     a.acked = Some(Acked {
                         by: "telegram".into(),
                         at: rfc3339(now),
@@ -656,6 +774,10 @@ impl<S: Store, E: Executor> Core<S, E> {
             let why = format!("no alert {}", clip(&a.alert_id));
             return Err(ErrorBody::new(ErrorCode::NotFound, why));
         };
+        if !waits_for_ack(alert.kind) {
+            let why = format!("{} does not wait for an ack", kind_name(alert.kind));
+            return Err(invalid(why, "alert_id"));
+        }
         if alert.acked.is_none() {
             self.lines.push(format!("ack {} by {by}", alert.id));
             alert.acked = Some(Acked {

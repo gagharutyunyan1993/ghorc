@@ -15,6 +15,8 @@ const WATCH_KINDS = new Set([
   'lead_missing', 'talk_missing', 'flow_stalled', 'main_red', 'merge_waiting', 'order_missed', 'slo',
   'alarm_undelivered',
 ]);
+/** One alert for all the items of a project: its message names them after `: ` (protocol 4.17). */
+const LISTING_KINDS = new Set(['flow_stalled', 'merge_waiting']);
 /** The service passes every minute: a last pass older than this means the watch has stopped. */
 const WATCH_STALE_MS = 180_000;
 
@@ -61,13 +63,14 @@ function problem(alert, snapshot, tasks, now) {
   if (WATCH_KINDS.has(alert.kind)) {
     // `<kind>:<project>:<subject>`; the undelivered alarm is `alarm_undelivered:<exit code>`.
     const skip = alert.project ? 2 : 1;
+    const listed = /: (.*)$/.exec(alert.message)?.[1] ?? '';
     return {
       ...base,
       red: true,
       from: since,
       minutes: minutes(now - since),
       id: alert.id,
-      subject: String(alert.id).split(':').slice(skip).join(':'),
+      subject: LISTING_KINDS.has(alert.kind) ? listed : String(alert.id).split(':').slice(skip).join(':'),
       message: alert.message,
       acked: alert.acked ?? null,
     };

@@ -5,7 +5,8 @@
 //! again every `repeat_ms` (0: once). `notified` in the alert record is the memory of it, so a
 //! restart of the daemon neither raises the alert again nor calls the command at once. An alert
 //! that goes and comes back (a heartbeat that is late every other time) has no `notified` again:
-//! the moment of the last call of each `id` is kept here, and a new burn waits for `repeat_ms` too.
+//! the moment of the last call of each `id` is kept here, and a new burn waits for `repeat_ms` too
+//! (not one of the watch: it has thresholds of its own, and a lead that dies again is told at once).
 //! An alert of the watch is told every `repeat_s` of its `watch` instead, and none is told again
 //! once somebody has acked it (protocol 4.17). A command that fails is an alarm of its own
 //! (`alarm_undelivered`). While an alert waits for an ack, `notify telegram --poll` runs the same
@@ -68,11 +69,11 @@ fn is_telegram(cmd: &[String]) -> bool {
 }
 
 /// Whether the command is to be called for `a` at `now`; `last` is the last call of its `id` that
-/// this process made.
+/// this process made, which does not hold back a new burn of the watch.
 pub fn due(a: &Alert, now: u64, repeat_ms: u64, last: Option<u64>) -> bool {
     let after = |at: u64| now >= at.saturating_add(repeat_ms);
     match &a.notified {
-        None => last.is_none_or(after),
+        None => waits_for_ack(a.kind) || last.is_none_or(after),
         Some(n) => repeat_ms > 0 && parse_rfc3339(&n.last_at).is_none_or(after),
     }
 }
@@ -206,10 +207,12 @@ impl Alarm {
         now: u64,
         log: &dyn Fn(&str),
     ) -> Result<()> {
-        let done: Vec<String> = (self.flights.iter())
+        let mut done: Vec<String> = (self.flights.iter())
             .filter(|(_, f)| f.run.snapshot().finished)
             .map(|(id, _)| id.clone())
             .collect();
+        // The poll last: an `ack` it brings may answer a call that ended just now.
+        done.sort_by_key(|id| id == POLL);
         for id in done {
             let Some(f) = self.flights.remove(&id) else {
                 continue;
@@ -243,6 +246,10 @@ impl Alarm {
                     n.last_exit_code = Some(code);
                 }
                 core.store.atomic(|s| s.put_alert(&a))?;
+                let at = (a.notified.as_ref()).and_then(|n| parse_rfc3339(&n.last_at));
+                if let Some(at) = at.filter(|_| code == 0 && waits_for_ack(a.kind)) {
+                    core.told(&id, at)?;
+                }
             }
         }
         Ok(())
