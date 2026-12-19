@@ -273,6 +273,9 @@ ghorc не знает предмета работы проекта. `project`, `
 | `StopFailure` | `error`; `message` — вид ошибки |
 | `SessionEnd` | `ended` |
 
+На `SessionStart` хук (и с `--status-only`, и без него, с конфигом проекта и без) дописывает каталог своего `ghorc`
+в PATH команд Bash сессии строкой в файле `CLAUDE_ENV_FILE`, поэтому `ghorc report` работает и без `bin/` плагина в PATH.
+
 `error` — хук сообщил о сбое сессии. Сессия с `ended` уходит с табло. Сессия, от которой нет ни одного `session`
 дольше `session_ttl` (по умолчанию 12 ч, раздел 11), показывается со `status: "lost"` и событием `session_status`;
 следующий `session` возвращает её. `lost` ставит только демон; хук, приславший `lost`, получает `invalid_request`.

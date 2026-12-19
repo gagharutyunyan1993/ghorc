@@ -3,12 +3,14 @@
 //! code 0; an allow is empty output with exit code 0. Exactly one output per process: whoever
 //! takes the output flag first — the main thread or the 2 s deadline thread — prints it.
 //! `ghorc hook <Event> --status-only` sends the `session` report and nothing else: no guard runs,
-//! nothing is printed, nothing is denied.
+//! nothing is printed, nothing is denied. In both modes `SessionStart` also puts `ghorc` on the
+//! PATH of the session's Bash commands (`env_file`), with or without a config.
 
 pub mod cmd;
 pub mod config;
 mod confine;
 mod confine_cmd;
+mod env_file;
 pub mod paths;
 mod read_guard;
 mod rules;
@@ -185,6 +187,12 @@ pub fn main(args: &[String]) -> i32 {
             d = with_line(d, &note);
         }
         finish(&out, &state, d);
+        if event == "SessionStart"
+            && let Some(file) = var("CLAUDE_ENV_FILE")
+            && let Ok(exe) = std::env::current_exe()
+        {
+            env_file::add(Path::new(&file), &exe, &state.tmp);
+        }
         // after the decision is printed and flushed; no error here changes the answer or the exit code
         if let Some(r) = state.report.get() {
             let _ = std::panic::catch_unwind(AssertUnwindSafe(|| session::send(r, &state.tmp)));
