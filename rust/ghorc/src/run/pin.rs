@@ -246,7 +246,10 @@ mod tests {
         let held = Held::open(&exe, &hash).expect("the listed file");
         assert!(held.is(&exe));
         let upper = exe.display().to_string().to_uppercase();
-        assert!(held.is(Path::new(&upper)), "the case of letters does not count");
+        assert!(
+            held.is(Path::new(&upper)),
+            "the case of letters does not count"
+        );
         assert!(!held.is(&link), "one file, another path");
         drop(held);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -267,7 +270,10 @@ mod tests {
             .output()
             .unwrap();
         assert!(made.status.success(), "{made:?}");
-        let ways = [junction.join("tool.exe"), short_name(&real.join("tool.exe"))];
+        let ways = [
+            junction.join("tool.exe"),
+            short_name(&real.join("tool.exe")),
+        ];
         for way in ways {
             let spec = spec(&dir, &way);
             let run = run::start_pinned(&spec, &hash, Hooks::default())
