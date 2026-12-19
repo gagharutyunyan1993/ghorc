@@ -324,24 +324,35 @@ impl Holds {
     }
 
     /// What the passing of time does to the episode: a limit that was set opens it, a quiet one
-    /// ends it.
+    /// ends it. The quiet of the episode of a limit starts no sooner than its reset, so that its
+    /// continue line goes after it.
     pub(super) fn pass_episode(&mut self, now: u64) {
         let limited = self.limit.is_some_and(|l| now < l.until_ms);
         if std::mem::take(&mut self.limit_rose) && limited {
             self.open_episode(EpisodeSource::Limit, now);
         }
-        let quiet = (self.episode.as_ref())
-            .is_some_and(|e| now.saturating_sub(e.last_refusal_ms) >= EPISODE_QUIET_MS);
+        let quiet = self.episode.as_ref().is_some_and(|e| {
+            let reset = (self.limit)
+                .filter(|_| e.source == EpisodeSource::Limit)
+                .map_or(0, |l| l.until_ms);
+            now.saturating_sub(e.last_refusal_ms.max(reset)) >= EPISODE_QUIET_MS
+        });
         if quiet && !limited {
             self.close_episode(now);
         }
     }
 
-    /// Why the ladder stands and no start is counted (protocol 4.15): the cause rings on its own.
+    /// Why the ladder stands (protocol 4.15): the cause rings on its own.
     pub(super) fn frozen(&self, now: u64) -> bool {
         self.herdr.since_ms.is_some()
             || self.limit.is_some_and(|l| now < l.until_ms)
             || self.episode.is_some()
+    }
+
+    /// Why no start is counted as empty (protocol 4.15). Unlike `frozen` it leaves herdr out:
+    /// the watch of the starts does not call it.
+    pub(super) fn limited(&self, now: u64) -> bool {
+        self.limit.is_some_and(|l| now < l.until_ms) || self.episode.is_some()
     }
 
     /// A clock that went back stretches no hold of the episode.
@@ -582,6 +593,27 @@ mod episode_tests {
     use super::*;
 
     const MIN: u64 = 60_000;
+
+    #[test]
+    fn the_episode_of_a_far_reset_waits_for_it_and_lets_the_line_go() {
+        let until = 300 * MIN;
+        let mut h = Holds {
+            limit: Some(SubLimit {
+                until_ms: until,
+                source: ResetSource::Screen,
+            }),
+            limit_rose: true,
+            ..Holds::default()
+        };
+        h.pass_episode(0);
+        h.pass_episode(until + MIN);
+        assert!(h.episode.is_some(), "closed right after the reset");
+        assert_eq!(h.line_held(until + MIN), None);
+        h.pass_episode(until + EPISODE_QUIET_MS - 1);
+        assert!(h.episode.is_some());
+        h.pass_episode(until + EPISODE_QUIET_MS);
+        assert!(h.episode.is_none());
+    }
 
     #[test]
     fn three_refused_lines_stop_the_lines_and_the_queue_goes_one_at_a_time() {

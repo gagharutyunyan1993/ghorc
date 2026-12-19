@@ -644,7 +644,6 @@ mod tests {
         assert!(lead.row().info.nudged_at.is_some());
     }
 
-    /// The limit the lead has read is the limit of the machine (section 4.12).
     #[test]
     fn in_an_episode_one_continue_line_goes_in_thirty_minutes() {
         let lead = Lead::new(EMPTY);
@@ -676,6 +675,7 @@ mod tests {
         assert_eq!(lead.fake.typed().len(), 4, "{:?}", lead.fake.typed());
     }
 
+    /// The limit the lead has read is the limit of the machine (section 4.12).
     #[test]
     fn the_limit_screen_is_the_limit_of_the_machine() {
         let lead = Lead::new(LIMIT);

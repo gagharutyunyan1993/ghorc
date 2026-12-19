@@ -1055,6 +1055,18 @@ fn a_frozen_service_counts_no_start() {
 }
 
 #[test]
+fn an_open_breaker_of_herdr_stops_no_count_of_starts() {
+    let mut c = memory();
+    for _ in 0..3 {
+        c.herdr_called(T0, true, None).unwrap();
+    }
+    three_starts(&mut c, T0, 3 * MIN);
+    c.tick(T0 + 11 * MIN).unwrap();
+    assert!(c.store.holds().unwrap().herdr.since_ms.is_some());
+    assert!(burns(&c, IDLE_STARTS));
+}
+
+#[test]
 fn the_keys_of_the_ladder_have_their_bounds() {
     let mut c = memory();
     let limits = send(&mut c, T0, "limits", json!({}));

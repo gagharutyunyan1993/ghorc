@@ -67,7 +67,7 @@ impl<S: Store, E: Executor> Core<S, E> {
     pub(super) fn watch_starts(&mut self, now: u64) -> Result<()> {
         let holds = self.store.holds()?;
         let sessions = self.store.sessions()?;
-        let held = holds.frozen(now);
+        let held = holds.limited(now);
         let dialogs: BTreeSet<String> = (self.dialog_alarms(now).into_iter())
             .map(|(pane, _, _)| pane)
             .collect();
