@@ -149,8 +149,8 @@ pub fn run(args: &[String], input: &mut dyn Read, profile: Option<&Path>) -> Res
         .and_then(|_| serde_json::from_str(&raw).ok())
         .ok_or_else(|| (2, "stdin is not an alert as JSON".to_string()))?;
     let dir = profile.ok_or((3, "no state directory".to_string()))?;
-    let token = secret(&dir, "telegram-token.txt")?;
-    let chat = secret(&dir, "telegram-chat-id.txt")?;
+    let token = secret(dir, "telegram-token.txt")?;
+    let chat = secret(dir, "telegram-chat-id.txt")?;
     let cfg = config(api, &token, &chat, &text_of(&alert));
     let mut child = Command::new(curl_path())
         .args(["-q", "-K", "-"])

@@ -416,7 +416,10 @@ fn a_pipe_owned_by_the_account_is_refused() {
     });
     let err = ghorc::pipe::connect(&pipe, Duration::from_secs(2)).err();
     assert_eq!(err.map(|e| e.kind()), Some(std::io::ErrorKind::InvalidData));
-    assert!(matches!(transport::call(&pipe, b"{}"), Err(CallError::Lost(_))));
+    assert!(matches!(
+        transport::call(&pipe, b"{}"),
+        Err(CallError::Lost(_))
+    ));
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(seen.load(Ordering::SeqCst), 0);
 }

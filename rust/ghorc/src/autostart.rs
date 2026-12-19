@@ -105,7 +105,9 @@ fn tasks(prefix: &str) -> [String; 3] {
 
 /// `schtasks.exe` of the system directory, by API: never one of PATH.
 fn schtasks_exe() -> PathBuf {
-    crate::elev::system_root().join("System32").join("schtasks.exe")
+    crate::elev::system_root()
+        .join("System32")
+        .join("schtasks.exe")
 }
 
 fn schtasks(args: &[&str]) -> Result<String, String> {
@@ -370,7 +372,11 @@ fn install(
         "<TimeTrigger><Repetition><Interval>{CHECK_EVERY}</Interval></Repetition><StartBoundary>2000-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger>"
     );
     let [daemon, check, window] = tasks(prefix);
-    register(&daemon, &task_xml(&user, &logon, true, &exe, passed), &o.home)?;
+    register(
+        &daemon,
+        &task_xml(&user, &logon, true, &exe, passed),
+        &o.home,
+    )?;
     register(
         &check,
         &task_xml(&user, &every, false, &exe, &check_args(prefix, passed)),
@@ -379,10 +385,17 @@ fn install(
     let app = exe.with_file_name("ghorc-app.exe");
     if app.is_file() {
         let tray = ["--tray".to_string()];
-        register(&window, &task_xml(&user, &logon, false, &app, &tray), &o.home)?;
+        register(
+            &window,
+            &task_xml(&user, &logon, false, &app, &tray),
+            &o.home,
+        )?;
         println!("installed {daemon}, {check} and {window}");
     } else {
-        println!("installed {daemon} and {check}; no {} for {window}", app.display());
+        println!(
+            "installed {daemon} and {check}; no {} for {window}",
+            app.display()
+        );
     }
     Ok(())
 }
@@ -528,12 +541,18 @@ fn doctor(o: &ServerOptions, prefix: &str) -> Result<(), String> {
     };
     match probe(&o.pipe) {
         Ok((n, other)) => {
-            line(n == 0, format!("the service on {} answers; {n} crashes in 24 h", o.pipe));
+            line(
+                n == 0,
+                format!("the service on {} answers; {n} crashes in 24 h", o.pipe),
+            );
             if let Some(note) = other {
                 line(false, note);
             }
         }
-        Err(e) => line(false, format!("the service on {} does not answer: {e}", o.pipe)),
+        Err(e) => line(
+            false,
+            format!("the service on {} does not answer: {e}", o.pipe),
+        ),
     }
     for task in tasks(prefix) {
         match schtasks(&["/query", "/xml", "/tn", &task]) {
@@ -545,18 +564,37 @@ fn doctor(o: &ServerOptions, prefix: &str) -> Result<(), String> {
         }
     }
     let home = crate::daemon::acl::check_home(&o.home);
-    line(home.is_ok(), format!("state directory {}: {}", o.home.display(), home.err().unwrap_or("Administrators only".into())));
+    line(
+        home.is_ok(),
+        format!(
+            "state directory {}: {}",
+            o.home.display(),
+            home.err().unwrap_or("Administrators only".into())
+        ),
+    );
     let own = std::env::current_exe().unwrap_or_default();
     let dir = own.parent().unwrap_or(Path::new(""));
     let programs = crate::daemon::acl::check_programs(dir);
     line(
         programs.is_ok() && crate::elev::under_program_files(dir),
-        format!("programs {}: {}", dir.display(), programs.err().unwrap_or("written by administrators only".into())),
+        format!(
+            "programs {}: {}",
+            dir.display(),
+            programs
+                .err()
+                .unwrap_or("written by administrators only".into())
+        ),
     );
     let herdr = crate::elev::herdr_copy().unwrap_or_default();
-    line(herdr.is_file(), format!("copy of herdr {}", herdr.display()));
+    line(
+        herdr.is_file(),
+        format!("copy of herdr {}", herdr.display()),
+    );
     for file in ["telegram-token.txt", "telegram-chat-id.txt"] {
-        line(o.home.join(file).is_file(), format!("{file} is in the state directory"));
+        line(
+            o.home.join(file).is_file(),
+            format!("{file} is in the state directory"),
+        );
     }
     for w in warnings(&o.home) {
         line(false, format!("service warning: {w}"));
@@ -707,9 +745,15 @@ mod tests {
         let prefix = format!("ghorc-test-noadmin-{}", std::process::id());
         crate::elev::force(Some(false));
         for verb in ["install", "uninstall"] {
-            let mut args: Vec<String> = [verb, "--prefix", &prefix, "--pipe", r"\\.\pipe\ghorc-noadmin"]
-                .map(String::from)
-                .to_vec();
+            let mut args: Vec<String> = [
+                verb,
+                "--prefix",
+                &prefix,
+                "--pipe",
+                r"\\.\pipe\ghorc-noadmin",
+            ]
+            .map(String::from)
+            .to_vec();
             args.extend(["--home".into(), home.to_string_lossy().into_owned()]);
             args.extend(["--alarm-cmd".into(), r#"["x"]"#.into()]);
             if verb == "install" {
@@ -725,7 +769,10 @@ mod tests {
     #[test]
     fn the_tasks_run_with_the_highest_rights() {
         let text = task_xml("D\\u", "", false, Path::new("x.exe"), &[]);
-        assert!(text.contains("<RunLevel>HighestAvailable</RunLevel>"), "{text}");
+        assert!(
+            text.contains("<RunLevel>HighestAvailable</RunLevel>"),
+            "{text}"
+        );
         assert!(!text.contains("LeastPrivilege"));
         assert_eq!(tasks("t")[2], "t-window");
     }

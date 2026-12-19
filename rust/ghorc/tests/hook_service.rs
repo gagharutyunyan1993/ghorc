@@ -375,7 +375,10 @@ fn session_start_puts_the_directory_of_ghorc_on_the_path_of_bash() {
 /// service: it prints nothing, ends with 0 and within 2 s. Needs administrator rights.
 #[test]
 fn a_hook_without_elevation_is_silent() {
-    assert!(ghorc::elev::elevated(), "this test needs administrator rights");
+    assert!(
+        ghorc::elev::elevated(),
+        "this test needs administrator rights"
+    );
     let project = dir("restricted-project");
     std::fs::create_dir_all(project.join(".claude")).unwrap();
     std::fs::write(project.join(".claude").join("ghorc.json"), "{}").unwrap();
@@ -393,7 +396,10 @@ fn a_hook_without_elevation_is_silent() {
         let code = ghorc::elev::run_restricted(&line, &project).unwrap();
         let took = start.elapsed();
         assert_eq!(code, 0, "{event}");
-        assert!(took < std::time::Duration::from_secs(2), "{event}: {took:?}");
+        assert!(
+            took < std::time::Duration::from_secs(2),
+            "{event}: {took:?}"
+        );
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "", "{event}");
     }
 }

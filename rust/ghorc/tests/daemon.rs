@@ -658,7 +658,11 @@ fn the_service_reads_no_place_from_the_environment() {
     let home = ghorc::elev::default_home().unwrap();
     assert!(said.contains(&home.display().to_string()), "{said}");
     assert!(said.contains(&ghorc::transport::own_pipe_name()), "{said}");
-    assert_eq!(std::fs::read_dir(&evil).unwrap().count(), 0, "nothing made in {evil:?}");
+    assert_eq!(
+        std::fs::read_dir(&evil).unwrap().count(),
+        0,
+        "nothing made in {evil:?}"
+    );
 }
 
 /// D5 on the real service: a silent engine raises `engine_heartbeat_missed` with every window
@@ -672,7 +676,10 @@ fn a_silent_engine_is_told_to_the_alarm_command_and_the_token_stays_out() {
     let profile = profile("svc-alarm-profile", TOKEN, "-100555");
     let api = Receiver::start(200, Duration::ZERO);
     let secrets = profile.join(".ghorc");
-    let cmd = json!([GHORC, "notify", "telegram", "--api", api.url, "--home", secrets]).to_string();
+    let cmd = json!([
+        GHORC, "notify", "telegram", "--api", api.url, "--home", secrets
+    ])
+    .to_string();
     let pipe = pipe_of("alarm");
     let extra = ["--alarm-cmd", &cmd, "--alarm-repeat-s", "5"];
     let env = [("USERPROFILE", profile.to_string_lossy().into_owned())];
@@ -736,7 +743,10 @@ fn a_tell_of_a_lead_goes_to_the_alarm_command() {
     let profile = profile("svc-tell-profile", "T0KEN-1:x", "-1");
     let api = Receiver::start(200, Duration::ZERO);
     let secrets = profile.join(".ghorc");
-    let cmd = json!([GHORC, "notify", "telegram", "--api", api.url, "--home", secrets]).to_string();
+    let cmd = json!([
+        GHORC, "notify", "telegram", "--api", api.url, "--home", secrets
+    ])
+    .to_string();
     let pipe = pipe_of("tell");
     let env = [("USERPROFILE", profile.to_string_lossy().into_owned())];
     let _svc = start_at(&home, &pipe, &["--alarm-cmd", &cmd], &env);

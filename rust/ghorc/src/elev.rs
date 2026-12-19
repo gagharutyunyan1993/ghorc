@@ -35,8 +35,7 @@ pub const SERVICE_SDDL: &str = "O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;H
 /// The state directory: SYSTEM and Administrators, inherited by everything below.
 pub const HOME_DACL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 /// What a refused command says.
-pub const NEED_ADMIN: &str =
-    "needs a terminal with administrator rights (Win+X, Terminal (Admin))";
+pub const NEED_ADMIN: &str = "needs a terminal with administrator rights (Win+X, Terminal (Admin))";
 
 #[cfg(test)]
 thread_local! {
@@ -284,7 +283,11 @@ pub fn trusted_env(daemon: &[(String, String)]) -> Vec<(String, String)> {
     let dir = own.as_deref().and_then(Path::parent);
     let mut env: Vec<(String, String)> = daemon
         .iter()
-        .filter(|(k, _)| !["PATH", "SystemRoot", "windir"].iter().any(|n| k.eq_ignore_ascii_case(n)))
+        .filter(|(k, _)| {
+            !["PATH", "SystemRoot", "windir"]
+                .iter()
+                .any(|n| k.eq_ignore_ascii_case(n))
+        })
         .cloned()
         .collect();
     env.push(("SystemRoot".into(), system_root().to_string_lossy().into()));
@@ -326,17 +329,8 @@ pub fn restricted_token() -> io::Result<HANDLE> {
             Attributes: 0,
         };
         let mut restricted: HANDLE = null_mut();
-        let ok = CreateRestrictedToken(
-            token,
-            0,
-            1,
-            &disable,
-            0,
-            null(),
-            0,
-            null(),
-            &mut restricted,
-        );
+        let ok =
+            CreateRestrictedToken(token, 0, 1, &disable, 0, null(), 0, null(), &mut restricted);
         CloseHandle(token);
         LocalFree(admins);
         if ok == 0 {
@@ -390,8 +384,8 @@ pub fn as_restricted<T>(f: impl FnOnce() -> T) -> io::Result<T> {
 #[doc(hidden)]
 pub fn run_restricted(line: &str, cwd: &Path) -> io::Result<u32> {
     use windows_sys::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CreateProcessAsUserW, GetExitCodeProcess, INFINITE,
-        PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject,
+        CREATE_NO_WINDOW, CreateProcessAsUserW, GetExitCodeProcess, INFINITE, PROCESS_INFORMATION,
+        STARTUPINFOW, WaitForSingleObject,
     };
     let token = restricted_token()?;
     let mut line = wide(line);
@@ -452,7 +446,11 @@ mod tests {
         ]
         .map(|(k, v)| (k.to_string(), v.to_string()));
         let env = trusted_env(&daemon);
-        let get = |n: &str| env.iter().filter(|(k, _)| k.eq_ignore_ascii_case(n)).count();
+        let get = |n: &str| {
+            env.iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(n))
+                .count()
+        };
         assert_eq!((get("PATH"), get("SystemRoot"), get("windir")), (1, 1, 0));
         assert!(env.iter().all(|(_, v)| !v.contains("evil")), "{env:?}");
         let path = &env.iter().find(|(k, _)| k == "PATH").unwrap().1;
@@ -464,7 +462,10 @@ mod tests {
     fn the_folders_come_from_the_api() {
         let home = default_home().unwrap();
         assert!(home.starts_with(data_root().unwrap()));
-        assert_eq!(home.file_name().unwrap().to_string_lossy(), account().unwrap());
+        assert_eq!(
+            home.file_name().unwrap().to_string_lossy(),
+            account().unwrap()
+        );
         assert!(under_program_files(&program_dir().unwrap().join("x.exe")));
         assert!(!under_program_files(&std::env::temp_dir().join("x.exe")));
         assert!(herdr_copy().unwrap().ends_with(r"ghorc\herdr\herdr.exe"));

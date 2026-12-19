@@ -102,8 +102,10 @@ impl Rig {
         let api = Receiver::start(200, Duration::ZERO);
         let profile = profile(&format!("{name}-profile"), "T0KEN-1:abc", "-100");
         let secrets = profile.join(".ghorc");
-        let alarm =
-            json!([GHORC, "notify", "telegram", "--api", api.url, "--home", secrets]).to_string();
+        let alarm = json!([
+            GHORC, "notify", "telegram", "--api", api.url, "--home", secrets
+        ])
+        .to_string();
         Rig {
             home: dir(&format!("{name}-home")),
             pipe: pipe_of(name),
@@ -282,7 +284,10 @@ fn a_state_directory_that_cannot_be_made_is_told_and_nothing_goes_to_temp() {
     std::fs::write(&file, "x").unwrap();
     let out = doctor_alarm(&file.join("state"), &rig.pipe, &rig.alarm, &rig.profile);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("alarm directory"), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("alarm directory"),
+        "{out:?}"
+    );
     assert_eq!(rig.api.count(), 0);
     assert!(!file.join("state").exists());
 }
@@ -314,7 +319,11 @@ fn install_twice_leaves_two_tasks_and_uninstall_leaves_the_data() {
         &noop(),
     ];
     for _ in 0..2 {
-        let out = tool(GHORC, &[&["install", "--test-exe-anywhere"], &opts[..]].concat(), &[]);
+        let out = tool(
+            GHORC,
+            &[&["install", "--test-exe-anywhere"], &opts[..]].concat(),
+            &[],
+        );
         assert_eq!(out.status.code(), Some(0), "{out:?}");
     }
     let listed = schtasks(&["/query", "/fo", "csv", "/nh"]);
@@ -335,8 +344,15 @@ fn install_twice_leaves_two_tasks_and_uninstall_leaves_the_data() {
         assert!(daemon.contains(want), "{want}: {daemon}");
     }
     assert!(daemon.contains("<StopIfGoingOnBatteries>false"), "{daemon}");
-    // The least privilege is the default of the scheduler and is not printed.
-    assert!(!daemon.contains("HighestAvailable"), "{daemon}");
+    // Plan 2.2: both tasks run with the highest rights, as the scheduler stored them.
+    assert!(
+        daemon.contains("<RunLevel>HighestAvailable</RunLevel>"),
+        "{daemon}"
+    );
+    assert!(
+        check.contains("<RunLevel>HighestAvailable</RunLevel>"),
+        "{check}"
+    );
     assert!(
         check.contains("PT5M") && check.contains("doctor --alarm"),
         "{check}"
@@ -427,7 +443,12 @@ fn install_from_a_plugin_cache_is_refused_under_any_root() {
             std::fs::copy(exe, bin.join(name)).unwrap();
         }
         let exe = bin.join("ghorc.exe");
-        let args = [&["install", "--test-exe-anywhere"], &opts[..], &["--alarm-cmd", &alarm]].concat();
+        let args = [
+            &["install", "--test-exe-anywhere"],
+            &opts[..],
+            &["--alarm-cmd", &alarm],
+        ]
+        .concat();
         let out = tool(&exe.to_string_lossy(), &args, &[]);
         let said = String::from_utf8_lossy(&out.stderr).to_string();
         assert_eq!(out.status.code(), Some(1), "{out:?}");
@@ -448,7 +469,11 @@ fn uninstall_does_not_end_a_service_with_attempts_unless_forced() {
     let (home, pipe, alarm) = (dir("busy-home"), pipe_of("busy"), noop());
     let opts = ["--prefix", &prefix, "--home", &home.to_string_lossy()];
     let opts = [&opts[..], &["--pipe", &pipe, "--alarm-cmd", &alarm]].concat();
-    let out = tool(GHORC, &[&["install", "--test-exe-anywhere"], &opts[..]].concat(), &[]);
+    let out = tool(
+        GHORC,
+        &[&["install", "--test-exe-anywhere"], &opts[..]].concat(),
+        &[],
+    );
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let svc = start(&home, &pipe);
     let uninstall = |extra: &[&str]| tool(GHORC, &[&["uninstall"], &opts[..], extra].concat(), &[]);
@@ -457,7 +482,11 @@ fn uninstall_does_not_end_a_service_with_attempts_unless_forced() {
     assert_eq!(uninstall(&[]).status.code(), Some(0));
     drop(svc);
     let _svc = start(&home, &pipe);
-    let out = tool(GHORC, &[&["install", "--test-exe-anywhere"], &opts[..]].concat(), &[]);
+    let out = tool(
+        GHORC,
+        &[&["install", "--test-exe-anywhere"], &opts[..]].concat(),
+        &[],
+    );
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let stub = ["procs", "--n", "1", "--linger-ms", "60000"].map(String::from);
     let cmd = [vec![STUB.to_string()], stub.to_vec()].concat();
@@ -521,7 +550,11 @@ fn the_scheduler_starts_the_service_and_its_end_leaves_no_orphans() {
         "--alarm-cmd",
         &alarm.to_string(),
     ];
-    let out = tool(GHORC, &[&["install", "--test-exe-anywhere"], &opts[..]].concat(), &[]);
+    let out = tool(
+        GHORC,
+        &[&["install", "--test-exe-anywhere"], &opts[..]].concat(),
+        &[],
+    );
     assert_eq!(out.status.code(), Some(0), "{out:?}");
 
     assert!(
@@ -637,7 +670,11 @@ fn uninstall_without_a_named_pipe_asks_the_service_where_its_task_says() {
     let opts = ["--prefix", &prefix, "--home", &home.to_string_lossy()];
     let opts = [&opts[..], &["--alarm-cmd", &alarm, "--pipe", &pipe]].concat();
     let install = || {
-        let out = tool(GHORC, &[&["install", "--test-exe-anywhere"], &opts[..]].concat(), &[]);
+        let out = tool(
+            GHORC,
+            &[&["install", "--test-exe-anywhere"], &opts[..]].concat(),
+            &[],
+        );
         assert_eq!(out.status.code(), Some(0), "{out:?}");
     };
     // No `--pipe`, no `GHORC_PIPE`; the default pipe is of an account that is not there, so that a
@@ -710,7 +747,11 @@ fn uninstall_reads_a_pipe_with_a_space_and_a_last_backslash() {
     let opts = ["--prefix", &prefix, "--home", &home.to_string_lossy()];
     let alarm = noop();
     let opts = [&opts[..], &["--alarm-cmd", &alarm, "--pipe", &pipe]].concat();
-    let out = tool(GHORC, &[&["install", "--test-exe-anywhere"], &opts[..]].concat(), &[]);
+    let out = tool(
+        GHORC,
+        &[&["install", "--test-exe-anywhere"], &opts[..]].concat(),
+        &[],
+    );
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     // Only a name read right finds what listens there: else the tasks would go.
     mute(&pipe);

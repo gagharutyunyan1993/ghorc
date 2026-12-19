@@ -14,8 +14,9 @@ use windows_sys::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
 use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
-    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    ACL, DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorDacl,
+    GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR,
 };
 
 use crate::elev::{ADMINISTRATORS, HOME_DACL};
@@ -299,14 +300,23 @@ mod tests {
         for path in [dir.clone(), dir.join("ghorc.db")] {
             let text = dacl_text(&path).unwrap();
             assert_eq!(text.matches('(').count(), 2, "{text}");
-            assert!(text.contains("FA;;;SY)") && text.contains("FA;;;BA)"), "{text}");
+            assert!(
+                text.contains("FA;;;SY)") && text.contains("FA;;;BA)"),
+                "{text}"
+            );
         }
         assert!(is_protected(&dacl_text(&dir).unwrap()));
         let (owner, _) = owner_and_dacl(&dir).unwrap();
         assert!(same_sid(&owner, ADMINISTRATORS), "{owner}");
         check_home(&dir).unwrap();
         std::fs::write(dir.join("later.log"), b"x").unwrap();
-        assert_eq!(dacl_text(&dir.join("later.log")).unwrap().matches('(').count(), 2);
+        assert_eq!(
+            dacl_text(&dir.join("later.log"))
+                .unwrap()
+                .matches('(')
+                .count(),
+            2
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -320,9 +330,13 @@ mod tests {
         assert!(is_protected(&dacl_text(&dir).unwrap()));
         secure_dir(&dir, false).unwrap();
         assert!(is_protected("D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"));
-        assert!(is_protected("D:P(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)"));
+        assert!(is_protected(
+            "D:P(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)"
+        ));
         assert!(!is_protected("D:P(A;OICI;FA;;;SY)"));
-        assert!(!is_protected("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;WD)"));
+        assert!(!is_protected(
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;WD)"
+        ));
         assert!(!is_protected("D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"));
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -111,7 +111,8 @@ fn failures_have_their_codes_and_say_nothing_of_the_token() {
     assert!(clean(&out), "{}", said(&out));
     // Not an alert on stdin.
     let mut c = Command::new(GHORC);
-    c.args(["notify", "telegram", "--home"]).arg(home.join(".ghorc"));
+    c.args(["notify", "telegram", "--home"])
+        .arg(home.join(".ghorc"));
     c.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
