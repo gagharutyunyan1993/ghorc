@@ -7,20 +7,25 @@ use std::path::Path;
 use crate::daemon::check::{now_ms, rfc3339};
 
 /// The line for `dir` in Git Bash form (`C:\A` -> `/c/A`); `None` for a name that would not stay
-/// plain text between double quotes.
-fn path_line(dir: &str) -> Option<String> {
-    let dir = dir.strip_prefix(r"\\?\").unwrap_or(dir);
+/// plain text between double quotes, and for one that would not be one absolute entry of PATH.
+/// `win`: a drive letter is one.
+fn path_line(dir: &str, win: bool) -> Option<String> {
+    let dir = match dir.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => dir.strip_prefix(r"\\?\").unwrap_or(dir).to_string(),
+    };
     if dir.contains(['"', '$', '`', '\n']) {
         return None;
     }
     let dir = dir.replace('\\', "/");
     let dir = match dir.as_bytes() {
-        [drive, b':', ..] if drive.is_ascii_alphabetic() => {
+        [drive, b':', ..] if win && drive.is_ascii_alphabetic() => {
             format!("/{}{}", drive.to_ascii_lowercase() as char, &dir[2..])
         }
         _ => dir,
     };
-    Some(format!("export PATH=\"{dir}:$PATH\""))
+    // A relative entry, also one cut off by `:`, is looked up in the directory of the command.
+    (dir.starts_with('/') && !dir.contains(':')).then(|| format!("export PATH=\"{dir}:$PATH\""))
 }
 
 /// Appends the line for the directory of `exe` to `env_file`, once. Never fails the hook: a name
@@ -29,7 +34,7 @@ pub(super) fn add(env_file: &Path, exe: &Path, tmp: &Path) {
     let Some(dir) = exe.parent() else {
         return;
     };
-    let Some(line) = dir.to_str().and_then(path_line) else {
+    let Some(line) = dir.to_str().and_then(|d| path_line(d, super::paths::WIN)) else {
         let said = format!(
             "{} ghorc-path not added to PATH: {dir:?}\n",
             rfc3339(now_ms())
@@ -72,16 +77,51 @@ mod tests {
     #[test]
     fn a_windows_directory_in_git_bash_form() {
         assert_eq!(
-            path_line(r"C:\Users\X Y\ghorc-app").as_deref(),
+            path_line(r"C:\Users\X Y\ghorc-app", true).as_deref(),
             Some("export PATH=\"/c/Users/X Y/ghorc-app:$PATH\"")
         );
         assert_eq!(
-            path_line(r"\\?\D:\it's\bin").as_deref(),
+            path_line(r"\\?\D:\it's\bin", true).as_deref(),
             Some("export PATH=\"/d/it's/bin:$PATH\"")
         );
         assert_eq!(
-            path_line(r"\\srv\share\bin").as_deref(),
+            path_line(r"\\srv\share\bin", true).as_deref(),
             Some("export PATH=\"//srv/share/bin:$PATH\"")
+        );
+    }
+
+    #[test]
+    fn a_verbatim_share_is_a_share() {
+        assert_eq!(
+            path_line(r"\\?\UNC\srv\share\x", true).as_deref(),
+            Some("export PATH=\"//srv/share/x:$PATH\"")
+        );
+    }
+
+    #[test]
+    fn a_relative_directory_is_not_written_but_logged() {
+        let d = scratch("relative");
+        let file = d.join("env.sh");
+        for name in ["bin", r"a\bin", r"\\?\Volume{0}\bin", ""] {
+            assert_eq!(path_line(name, true), None, "{name:?}");
+        }
+        add(&file, Path::new("rel/ghorc.exe"), &d);
+        assert!(!file.exists());
+        let log = std::fs::read_to_string(d.join("hook.log")).unwrap();
+        assert!(log.contains("ghorc-path not added to PATH"), "{log}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_colon_that_would_split_path_is_not_written() {
+        assert_eq!(path_line(r"C:\a:b", true), None);
+        assert_eq!(path_line(r"\\srv\share\a:b", true), None);
+        // no drive letters there
+        assert_eq!(path_line("/opt/a:b", false), None);
+        assert_eq!(path_line("C:/x", false), None);
+        assert_eq!(
+            path_line("/opt/ghorc", false).as_deref(),
+            Some("export PATH=\"/opt/ghorc:$PATH\"")
         );
     }
 
@@ -115,7 +155,7 @@ mod tests {
         let d = scratch("danger");
         let file = d.join("env.sh");
         for name in ["a\"b", "a$b", "a`b", "a\nb"] {
-            assert_eq!(path_line(&format!(r"C:\{name}")), None, "{name:?}");
+            assert_eq!(path_line(&format!(r"C:\{name}"), true), None, "{name:?}");
             add(&file, &Path::new("C:/x").join(name).join("ghorc.exe"), &d);
             assert!(!file.exists(), "{name:?}");
         }

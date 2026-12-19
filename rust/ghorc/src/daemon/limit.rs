@@ -742,6 +742,16 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_typed_over_pasted_text() {
+        let lead = Lead::new(EMPTY);
+        lead.round();
+        lead.reset(nudge::tests::PASTE);
+        lead.round();
+        assert!(lead.fake.typed().is_empty());
+        assert_eq!(lead.limit().state, LimitState::Waiting);
+    }
+
+    #[test]
     fn a_reset_over_a_day_away_gets_no_key() {
         let lead = Lead::new(LIMIT);
         let hit = lead.row().last_ms;

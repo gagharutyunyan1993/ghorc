@@ -1477,6 +1477,17 @@ pub mod tests {
         }
     }
 
+    /// The input of Claude Code 2.1.353 with pasted text: the placeholder is drawn as normal text.
+    pub(crate) const PASTE: &str = include_str!("testdata/paste-cc2.1.353.ansi");
+
+    #[test]
+    fn a_pasted_text_placeholder_is_a_draft() {
+        assert_eq!(
+            input_line(PASTE).as_deref(),
+            Some("[Pasted text #1 +14 lines]")
+        );
+    }
+
     #[test]
     fn our_line_in_the_input_matches() {
         let line = next_line();
