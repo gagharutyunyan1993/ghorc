@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.3.5
+## 2.3.5 - 2026-12-20
 
 ### Fixed
 - The sweep (protocol 4.20) tells which process was created first by the Windows process sequence number, not by the
