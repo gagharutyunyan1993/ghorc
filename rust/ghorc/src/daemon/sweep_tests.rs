@@ -810,3 +810,74 @@ fn of_70_candidates_only_the_64_reported_are_ended() {
     c.sweep_pass(at).unwrap();
     assert_eq!(table.killed.lock().unwrap().len(), 70);
 }
+
+/// Review F1: dead claude A -> bash.exe X created at T0 + 30 s; the clock steps back 40 s and X
+/// starts a live print-mode claude B at T0 + 10 s by the clock. B looks older than X, but it is
+/// under X by the parent link: X is kept, with all under it.
+#[test]
+fn a_live_claude_that_looks_older_than_its_parent_still_keeps_it() {
+    let rows = [row(100, T0, true)];
+    let x = p(101, 100, T0 + 30 * SEC, "bash.exe");
+    let memory = seen_alive(&rows, std::slice::from_ref(&x), T0 + 35 * SEC);
+    assert_eq!(memory[&rows[0].id()].children, [(101, T0 + 30 * SEC)]);
+    let table = [
+        x,
+        p(102, 101, T0 + 10 * SEC, "claude.exe"),
+        p(103, 102, T0 + 11 * SEC, "node.exe"),
+    ];
+    assert!(found(&table, &rows, &memory).is_empty());
+}
+
+/// Review F2: a pass of mode 2 lists; the clock steps back 1 h. The next pass runs at once, ends
+/// nothing and lists afresh; the one after it ends what both listed.
+#[test]
+fn a_clock_stepped_back_between_two_passes_ends_nothing() {
+    let table = Table::default();
+    table.set(machine());
+    let mut c = boot(&table, 2);
+    report(&mut c, T0 + 5 * SEC, "s1", true, (CLAUDE_PID, T0));
+    c.sweep_pass(T0 + 10 * SEC).unwrap();
+    for pid in [CLAUDE_PID, HOOK, 9_000_150] {
+        table.remove(pid);
+    }
+    let listed = T0 + 10 * SEC + PASS_EVERY_MS;
+    c.sweep_pass(listed).unwrap();
+    assert_eq!(c.sweep.candidates.len(), 2);
+    let back = listed + 2 * SEC - 3_600 * SEC;
+    c.sweep_pass(back).unwrap();
+    assert!(table.killed.lock().unwrap().is_empty());
+    assert_eq!(c.sweep.last_pass_ms, Some(back));
+    assert_eq!(c.sweep.candidates.len(), 2, "listed afresh");
+    // Not due again until an interval after the step.
+    c.sweep_pass(back + SEC).unwrap();
+    assert!(table.killed.lock().unwrap().is_empty());
+    c.sweep_pass(back + PASS_EVERY_MS).unwrap();
+    assert_eq!(table.killed.lock().unwrap().len(), 2);
+}
+
+/// Review F3: a row stored by 2.3.4 says `herdr` for a claude three steps below herdr.exe. The
+/// next pass sees it alive and clears `herdr`; a row two steps below keeps it.
+#[test]
+fn a_live_row_loses_herdr_when_herdr_is_not_within_two_steps() {
+    for (steps, herdr) in [(3, false), (2, true)] {
+        let table = Table::default();
+        let mut m = machine();
+        if steps == 3 {
+            m.push(p(9_000_004, 9_000_003, T0 - 4 * SEC, "powershell.exe"));
+            let claude = m.iter_mut().find(|p| p.pid == CLAUDE_PID).unwrap();
+            claude.ppid = 9_000_004;
+        }
+        table.set(m);
+        let mut c = boot(&table, 1);
+        c.store
+            .atomic(|s| s.put_claude(&row(CLAUDE_PID, T0, true)))
+            .unwrap();
+        c.sweep_pass(T0 + 10 * SEC).unwrap();
+        let rows = c.store.claudes().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].herdr, herdr, "{steps} steps");
+        // Not in herdr: its children are not remembered, so never swept.
+        let remembered = c.sweep.memory.contains_key(&rows[0].id());
+        assert_eq!(remembered, herdr, "{steps} steps");
+    }
+}

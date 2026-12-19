@@ -155,18 +155,14 @@ fn alive(procs: &[Proc], row: &ClaudeRow) -> bool {
     exists(procs, row.pid, row.created_ms)
 }
 
-/// The processes under `root` (itself not included), each younger than its parent.
+/// The processes under `root` (itself not included) by the parent links alone, whatever the
+/// clock says of their creation times: this set only keeps processes, so a clock step back
+/// (a child that looks older than its parent) must not hide one.
 fn under(procs: &[Proc], root: u32) -> BTreeSet<u32> {
     let mut out = BTreeSet::new();
     let mut next = vec![root];
     while let Some(pid) = next.pop() {
-        let Some(parent) = procs.iter().find(|p| p.pid == pid) else {
-            continue;
-        };
-        for c in procs
-            .iter()
-            .filter(|c| c.ppid == pid && c.pid != pid && c.created_ms >= parent.created_ms)
-        {
+        for c in procs.iter().filter(|c| c.ppid == pid && c.pid != pid) {
             if out.insert(c.pid) {
                 next.push(c.pid);
             }
@@ -425,7 +421,10 @@ impl<S: Store, E: Executor> Core<S, E> {
     pub fn sweep_pass(&mut self, now: u64) -> Result<()> {
         let mode = self.opts.sweep;
         let previous = self.sweep.last_pass_ms;
-        let due = previous.is_none_or(|at| now >= at + PASS_EVERY_MS);
+        // The clock went back past the last pass: how long ago that list was made is unknown.
+        // This pass runs at once, lists afresh and ends nothing.
+        let stepped_back = previous.is_some_and(|at| now < at);
+        let due = stepped_back || previous.is_none_or(|at| now >= at + PASS_EVERY_MS);
         if mode == 0 || !due {
             return Ok(());
         }
@@ -445,7 +444,25 @@ impl<S: Store, E: Executor> Core<S, E> {
             .map(ClaudeRow::id)
             .collect();
         self.forget(&stale)?;
-        let rows = self.store.claudes()?;
+        let mut rows = self.store.claudes()?;
+        // A live claude is in herdr only while a herdr.exe stands within `HERDR_DEPTH` above it
+        // (a row of 2.3.4 may say so from 4 steps): a row only ever loses `herdr`.
+        let lost: Vec<ClaudeRow> = (rows.iter_mut())
+            .filter(|r| r.herdr && alive(&procs, r))
+            .filter(|r| !crate::procs::herdr_above(&procs, r.pid, HERDR_DEPTH))
+            .map(|r| {
+                r.herdr = false;
+                r.clone()
+            })
+            .collect();
+        if !lost.is_empty() {
+            self.store.atomic(|s| {
+                for r in &lost {
+                    s.put_claude(r)?;
+                }
+                Ok(())
+            })?;
+        }
         let ids: BTreeSet<String> = rows.iter().map(ClaudeRow::id).collect();
         self.sweep.memory.retain(|id, _| ids.contains(id));
         let seq = |pid: u32, created_ms: u64| self.host.sequence_of(pid, created_ms);
@@ -454,6 +471,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         // Mode 2 ends only what the previous pass, of mode 2 and not long ago, listed too: the
         // first pass after a start or a change to mode 2 ends nothing.
         let armed = mode >= 2
+            && !stepped_back
             && self.sweep.last_mode == Some(2)
             && previous.is_some_and(|at| now < at + 2 * PASS_EVERY_MS);
         let mut ended = BTreeSet::new();
