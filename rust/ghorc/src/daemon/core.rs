@@ -82,6 +82,8 @@ pub struct CoreOptions {
     pub run_reports: u64,
     /// The flow of the stages (protocol 4.16): 0 off, 1 the shadow at most.
     pub flow: u64,
+    /// The sweep of the processes of dead sessions (protocol 4.20): 0 off, 1 report, 2 kill.
+    pub sweep: u64,
     /// Names of `LIMITS` given by a start flag: the saved value does not replace them.
     pub pinned: Vec<&'static str>,
 }
@@ -102,6 +104,7 @@ impl CoreOptions {
             "ladder_max" => self.ladder_max = value,
             "run_reports" => self.run_reports = value,
             "flow" => self.flow = value,
+            "sweep" => self.sweep = value,
             _ => {}
         }
     }
@@ -130,6 +133,7 @@ impl Default for CoreOptions {
             ladder_max: 8,
             run_reports: 1,
             flow: 1,
+            sweep: 1,
             pinned: Vec::new(),
         }
     }
@@ -145,7 +149,7 @@ pub(super) fn limit_range(name: &str, slots: u64, memory: u64) -> (u64, u64) {
         "max_spawn_ms" => (0, super::host::PROBE_TIMEOUT.as_millis() as u64),
         // Act (2) is not in this version.
         "orders" | "run_reports" | "flow" => (0, 1),
-        "ladder" => (0, 2),
+        "ladder" | "sweep" => (0, 2),
         "ladder_max" => (1, 24),
         _ => (1, slots),
     }
@@ -205,6 +209,10 @@ pub trait Executor {
     fn read_logs(&self, _a: &LogsArgs, _db: LogState) -> Option<Reply<LogsResult>> {
         None
     }
+    /// Whether `pid` may be a process of an attempt's Job: `true` also when it cannot be told.
+    fn holds_process(&self, _pid: u32) -> bool {
+        false
+    }
 }
 
 pub trait Host {
@@ -222,6 +230,19 @@ pub trait Host {
     /// The load of the machine, without the limits of it; `None`: unknown, nothing waits for it.
     fn load(&self) -> Option<Load> {
         None
+    }
+    /// The process table of the machine (protocol 4.20); `None`: not read, the sweep does
+    /// nothing.
+    fn processes(&self) -> Option<Vec<crate::procs::Proc>> {
+        None
+    }
+    /// The account (SID) of process `pid` created at `created_ms`; `None`: not readable.
+    fn user_of(&self, _pid: u32, _created_ms: u64) -> Option<String> {
+        None
+    }
+    /// Ends process `pid` if it still is the one created at `created_ms`.
+    fn terminate(&self, pid: u32, _created_ms: u64) -> std::result::Result<(), String> {
+        Err(format!("this host ends no process ({pid})"))
     }
 }
 
@@ -296,6 +317,8 @@ pub struct Core<S: Store, E: Executor> {
     /// The same processor against `MAX_CPU_URGENT_PERCENT`.
     pub(super) busy_urgent: Cell<bool>,
     pub(super) swollen: Cell<bool>,
+    /// What the last pass of the sweep found (`sweep`); a restart forgets it.
+    pub(super) sweep: super::sweep::SweepState,
 }
 
 impl<S: Store, E: Executor> Core<S, E> {
@@ -381,6 +404,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             busy: Cell::new(false),
             busy_urgent: Cell::new(false),
             swollen: Cell::new(false),
+            sweep: Default::default(),
         };
         // Before the first watch pass (section 4.12).
         core.adopt_sessions(now_ms)?;
@@ -541,6 +565,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             Command::GateAsk(a) => self.gate_ask(now, a),
             Command::GateTake(a) => self.gate_take(now, a),
             Command::Gates(a) => self.gates_cmd(a),
+            Command::Sweep(a) => self.sweep_cmd(now, a),
             Command::Get(r) => {
                 check_key(&r.project, &r.run_id)?;
                 let row = self.find(&r.project, &r.run_id)?;

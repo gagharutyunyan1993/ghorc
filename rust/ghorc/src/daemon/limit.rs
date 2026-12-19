@@ -854,6 +854,8 @@ mod tests {
             status,
             hook_event: Some(event.into()),
             message: message.map(str::to_string),
+            claude_pid: None,
+            claude_created_at: None,
         };
         lead.core.lock().unwrap().session(now_ms(), args).unwrap();
     }

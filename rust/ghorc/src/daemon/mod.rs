@@ -41,6 +41,7 @@ pub mod store_memory;
 pub mod store_sqlite;
 mod storm;
 pub mod svclog;
+pub mod sweep;
 pub mod wake;
 pub mod watch;
 

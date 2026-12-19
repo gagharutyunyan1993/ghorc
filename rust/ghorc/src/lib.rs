@@ -12,6 +12,7 @@ pub mod hook;
 pub mod mock;
 pub mod notify;
 pub mod pipe;
+pub mod procs;
 pub mod proto;
 pub mod receipts;
 pub mod run;

@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.3.4
+
+### Added
+- The service finds the processes that dead Claude sessions left behind (protocol 4.20). The hook names the
+  `claude.exe` of its session (`claude_pid`, `claude_created_at` in `session`, at `SessionStart` and
+  `UserPromptSubmit`); the service checks it in its own process table (the image, the creation time, and that it is
+  the nearest `claude.exe` above the hook) and keeps it in a new table `claudes`.
+- A candidate is a child of a recorded `claude.exe` of a session in a herdr pane, once that `claude.exe` is dead (its
+  PID names no process, or a younger one), created after it and, when the PID was reused, before the new process; then
+  its descendants. Never: a session outside herdr, a process of an attempt's Job, the service and what runs under it,
+  herdr, any `claude.exe`, PIDs 0 and 4, another account or Windows session, anything older than the `claude.exe`.
+- The limit `sweep`: 0 off, 1 report only (the default), 2 kill. A pass every 5 minutes. Mode 2 ends the tree from the
+  bottom up, one `service.log` line and one `sweep_killed` event per process. No command line is read, kept or logged.
+- `ghorc sweep [--json]` and `status.sweep` list the candidates (pid, image, age, session id and title, rule).
+  `ghorc sweep --orphans` also lists `node.exe`, `cmd.exe`, `powershell.exe` and `pwsh.exe` whose parent is gone, as
+  the sessions before 2.3.4 left them: report only, never killed.
+- Rollback to 2.3.3 is safe: the schema stays version 1, 2.3.3 ignores the new table, fields and limit.
+
 ## 2.3.3 - 2026-12-19
 
 ### Added

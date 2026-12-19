@@ -212,6 +212,18 @@ impl Host for SystemHost {
         memory_status().map(|s| s.ullTotalPhys / (1024 * 1024))
     }
 
+    fn processes(&self) -> Option<Vec<crate::procs::Proc>> {
+        crate::procs::snapshot()
+    }
+
+    fn user_of(&self, pid: u32, created_ms: u64) -> Option<String> {
+        crate::procs::user_of(pid, created_ms)
+    }
+
+    fn terminate(&self, pid: u32, created_ms: u64) -> Result<(), String> {
+        crate::procs::terminate(pid, created_ms)
+    }
+
     fn load(&self) -> Option<Load> {
         let info = performance()?;
         let spawns = spawns();

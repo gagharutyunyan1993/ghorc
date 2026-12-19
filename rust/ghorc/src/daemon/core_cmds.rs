@@ -363,6 +363,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             return Err(invalid("status lost is set by the daemon", "status"));
         }
         check_session(&a)?;
+        self.note_claude(now, &a);
         let known = self.store.session(&a.session_id)?;
         let stop_failed = a.hook_event.as_deref() == Some("StopFailure");
         // `idle_prompt` after a failed turn is not the end of a turn: the error stays.
@@ -726,6 +727,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             flow,
             watch,
             gates_open,
+            sweep: self.sweep_status(),
             truncated,
         };
         // The other parts at their caps leave a few KiB of the frame: the waiting leases, the
@@ -759,6 +761,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             o.ladder_max,
             o.run_reports,
             o.flow,
+            o.sweep,
         ];
         let limits = LIMITS.iter().zip(values).map(|(&name, value)| {
             let source = if o.pinned.contains(&name) {
@@ -852,6 +855,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             Some(current[0]),
             None,
             Some(current[1]),
+            None,
             None,
             None,
             None,

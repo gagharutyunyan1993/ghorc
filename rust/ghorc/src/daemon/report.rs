@@ -578,6 +578,8 @@ pub mod tests {
             },
             hook_event: Some(event.into()),
             message: None,
+            claude_pid: None,
+            claude_created_at: None,
         };
         c.session(now, a).unwrap();
     }
