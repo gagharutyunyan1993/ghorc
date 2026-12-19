@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.2.2
+## 2.2.2 - 2026-12-19
 
 ### Added
 - Check receipts: `ghorc receipt put` records through the service that a local check of a commit passed or failed
