@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.3.1
+
+### Added
+- The watch of the flow (protocol 4.17): a project with `watch` in `.claude/ghorc.json` is looked at every 60 s.
+  Alerts `lead_missing`, `talk_missing` (no live session of that name for `grace_s`), `flow_stalled` (a step not taken
+  for 10 min), `main_red` (30 min, again at 2 h), `merge_waiting` (45 min at the gate of main), `order_missed` (no run
+  for 2 periods) and `slo_<name>`. Every threshold is set in `watch`, which counts only as `orders approve` recorded it.
+- Probe results may carry `metrics` (at most 16 numbers); their bounds come from the approved `watch.slo` only.
+- A watch alert goes to the `lead-*` and `talk-*` panes of the project, to the alarm command and to the window, and is
+  repeated every 15 min until `ghorc ack <alert id>` (the lead or the owner; refused from an attempt, a subagent and a
+  worker) or a Telegram reply `ack` / `ack <id>` of the stored chat (`ghorc notify telegram --poll`, a short process
+  the service starts only while an alert waits and a token exists).
+- An alarm command that fails is an alarm of its own, `alarm_undelivered`, told in the panes and the window at most once
+  an hour per reason.
+- `ghorc watch`, `status.watch`; the window shows each rule of each watched project, and toasts the alerts of the watch.
+- `ghorc doctor --alarm` calls the alarm command by itself when the service is down or its watch pass is older than
+  3 min; the window shows both.
+
+### Changed
+- The alarm command of a watch alert gets the alert's `id`; `ghorc notify telegram` ends its text with `ack <id>`.
+- `flow mode act` is still refused: act is not in this version.
+
 ## 2.3.0
 
 ### Added
