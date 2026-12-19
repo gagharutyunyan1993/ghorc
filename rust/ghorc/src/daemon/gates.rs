@@ -26,6 +26,8 @@ pub const ASK_MS: u64 = 2 * HOUR_MS;
 pub const GRANT_MS: u64 = 30 * 60 * 1000;
 /// Asks of one project in an hour; the next one is refused.
 pub const ASKS_PER_HOUR: usize = 10;
+/// Asks of all projects together in an hour.
+pub const ASKS_PER_HOUR_ALL: usize = 20;
 const HOUR_MS: u64 = 3600 * 1000;
 /// Closed asks are shown and kept this long.
 const KEEP_MS: u64 = 24 * HOUR_MS;
@@ -195,6 +197,12 @@ impl<S: Store, E: Executor> Core<S, E> {
         if let Some(reason) = &reason {
             field("reason", reason, GATE_REASON_MAX_BYTES)?;
         }
+        // A made-up name must not reach the owner's phone: only a project that a session or a
+        // `submit` has shown to the service may ask.
+        if self.store.project(&a.project)?.is_none() {
+            let why = format!("no project {} is known to the service", a.project);
+            return Err(ErrorBody::new(ErrorCode::NotFound, why));
+        }
         let rows = self.store.gates()?;
         // One open ask per gate and subject; a grant that is not used yet answers it too.
         let standing = rows.iter().find(|r| {
@@ -212,11 +220,18 @@ impl<S: Store, E: Executor> Core<S, E> {
                 format!("telegram_missing: {why}"),
             ));
         }
-        let lately = (rows.iter())
-            .filter(|r| r.project == a.project && now < r.asked_ms.saturating_add(HOUR_MS))
-            .count();
-        if lately >= ASKS_PER_HOUR {
-            let why = format!("over {ASKS_PER_HOUR} asks of this project in an hour");
+        let lately: Vec<&GateRow> = (rows.iter())
+            .filter(|r| now < r.asked_ms.saturating_add(HOUR_MS))
+            .collect();
+        let why = if lately.iter().filter(|r| r.project == a.project).count() >= ASKS_PER_HOUR {
+            Some(format!(
+                "over {ASKS_PER_HOUR} asks of this project in an hour"
+            ))
+        } else {
+            (lately.len() >= ASKS_PER_HOUR_ALL)
+                .then(|| format!("over {ASKS_PER_HOUR_ALL} asks of all projects in an hour"))
+        };
+        if let Some(why) = why {
             self.lines
                 .push(format!("gate ask of {} refused: {why}", a.project));
             return Err(refused("ask_limit", why));
@@ -381,7 +396,8 @@ impl<S: Store, E: Executor> Core<S, E> {
         Ok((rows.iter()).any(|r| r.state == GateState::Open && r.sent_ms.is_some()))
     }
 
-    /// What a poll that was started at `from_ms` brought. **The only way to a grant or a
+    /// What a poll that was started at `from_ms` brought; `dropped` answers were over the
+    /// most of one poll and are lost. **The only way to a grant or a
     /// refusal**: the alarm calls it with the output of `notify telegram --poll`, nothing else
     /// does, and no command of the pipe reaches `decide_gate`.
     pub(super) fn gate_answers(
@@ -389,7 +405,12 @@ impl<S: Store, E: Executor> Core<S, E> {
         now: u64,
         from_ms: u64,
         answers: &[GateAnswer],
+        dropped: u32,
     ) -> Result<()> {
+        if dropped > 0 {
+            let line = format!("gate answers over the most of one poll, dropped: {dropped}");
+            self.lines.push(line);
+        }
         self.expire_gates(now)?;
         let mut watch = self.store.watch()?;
         let before = watch.polled_from_ms;

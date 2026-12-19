@@ -312,6 +312,7 @@ pub(crate) fn read_updates(
         offset,
         acks: Vec::new(),
         answers: Vec::new(),
+        dropped: 0,
     };
     let mut taps = Vec::new();
     let is_chat = |v: &Value| v.as_i64().is_some_and(|c| c.to_string() == chat);
@@ -324,27 +325,33 @@ pub(crate) fn read_updates(
         if is_chat(&tap["from"]["id"])
             && is_chat(&tap["message"]["chat"]["id"])
             && let Some((allow, id)) = tap["data"].as_str().and_then(tap_of)
-            && polled.answers.len() < ANSWERS_MAX
         {
-            polled.answers.push(GateAnswer {
-                id,
-                allow,
-                at_ms: None,
-            });
-            taps.extend(tap["id"].as_str().map(str::to_string));
+            if polled.answers.len() < ANSWERS_MAX {
+                polled.answers.push(GateAnswer {
+                    id,
+                    allow,
+                    at_ms: None,
+                });
+                taps.extend(tap["id"].as_str().map(str::to_string));
+            } else {
+                polled.dropped += 1;
+            }
         }
         let message = &update["message"];
         let ours = is_chat(&message["chat"]["id"]);
         let typed = message["text"].as_str().and_then(answer_of);
         if let (true, Some((allow, id)), Some(at)) = (ours, typed, message["date"].as_u64())
             && is_chat(&message["from"]["id"])
-            && polled.answers.len() < ANSWERS_MAX
         {
-            polled.answers.push(GateAnswer {
-                id,
-                allow,
-                at_ms: Some(at.saturating_mul(1000)),
-            });
+            if polled.answers.len() < ANSWERS_MAX {
+                polled.answers.push(GateAnswer {
+                    id,
+                    allow,
+                    at_ms: Some(at.saturating_mul(1000)),
+                });
+            } else {
+                polled.dropped += 1;
+            }
         }
         let asked = message["text"].as_str().and_then(ack_of);
         let at = message["date"].as_u64();

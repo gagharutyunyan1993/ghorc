@@ -766,6 +766,13 @@ fn a_gate_is_asked_allowed_by_a_button_and_taken_once() {
     let pipe = pipe_of("gate");
     let env = [("USERPROFILE", profile.to_string_lossy().into_owned())];
     let svc = start_at(&home, &pipe, &["--alarm-cmd", &cmd], &env);
+    // Only a project the service has seen may ask: a session in its checkout shows it.
+    let checkout = dir("svc-gate-checkout");
+    std::fs::create_dir_all(checkout.join(".git")).unwrap();
+    let session = json!({"session_id": "s", "cwd": checkout, "project": "p", "title": "t1",
+                         "status": "working"});
+    let answer = rpc(&pipe, "session", session);
+    assert_eq!(answer["ok"], true, "{answer}");
     let gate = |words: &[&str]| {
         let mut c = Command::new(GHORC);
         c.args(words)

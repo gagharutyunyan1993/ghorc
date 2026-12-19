@@ -73,7 +73,8 @@ pub struct WatchRow {
     pub told: BTreeMap<String, u64>,
     /// The next update the poll of Telegram asks for.
     pub poll_offset: u64,
-    /// When the last poll that brought an answer was started (the owner gates, section 4.19).
+    /// When the last poll whose output parsed was started, whether it brought an answer or not
+    /// (the owner gates, section 4.19).
     pub polled_from_ms: u64,
     /// By alert id: when the alarm command first told this burn. A Telegram `ack` sent before
     /// that is about something else.

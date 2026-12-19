@@ -73,6 +73,13 @@ pub struct Polled {
     /// Answers to the asks of the owner gates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<GateAnswer>,
+    /// Answers over the most of one poll: the offset has passed them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dropped: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Whether `cmd` is `ghorc notify telegram`, whose exit codes and token are known.
@@ -256,7 +263,7 @@ impl Alarm {
                     Some(Ok(p)) => {
                         core.polled(now, p.offset, &p.acks)?;
                         // `polled_ms` is still the start of this very poll: one at a time.
-                        core.gate_answers(now, self.polled_ms, &p.answers)?;
+                        core.gate_answers(now, self.polled_ms, &p.answers, p.dropped)?;
                     }
                     Some(Err(e)) => log(&format!("alarm poll: not an answer: {e}")),
                     None => {}

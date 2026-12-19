@@ -51,7 +51,27 @@ fn boot<S: Store>(store: S, dir: &TempDir, program: &str) -> Tested<S> {
     };
     let mut core = Core::new(store, Idle, Box::new(NoHost), opts, T0).unwrap();
     core.alarm_cmd = [program, "notify", "telegram"].map(String::from).to_vec();
+    know(&mut core, &["p", "q", "r"]);
     core
+}
+
+/// Projects the service has seen, as a session or a `submit` of theirs leaves them.
+fn know<S: Store>(c: &mut Tested<S>, projects: &[&str]) {
+    for project in projects {
+        let row = ProjectRow {
+            project: project.to_string(),
+            root: format!("C:\\no-such-folder\\{project}"),
+            seen_ms: T0,
+            approved: None,
+            changed: false,
+            differs: Vec::new(),
+            flow_hash: None,
+            flow_mode: None,
+            flow_probes: Default::default(),
+            watch: None,
+        };
+        c.store.atomic(|s| s.put_project(&row)).unwrap();
+    }
 }
 
 fn core() -> (TempDir, Tested) {
@@ -121,7 +141,8 @@ fn poll<S: Store>(c: &mut Tested<S>, now: u64, updates: &[Value]) {
         .collect();
     let body = json!({"ok": true, "result": result}).to_string();
     let (polled, _) = read_updates(&body, &OWNER.to_string(), 0).unwrap();
-    c.gate_answers(now, now, &polled.answers).unwrap();
+    c.gate_answers(now, now, &polled.answers, polled.dropped)
+        .unwrap();
 }
 
 /// The kinds of the events so far, in their order.
@@ -362,6 +383,61 @@ fn a_repeat_is_the_same_ask_and_the_eleventh_of_an_hour_is_refused() {
     // Another project has asks of its own; an hour after the first, one fits again.
     ok(&mut c, T0 + 30 * MIN, "gate_ask", triple("q", "g", "s10"));
     ok(&mut c, T0 + 60 * MIN, "gate_ask", triple("p", "g", "s10"));
+}
+
+#[test]
+fn an_unknown_project_is_refused_and_nothing_is_sent() {
+    let (_dir, mut c) = core();
+    for project in ["made-up", "P", "p "] {
+        let answer = attempt(&mut c, T0, "gate_ask", triple(project, "g", "s"));
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert_eq!(answer["error"]["code"], "not_found", "{answer}");
+    }
+    // Nothing stored, so no message, and no event.
+    assert!(c.store.gates().unwrap().is_empty());
+    assert!(c.gates_unsent().unwrap().is_empty());
+    assert!(c.outbox.is_empty() && kinds(&mut c, T0 + SEC).is_empty());
+}
+
+#[test]
+fn the_21st_ask_of_an_hour_over_all_projects_is_refused() {
+    let (_dir, mut c) = core();
+    for n in 0..20 {
+        let project = ["p", "q", "r"][n % 3];
+        let now = T0 + n as u64 * SEC;
+        ok(
+            &mut c,
+            now,
+            "gate_ask",
+            triple(project, "g", &format!("s{n}")),
+        );
+    }
+    // `r` has asked 6 times only: it is the sum that is over.
+    let answer = attempt(&mut c, T0 + 30 * MIN, "gate_ask", triple("r", "g", "s20"));
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(answer["error"]["details"]["reason"], "ask_limit");
+    assert_eq!(c.gates_unsent().unwrap().len(), 20);
+    assert!(c.lines.iter().any(|l| l.contains("asks of all projects")));
+    // An hour after the first ask there is room for one.
+    ok(&mut c, T0 + 60 * MIN, "gate_ask", triple("r", "g", "s20"));
+}
+
+#[test]
+fn answers_over_the_most_of_one_poll_are_counted_in_one_line() {
+    let (_dir, mut c) = core();
+    let id = asked(&mut c, T0, "p", "g", "s");
+    let mut updates = vec![tap(OWNER, OWNER, "gate:allow:zzzzzzzzzz"); 20];
+    // A stranger's is not an answer: it is not counted.
+    updates.push(tap(STRANGER, STRANGER, &format!("gate:allow:{id}")));
+    updates.push(tap(OWNER, OWNER, &format!("gate:allow:{id}")));
+    updates.push(typed(OWNER, OWNER, T0 + SEC, &format!("allow {id}")));
+    poll(&mut c, T0 + 15 * SEC, &updates);
+    assert_eq!(state(&c, &id), GateState::Open);
+    let lines: Vec<&String> = c.lines.iter().filter(|l| l.contains("dropped")).collect();
+    assert_eq!(
+        lines,
+        ["gate answers over the most of one poll, dropped: 2"]
+    );
 }
 
 #[test]
