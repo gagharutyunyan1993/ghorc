@@ -400,7 +400,7 @@ test('spawn on herdr tells ghorc expect between tab create and agent start, so a
   assert.deepEqual(log.filter((v) => v !== 'agent list'), ['tab create', 'pane wait-output', 'expect', 'agent start']);
   assert.equal(path.basename(said[0].exe), 'ghorc.exe');
   const uuid = W.findByName(r.root, 'exp-implementer').uuid;
-  assert.deepEqual(said[0].args, ['expect', '--pane', 'w1:p7', '--cwd', path.resolve(r.root), '--title', 'exp-implementer', '--session-id', uuid, '--ttl', '120']);
+  assert.deepEqual(said[0].args, ['expect', '--pane', 'w1:p7', '--cwd', path.resolve(r.root), '--title', 'exp-implementer', '--session-id', uuid, '--ttl', '120', '--json']);
   // herdr gives up all the same: the service has been told once, and only once.
   notReady = true;
   r = spawnIn('nr-implementer', hosts);
@@ -414,6 +414,40 @@ test('spawn on herdr tells ghorc expect between tab create and agent start, so a
   r = spawnIn('mux-implementer', t.hosts, { platform: 'linux' });
   assert.equal(r.code, 0, r.err.join('\n'));
   assert.equal(said.length, 2);
+});
+
+test('spawn on herdr: a `conflict` of ghorc expect holds the start and closes the tab; any other answer does not (protocol 4.9)', () => {
+  const herdr = require('../scripts/lib/hosts/herdr.cjs').adapters.herdr;
+  const log = [];
+  const exec = (program, args, opts) => {
+    if (!/herdr/.test(program)) return fakeExec(program, args, opts);
+    const verb = args.slice(0, 2).join(' ');
+    log.push(args[0] === 'tab' && args[1] === 'close' ? `tab close ${args[2]}` : verb);
+    if (verb === 'agent list') return JSON.stringify({ result: { agents: [{ agent_session: { value: 's1' }, workspace_id: 'w1', pane_id: 'w1:p1' }] } });
+    if (verb === 'tab create') return JSON.stringify({ result: { root_pane: { pane_id: 'w1:p7', tab_id: 'w1:t2' } } });
+    return '';
+  };
+  const hosts = { detect: () => ({ host: 'herdr', mode: c.HOST_MODE.herdr, verified: true, reason: '', caps: [], version: null }), get: () => herdr, remote: () => null };
+  // What `ghorc expect --json` prints.
+  const said = (code) => () => ({ stdout: `${JSON.stringify({ proto: 1, id: 'cli-1-0', ok: false, error: { code, message: 'limit episode, next start at X', retry: 'never' } })}\n`, status: 1 });
+  const spawnIn = (n, expect) => {
+    const root = mkRoot();
+    fs.writeFileSync(path.join(root, 'brief.md'), 'x');
+    log.length = 0;
+    const r = run(['spawn', '--name', n, '--model', 'sonnet', '--effort', 'low', '--cwd', root, '--brief', path.join(root, 'brief.md')], { root, hosts, deps: { expect, exec } });
+    return { ...r, root };
+  };
+  let r = spawnIn('held-implementer', said('conflict'));
+  assert.equal(r.code, c.EXIT.REFUSED, r.err.join('\n'));
+  assert.equal(r.err[0], 'worker.cjs: held: limit episode, next start at X');
+  assert.deepEqual(log.filter((v) => v !== 'agent list'), ['tab create', 'pane wait-output', 'tab close w1:t2']);
+  assert.equal(W.findByName(r.root, 'held-implementer'), null, 'nothing stays registered');
+  // An old service without `expect`, a service that is not there, a time out: the spawn goes on.
+  for (const [n, expect] of [['old', said('invalid_request')], ['gone', said('daemon_unavailable')], ['slow', () => ({ stdout: '', status: null })]]) {
+    r = spawnIn(`${n}-implementer`, expect);
+    assert.equal(r.code, 0, r.err.join('\n'));
+    assert.ok(log.includes('agent start'), n);
+  }
 });
 
 // A stand-in for lib/profile.cjs: the real start check needs a passed canary on disk.

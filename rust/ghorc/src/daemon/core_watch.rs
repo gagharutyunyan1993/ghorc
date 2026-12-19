@@ -103,6 +103,7 @@ impl<S: Store, E: Executor> Core<S, E> {
     pub(super) fn observe(&mut self, now: u64, apply: bool) -> Result<()> {
         let sessions = self.store.sessions()?;
         let limited = self.subscription(now)?.is_some();
+        let ladder_types = self.ladder_mode() == 2;
         let ttl_ms = defaults::SESSION_TTL_S * 1000;
         let keep_ms = ttl_ms + defaults::SESSION_LOST_KEEP_S * 1000;
         let (mut lost, mut gone, mut silent) = (Vec::new(), Vec::new(), Vec::new());
@@ -119,7 +120,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             if goes {
                 lost.push(row);
             }
-            let report = report::silent_report(row, &sessions, now);
+            let report = report::silent_report(row, &sessions, now, ladder_types);
             marked += usize::from(goes || report.is_some());
             silent.extend(report.map(|info| (row.info.session_id.clone(), info)));
         }
@@ -160,6 +161,10 @@ impl<S: Store, E: Executor> Core<S, E> {
                     continue;
                 };
                 row.reported_ms = Some(now);
+                // The lead has been told: the ladder does not tell it again.
+                if let Some(l) = row.ladder.as_mut() {
+                    l.escalated = true;
+                }
                 s.put_session(&row)?;
                 report::add(s, now, info)?;
             }
@@ -304,6 +309,20 @@ impl<S: Store, E: Executor> Core<S, E> {
             }
         }
         for s in self.store.sessions()? {
+            // Only a ladder that typed a line rings.
+            let spent = s.ladder.as_ref().filter(|l| l.exhausted && l.lines > 0);
+            if let Some(l) = spent {
+                let name = s.info.title.as_deref().unwrap_or(&s.info.session_id);
+                out.push(Alert {
+                    id: format!("{}:{}", kind_name(LadderExhausted), s.info.session_id),
+                    kind: LadderExhausted,
+                    since: rfc3339(l.last_ms.unwrap_or(now)),
+                    project: s.info.project.clone(),
+                    run_id: None,
+                    message: format!("{name}: {} ladder lines and no report", l.step),
+                    notified: None,
+                });
+            }
             let Some((hit_ms, message)) =
                 (s.limit.as_ref()).and_then(|l| Some((l.hit_ms, l.alarm()?)))
             else {
@@ -420,6 +439,37 @@ impl<S: Store, E: Executor> Core<S, E> {
                 "a storm of starts of {name}: more are refused until `ghorc clear --storm {name}`"
             );
             want(SpawnStorm, Some(name), message, *since);
+        }
+        if let Some(e) = &holds.episode {
+            let message = "a limit episode: one continue line and one expect in 30 min (`ghorc clear --limit`)";
+            want(LimitEpisode, None, message.into(), e.since_ms);
+        }
+        // These two are about a project, whose lead is told (`notice`).
+        let of_project = |kind, name: &str, project: Option<&str>, message, since| Alert {
+            id: format!("{}:{name}", kind_name(kind)),
+            kind,
+            since: rfc3339(since),
+            project: project.map(str::to_string),
+            run_id: None,
+            message,
+            notified: None,
+        };
+        for (name, q) in &holds.storm.quarantine {
+            let message = format!(
+                "{name}: over 5 starts in an hour, refused until {} (`ghorc clear --storm {name}`)",
+                rfc3339(q.until_ms)
+            );
+            let project = q.project.as_deref();
+            let w = of_project(SessionQuarantined, name, project, message, q.since_ms);
+            out.push(w);
+        }
+        for (project, idle) in &holds.idle_starts {
+            let Some(since) = idle.since_ms else {
+                continue;
+            };
+            let message = format!("{} sessions started and took no work", idle.starts.len());
+            let w = of_project(StartsIdle, project, Some(project), message, since);
+            out.push(w);
         }
         Ok(out)
     }

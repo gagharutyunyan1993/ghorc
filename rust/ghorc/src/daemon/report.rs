@@ -4,6 +4,7 @@
 
 use super::check::{Reply, capped, check_bytes, invalid, rfc3339, to_value};
 use super::core::{Core, Executor};
+use super::ladder;
 use super::store::*;
 use crate::proto::{clip, *};
 use serde_json::Value;
@@ -30,6 +31,16 @@ const NOT_WORKERS: [&str; 2] = [LEAD, "talk-"];
 
 fn no_worker(title: &str) -> bool {
     NOT_WORKERS.iter().any(|p| title.starts_with(p))
+}
+
+/// The name of a worker: not `lead-*` or `talk-*`, and not the id of its pane or terminal, which
+/// is what a tab without a name of its own has as its title: that is the owner's.
+pub(super) fn worker_name<'a>(
+    title: Option<&'a str>,
+    pane: Option<&str>,
+    terminal: Option<&str>,
+) -> Option<&'a str> {
+    title.filter(|&t| pane != Some(t) && terminal != Some(t) && !no_worker(t))
 }
 
 /// Whether a report waits for the next wake and does not make one.
@@ -75,28 +86,33 @@ pub(super) fn add<S: Store>(s: &mut S, now: u64, info: ReportInfo) -> Result<()>
 }
 
 /// The `silent` report that is due for `row`: a worker that stopped `SILENT_MS` ago and has said
-/// nothing in that turn.
+/// nothing in that turn. `ladder_types`: the ladder types lines, and it tells the lead of a
+/// worker it can reach, not this rule.
 pub(super) fn silent_report(
     row: &SessionRow,
     sessions: &[SessionRow],
     now: u64,
+    ladder_types: bool,
 ) -> Option<ReportInfo> {
     let SessionRow { info: i, .. } = row;
-    // A tab without a name of its own has the id of its pane as its title: that is the owner's,
-    // not a worker.
-    let worker = i.title.as_deref().is_some_and(|t| {
-        let own = i.pane.as_deref() != Some(t) && row.terminal.as_deref() != Some(t);
-        own && !no_worker(t)
-    });
+    let worker = worker_name(
+        i.title.as_deref(),
+        i.pane.as_deref(),
+        row.terminal.as_deref(),
+    )
+    .is_some();
     // Another session holds the pane: this one is gone, its end was not reported.
     let taken = i.pane.is_some()
         && (sessions.iter()).any(|o| o.info.pane == i.pane && o.last_ms > row.last_ms);
     let quiet = row
         .stopped_ms
         .is_some_and(|at| now >= at.saturating_add(SILENT_MS));
-    let said = (row.reported_ms).is_some_and(|at| at >= row.prompt_ms.unwrap_or(0));
+    // The ladder has told the lead: a turn that only answered its line is not a new silence.
+    let said = (row.reported_ms).is_some_and(|at| at >= row.prompt_ms.unwrap_or(0))
+        || row.ladder.as_ref().is_some_and(|l| l.escalated);
     let project = i.project.as_ref()?;
-    if !worker || taken || !quiet || said || i.status != SessionStatus::Idle {
+    let laddered = ladder_types && row.ladder.is_some() && i.pane.is_some();
+    if !worker || taken || !quiet || said || laddered || i.status != SessionStatus::Idle {
         return None;
     }
     Some(ReportInfo {
@@ -207,6 +223,13 @@ impl<S: Store, E: Executor> Core<S, E> {
         });
         row.reported_ms = Some(now);
         row.done_ms = (a.state == ReportState::Done).then_some(now);
+        let ladder = (self.opts.ladder > 0)
+            .then(|| ladder::after_report(&row, a.state))
+            .flatten();
+        let reset = ladder::reset_of(row.ladder.as_ref(), ladder.as_ref());
+        row.ladder = ladder;
+        let session_id = row.info.session_id.clone();
+        let reset = reset.map(|n| ladder::event(&session_id, &project, n, LadderAction::Reset));
         let info = ReportInfo {
             session_id: row.info.session_id.clone(),
             title: row.info.title.clone(),
@@ -217,6 +240,9 @@ impl<S: Store, E: Executor> Core<S, E> {
         };
         self.store.atomic(|s| {
             s.put_session(&row)?;
+            if let Some(body) = reset {
+                s.emit(now, body)?;
+            }
             if repeated {
                 return Ok(());
             }

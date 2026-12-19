@@ -1,6 +1,7 @@
 //! What holds the service back (protocol 4.12 and 4.13), kept in the store: the limit of the
-//! subscription, the fuse of the watch pass, the trouble of herdr and the storms of starts. A
-//! restart loses none of it and raises no alarm a second time.
+//! subscription and its episode, the fuse of the watch pass, the trouble of herdr, the storms of
+//! starts and the starts that took no work. A restart loses none of it and raises no alarm a
+//! second time.
 
 use std::hash::{BuildHasher, Hasher, RandomState};
 
@@ -10,6 +11,7 @@ use serde_json::Value;
 use super::check::{Reply, invalid, rfc3339, to_value};
 use super::core::{Core, Executor};
 use super::core_watch::waits_limit;
+use super::starts::IdleStarts;
 use super::store::*;
 use super::storm::Storm;
 use crate::proto::*;
@@ -37,6 +39,20 @@ const VERSION_EVERY_MS: u64 = 600_000;
 /// Versions told of, and codes logged, that are remembered.
 const VERSIONS_KEPT: usize = 8;
 const CODES_KEPT: usize = 16;
+/// While an episode is open: one continue line and one `expect` in this long.
+const EPISODE_GAP_MS: u64 = 30 * 60_000;
+/// An episode ends this long after the last refusal, if no limit stands.
+const EPISODE_QUIET_MS: u64 = 70 * 60_000;
+/// Refusals of two sessions this close open an episode.
+const REFUSALS_APART_MS: u64 = 10 * 60_000;
+/// A refusal is remembered for this long, unless a turn of its session ends well first.
+const REFUSAL_KEPT_MS: u64 = 24 * 3_600_000;
+const REFUSALS_KEPT: usize = 32;
+/// Continue lines of one episode that were refused; then no more is typed.
+const PROBES: u32 = 3;
+/// For `RELEASE_MS` after an episode the waiting continue lines go one a look, this far apart.
+const LINE_APART_MS: u64 = 30_000;
+const RELEASE_MS: u64 = 3_600_000;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -47,6 +63,16 @@ pub struct Holds {
     pub fuse: Fuse,
     pub herdr: HerdrHold,
     pub storm: Storm,
+    pub episode: Option<Episode>,
+    /// The sessions refused by the limit with no turn that ended since: when and which.
+    refused: Vec<(u64, String)>,
+    /// A limit of the subscription was set: the next look opens its episode.
+    limit_rose: bool,
+    /// When the last episode ended, and when the last continue line went.
+    released_ms: Option<u64>,
+    line_ms: Option<u64>,
+    /// By project: the worker starts that took no work (`starts`).
+    pub idle_starts: std::collections::BTreeMap<String, IdleStarts>,
     /// The sessions of an older build have been looked at (`adopt_sessions`).
     adopted: bool,
 }
@@ -64,6 +90,61 @@ mod tests {
         assert_eq!((probe_wait(5, 0), probe_wait(5, 400)), (25_600, 38_400));
         assert_eq!((probe_wait(6, 0), probe_wait(30, 0)), (48_000, 48_000));
         assert_eq!(probe_wait(30, 400), PAUSE_MAX_MS);
+    }
+}
+
+/// The limit episode (protocol 4.12): one for the machine, as the subscription is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Episode {
+    pub since_ms: u64,
+    pub source: EpisodeSource,
+    last_refusal_ms: u64,
+    /// The last `expect` it let pass: when and for which pane.
+    #[serde(default)]
+    fresh: Option<(u64, String)>,
+    /// When the last continue line went, and whose it was while its turn has not ended.
+    #[serde(default)]
+    probe_ms: Option<u64>,
+    #[serde(default)]
+    probe_session: Option<String>,
+    /// Continue lines that were refused.
+    #[serde(default)]
+    refused_probes: u32,
+}
+
+impl Episode {
+    fn next_fresh(&self, now: u64) -> Option<u64> {
+        let at = self.fresh.as_ref().map(|(at, _)| at + EPISODE_GAP_MS);
+        at.filter(|at| now < *at)
+    }
+
+    pub(super) fn view(&self, now: u64) -> EpisodeInfo {
+        EpisodeInfo {
+            since: rfc3339(self.since_ms),
+            source: self.source,
+            next_fresh_at: self.next_fresh(now).map(rfc3339),
+        }
+    }
+
+    fn probe_held(&self, now: u64) -> Option<String> {
+        if self.refused_probes >= PROBES {
+            return Some(format!(
+                "limit episode: {PROBES} continue lines were refused"
+            ));
+        }
+        let next = self.probe_ms.map(|at| at + EPISODE_GAP_MS);
+        let next = next.filter(|at| now < *at)?;
+        Some(format!(
+            "limit episode: next continue line at {}",
+            rfc3339(next)
+        ))
+    }
+
+    /// Why an `expect` for `pane` is refused now; a repeat of the one that passed is not.
+    pub(super) fn expect_held(&self, pane: &str, now: u64) -> Option<String> {
+        let passed = self.fresh.as_ref().is_some_and(|(_, p)| p == pane);
+        let next = self.next_fresh(now).filter(|_| !passed)?;
+        Some(format!("limit episode, next start at {}", rfc3339(next)))
     }
 }
 
@@ -150,6 +231,143 @@ impl Holds {
             until_ms: now + GUESS_MS,
             source: ResetSource::Guess,
         });
+        self.limit_rose = true;
+    }
+
+    /// Opens the episode, or takes `now` for its last refusal.
+    fn open_episode(&mut self, source: EpisodeSource, now: u64) {
+        match &mut self.episode {
+            Some(e) => e.last_refusal_ms = now,
+            None => {
+                self.episode = Some(Episode {
+                    since_ms: now,
+                    source,
+                    last_refusal_ms: now,
+                    fresh: None,
+                    probe_ms: None,
+                    probe_session: None,
+                    refused_probes: 0,
+                });
+            }
+        }
+    }
+
+    /// A turn of `session` was refused by the limit (`StopFailure` with `rate_limit`).
+    pub(super) fn refusal(&mut self, session: &str, now: u64) {
+        (self.refused).retain(|(at, _)| now.saturating_sub(*at) < REFUSAL_KEPT_MS);
+        let again = self.refused.iter().any(|(_, s)| s == session);
+        let other = (self.refused.iter())
+            .any(|(at, s)| s != session && now.saturating_sub(*at) <= REFUSALS_APART_MS);
+        self.refused.retain(|(_, s)| s != session);
+        if self.refused.len() >= REFUSALS_KEPT {
+            self.refused.remove(0);
+        }
+        self.refused.push((now, session.to_string()));
+        if let Some(e) = &mut self.episode {
+            e.last_refusal_ms = now;
+            if e.probe_session.as_deref() == Some(session) {
+                e.probe_session = None;
+                e.refused_probes += 1;
+            }
+        } else if other {
+            self.open_episode(EpisodeSource::Sessions, now);
+        } else if again {
+            self.open_episode(EpisodeSource::Again, now);
+        }
+    }
+
+    /// Why no continue line goes now: the episode, or the queue that waited for its end.
+    pub(super) fn line_held(&self, now: u64) -> Option<String> {
+        if let Some(e) = &self.episode {
+            return e.probe_held(now);
+        }
+        let recent = |at: Option<u64>, ms| at.is_some_and(|at| now.saturating_sub(at) < ms);
+        (recent(self.released_ms, RELEASE_MS) && recent(self.line_ms, LINE_APART_MS))
+            .then(|| "after the limit episode the continue lines go one at a time".to_string())
+    }
+
+    /// A turn of `session` ended well. That of the continue line says the subscription serves.
+    pub(super) fn turn_ended(&mut self, session: &str, now: u64) {
+        self.refused.retain(|(_, s)| s != session);
+        let probe = (self.episode.as_ref()).and_then(|e| e.probe_session.as_deref());
+        if probe == Some(session) {
+            self.close_episode(now);
+        }
+    }
+
+    /// The continue line of `session` has gone.
+    pub(super) fn line_went(&mut self, session: &str, now: u64) {
+        self.line_ms = Some(now);
+        if let Some(e) = &mut self.episode {
+            (e.probe_ms, e.probe_session) = (Some(now), Some(session.to_string()));
+        }
+    }
+
+    /// An `expect` for `pane` has passed.
+    pub(super) fn expect_passed(&mut self, pane: &str, now: u64) {
+        if let Some(e) = &mut self.episode
+            && e.fresh.as_ref().is_none_or(|(_, p)| p != pane)
+        {
+            e.fresh = Some((now, pane.to_string()));
+        }
+    }
+
+    /// `false`: none was open.
+    fn close_episode(&mut self, now: u64) -> bool {
+        self.refused.clear();
+        self.limit_rose = false;
+        let open = self.episode.take().is_some();
+        if open {
+            self.released_ms = Some(now);
+        }
+        open
+    }
+
+    /// What the passing of time does to the episode: a limit that was set opens it, a quiet one
+    /// ends it. The quiet of the episode of a limit starts no sooner than its reset, so that its
+    /// continue line goes after it.
+    pub(super) fn pass_episode(&mut self, now: u64) {
+        let limited = self.limit.is_some_and(|l| now < l.until_ms);
+        if std::mem::take(&mut self.limit_rose) && limited {
+            self.open_episode(EpisodeSource::Limit, now);
+        }
+        let quiet = self.episode.as_ref().is_some_and(|e| {
+            let reset = (self.limit)
+                .filter(|_| e.source == EpisodeSource::Limit)
+                .map_or(0, |l| l.until_ms);
+            now.saturating_sub(e.last_refusal_ms.max(reset)) >= EPISODE_QUIET_MS
+        });
+        if quiet && !limited {
+            self.close_episode(now);
+        }
+    }
+
+    /// Why the ladder stands (protocol 4.15): the cause rings on its own.
+    pub(super) fn frozen(&self, now: u64) -> bool {
+        self.herdr.since_ms.is_some()
+            || self.limit.is_some_and(|l| now < l.until_ms)
+            || self.episode.is_some()
+    }
+
+    /// Why no start is counted as empty (protocol 4.15). Unlike `frozen` it leaves herdr out:
+    /// the starts are watched without it.
+    pub(super) fn limited(&self, now: u64) -> bool {
+        self.limit.is_some_and(|l| now < l.until_ms) || self.episode.is_some()
+    }
+
+    /// A clock that went back stretches no hold of the episode.
+    fn clamp_episode(&mut self, now: u64) {
+        self.refused.iter_mut().for_each(|r| r.0 = r.0.min(now));
+        self.released_ms = self.released_ms.map(|at| at.min(now));
+        self.line_ms = self.line_ms.map(|at| at.min(now));
+        if let Some(e) = &mut self.episode {
+            e.since_ms = e.since_ms.min(now);
+            e.last_refusal_ms = e.last_refusal_ms.min(now);
+            e.probe_ms = e.probe_ms.map(|at| at.min(now));
+            if let Some((at, _)) = &mut e.fresh {
+                *at = (*at).min(now);
+            }
+        }
     }
 }
 
@@ -198,6 +416,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 until_ms,
                 source: ResetSource::Screen,
             });
+            h.limit_rose = true;
         })
     }
 
@@ -289,6 +508,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             }
             h.herdr.pause_ms = h.herdr.pause_ms.min(now + PAUSE_MAX_MS);
             h.herdr.since_ms = h.herdr.since_ms.map(|at| at.min(now));
+            h.clamp_episode(now);
+            h.storm.expire(now);
         })
     }
 
@@ -350,6 +571,8 @@ impl<S: Store, E: Executor> Core<S, E> {
                 if taken {
                     h.limit = None;
                 }
+                // Also while a screen limit stays: only a new refusal opens it again.
+                done.episode = h.close_episode(now);
             })?;
             done.limit = taken;
         }
@@ -362,5 +585,62 @@ impl<S: Store, E: Executor> Core<S, E> {
         }
         self.tick(now)?;
         to_value(&done)
+    }
+}
+
+#[cfg(test)]
+mod episode_tests {
+    use super::*;
+
+    const MIN: u64 = 60_000;
+
+    #[test]
+    fn the_episode_of_a_far_reset_waits_for_it_and_lets_the_line_go() {
+        let until = 300 * MIN;
+        let mut h = Holds {
+            limit: Some(SubLimit {
+                until_ms: until,
+                source: ResetSource::Screen,
+            }),
+            limit_rose: true,
+            ..Holds::default()
+        };
+        h.pass_episode(0);
+        h.pass_episode(until + MIN);
+        assert!(h.episode.is_some(), "closed right after the reset");
+        assert_eq!(h.line_held(until + MIN), None);
+        h.pass_episode(until + EPISODE_QUIET_MS - 1);
+        assert!(h.episode.is_some());
+        h.pass_episode(until + EPISODE_QUIET_MS);
+        assert!(h.episode.is_none());
+    }
+
+    #[test]
+    fn three_refused_lines_stop_the_lines_and_the_queue_goes_one_at_a_time() {
+        let mut h = Holds::default();
+        h.refusal("a", 0);
+        h.refusal("s1", MIN);
+        let mut now = 2 * MIN;
+        for n in 0..3 {
+            assert_eq!(h.line_held(now), None, "{n}");
+            h.line_went("s1", now);
+            assert!(
+                h.line_held(now + 29 * MIN)
+                    .unwrap()
+                    .contains("next continue")
+            );
+            h.refusal("s1", now + MIN);
+            now += 30 * MIN;
+        }
+        assert!(h.line_held(now).unwrap().contains("were refused"));
+        // The expect goes on as before.
+        assert_eq!(h.episode.as_ref().unwrap().expect_held("p", now), None);
+        h.pass_episode(now + EPISODE_QUIET_MS);
+        let now = now + EPISODE_QUIET_MS;
+        assert!(h.episode.is_none());
+        assert_eq!(h.line_held(now), None, "the first of the queue");
+        h.line_went("x", now);
+        assert!(h.line_held(now + 29_000).unwrap().contains("one at a time"));
+        assert_eq!(h.line_held(now + LINE_APART_MS), None);
     }
 }

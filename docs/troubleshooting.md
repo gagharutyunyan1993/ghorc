@@ -410,6 +410,9 @@ Every refusal is one stderr line `worker.cjs: <code>: <text>` and exit 2 (refuse
 - `unsupported`: The host (or its mode) has no such verb: `send` does not exist on a file-mode host (`read` prints the
   last message only), nor does `spawn` on `none`. Write a new brief and start a new worker, or use the Agent tool.
 - `remote`: File mode is refused in an SSH, container or Codespaces session. Use a full-mode host.
+- `held`: The ghorc service refused the start (`ghorc expect` answered `conflict`): a storm, a quarantine or the limit
+  episode; the text says which. No agent was started and the empty tab is closed. Wait for the time it names, or the
+  lead lifts it: `ghorc clear --storm <name>` or `ghorc clear --limit`.
 - `capacity`: `tabs.maxWorkers` or `capacity.agents` has no room: accept and close before opening.
 - `not-idle`: The worker is not `idle` or `done` after the 3 s settle, or its input box holds text. Wait for the
   background `wait`.

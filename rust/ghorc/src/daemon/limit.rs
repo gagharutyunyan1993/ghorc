@@ -424,8 +424,10 @@ pub(super) fn step<S: Store, E: Executor>(
         return would("type the continue line");
     }
     // A draft of the owner, or a menu nothing here knows.
-    if nudge::input_line(&text) != Some("") {
-        return waits("the input of the pane is not empty");
+    match nudge::read_input(io.herdr, pane) {
+        Ok(input) if input.as_deref() == Some("") => {}
+        Ok(_) => return waits("the input of the pane is not empty"),
+        Err(e) => return waits(e),
     }
     if let Err(e) = seen.idle() {
         return waits(e);
@@ -435,6 +437,11 @@ pub(super) fn step<S: Store, E: Executor>(
     if !screen_act() {
         return would("type the continue line");
     }
+    // A limit episode lets one line in 30 minutes through; the others wait at no cost.
+    let line_held = || lock().store.holds().ok()?.line_held(now_ms());
+    if let Some(why) = line_held() {
+        return waits(why);
+    }
     if !lock().limit_set(id, hit, |l| l.state = LimitState::Resuming) {
         return Done::default();
     }
@@ -443,6 +450,9 @@ pub(super) fn step<S: Store, E: Executor>(
         typed = true;
         let mut core = lock();
         if let Err(e) = core.nudged(now_ms(), id, n.count) {
+            (io.log)(&format!("nudge: {e}"));
+        }
+        if let Err(e) = core.edit_holds(|h| h.line_went(id, now_ms())) {
             (io.log)(&format!("nudge: {e}"));
         }
         if limit.source != ResetSource::Screen
@@ -636,6 +646,37 @@ mod tests {
         assert!(lead.row().info.nudged_at.is_some());
     }
 
+    #[test]
+    fn in_an_episode_one_continue_line_goes_in_thirty_minutes() {
+        let lead = Lead::new(EMPTY);
+        let holds = |change: &dyn Fn(&mut crate::daemon::holds::Holds)| {
+            let mut core = lead.core.lock().unwrap();
+            core.edit_holds(|h| change(h)).unwrap();
+        };
+        holds(&|h| {
+            h.refusal("a", now_ms());
+            h.refusal("b", now_ms());
+        });
+        lead.round();
+        lead.reset(EMPTY);
+        lead.round();
+        assert_eq!(lead.fake.typed().len(), 2, "{:?}", lead.fake.typed());
+        // Refused again: the session waits for a line once more.
+        {
+            let mut core = lead.core.lock().unwrap();
+            let mut row = core.store.session("s1").unwrap().unwrap();
+            row.limit.as_mut().unwrap().state = LimitState::Waiting;
+            core.store.atomic(|s| s.put_session(&row)).unwrap();
+        }
+        lead.round();
+        assert_eq!(lead.fake.typed().len(), 2, "{:?}", lead.fake.typed());
+        let logged = lead.logged.borrow().join("\n");
+        assert!(logged.contains("next continue line"), "{logged}");
+        holds(&|h| h.line_went("s1", now_ms() - 31 * MIN_MS));
+        lead.round();
+        assert_eq!(lead.fake.typed().len(), 4, "{:?}", lead.fake.typed());
+    }
+
     /// The limit the lead has read is the limit of the machine (section 4.12).
     #[test]
     fn the_limit_screen_is_the_limit_of_the_machine() {
@@ -688,6 +729,26 @@ mod tests {
             assert!(lead.fake.typed().is_empty(), "{screen}");
             assert_eq!(lead.limit().state, LimitState::Waiting);
         }
+    }
+
+    /// The grey prompt suggestion of Claude Code is not a draft.
+    #[test]
+    fn the_line_is_typed_over_a_suggestion() {
+        let lead = Lead::new(EMPTY);
+        lead.round();
+        lead.reset(nudge::tests::SUGGESTION);
+        lead.round();
+        assert!(!lead.fake.typed().is_empty());
+    }
+
+    #[test]
+    fn nothing_is_typed_over_pasted_text() {
+        let lead = Lead::new(EMPTY);
+        lead.round();
+        lead.reset(nudge::tests::PASTE);
+        lead.round();
+        assert!(lead.fake.typed().is_empty());
+        assert_eq!(lead.limit().state, LimitState::Waiting);
     }
 
     #[test]

@@ -71,6 +71,10 @@ pub struct CoreOptions {
     pub session_ms: u64,
     /// 0: no order runs (protocol 4.14).
     pub orders: u64,
+    /// The ladder of silent workers (protocol 4.15): 0 off, 1 events only, 2 nudges.
+    pub ladder: u64,
+    /// Nudges of one ladder before `ladder_exhausted`.
+    pub ladder_max: u64,
     /// Names of `LIMITS` given by a start flag: the saved value does not replace them.
     pub pinned: Vec<&'static str>,
 }
@@ -86,6 +90,8 @@ impl CoreOptions {
             "max_processes" => self.max_processes = value,
             "max_spawn_ms" => self.max_spawn_ms = value,
             "orders" => self.orders = value,
+            "ladder" => self.ladder = value,
+            "ladder_max" => self.ladder_max = value,
             _ => {}
         }
     }
@@ -109,6 +115,8 @@ impl Default for CoreOptions {
             idle_after_s: 600,
             session_ms: 0,
             orders: 1,
+            ladder: 1,
+            ladder_max: 8,
             pinned: Vec::new(),
         }
     }
@@ -122,6 +130,8 @@ pub(super) fn limit_range(name: &str, slots: u64, memory: u64) -> (u64, u64) {
         "max_processes" => (0, 1_000_000),
         "max_spawn_ms" => (0, super::host::PROBE_TIMEOUT.as_millis() as u64),
         "orders" => (0, 1),
+        "ladder" => (0, 2),
+        "ladder_max" => (1, 24),
         _ => (1, slots),
     }
 }
@@ -250,6 +260,8 @@ pub struct Core<S: Store, E: Executor> {
     pub(super) followups: BTreeMap<String, super::nudge::Followup>,
     /// Alert lines, by alert and session (`notice`); a restart forgets them.
     pub(super) notices: BTreeMap<(String, String), super::notice::Notice>,
+    /// Panes that hold a ladder line with its Enter missing, with the session (`ladder`).
+    pub(super) ladder_typed: BTreeMap<String, String>,
     /// Messages of the leads to the owner that the alarm command has not been started on.
     pub(super) outbox: Vec<Value>,
     /// What `set_screen` has set (`limit`, `dialog`).
@@ -335,6 +347,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             version_misses: 0,
             followups: BTreeMap::new(),
             notices: BTreeMap::new(),
+            ladder_typed: BTreeMap::new(),
             outbox: Vec::new(),
             screen: screen.unwrap_or_default(),
             expects: BTreeMap::new(),
@@ -401,13 +414,15 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 
     /// Everything that depends on the passage of time or on the machine: ends, expiry, leases of
-    /// dead wrappers (`advance`), then the queue (`schedule`: a slot, memory or a lease freed), then the watchers
-    /// (`watch_alerts`).
+    /// dead wrappers (`advance`), then the queue (`schedule`: a slot, memory or a lease freed), then the
+    /// limit episode and the empty starts, then the watchers (`watch_alerts`).
     /// The daemon calls it on every request and from its clock.
     pub fn tick(&mut self, now_ms: u64) -> Result<()> {
         self.clamp_holds(now_ms)?;
         let queued = self.advance_view(now_ms)?;
         self.schedule_at(now_ms, false, queued)?;
+        self.edit_holds(|h| h.pass_episode(now_ms))?;
+        self.watch_starts(now_ms)?;
         self.watch_alerts(now_ms)
     }
 

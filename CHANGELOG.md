@@ -1,5 +1,48 @@
 # Changelog
 
+## 2.1.0 - 2026-12-19
+
+### Added
+- Ladder of silent workers: a worker whose turn ended with no report is due a line 90 s after the `Stop`, then 3, 6, 12,
+  24, 48, 60 and 60 minutes apart, up to `ladder_max` (default 8). `ladder` 1 (default) only records `ladder_step`
+  events and logs "would type the line"; 2 types the line into the worker's pane; 0 is off. With `screen_act` 0 or an
+  unverified herdr, 2 acts as 1. A report, a turn of 10 minutes or a prompt of its own starts the count over; herdr
+  failing, a subscription limit, a limit episode or a quarantine freeze it. `status.sessions[].ladder`; with 2, alarm
+  `ladder_exhausted:<session_id>`.
+- Quarantine of a name: more than 5 starts in an hour (`expect`, or the first `session` of a worker that had none) refuse
+  its `expect` with `conflict` until the hour has room again; alarm `session_quarantined:<name>`. `ghorc clear --storm
+  NAME` lifts it.
+- Limit episode: a subscription limit (screen or guess), two sessions refused within 10 minutes or one refused again
+  opens it; one continue line and one `expect` in 30 minutes, no more lines after three refused ones, alarm
+  `limit_episode`, `status.episode`. A good turn of the session that got the continue line, `ghorc clear --limit` or 70
+  quiet minutes with no limit standing close it; then, for an hour, the waiting lines go one at a time.
+- Alarm `starts_idle:<project>`: 3 new workers in 30 minutes that took no work in 5 minutes (starts closer than 2
+  minutes count as one). The service only tells. It does not depend on herdr: an open breaker does not stop its count.
+- `session_quarantined` and `starts_idle` also go as one line into the panes of `lead-*` and `talk-*`.
+
+### Changed
+- While a limit episode is open, `expect` passes once in 30 minutes; a repeat for the same pane passes. So
+  `worker.cjs spawn` then holds a lead's start (`lead-*`) too: at most one fresh start in 30 minutes on the whole
+  machine.
+- `worker.cjs spawn` on herdr now holds a start that `ghorc expect` refuses with `conflict` (storm, quarantine, limit
+  episode): no agent is started, the empty tab is closed, the code is `held`. A dispatcher of a project's own has to do
+  the same. Any other error of `expect` lets the start go on.
+- With `ladder` 2 the `silent` report of a worker comes when the 4th step of its ladder is due (about 22 minutes; after
+  the last step if `ladder_max` is under 4), or when a line has not gone for 10 minutes, not 10 minutes after the
+  `Stop`.
+- The `SessionStart` hook, in both modes, appends `export PATH="<directory of ghorc>:$PATH"` to
+  `CLAUDE_ENV_FILE` once, so `ghorc report` works in the Bash commands of every session, without the plugin's `bin/`
+  on the PATH.
+
+### Fixed
+- The grey prompt suggestion of Claude Code in an empty input no longer counts as a draft: the service reads the input
+  with `--format ansi` and skips the dim tail. Since 2.0.11 it kept back the alarm lines to `lead-*` and `talk-*`, the
+  continue line after a limit and the ladder lines in a pane that showed a suggestion.
+
+### Rollback to 2.0.16
+- Safe: it skips the new fields of the `holds` and session records and the saved `ladder` limits, and reads the new alarm
+  kinds and the event `ladder_step` as `unknown`.
+
 ## 2.0.16 - 2026-12-19
 
 ### Added

@@ -17,6 +17,7 @@ mod fact;
 pub mod herdr;
 mod holds;
 pub mod host;
+mod ladder;
 pub mod limit;
 pub mod logs;
 pub mod notice;
@@ -27,6 +28,7 @@ pub mod real;
 pub mod report;
 pub mod screen;
 pub mod server;
+mod starts;
 pub mod store;
 pub mod store_memory;
 pub mod store_sqlite;
@@ -38,5 +40,7 @@ pub mod wake;
 mod core_tests;
 #[cfg(test)]
 mod holds_tests;
+#[cfg(test)]
+mod ladder_tests;
 #[cfg(test)]
 mod store_tests;

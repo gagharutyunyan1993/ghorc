@@ -51,6 +51,7 @@ fn hook(event: &str, input: Value, project: &Path, pipe: &str) -> String {
         .env("GHORC_TMP", project.join("tmp"))
         .env_remove("GHORC_RUN_ID")
         .env_remove("CLAUDE_PROJECT_DIR")
+        .env_remove("CLAUDE_ENV_FILE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -189,6 +190,7 @@ fn status_only_prints_nothing_and_tells_the_service() {
             .env("GHORC_TEST_GUARD_THROW", "1")
             .env_remove("GHORC_RUN_ID")
             .env_remove("CLAUDE_PROJECT_DIR")
+            .env_remove("CLAUDE_ENV_FILE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -252,6 +254,7 @@ fn processes_of(program: &str, args: &[&str], input: &str, project: &Path) -> u3
         .env("GHORC_TMP", project.join("tmp"))
         .env_remove("GHORC_RUN_ID")
         .env_remove("CLAUDE_PROJECT_DIR")
+        .env_remove("CLAUDE_ENV_FILE")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -308,6 +311,62 @@ fn a_hook_starts_no_process() {
             let args = [&["hook", event], flag].concat();
             let n = processes_of(GHORC, &args, &input.to_string(), &project);
             assert_eq!(n, 1, "{args:?} {input}");
+        }
+    }
+}
+
+/// The line lands in `CLAUDE_ENV_FILE` in both modes, with and without a config; stdout is the same.
+#[test]
+fn session_start_puts_the_directory_of_ghorc_on_the_path_of_bash() {
+    let bare = dir("env-bare");
+    let configured = dir("env-config");
+    std::fs::create_dir_all(configured.join(".claude")).unwrap();
+    std::fs::write(configured.join(".claude").join("ghorc.json"), "{}").unwrap();
+    let pipe = pipe_of("env-none");
+    let own = Path::new(GHORC).parent().unwrap().to_str().unwrap();
+    let (drive, rest) = own.split_once(':').unwrap();
+    let line = format!(
+        "export PATH=\"/{}{}:$PATH\"",
+        drive.to_lowercase(),
+        rest.replace('\\', "/")
+    );
+    let run = |project: &Path, event: &str, flag: &[&str], file: Option<&Path>| {
+        let mut command = Command::new(GHORC);
+        command
+            .args(["hook", event])
+            .args(flag)
+            .current_dir(project)
+            .env("GHORC_PIPE", &pipe)
+            .env("GHORC_TMP", project.join("tmp"))
+            .env_remove("GHORC_RUN_ID")
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .env_remove("CLAUDE_ENV_FILE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(file) = file {
+            command.env("CLAUDE_ENV_FILE", file);
+        }
+        let mut child = command.spawn().expect("spawn hook");
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(br#"{"session_id":"s1"}"#).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for project in [&bare, &configured] {
+        for flag in [&[][..], &["--status-only"]] {
+            let file = project.join("claude-env.sh");
+            std::fs::write(&file, "export A=1\n").unwrap();
+            let read = || std::fs::read_to_string(&file).unwrap();
+            let plain = run(project, "SessionStart", flag, None);
+            run(project, "Stop", flag, Some(&file));
+            assert_eq!(read(), "export A=1\n", "{flag:?}");
+            for _ in 0..2 {
+                assert_eq!(run(project, "SessionStart", flag, Some(&file)), plain);
+                assert_eq!(read(), format!("export A=1\n{line}\n"), "{flag:?}");
+            }
         }
     }
 }

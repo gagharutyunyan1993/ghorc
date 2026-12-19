@@ -56,6 +56,7 @@ reports [--take] | wake done --outcome silent|digest|tell|act --reason R (the pa
 caller; else --pane, --session ID or --project P)\n\
 also: config [set NAME VALUE ...] | screen classify FILE | install uninstall doctor update\n\
 config set orders 0: no order runs\n\
+config set ladder 0|1|2: the ladder of silent workers: off, events only (default), lines in their panes\n\
 config set screen_act 0: the service types nothing into any pane (limit and dialog screens, /clear, alert lines)";
 
 struct Invocation {

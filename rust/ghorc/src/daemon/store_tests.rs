@@ -538,6 +538,7 @@ fn documents<S: Store>(make: Make<S>) {
         last_seen: rfc3339(2),
         nudged_at: None,
         limit: None,
+        ladder: None,
     };
     let row = SessionRow {
         info,
@@ -551,6 +552,8 @@ fn documents<S: Store>(make: Make<S>) {
         done_ms: None,
         terminal: None,
         lost: false,
+        ladder: None,
+        idle_since_ms: None,
     };
     s.atomic(|s| s.put_session(&row)).unwrap();
     assert_eq!(s.session("s1").unwrap().unwrap().last_ms, 2);

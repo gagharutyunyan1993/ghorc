@@ -126,7 +126,19 @@ function spawn(ctx, spec) {
   }
   const ref = refOf(pane, tab, spec.name);
   // The caller's word before claude runs: who names the pane later is too late for a dialog that stops `agent start`.
-  if (typeof spec.beforeStart === 'function') spec.beforeStart(pane);
+  // A caller that throws holds the start: the empty tab made for it goes too.
+  try {
+    if (typeof spec.beforeStart === 'function') spec.beforeStart(pane);
+  } catch (e) {
+    if (tab) {
+      try {
+        run(ctx, ['tab', 'close', tab]);
+      } catch {
+        /* the empty tab is the owner's to close */
+      }
+    }
+    throw e;
+  }
   const start = run(ctx, ['agent', 'start', spec.name, '--kind', 'claude', '--pane', pane, '--', ...claudeArgs(spec.argv)], { timeoutMs: c.TIMING.hostSpawnMs });
   try {
     check(start, 'herdr agent start');

@@ -268,6 +268,41 @@ pub struct SessionRow {
     /// The watch pass has taken it for lost, and said so in an event.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lost: bool,
+    /// The ladder of a silent worker (`ladder`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ladder: Option<LadderRow>,
+    /// A new worker session that has had no prompt, no work and no report yet: since when its
+    /// 5 minutes run (`starts`). Gone once it takes work, or once it is counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_since_ms: Option<u64>,
+}
+
+/// The ladder of one turn that ended with no report (section 4.15).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LadderRow {
+    /// The `Stop` it started from.
+    pub since_ms: u64,
+    /// Steps taken.
+    pub step: u32,
+    /// The lines typed among them.
+    pub lines: u32,
+    /// When the last step was taken.
+    pub last_ms: Option<u64>,
+    /// When a line was last tried: a prompt soon after it is its echo.
+    pub tried_ms: Option<u64>,
+    /// When the next one is due.
+    pub due_ms: u64,
+    pub escalated: bool,
+    pub exhausted: bool,
+    /// The turn it belongs to.
+    pub prompt_ms: Option<u64>,
+    /// The worker has reported in the turn: no step.
+    pub closed: bool,
+    /// The steps stand: herdr fails, a limit or a quarantine.
+    pub frozen: bool,
+    /// The last step typed nothing (mode 1).
+    pub would: bool,
 }
 
 /// One report of a worker (section 4.10). `id` grows with arrival.
