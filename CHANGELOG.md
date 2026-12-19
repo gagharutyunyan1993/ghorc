@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.4.0
+## 2.4.0 - 2026-12-20
 
 ### Added
 - The stage engine acts (protocol 4.16, engine guide 12). With limit `flow` 2, project mode `act` and item driver
