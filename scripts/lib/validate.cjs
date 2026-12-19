@@ -148,9 +148,10 @@ function checkGit(c, problems) {
   });
 }
 
-// ciRetry: freeRetries 0..100 and hardCap 1..100 (whole numbers), freeRetries <= hardCap, windowHours above 0 and at most 720.
+// ciRetry: freeRetries 0..100 and hardCap 1..100 (whole numbers), freeRetries <= hardCap, windowHours above 0 and at most 720,
+// infraMax 0..6.
 function checkCiRetry(c, problems) {
-  const range = { freeRetries: [0, 100], hardCap: [1, 100] };
+  const range = { freeRetries: [0, 100], hardCap: [1, 100], infraMax: [0, 6] };
   for (const [k, [lo, hi]] of Object.entries(range)) {
     const v = c[k];
     if (typeof v !== 'number') continue;

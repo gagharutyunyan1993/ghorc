@@ -2,8 +2,10 @@
 // PreToolUse(Bash|PowerShell and MCP retry tools): a CI job is not restarted blindly. Opt-in: ciRetry.enabled (default false).
 // Every allowed restart is one line in <project root>/.claude/ghorc-out/ci-retry-ledger.jsonl. Within ciRetry.windowHours the
 // first ciRetry.freeRetries restarts pass; after that a restart needs a fresh reason file (written within 30 minutes and
-// after the last restart); from ciRetry.hardCap restarts every restart is denied. The ledger is a plain file: nothing
-// protects it from being edited or deleted (docs/hooks.md).
+// after the last restart); from ciRetry.hardCap restarts every restart is denied. A restart of a failed runner or other
+// CI infrastructure (an `infra:` line in the reason file, see infraTarget/infraSignature) is not counted, once per id and at
+// most ciRetry.infraMax per window. The ledger is a plain file: nothing protects it from being edited or deleted
+// (docs/hooks.md).
 const fs = require('node:fs');
 const path = require('node:path');
 const { deny, run } = require('./lib/hook-io.cjs');
@@ -14,7 +16,24 @@ const { projectRoot } = require('./lib/root.cjs');
 const LEDGER_REL = path.join('.claude', 'ghorc-out', 'ci-retry-ledger.jsonl');
 const REASON_REL = path.join('.claude', 'ghorc-out', 'ci-retry-reason.md');
 const REASON_FRESH_MS = 30 * 60 * 1000;
-const DEFAULTS = { freeRetries: 1, hardCap: 3, windowHours: 24 };
+const INFRA_CEILING = 6; // ciRetry.infraMax may lower it, never raise it
+const DEFAULTS = { freeRetries: 1, hardCap: 3, windowHours: 24, infraMax: INFRA_CEILING };
+// GitLab failure_reason words of an infrastructure failure; script_failure is a code failure and never one of them.
+const INFRA_REASONS = new Set([
+  'runner_system_failure',
+  'scheduler_failure',
+  'stuck_or_timeout_failure',
+  'api_failure',
+  'data_integrity_failure',
+  'runner_unsupported',
+]);
+// job log lines of a broken runner: a quoted line counts when it holds every part of one entry
+const INFRA_LOG = [
+  ['cannot connect to the docker daemon'],
+  ['error during connect'],
+  ['docker_engine: the system cannot find the file specified'],
+  ['failed to remove', 'invalid argument'],
+];
 
 if (process.argv.includes('--help')) {
   console.log(
@@ -26,7 +45,14 @@ if (process.argv.includes('--help')) {
       'the first ciRetry.freeRetries (1) restarts are allowed; after that a restart is allowed only when ' +
       '<project root>/.claude/ghorc-out/ci-retry-reason.md was written within the last 30 minutes and after the last restart ' +
       '(what failed, the error signature, why a retry and not a fix); from ciRetry.hardCap (3) restarts every restart is denied ' +
-      '(report to the owner). The ledger is not protected from edits. Every deny is appended to <tmp>/ghorc-<user>/denials.log. ' +
+      '(report to the owner). ' +
+      'A restart of an infrastructure failure is not counted: the fresh reason file has a line `infra: <signature> job <id>` or ' +
+      '`infra: <signature> pipeline <id>` with the id the command restarts, where the signature is a GitLab failure_reason (' +
+      [...INFRA_REASONS].join(', ') +
+      ') or a quoted log line with ' +
+      INFRA_LOG.map((parts) => `"${parts.join('" and "')}"`).join(', or ') +
+      '; once per id, at most ciRetry.infraMax (6, never more) per window, and the restart must be the only command on the line. ' +
+      'The ledger is not protected from edits. Every deny is appended to <tmp>/ghorc-<user>/denials.log. ' +
       'Any internal error allows the call.',
   );
   process.exit(0);
@@ -63,10 +89,11 @@ function limits(cfg) {
     freeRetries: whole(c.freeRetries, DEFAULTS.freeRetries, 0),
     hardCap: whole(c.hardCap, DEFAULTS.hardCap, 1),
     windowHours: hours,
+    infraMax: Math.min(whole(c.infraMax, DEFAULTS.infraMax, 0), INFRA_CEILING),
   };
 }
 
-// Timestamps (ms) of the ledger lines inside the window, oldest first; an unreadable ledger or line counts as none.
+// The ledger lines inside the window, oldest first: {t (ms), infra, id}. An unreadable ledger or line counts as none.
 function recent(file, since) {
   let text = '';
   try {
@@ -78,22 +105,117 @@ function recent(file, since) {
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
     try {
-      const t = Date.parse(JSON.parse(line).ts);
-      if (Number.isFinite(t) && t > since) out.push(t);
+      const o = JSON.parse(line);
+      const t = Date.parse(o.ts);
+      if (Number.isFinite(t) && t > since) out.push({ t, infra: o.infra === true, id: o.id === undefined ? null : String(o.id) });
     } catch {
       /* a broken line is skipped */
     }
   }
-  return out.sort((a, b) => a - b);
+  return out.sort((a, b) => a.t - b.t);
 }
 
-function record(file, input, reason) {
+const digits = (v) => (/^\d+$/.test(String(v)) ? String(v) : null);
+
+// The words of a command line that is nothing but one restart, or null. A leading `cd <dir> &&`, a trailing 2>&1 and a
+// pipe into head/tail/cat are dropped; any other chain, pipe, redirection or substitution means "not one restart".
+function soleWords(command) {
+  const s = String(command)
+    .trim()
+    .replace(/^cd\s+(?:"[^"$`]*"|'[^']*'|[^\s;&|<>()$`"']+)\s*(?:&&|;)\s*/, '')
+    .replace(/\s*\|\s*(?:head|tail|cat)(?:\s+-[\w]+|\s+\d+)*$/, '')
+    .replace(/\s+2>&1$/, '');
+  if (/[;&|<>(){}$`\r\n#]/.test(s)) return null;
+  return s.split(/\s+/).map((w) => w.replace(/^(["'])(.*)\1$/, '$2'));
+}
+
+// The words after the verb as {ids, job}: ids are the positional words, job is the value of -j/--job. null when a word
+// is not understood.
+function verbArgs(words) {
+  const ids = [];
+  let job = null;
+  for (let i = 0; i < words.length; i++) {
+    const [flag, inline] = words[i].split(/=(.*)/s);
+    if (/^(?:-R|--repo|-b|--branch)$/.test(flag)) {
+      if (inline === undefined) i++;
+    } else if (/^(?:-j|--job)$/.test(flag)) {
+      job = inline === undefined ? words[++i] : inline;
+    } else if (/^(?:-d|--debug|--failed)$/.test(flag)) {
+      continue;
+    } else if (flag.startsWith('-')) {
+      return null;
+    } else {
+      ids.push(words[i]);
+    }
+  }
+  return { ids, job };
+}
+
+// {target: 'job'|'pipeline', id} of the one thing a call restarts, or null (no id, or more than one restart): a null call
+// is never an infrastructure restart. A GitHub run counts as a pipeline.
+function infraTarget(input) {
+  const of = (target, v) => (digits(v) === null ? null : { target, id: digits(v) });
+  const name = String(input.tool_name || '');
+  const args = input.tool_input || {};
+  if (name !== 'Bash' && name !== 'PowerShell') return /job/i.test(name) ? of('job', args.job_id) : of('pipeline', args.pipeline_id);
+  const words = soleWords(args.command);
+  if (!words) return null;
+  const program = /^(?:\S*[\\/])?(glab|gh)(?:\.exe)?$/i.exec(words[0]);
+  if (!program) return null;
+  const rest = words.slice(1);
+  if (rest.includes('api')) {
+    const hits = rest.map((w) => /(?:^|\/)(pipelines|jobs|runs)\/(\d+)\/(?:retry|play|rerun|rerun-failed-jobs)(?:\?\S*)?$/i.exec(w)).filter(Boolean);
+    return hits.length === 1 ? of(hits[0][1].toLowerCase() === 'jobs' ? 'job' : 'pipeline', hits[0][2]) : null;
+  }
+  const gh = program[1].toLowerCase() === 'gh';
+  const verb = rest.findIndex((w) => w === (gh ? 'rerun' : 'retry'));
+  if (verb < 1 || !(gh ? /^run$/ : /^(?:ci|pipe|pipeline)$/).test(rest.slice(0, verb).filter((w) => /^(?:run|ci|pipe|pipeline)$/.test(w)).join())) return null;
+  const a = verbArgs(rest.slice(verb + 1));
+  if (!a || a.ids.length > 1) return null;
+  if (a.job !== null) return gh ? of('job', a.job) : null;
+  return a.ids.length ? of(gh ? 'pipeline' : 'job', a.ids[0]) : null;
+}
+
+// The accepted signature of the reason file's `infra:` line for this target, or null.
+function infraSignature(text, target) {
+  for (const line of String(text).split(/\r?\n/)) {
+    const m = /^\s*infra:\s*(.+?)\s+(job|pipeline)\s+#?(\d+)\s*$/i.exec(line);
+    if (!m || m[2].toLowerCase() !== target.target || m[3] !== target.id) continue;
+    const signature = m[1].replace(/^(["'`])(.*)\1$/, '$2').trim();
+    const low = signature.toLowerCase();
+    if (low.includes('script_failure')) continue;
+    if (INFRA_REASONS.has(low) || INFRA_LOG.some((parts) => parts.every((p) => low.includes(p)))) return signature;
+  }
+  return null;
+}
+
+// The ledger fields of an infrastructure restart that is not counted, or null when the call is judged as any other.
+function infraExempt(input, entries, reasonFile, now, infraMax) {
+  const used = entries.filter((e) => e.infra);
+  if (used.length >= infraMax) return null;
+  const m = mtime(reasonFile);
+  // one note may name several ids: only a counted restart makes it stale, an infra line does not
+  const counted = entries.filter((e) => !e.infra);
+  const last = counted.length ? counted[counted.length - 1].t : 0;
+  if (m === null || m < now - REASON_FRESH_MS || m <= last) return null;
+  const target = infraTarget(input);
+  if (!target || used.some((e) => e.id === target.id)) return null;
+  let signature = null;
+  try {
+    signature = infraSignature(fs.readFileSync(reasonFile, 'utf8'), target);
+  } catch {
+    return null; // an unreadable note proves nothing
+  }
+  return signature === null ? null : { infra: true, kind: 'infra', signature: signature.slice(0, 200), target: target.target, id: target.id };
+}
+
+function record(file, input, reason, infra) {
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const command = input.tool_input && typeof input.tool_input.command === 'string' ? input.tool_input.command : input.tool_name;
     const line = { ts: new Date().toISOString(), command: String(command).replace(/\s+/g, ' ').slice(0, 300), session: input.session_id || null, tool: input.tool_name };
     if (reason) line.reason = true;
-    fs.appendFileSync(file, JSON.stringify(line) + '\n');
+    fs.appendFileSync(file, JSON.stringify({ ...line, ...(infra || {}) }) + '\n');
   } catch {
     /* fail open: the restart is allowed even when it cannot be recorded */
   }
@@ -120,21 +242,30 @@ if (require.main === module) {
     const reasonFile = path.join(root, REASON_REL);
     const now = Date.now();
     const windowMs = lim.windowHours * 3600 * 1000;
-    const times = recent(ledger, now - windowMs);
+    const entries = recent(ledger, now - windowMs);
+    const infra = infraExempt(input, entries, reasonFile, now, lim.infraMax);
+    if (infra) return record(ledger, input, true, infra);
+
+    const times = entries.filter((e) => !e.infra).map((e) => e.t);
     const n = times.length;
     const head = `ci-retry-guard: ${n} CI restart(s) in the last ${lim.windowHours} h (free ${lim.freeRetries}, hard cap ${lim.hardCap}).`;
+    const exception =
+      `Exception, not counted: a failed runner or other CI infrastructure. In a fresh ${reasonFile} (at most 30 minutes old, ` +
+      `written after the last counted restart) put one line "infra: <signature> job <id>" (or "pipeline <id>") per restart, ` +
+      `then restart each id alone, as the only command; each id once, at most ${lim.infraMax} per window. The signature is a ` +
+      `failure_reason (${[...INFRA_REASONS].join(', ')}) or the quoted log line of a broken runner, never script_failure.`;
 
     if (n >= lim.hardCap) {
       const frees = new Date(times[n - lim.hardCap] + windowMs).toISOString();
       return deny(
         `${head} The hard cap is reached: do not restart again. Report to the owner what failed and the error signature, and fix ` +
-          `the cause instead. The window frees a restart at ${frees}.`,
+          `the cause instead. The window frees a restart at ${frees}. ${exception}`,
       );
     }
     if (n < lim.freeRetries) return record(ledger, input, false);
 
     const m = mtime(reasonFile);
-    const last = n ? times[n - 1] : 0;
+    const last = entries.length ? entries[entries.length - 1].t : 0;
     if (m !== null && m >= now - REASON_FRESH_MS && m > last) return record(ledger, input, true);
     return deny(
       `${head} Another restart needs a reason first: write ${reasonFile} with what failed, the error signature (the failing ` +
@@ -144,4 +275,4 @@ if (require.main === module) {
   }, 'ci-retry-guard');
 }
 
-module.exports = { isRestart, limits, recent };
+module.exports = { isRestart, limits, recent, infraTarget, infraSignature };

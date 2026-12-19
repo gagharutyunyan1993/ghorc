@@ -688,10 +688,28 @@ before or after `ci`), `gh run rerun`, `gh workflow run`, `glab api` / `gh api` 
 command with `--help` or `-h` right after the verb is not counted (further on it may be an option value). Segments are cut like for the heavy-check guard (`cd app && glab ci retry 1`
 counts); one command line with several restarts counts once.
 
+**Infrastructure failures are not counted.** A restart passes and is recorded with `infra: true` (also `kind: "infra"`,
+the `signature`, the `target` and the `id`), outside `n`, even at the hard cap, when all of this holds:
+- the reason file is fresh (modified within the last 30 minutes and after the last counted restart) and has one line
+  `infra: <signature> job <id>` or `infra: <signature> pipeline <id>` per restart, so one note covers several; each id
+  is exempt once, at most `ciRetry.infraMax` per window;
+- the signature is a GitLab `failure_reason` (`runner_system_failure`, `scheduler_failure`, `stuck_or_timeout_failure`,
+  `api_failure`, `data_integrity_failure`, `runner_unsupported`) or a quoted job log line holding
+  `Cannot connect to the Docker daemon`, `error during connect`,
+  `docker_engine: The system cannot find the file specified`, or both `failed to remove` and `Invalid argument`.
+  `script_failure` is never one;
+- the id is the one the call restarts: `glab ci retry <job id>`, `glab api` / `gh api` `.../jobs|pipelines|runs/<id>/...`,
+  `gh run rerun <run id>` (noted as `pipeline`) or `--job <id>`, the MCP `job_id` (tools with `job` in the name) or
+  `pipeline_id`. The restart must be the only command on the line (a leading `cd <dir> &&`, a trailing `2>&1` and a pipe
+  into `head`, `tail` or `cat` are allowed);
+- no infra line for this id is in the window, and fewer than `ciRetry.infraMax` (6) infra lines are.
+Otherwise the restart is judged as any other. The signature is the session's word: the guard does not ask GitLab or
+GitHub what failed.
+
 **What it does.** Every allowed restart appends one line `{ts, command, session, tool}` (plus `reason: true` when a
 reason file let it through) to `<project root>/.claude/ghorc-out/ci-retry-ledger.jsonl`. The project root is the main
 repository root (`CLAUDE_PROJECT_DIR`, else the parent of the git common dir), so worktrees, the lead and its workers
-share one ledger. With `n` = ledger lines in the last `ciRetry.windowHours` (24):
+share one ledger. With `n` = ledger lines without `infra` in the last `ciRetry.windowHours` (24):
 - `n < freeRetries` (1): allowed and recorded;
 - `freeRetries <= n < hardCap` (3): allowed and recorded only when `<project root>/.claude/ghorc-out/ci-retry-reason.md`
   was modified within the last 30 minutes and after the last recorded restart (so each extra restart needs a new

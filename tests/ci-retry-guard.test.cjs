@@ -42,7 +42,7 @@ test('silent without .claude/ghorc.json and off by default; nothing is written',
     assert.equal(fs.existsSync(ledgerOf(cwd)), false);
   }
   const d = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'scripts', 'lib', 'defaults.json'), 'utf8')).ciRetry;
-  assert.deepEqual(d, { enabled: false, freeRetries: 1, hardCap: 3, windowHours: 24 });
+  assert.deepEqual(d, { enabled: false, freeRetries: 1, hardCap: 3, windowHours: 24, infraMax: 6 });
 });
 
 test('the free restart is allowed and recorded; the next one is denied without a reason file', () => {
@@ -169,4 +169,115 @@ test('help only right after the verb: a --help further on is a value or a file n
   const first = guard(bash(cwd, 'glab ci retry 123 > --help'));
   assert.ok(!isDeny(first), 'the free retry is used and recorded');
   assert.ok(isDeny(guard(bash(cwd, 'gh run rerun 77 --job --help'))), 'the second restart is counted, --help is the --job value');
+});
+
+// Writes the reason file with infra lines, restarts, and tells whether the call passed; the file is rewritten each time.
+const restart = (cwd, input, ...notes) => {
+  fs.mkdirSync(path.dirname(reasonOf(cwd)), { recursive: true });
+  fs.writeFileSync(reasonOf(cwd), notes.join('\n') + '\n');
+  return !isDeny(guard(input));
+};
+const counted = (cwd) => lines(cwd).filter((l) => l.infra !== true).length;
+const infra = (cwd) => lines(cwd).filter((l) => l.infra === true);
+const note = (id, kind = 'job', signature = 'runner_system_failure') => `infra: ${signature} ${kind} ${id}`;
+const tool = (cwd, tool_name, tool_input) => ({ hook_event_name: 'PreToolUse', session_id: sid(), cwd, tool_name, tool_input });
+
+test('19:25: three jobs of a broken runner, each restarted once with an infra note, are not counted even at the cap', () => {
+  const cwd = tmpProject(ON);
+  writeLedger(cwd, [3, 2, 1]);
+  for (const id of [11, 12, 13]) assert.equal(restart(cwd, bash(cwd, `glab ci retry ${id}`), note(id)), true, String(id));
+  assert.equal(counted(cwd), 3);
+  assert.deepEqual(infra(cwd).map((l) => [l.id, l.signature, l.target, l.kind]), [11, 12, 13].map((id) => [String(id), 'runner_system_failure', 'job', 'infra']));
+  const r = guard(bash(cwd, 'glab ci retry 14'));
+  assert.match(reason(r), /hard cap/);
+  assert.match(reason(r), /infra: <signature> job <id>/);
+  assert.match(reason(r), /written after the last counted restart/);
+  assert.match(reason(r), /each id once, at most 6 per window/);
+});
+
+test('the same job a second time, a script_failure note and a note naming another id are counted as before', () => {
+  const cwd = tmpProject(ON);
+  writeLedger(cwd, [3, 2, 1]);
+  assert.equal(restart(cwd, bash(cwd, 'glab ci retry 21'), note(21)), true);
+  assert.equal(restart(cwd, bash(cwd, 'glab ci retry 21'), note(21)), false);
+  assert.equal(restart(cwd, bash(cwd, 'glab ci retry 22'), note(22, 'job', 'script_failure')), false);
+  assert.equal(restart(cwd, bash(cwd, 'glab ci retry 23'), note(24)), false);
+  assert.equal(restart(cwd, bash(cwd, 'glab ci retry 23'), note(23, 'pipeline')), false);
+  assert.equal(restart(cwd, bash(cwd, 'glab ci retry 23'), note(23, 'job', 'it is flaky')), false);
+  assert.equal(lines(cwd).length, 4);
+});
+
+test('the 7th infra restart is counted; infraMax lowers the limit and cannot raise it', () => {
+  const cwd = tmpProject(ON);
+  for (let id = 1; id <= 6; id++) assert.equal(restart(cwd, bash(cwd, `glab ci retry ${id}`), note(id)), true);
+  assert.equal(counted(cwd), 0);
+  assert.equal(restart(cwd, bash(cwd, 'glab ci retry 7'), note(7)), true); // the free restart
+  assert.equal(counted(cwd), 1);
+  assert.equal(infra(cwd).length, 6);
+  const low = tmpProject({ ciRetry: { enabled: true, infraMax: 1 } });
+  assert.equal(restart(low, bash(low, 'glab ci retry 1'), note(1)), true);
+  assert.equal(restart(low, bash(low, 'glab ci retry 2'), note(2)), true);
+  assert.equal(counted(low), 1);
+  const { limits } = require('../scripts/ci-retry-guard.cjs');
+  assert.equal(limits({ ciRetry: { infraMax: 50 } }).infraMax, 6);
+  assert.equal(limits({ ciRetry: { infraMax: 0 } }).infraMax, 0);
+  const validate = require('../scripts/lib/validate.cjs');
+  assert.match(validate.check(tmpProject({ ciRetry: { infraMax: 7 } })).fatal.join('\n'), /ciRetry\.infraMax/);
+});
+
+test('a stale or already used note does not make a restart uncounted', () => {
+  const cwd = tmpProject(ON);
+  writeLedger(cwd, [3, 2, 1]);
+  fs.writeFileSync(reasonOf(cwd), `${note(1)}\n${note(2)}\n`);
+  const old = new Date(Date.now() - 45 * 60000);
+  fs.utimesSync(reasonOf(cwd), old, old);
+  assert.equal(isDeny(guard(bash(cwd, 'glab ci retry 1'))), true);
+  fs.utimesSync(reasonOf(cwd), new Date(), new Date());
+  assert.equal(isDeny(guard(bash(cwd, 'glab ci retry 1'))), false);
+  writeLedger(cwd, [3, 2, 0]);
+  const before = new Date(Date.now() - 60000);
+  fs.utimesSync(reasonOf(cwd), before, before);
+  assert.equal(isDeny(guard(bash(cwd, 'glab ci retry 2'))), true, 'written before the last counted restart');
+});
+
+test('one note with three infra lines covers three restarts at the cap, each id once', () => {
+  const cwd = tmpProject(ON);
+  writeLedger(cwd, [3, 2, 1]);
+  fs.writeFileSync(reasonOf(cwd), [11, 12, 13].map((id) => note(id)).join('\n') + '\n');
+  for (const id of [11, 12, 13]) assert.equal(isDeny(guard(bash(cwd, `glab ci retry ${id}`))), false, String(id));
+  assert.equal(isDeny(guard(bash(cwd, 'glab ci retry 14'))), true, 'not in the note');
+  assert.equal(isDeny(guard(bash(cwd, 'glab ci retry 11'))), true, 'already exempted');
+  assert.equal(infra(cwd).length, 3);
+  assert.equal(counted(cwd), 3);
+  const free = tmpProject(ON);
+  assert.equal(restart(free, bash(free, 'glab ci retry 11'), note(11)), true);
+  assert.equal(isDeny(guard(bash(free, 'glab ci retry 11'))), false, 'the free restart');
+  assert.equal(infra(free).length, 1);
+  assert.equal(counted(free), 1);
+});
+
+test('pipeline retry by API, gh rerun and MCP tools take the id they restart', () => {
+  const cwd = tmpProject(ON);
+  writeLedger(cwd, [3, 2, 1]);
+  const log = 'infra: "ERROR: Cannot connect to the Docker daemon at npipe" pipeline 31';
+  assert.equal(restart(cwd, bash(cwd, 'glab api -X POST projects/1/pipelines/31/retry'), log), true);
+  assert.equal(restart(cwd, bash(cwd, 'glab api -X POST projects/1/pipelines/31/retry'), log), false);
+  assert.equal(restart(cwd, bash(cwd, 'gh run rerun 32 --failed', 'PowerShell'), note(32, 'pipeline')), true);
+  assert.equal(restart(cwd, tool(cwd, 'mcp__gitlab__retry_pipeline_job', { project_id: '1', job_id: '33' }), note(33)), true);
+  assert.equal(restart(cwd, tool(cwd, 'mcp__gitlab__retry_pipeline', { project_id: '1', pipeline_id: 34 }), note(34, 'pipeline', 'failed to remove x: Invalid argument')), true);
+  assert.equal(restart(cwd, tool(cwd, 'mcp__gitlab__retry_pipeline', { project_id: '1', pipeline_id: 35, job_id: 36 }), note(36)), false);
+  assert.equal(counted(cwd), 3);
+  assert.equal(infra(cwd).length, 4);
+});
+
+test('infraTarget: one restart alone has an id; chains, loops and unknown forms have none', () => {
+  const { infraTarget } = require('../scripts/ci-retry-guard.cjs');
+  const of = (command) => infraTarget({ tool_name: 'Bash', tool_input: { command } });
+  const job = { target: 'job', id: '5' };
+  for (const c of ['glab ci retry 5', 'glab -R grp/proj ci retry 5', 'glab.exe pipeline retry 5 --repo=g/p', 'cd app && glab ci retry 5 2>&1 | tail -n 5', 'glab api --method POST "projects/g%2Fp/jobs/5/play"', 'gh run rerun --job 5']) {
+    assert.deepEqual(of(c), job, c);
+  }
+  for (const c of ['glab ci retry 5 && glab ci retry 6', 'glab ci retry 5; glab ci retry 5', 'glab ci retry 5\nglab ci retry 6', 'for i in 1 2; do glab ci retry 5; done', 'glab ci retry $(cat id)', 'glab ci retry build', 'glab ci retry', 'glab ci retry 5 6', 'glab ci run', 'glab ci trigger 5', 'gh workflow run 5', 'bash -c "glab ci retry 5"']) {
+    assert.equal(of(c), null, c);
+  }
 });
