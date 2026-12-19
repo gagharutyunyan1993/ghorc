@@ -11,7 +11,7 @@ use serde_json::Value;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use super::core::{Core, Executor};
-use super::holds::UNKNOWN;
+use super::holds::{UNKNOWN, VersionAsk};
 use super::store::Store;
 
 /// One call of herdr.
@@ -130,6 +130,15 @@ pub fn check_version<S: Store, E: Executor>(
     log: &dyn Fn(&str),
 ) {
     let done = herdr.call(&["--version"]);
+    keep_version(core, done, log);
+}
+
+/// What `herdr --version` came to, kept in the core.
+fn keep_version<S: Store, E: Executor>(
+    core: &Mutex<Core<S, E>>,
+    done: Result<String, String>,
+    log: &dyn Fn(&str),
+) {
     let version = match &done {
         Ok(answer) => Some(version_of(answer).unwrap_or_else(|| UNKNOWN.to_string())),
         Err(e) => {
@@ -145,7 +154,8 @@ pub fn check_version<S: Store, E: Executor>(
     }
 }
 
-/// `check_version` when it is due: at the start of the service and every 10 minutes.
+/// `check_version` when it is due (`Core::version_due`). As the probe of an open breaker, the
+/// answer also closes it or puts the next probe off.
 pub fn version_pass<S: Store, E: Executor>(
     core: &Mutex<Core<S, E>>,
     herdr: &dyn Herdr,
@@ -156,8 +166,21 @@ pub fn version_pass<S: Store, E: Executor>(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .version_due(now);
-    if due {
-        check_version(core, herdr, log);
+    match due {
+        None => {}
+        Some(VersionAsk::Plain) => check_version(core, herdr, log),
+        Some(VersionAsk::Probe) => {
+            let done = herdr.call(&["--version"]);
+            let failed = done.as_ref().err().map(|e| classify(e)) == Some(Trouble::Link);
+            let called = core
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .herdr_called(now, failed, None);
+            if let Err(e) = called {
+                log(&format!("herdr: {e}"));
+            }
+            keep_version(core, done, log);
+        }
     }
 }
 

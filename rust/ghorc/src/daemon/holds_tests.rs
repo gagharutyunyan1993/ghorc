@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::core::*;
 use super::herdr::{self, Guarded, Herdr};
+use super::holds;
 use super::nudge::tests::Idle;
 use super::react::tests::Starts;
 use super::report::tests::{MIN, T0, core, report, session};
@@ -509,7 +510,7 @@ fn a_breaker_open_for_two_minutes_rings_once() {
 }
 
 #[test]
-fn the_version_is_asked_every_ten_minutes_and_not_while_the_breaker_is_open() {
+fn the_version_is_asked_every_ten_minutes_and_not_right_after_the_breaker_opens() {
     let core = Mutex::new(memory());
     let herdr = Says::new(Ok("herdr 0.9.5"));
     let pass = |now: u64| herdr::version_pass(&core, &herdr, now, &|_| {});
@@ -524,8 +525,57 @@ fn the_version_is_asked_every_ten_minutes_and_not_while_the_breaker_is_open() {
         let mut c = core.lock().unwrap();
         c.herdr_called(T0 + 10 * MIN, true, None).unwrap();
     }
-    pass(T0 + HOUR);
+    pass(T0 + 10 * MIN + 15 * SEC);
     assert_eq!(herdr.calls.get(), 2);
+}
+
+#[test]
+fn an_open_breaker_with_nothing_to_call_is_closed_by_the_version() {
+    let herdr = Says::new(Err(LATE));
+    guarded!(core, herdr, now, call);
+    let pass = |now: u64| herdr::version_pass(&core, &herdr, now, &|_| {});
+    for _ in 0..3 {
+        let _ = call();
+    }
+    // A probe of the passes goes first: nothing while one may still come.
+    let due = T0 + 15 * SEC + holds::QUIET_MS;
+    core.lock().unwrap().version_asked = Some(T0);
+    pass(due - 1);
+    assert_eq!(herdr.calls.get(), 3);
+    // Not answered: a failure like any other, and the next probe is put off.
+    pass(due);
+    pass(due + SEC);
+    assert_eq!(herdr.calls.get(), 4);
+    assert_eq!(core.lock().unwrap().store.holds().unwrap().herdr.fails, 4);
+    herdr.answer.set(Ok("herdr 0.9.5"));
+    let later = due + MIN + holds::QUIET_MS;
+    pass(later);
+    assert_eq!(herdr.calls.get(), 5);
+    assert_eq!(*herdr.last.borrow(), "--version");
+    let mut c = core.lock().unwrap();
+    c.tick(later + HOUR).unwrap();
+    assert_eq!(c.store.holds().unwrap().herdr.fails, 0);
+    assert!(!burns(&c, "herdr_failing"));
+}
+
+#[test]
+fn a_version_not_answered_at_the_start_is_asked_again_and_gets_no_key() {
+    let core = Mutex::new(memory());
+    let herdr = Says::new(Err(LATE));
+    let pass = |now: u64| herdr::version_pass(&core, &herdr, now, &|_| {});
+    pass(T0);
+    assert!(!core.lock().unwrap().may_press());
+    pass(T0 + 250);
+    pass(T0 + 500);
+    assert_eq!(herdr.calls.get(), 3);
+    // Still nothing: not on every cycle any more.
+    pass(T0 + 750);
+    assert_eq!(herdr.calls.get(), 3);
+    assert!(!core.lock().unwrap().may_press());
+    herdr.answer.set(Ok("herdr 0.9.5"));
+    pass(T0 + 500 + 15 * SEC);
+    assert_eq!(herdr.calls.get(), 4);
+    assert!(core.lock().unwrap().may_press());
 }
 
 #[test]

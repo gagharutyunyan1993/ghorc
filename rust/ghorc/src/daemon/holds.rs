@@ -26,6 +26,10 @@ pub const FAILS: u32 = 3;
 const PROBE_MS: u64 = 15_000;
 /// The longest pause before a probe.
 const PAUSE_MAX_MS: u64 = 60_000;
+/// The version probes an open breaker only when no call has gone to herdr this long after the
+/// probe was due. Longer than the minute of the nudge pass: while there is work, its own call is
+/// the probe, so a server that is stopped, where `--version` still answers, keeps the alarm.
+pub const QUIET_MS: u64 = 65_000;
 /// The first backoff; it doubles with each failed probe, up to `PAUSE_MAX_MS`.
 const BACKOFF_MS: u64 = 1_000;
 /// The alarm rings once the breaker has been open this long.
@@ -99,6 +103,15 @@ pub struct HerdrHold {
     pause_ms: u64,
     /// Unknown error codes that are in the log already.
     codes: Vec<String>,
+}
+
+/// How the version is asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionAsk {
+    /// A call that says nothing of the server.
+    Plain,
+    /// The probe of an open breaker: its answer counts as that of any call.
+    Probe,
 }
 
 /// What a call of herdr changed.
@@ -202,9 +215,10 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 
     /// `true`: the version of herdr is one the owner has verified, or none was ever asked for.
+    /// A version that was asked for and not answered is not verified.
     fn verified(&self, herdr: &HerdrHold) -> bool {
         let known = |v: &String| v != UNKNOWN && self.screen.herdr_verified.contains(v);
-        herdr.version.as_ref().is_none_or(known)
+        self.version_misses == 0 && herdr.version.as_ref().is_none_or(known)
     }
 
     /// Whether G1 and G2 press keys: `screen_act`, and a herdr that was verified.
@@ -250,17 +264,30 @@ impl<S: Store, E: Executor> Core<S, E> {
         Ok(said)
     }
 
-    /// `true`: the version of herdr is to be asked now: at the start and every 10 minutes. While
-    /// the breaker is open nothing but the probe goes to herdr, and its closing asks.
-    pub(super) fn version_due(&mut self, now: u64) -> bool {
-        if let Some(at) = self.version_asked {
-            let early = now >= at && now - at < VERSION_EVERY_MS;
-            if early || self.store.holds().is_ok_and(|h| h.herdr.fails >= FAILS) {
-                return false;
+    /// Whether the version of herdr is to be asked now, and how: at the start and every 10
+    /// minutes. While the breaker is open, only as its probe after `QUIET_MS` with no other call.
+    /// While no version is known and herdr did not answer: on the next cycles, then, after
+    /// `FAILS` misses, every `PROBE_MS`.
+    pub(super) fn version_due(&mut self, now: u64) -> Option<VersionAsk> {
+        let herdr = self.store.holds().ok()?.herdr;
+        let open = herdr.fails >= FAILS;
+        let ask = if open && now >= herdr.pause_ms.saturating_add(QUIET_MS) {
+            VersionAsk::Probe
+        } else if let Some(at) = self.version_asked {
+            let every = match self.version_misses {
+                0 => VERSION_EVERY_MS,
+                n if n < FAILS => 0,
+                _ => PROBE_MS,
+            };
+            if open || (now >= at && now - at < every) {
+                return None;
             }
-        }
+            VersionAsk::Plain
+        } else {
+            VersionAsk::Plain
+        };
         self.version_asked = Some(now);
-        true
+        Some(ask)
     }
 
     /// A clock that went back: a guessed limit and the pause of herdr reach no further from `now`
@@ -281,8 +308,12 @@ impl<S: Store, E: Executor> Core<S, E> {
     /// the last one.
     pub(super) fn herdr_version(&mut self, version: Option<String>) -> Result<Option<String>> {
         let Some(version) = version else {
+            if self.store.holds()?.herdr.version.is_none() {
+                self.version_misses = self.version_misses.saturating_add(1);
+            }
             return Ok(None);
         };
+        self.version_misses = 0;
         let new = self.store.holds()?.herdr.version.as_ref() != Some(&version);
         self.edit_holds(|h| h.herdr.version = Some(version.clone()))?;
         Ok(new.then_some(version))

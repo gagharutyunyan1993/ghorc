@@ -235,6 +235,8 @@ pub struct Core<S: Store, E: Executor> {
     pub(super) watch: WatchState,
     /// When the version of herdr was asked for last (`holds`).
     pub(super) version_asked: Option<u64>,
+    /// Askings in a row that herdr did not answer while no version was known.
+    pub(super) version_misses: u32,
     /// Second lines of handoff nudges, by pane (`nudge`); a restart forgets them.
     pub(super) followups: BTreeMap<String, super::nudge::Followup>,
     /// Alert lines, by alert and session (`notice`); a restart forgets them.
@@ -320,6 +322,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             started: BTreeMap::new(),
             watch: WatchState::default(),
             version_asked: None,
+            version_misses: 0,
             followups: BTreeMap::new(),
             notices: BTreeMap::new(),
             outbox: Vec::new(),
