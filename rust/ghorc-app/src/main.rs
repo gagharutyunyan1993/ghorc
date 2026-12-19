@@ -35,7 +35,7 @@ async fn rpc(watch: State<'_, Arc<Watch>>, method: String, params: Value) -> Res
         log::write("page polls");
     }
     let name = bridge::clip_name(&method).to_string();
-    let answer = bridge::send(ghorc::transport::pipe_name(), method, params).await;
+    let answer = bridge::send(ghorc::transport::own_pipe_name(), method, params).await;
     let outcome = match &answer {
         Ok(_) => "ok",
         Err(e) => e["code"].as_str().unwrap_or("error"),
@@ -174,11 +174,20 @@ fn main() {
     }
     // What the window makes is owned by Administrators; the state directory must be the one that
     // `install` made, or the browser would get a folder that is open to writing.
-    let _ = ghorc::elev::own_as_administrators();
+    let owned = ghorc::elev::own_as_administrators();
     let ready = log::home().is_some_and(|home| {
         home.parent()
             .is_some_and(|root| ghorc::daemon::acl::check_default_home(root, &home).is_ok())
     });
+    if let Err(e) = owned {
+        let line = format!("cannot make Administrators the owner of new files ({e}); not started");
+        eprintln!("ghorc-app: {line}");
+        // The journal only in a state directory that passed the check.
+        if ready {
+            log::write(&line);
+        }
+        return;
+    }
     if !ready {
         say_needs_admin();
         return;

@@ -20,7 +20,9 @@ pub const REPLY_WAIT: Duration = Duration::from_secs(10);
 pub const REQUEST_WAIT: Duration = Duration::from_secs(1);
 
 /// Pipe of a client: `GHORC_PIPE`, else `own_pipe_name`. Only clients read the variable: a
-/// client accepts no pipe that Administrators do not own (`pipe::check_server_owner`).
+/// client accepts no pipe that Administrators do not own (`pipe::check_server_owner`). The
+/// window is the exception and takes `own_pipe_name`: it runs elevated, and a part of the
+/// environment of its task comes from HKCU.
 pub fn pipe_name() -> String {
     if let Some(name) = std::env::var(ENV_PIPE).ok().filter(|n| !n.is_empty()) {
         return name;

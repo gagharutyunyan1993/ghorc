@@ -31,19 +31,9 @@
   DeleteRegValue HKCU "Software\ghorc\ghorc-app" ""
   DeleteRegKey /ifempty HKCU "Software\ghorc\ghorc-app"
   DeleteRegKey /ifempty HKCU "Software\ghorc"
-  ; The profile of the window of an older version, of the account that runs this: in the context of
-  ; all users these names mean ProgramData, where the state of the service is.
-  SetShellVarContext current
-  ; The WebView2 processes leave a moment after the window: try for 10 s.
-  ${For} $R9 1 20
-    RMDir /r "$LOCALAPPDATA\dev.ghorc.desktop"
-    ${IfNot} ${FileExists} "$LOCALAPPDATA\dev.ghorc.desktop\*.*"
-      ${ExitFor}
-    ${EndIf}
-    Sleep 500
-  ${Next}
-  RMDir /r "$APPDATA\dev.ghorc.desktop"
-  SetShellVarContext all
+  ; The profile of the window of an older version (%LOCALAPPDATA%\dev.ghorc.desktop) stays: it is
+  ; where a process without elevation writes, and it may be a junction to anywhere, so an elevated
+  ; removal does not go into it (docs/v2/update.md).
 !macroend
 
 ; Before the pages, so that the directory page shows where the files really go.
@@ -80,13 +70,16 @@ FunctionEnd
   !insertmacro GHORC_STOP_SERVICE
 !macroend
 
-; A removal takes the tasks of the service with it, and refuses with attempts in flight.
+; A removal takes the tasks of the service with it, and refuses with attempts in flight. "Delete the
+; application data" of the template (the box, or /DELETEAPPDATA) is off: it would remove the profile
+; folders above with the rights of the uninstaller.
 !macro NSIS_HOOK_PREUNINSTALL
+  StrCpy $DeleteAppDataCheckboxState 0
   !insertmacro GHORC_STOP_SERVICE
 !macroend
 
-; Nothing is read out of HKCU or the profile to decide what an elevated installer removes: what the
-; builds named ghorc-app left there stays until their own uninstaller is run.
+; Nothing is read out of HKCU or the profile to decide what an elevated installer removes, and no
+; folder of the profile is removed: what older builds left there stays.
 !macro NSIS_HOOK_POSTINSTALL
   !insertmacro GHORC_NO_RUN
 !macroend

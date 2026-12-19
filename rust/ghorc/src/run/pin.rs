@@ -110,6 +110,13 @@ fn named_exe(path: &Path, file: &File) -> bool {
     plain_name(path) && final_name(file, VOLUME_NAME_NONE).is_ok_and(|n| is_exe(Path::new(&n)))
 }
 
+/// Whether the file system names the open file by exactly `path` (case aside): a junction or a
+/// link anywhere on the way gives it another name.
+pub(crate) fn named(file: &File, path: &Path) -> bool {
+    let path = bare_path(&path.to_string_lossy());
+    final_name(file, VOLUME_NAME_DOS).is_ok_and(|n| bare_path(&n) == path)
+}
+
 /// `path` in lower case without the `\\?\` in front.
 fn bare_path(path: &str) -> String {
     let path = path.to_lowercase();
@@ -166,8 +173,7 @@ impl Held {
             (identity(&self.0), other.and_then(|f| identity(&f))),
             (Ok(mine), Ok(theirs)) if mine == theirs
         );
-        let image = bare_path(&image.to_string_lossy());
-        same_file && final_name(&self.0, VOLUME_NAME_DOS).is_ok_and(|n| bare_path(&n) == image)
+        same_file && named(&self.0, image)
     }
 }
 
