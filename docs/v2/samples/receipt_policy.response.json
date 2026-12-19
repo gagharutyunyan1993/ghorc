@@ -1,0 +1,10 @@
+{
+  "proto": 1,
+  "id": "receipt-2",
+  "ok": true,
+  "result": {
+    "project": "demo",
+    "never": [".gitlab-ci.yml", "wf-*", "src/money/**"],
+    "received_at": "2026-12-19T16:47:01.120Z"
+  }
+}

@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-const COMMANDS: [&str; 31] = Command::NAMES;
+const COMMANDS: [&str; 33] = Command::NAMES;
 
 const ERRORS: [ErrorCode; 8] = [
     ErrorCode::VersionMismatch,
@@ -83,6 +83,8 @@ fn response_for(cmd: &str, name: &str, value: &Value) {
         // `flow` answers with one of its views (protocol 4.16): their rows are plain JSON.
         "flow" => check::<Response<Value>>(name, value),
         "flow_edit" => check::<Response<FlowItemInfo>>(name, value),
+        "receipt_put" => check::<Response<ReceiptPutResult>>(name, value),
+        "receipt_policy" => check::<Response<ReceiptPolicyResult>>(name, value),
         "ack" => check::<Response<AckResult>>(name, value),
         "watch" => check::<Response<WatchResult>>(name, value),
         other => panic!("no result type for {other}"),
@@ -378,6 +380,7 @@ fn defaults_match_the_contract() {
         ENV_BASE,
         [
             "SystemRoot",
+            "SystemDrive",
             "USERPROFILE",
             "HOMEDRIVE",
             "HOMEPATH",

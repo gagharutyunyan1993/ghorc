@@ -1811,7 +1811,7 @@ pub(crate) static CLEAR: LazyLock<Gated> = LazyLock::new(|| Gated {
 });
 
 /// `orders approve`, `alarm test`, `ack` and a change of the flow, refused also to a worker session
-/// (protocol 4.14, 4.5, 4.16, 4.17).
+/// (protocol 4.14, 4.5, 4.16, 4.18).
 pub(crate) static ORDERS_APPROVE: LazyLock<Gated> = LazyLock::new(|| {
     let src = format!(
         r"{}(?:orders_approve|orders\s+approve|alarm_test|alarm\s+test|ack|flow_edit|flow\s+(?:add|set|driver|mode))\b",

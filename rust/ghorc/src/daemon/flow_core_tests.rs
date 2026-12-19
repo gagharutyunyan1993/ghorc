@@ -411,6 +411,50 @@ fn a_probe_taken_out_of_the_formula_is_closed_and_its_file_never_read() {
     done(&dir);
 }
 
+/// The whole `flow` section goes while a probe runs, and the project has no item: the pass
+/// still closes the step and removes its file unread; the same name back starts afresh.
+#[test]
+fn a_probe_of_a_flow_section_taken_out_is_closed_and_its_file_never_read() {
+    let dir = folder("sectiongone", &formula());
+    let mut c = memory(&dir);
+    c.run_flow(T0).unwrap();
+    assert_eq!(running(&c).len(), 1);
+    std::fs::write(dir.join(".claude/ghorc.json"), r#"{"orders": []}"#).unwrap();
+    c.load_flows(T0 + SEC).unwrap();
+    assert!(c.flow_projects().is_empty());
+    let fact = json!({"branch": "feat/x", "head_sha": A, "kind": "ci", "state": "running"});
+    let result = json!({"outcome": "ok", "facts": [fact]}).to_string();
+    let id = end_probe(&mut c, T0 + 2 * SEC, Some(result.as_bytes()));
+    let file = runs(&c)[0].result_file.clone().unwrap();
+    c.run_flow(T0 + 10 * SEC).unwrap();
+    let step = c
+        .store
+        .flow_step(&id.replacen("flow:", "", 1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (step.state.as_str(), step.outcome.as_deref()),
+        (FINISHED, Some("gone"))
+    );
+    assert!(!Path::new(&file).exists(), "the file of a gone probe stays");
+    let row = c.store.project("p").unwrap().unwrap();
+    assert!(row.flow_probes.is_empty());
+    // The section comes back, approved again: a new run, and the old result is never taken.
+    write(&dir, &formula());
+    c.load_flows(T0 + 20 * SEC).unwrap();
+    let a = OrdersApproveArgs {
+        project: "p".into(),
+        expect: None,
+    };
+    c.orders_approve(T0 + 20 * SEC, a).unwrap();
+    c.run_flow(T0 + 20 * SEC).unwrap();
+    assert!(c.store.facts().unwrap().is_empty());
+    let fresh = running(&c);
+    assert_eq!(fresh.len(), 1);
+    assert_ne!(fresh[0].rec.run_id, id);
+    done(&dir);
+}
+
 #[test]
 fn a_formula_changed_before_the_start_of_a_probe_starts_nothing() {
     let dir = folder("swapped", &formula());
@@ -564,6 +608,35 @@ fn a_red_main_whose_event_was_missed_is_seen_by_the_pass() {
     done(&dir);
 }
 
+/// More events wait than one pass reads: the level sees the red head first, and the event of
+/// the same fact, read on the next pass, does not count that failure again.
+#[test]
+fn one_failure_of_main_counts_once_when_the_level_sees_it_first() {
+    let dir = folder("onefail", &quiet());
+    let mut c = seen(MemoryStore::new("e", 4 * EVENTS_PER_PASS), &dir, T0);
+    c.run_flow(T0).unwrap();
+    for _ in 0..=EVENTS_PER_PASS {
+        let body = EventBody::DaemonState {
+            state: DaemonState::Running,
+        };
+        c.store.emit(T0, body).unwrap();
+    }
+    fact(&mut c, T0 + SEC, "main", M1, FactKind::Ci, "failed");
+    c.run_flow(T0 + SEC).unwrap();
+    assert_eq!(c.store.holds().unwrap().flow.main_red["p"].fails, 1);
+    c.run_flow(T0 + MIN).unwrap();
+    c.run_flow(T0 + 2 * MIN).unwrap();
+    let red = c.store.holds().unwrap().flow.main_red["p"].clone();
+    assert_eq!((red.sha.as_str(), red.fails), (M1, 1));
+    let step = c.store.flow_step(&format!("p|main:{M1}")).unwrap();
+    assert!(step.is_none(), "one failure made main red twice");
+    // A second failure of the head, told later, still counts.
+    fact(&mut c, T0 + 3 * MIN, "main", M1, FactKind::Ci, "failed");
+    c.run_flow(T0 + 3 * MIN).unwrap();
+    assert_eq!(c.store.holds().unwrap().flow.main_red["p"].fails, 2);
+    done(&dir);
+}
+
 #[test]
 fn the_diff_says_what_the_lead_did_after_each_would() {
     let dir = folder("diff", &quiet());
@@ -705,16 +778,22 @@ fn a_missing_value_of_a_line_waits_and_a_bad_one_asks() {
     let dir = folder("badline", &quiet());
     let mut c = memory(&dir);
     c.run_flow(T0).unwrap();
-    // On steward with a head and no cause: the line of steward has `{cause}`, not known yet.
+    // On steward with a head and no cause: the line of steward has `{cause}`, and a cause is
+    // set only on entering the stage, so it never comes: the item asks, naming the value.
     fact(&mut c, T0, "feat/pkg-1", A, FactKind::Ci, "running");
     add(&mut c, T0, "pkg-1", Some("steward"));
     c.run_flow(T0 + 10 * SEC).unwrap();
     let it = item(&c, "pkg-1");
     assert_eq!(
         (it.state.as_str(), it.wait_reason.as_deref()),
-        (WAITING, Some("cause"))
+        (NEEDS_DECISION, Some("no_cause"))
     );
     assert!(c.store.flow_steps().unwrap().is_empty());
+    assert!(
+        texts(&c).iter().any(|t| t.contains("{cause} has no value")),
+        "{:?}",
+        texts(&c)
+    );
     // On review before the first head: `{sha}` waits for the head, and the head starts it.
     add(&mut c, T0, "pkg-3", Some("review"));
     c.run_flow(T0 + 30 * SEC).unwrap();

@@ -93,7 +93,7 @@ struct Loaded {
     read: bool,
     /// `flow` of the file (protocol 4.16): `Ok(None)` when it has none.
     pub(super) flow: std::result::Result<Option<Formula>, String>,
-    /// `watch` of the file (protocol 4.17): as `flow`.
+    /// `watch` of the file (protocol 4.18): as `flow`.
     watch: std::result::Result<Option<WatchConfig>, String>,
 }
 

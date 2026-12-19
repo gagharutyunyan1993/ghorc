@@ -10,12 +10,12 @@ const HEARTBEAT_RED_MS = 240_000;
 const OVERDUE_MS = 10_000;
 // The service raises these only after they held this long (core_watch.rs, `timed`; its defaults).
 const RAISED_AFTER_MS = { engine_idle: 600_000, queue_stuck: 60_000, machine_pressure: 62_000 };
-/** The alerts of the watch (protocol 4.17): all red, told apart by their ids. */
+/** The alerts of the watch (protocol 4.18): all red, told apart by their ids. */
 const WATCH_KINDS = new Set([
   'lead_missing', 'talk_missing', 'flow_stalled', 'main_red', 'merge_waiting', 'order_missed', 'slo',
   'alarm_undelivered',
 ]);
-/** One alert for all the items of a project: its message names them after `: ` (protocol 4.17). */
+/** One alert for all the items of a project: its message names them after `: ` (protocol 4.18). */
 const LISTING_KINDS = new Set(['flow_stalled', 'merge_waiting']);
 /** The service passes every minute: a last pass older than this means the watch has stopped. */
 const WATCH_STALE_MS = 180_000;

@@ -42,11 +42,11 @@ use windows_sys::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
     CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
     GetActiveProcessorCount, GetExitCodeProcess, GetProcessTimes,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
-    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, NORMAL_PRIORITY_CLASS,
+    OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    QueryFullProcessImageNameW, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 /// Completion key of the job's own messages on its port.
@@ -125,19 +125,33 @@ pub(super) struct Job {
     // Field order: the job handle closes before the port it posts to.
     handle: OwnedHandle,
     port: OwnedHandle,
+    /// The priority class of every process of the tree.
+    priority: u32,
 }
 
 impl Job {
-    pub fn create(memory_mib: u64, processes_max: u32, cpu_percent: u32) -> io::Result<Job> {
+    /// `cpu_percent` `None`: an urgent run, at normal priority and with no CPU ceiling; else
+    /// below normal under that ceiling.
+    pub fn create(
+        memory_mib: u64,
+        processes_max: u32,
+        cpu_percent: Option<u32>,
+    ) -> io::Result<Job> {
+        let priority = match cpu_percent {
+            Some(_) => BELOW_NORMAL_PRIORITY_CLASS,
+            // Said, not inherited: the task of the service runs below normal.
+            None => NORMAL_PRIORITY_CLASS,
+        };
         // SAFETY: null attributes and name: unnamed, non-inheritable job.
         let handle = owned(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) })?;
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             | JOB_OBJECT_LIMIT_JOB_MEMORY
             | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-            // The whole tree stays below the programs of the user, whatever a child asks for.
+            // The whole tree stays at its class (an attempt below the programs of the user),
+            // whatever a child asks for.
             | JOB_OBJECT_LIMIT_PRIORITY_CLASS;
-        info.BasicLimitInformation.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS;
+        info.BasicLimitInformation.PriorityClass = priority;
         info.JobMemoryLimit =
             usize::try_from(memory_mib.saturating_mul(1 << 20)).unwrap_or(usize::MAX);
         info.BasicLimitInformation.ActiveProcessLimit = processes_max;
@@ -155,9 +169,23 @@ impl Job {
             JobObjectAssociateCompletionPortInformation,
             &assoc,
         )?;
-        let job = Job { handle, port };
-        job.set_cpu_percent(cpu_percent)?;
+        let job = Job {
+            handle,
+            port,
+            priority,
+        };
+        if let Some(percent) = cpu_percent {
+            job.set_cpu_percent(percent)?;
+        }
         Ok(job)
+    }
+
+    pub fn cpu_capped(&self) -> bool {
+        query_job::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>(
+            raw(&self.handle),
+            JobObjectCpuRateControlInformation,
+        )
+        .is_some_and(|i| i.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_ENABLE != 0)
     }
 
     /// Hard CPU ceiling of the tree in percent of the machine, 1-100; may change while running.
@@ -527,7 +555,7 @@ pub(super) fn create(c: &Create, job: &Job) -> io::Result<Child> {
             1,
             CREATE_SUSPENDED
                 | CREATE_NO_WINDOW
-                | BELOW_NORMAL_PRIORITY_CLASS
+                | job.priority
                 | CREATE_UNICODE_ENVIRONMENT
                 | EXTENDED_STARTUPINFO_PRESENT,
             env.as_ptr() as *const _,

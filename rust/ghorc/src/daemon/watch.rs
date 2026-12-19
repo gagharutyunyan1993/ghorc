@@ -1,4 +1,4 @@
-//! The watch of the flow (protocol 4.17): every minute the service looks, for each project whose
+//! The watch of the flow (protocol 4.18): every minute the service looks, for each project whose
 //! `watch` `orders_approve` recorded, whether its lead and companion are there and whether the
 //! work moves. A rule that holds past its threshold is an alert; `ack` stops the repeats of one
 //! burn. The thresholds are those of the approval, never of the file as it is now: an agent that

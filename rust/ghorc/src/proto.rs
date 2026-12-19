@@ -10,6 +10,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use crate::receipts::{
+    ReceiptPolicyArgs, ReceiptPolicyResult, ReceiptPutArgs, ReceiptPutResult,
+};
+
 /// Protocol version spoken by this build.
 pub const PROTO: u32 = 1;
 
@@ -107,8 +111,10 @@ pub mod defaults {
 }
 
 /// Environment names every run gets from the daemon, whatever `env` says (base E3).
-pub const ENV_BASE: [&str; 9] = [
+pub const ENV_BASE: [&str; 10] = [
     "SystemRoot",
+    // The known folder of ProgramData is `%SystemDrive%\ProgramData`: without it a lookup fails.
+    "SystemDrive",
     "USERPROFILE",
     "HOMEDRIVE",
     "HOMEPATH",
@@ -234,6 +240,8 @@ pub enum Command {
     AlarmTest(AlarmTestArgs),
     Flow(FlowArgs),
     FlowEdit(FlowEditArgs),
+    ReceiptPut(ReceiptPutArgs),
+    ReceiptPolicy(ReceiptPolicyArgs),
     Ack(AckArgs),
     Watch(WatchArgs),
 }
@@ -260,7 +268,7 @@ impl std::fmt::Display for CommandError {
 
 impl Command {
     /// Wire names of the commands of this version.
-    pub const NAMES: [&'static str; 31] = [
+    pub const NAMES: [&'static str; 33] = [
         "hello",
         "submit",
         "get",
@@ -290,6 +298,8 @@ impl Command {
         "alarm_test",
         "flow",
         "flow_edit",
+        "receipt_put",
+        "receipt_policy",
         "ack",
         "watch",
     ];
@@ -342,6 +352,8 @@ impl Command {
             Command::AlarmTest(_) => "alarm_test",
             Command::Flow(_) => "flow",
             Command::FlowEdit(_) => "flow_edit",
+            Command::ReceiptPut(_) => "receipt_put",
+            Command::ReceiptPolicy(_) => "receipt_policy",
             Command::Ack(_) => "ack",
             Command::Watch(_) => "watch",
         }
@@ -1385,7 +1397,7 @@ pub struct StatusResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow: Option<FlowStatus>,
     /// The watch pass: when it last ran, and each rule of each project with an approved `watch`
-    /// (section 4.17).
+    /// (section 4.18).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<WatchResult>,
     /// `true`: more sessions, alerts, heavy holders or nudge lines exist than are shown (the
@@ -1615,7 +1627,7 @@ pub enum AlertKind {
     LimitEpisode,
     /// Workers of a project start and take no work (section 4.15).
     StartsIdle,
-    /// Watch (section 4.17): no live `lead-*` session of a project.
+    /// Watch (section 4.18): no live `lead-*` session of a project.
     LeadMissing,
     /// Watch: no live `talk-*` session of a project.
     TalkMissing,
@@ -1636,7 +1648,7 @@ pub enum AlertKind {
     Unknown,
 }
 
-// ---------------------------------------------------------------- watch, ack (section 4.17)
+// ---------------------------------------------------------------- watch, ack (section 4.18)
 
 /// `watch` of `.claude/ghorc.json`: the thresholds of the watch pass, in seconds. It counts only
 /// as `orders_approve` recorded it.

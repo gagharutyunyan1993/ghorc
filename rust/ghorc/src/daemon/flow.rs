@@ -783,7 +783,7 @@ pub(super) struct ResultItem {
     pub outcome: Option<String>,
 }
 
-/// A number a probe brings (protocol 4.17): the bounds are in the approved `watch.slo`, never
+/// A number a probe brings (protocol 4.18): the bounds are in the approved `watch.slo`, never
 /// here.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]

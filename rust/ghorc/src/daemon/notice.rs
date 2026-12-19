@@ -1,5 +1,5 @@
 //! A `queue_stuck`, `engine_idle`, `session_quarantined` or `starts_idle` alert, an alert of the
-//! watch and `alarm_undelivered` (protocol 4.17) as one line in the panes of the lead (`lead-*`) and of
+//! watch and `alarm_undelivered` (protocol 4.18) as one line in the panes of the lead (`lead-*`) and of
 //! the companion (`talk-*`) of its project (protocol 4.5). The line goes by the rules of a nudge,
 //! and only into an empty input: a draft of the owner is not touched. The memory of what was said
 //! is per alert and session, repeats as the alarm command does, and is lost with a restart.

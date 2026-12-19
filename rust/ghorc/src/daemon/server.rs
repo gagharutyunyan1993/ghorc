@@ -3,7 +3,7 @@
 //! first request, the pipe served with a bound on connections, a clock thread that drives the
 //! core and the executor together, and the exit with code 0 once a `drain` has run dry.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -43,6 +43,8 @@ pub const MAX_CONNECTIONS: usize = 32;
 pub(super) const DRAIN_TREES_WAIT: Duration = Duration::from_secs(60);
 /// The write-ahead log is folded into the database and emptied this often.
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(300);
+/// The receipts that are too old or too many are removed this often.
+const SWEEP_EVERY: Duration = Duration::from_secs(3600);
 /// How often the stopped leads are looked for.
 const NUDGE_EVERY: Duration = Duration::from_secs(60);
 /// The reports of the workers are looked at this often.
@@ -143,12 +145,14 @@ impl ServerOptions {
     }
 }
 
-/// `ghorc.exe notify telegram`, the `ghorc.exe` that sits beside this program.
-pub fn default_alarm_cmd() -> Vec<String> {
+/// `ghorc.exe notify telegram --home <home>`, the `ghorc.exe` that sits beside this program. The
+/// command is told where the token lies, so it looks up nothing.
+pub fn default_alarm_cmd(home: &Path) -> Vec<String> {
     let ghorc = std::env::current_exe()
         .unwrap_or_default()
         .with_file_name("ghorc.exe");
-    [&*ghorc.to_string_lossy(), "notify", "telegram"]
+    let (ghorc, home) = (ghorc.to_string_lossy(), home.to_string_lossy());
+    [&*ghorc, "notify", "telegram", "--home", &*home]
         .map(String::from)
         .to_vec()
 }
@@ -387,7 +391,8 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
         session_ms: session_start_ms(clock.now()),
         ..CoreOptions::default()
     };
-    let alarm_cmd = o.alarm_cmd.clone().unwrap_or_else(default_alarm_cmd);
+    let alarm_cmd = o.alarm_cmd.clone();
+    let alarm_cmd = alarm_cmd.unwrap_or_else(|| default_alarm_cmd(&o.home));
     let told_cmd = alarm_cmd.clone();
     let silent = alarm_cmd.is_empty();
     let mut alarm =
@@ -421,8 +426,10 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
     let clockwork = {
         let (core, stop, log, clock) = (core.clone(), stop.clone(), log.clone(), clock.clone());
         let (drained, quit) = (drained.clone(), quit.clone());
+        let home = o.home.clone();
         std::thread::spawn(move || {
             let (mut since, mut checkpointed, mut metered) = (None, Instant::now(), Instant::now());
+            let mut swept: Option<Instant> = None;
             // The first sample is only the start of the first minute.
             sample_cpu();
             while !quit.load(Ordering::SeqCst) {
@@ -446,6 +453,11 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
                     }
                     if let Err(e) = result {
                         say(&format!("tick failed: {e}"));
+                    }
+                    // Under the lock of the core: no `receipt_put` writes meanwhile.
+                    if swept.is_none_or(|at| at.elapsed() >= SWEEP_EVERY) {
+                        swept = Some(Instant::now());
+                        crate::receipts::store::sweep(&home, now);
                     }
                     if let Err(e) = c.run_orders(now) {
                         say(&format!("orders failed: {e}"));
@@ -543,6 +555,7 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
                         log.line(&format!("client refused: {why}"));
                         return Some(refusal(frame, &why));
                     }
+                    c.client = client.as_ref().ok().copied();
                     let checked = || may_control(&attempts, client, &log);
                     let (name, answer) = c.handle_client(clock.now(), frame, checked);
                     log_request(&log, frame, name, &answer);
@@ -578,6 +591,16 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_alarm_command_names_the_home_of_the_service() {
+        let cmd = default_alarm_cmd(Path::new(r"C:\ProgramData\ghorc\a b"));
+        assert!(cmd[0].ends_with("ghorc.exe"), "{cmd:?}");
+        assert_eq!(
+            cmd[1..],
+            ["notify", "telegram", "--home", r"C:\ProgramData\ghorc\a b"]
+        );
+    }
 
     /// Plan 2.2: the service does not start on a junction in place of `C:\ProgramData\ghorc`
     /// (where it leads stays as it was) nor on a database owned by the account; the second is

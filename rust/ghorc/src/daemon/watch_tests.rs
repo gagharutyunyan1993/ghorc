@@ -171,6 +171,7 @@ fn red_main_burns_at_30_min_and_again_as_long_at_2_h() {
         sha: "1111111a".into(),
         since_ms: T0,
         fails: 1,
+        seq: 0,
     };
     holds.flow.main_red.insert("p".into(), red);
     c.store.atomic(|s| s.put_holds(&holds)).unwrap();

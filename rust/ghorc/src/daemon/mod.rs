@@ -30,6 +30,7 @@ pub mod nudge;
 mod orders;
 mod react;
 pub mod real;
+mod receipts;
 pub mod report;
 pub mod screen;
 pub mod server;

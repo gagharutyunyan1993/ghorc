@@ -295,7 +295,8 @@ impl<S: Store, E: Executor> Core<S, E> {
     fn start_review(&mut self, now: u64, head: &mut HeadRow) -> Result<()> {
         if head.review != ReviewState::NeedsReview
             || head.draft
-            || head.ci.as_deref() == Some("canceled")
+            || head.moved_by_probe
+            || head.owner_ci() == Some("canceled")
             || head.attempts >= ATTEMPTS
             || now < head.retry_ms
             || self.draining
@@ -836,6 +837,65 @@ pub(super) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A probe's `ci` on the owner's head neither opens nor closes the gate of `review_cmd`.
+    #[test]
+    fn a_probe_fact_on_a_canceled_head_starts_no_review() {
+        let (dir, core) = project("probeci");
+        let fake = pane("working");
+        fact(&core, T0, ci(A, "canceled", "unit"));
+        done(&core, T0, "r.md");
+        round(&core, &fake, T0 + 2 * MIN);
+        assert!(runs(&core).is_empty(), "a canceled head is not reviewed");
+        let mut running = ci(A, "running", "unit");
+        running.owner_title = None;
+        let probe = Some("probe:gitlab".to_string());
+        (core.lock().unwrap())
+            .fact_from(T0 + 3 * MIN, running, probe)
+            .unwrap();
+        let h = head(&core);
+        assert_eq!(
+            (h.ci.as_deref(), h.owner_ci()),
+            (Some("running"), Some("canceled"))
+        );
+        round(&core, &fake, T0 + 5 * MIN);
+        round(&core, &fake, T0 + 7 * MIN);
+        assert!(runs(&core).is_empty(), "a probe's ci opened the gate");
+        // The owner's own fact on that head opens it.
+        fact(&core, T0 + 8 * MIN, ci(A, "running", "unit"));
+        round(&core, &fake, T0 + 10 * MIN);
+        assert_eq!(runs(&core).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A head a probe moved keeps the owner; the owner's own fact on it starts the review.
+    #[test]
+    fn the_owner_fact_on_a_head_a_probe_moved_starts_the_review() {
+        let (dir, core) = project("probeowner");
+        let fake = pane("working");
+        fact(&core, T0, ci(A, "passed", "unit"));
+        let mut moved = ci(B, "running", "unit");
+        moved.owner_title = None;
+        let probe = Some("probe:gitlab".to_string());
+        (core.lock().unwrap())
+            .fact_from(T0 + MIN, moved, probe)
+            .unwrap();
+        let h = head(&core);
+        assert_eq!((h.sha.as_str(), h.moved_by_probe), (B, true));
+        assert_eq!(h.owner_title.as_deref(), Some("a1"));
+        done(&core, T0 + MIN, "r.md");
+        round(&core, &fake, T0 + 3 * MIN);
+        assert!(runs(&core).is_empty(), "a probe's head started a review");
+        let mut own = ci(B, "running", "unit");
+        own.owner_title = None;
+        fact(&core, T0 + 4 * MIN, own);
+        assert!(!head(&core).moved_by_probe);
+        round(&core, &fake, T0 + 6 * MIN);
+        let got = runs(&core);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].run_id, format!("review:t50:{B}"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn changed_alerts(c: &Tested) -> Vec<String> {
         c.lock().unwrap().tick(T0 + 20 * MIN).unwrap();
         let all = c.lock().unwrap().store.alerts().unwrap();
@@ -924,6 +984,9 @@ pub(super) mod tests {
             draft: false,
             owner_title: None,
             ci: None,
+            moved_by_probe: false,
+            ci_by_probe: false,
+            owner_ci: None,
             review: ReviewState::NeedsReview,
             attempts: 0,
             run_id: None,

@@ -164,7 +164,7 @@ project with `test` and `test:full` gets `test:full` proposed even when `npm tes
   [--diff]`); a command with `paid: true` is never started.
 
 ### watch
-- `watch` (absent): the watch of the flow (protocol 4.17). Every minute the ghorc service looks whether the `lead-*`
+- `watch` (absent): the watch of the flow (protocol 4.18). Every minute the ghorc service looks whether the `lead-*`
   and `talk-*` sessions of the project are there and whether the work moves, and raises alarms; without `watch` nothing
   new fires for the project. Fields, all optional, with their defaults: `grace_s` (180), `flow_stalled_s` (600),
   `main_red_s` (1800), `main_red_2_s` (7200), `merge_waiting_s` (2700), `order_missed_periods` (2), `repeat_s` (900),
@@ -193,6 +193,20 @@ Not a key of `ghorc.json`: a setting of the service, as `ladder`.
 Not a key of `ghorc.json`: a setting of the service, as `ladder`.
 - `flow` (1, 0 or 1): the flow of the stages (protocol 4.16). 0 off (no probe, no decision); 1 the shadow. `act` comes
   later.
+
+### Check receipts and heavy priority
+Not keys of `ghorc.json`: commands of the ghorc service (protocol 4.17, engine guide 11). No setting switches them.
+- `ghorc receipt put ... --tests-from-diff` records that a local check of a commit passed or failed;
+  `ghorc receipt check ... --base REF [--repo DIR]` answers whether a receipt counts for the commit (exit 0 yes, 1 no,
+  2 cannot be judged). `check` and `ghorc receipts` need neither administrator rights nor a running service; `check`
+  needs `git` on `PATH`.
+- `ghorc receipt policy set --project P --never GLOB ...` names the files a receipt never covers (money, contracts,
+  CI, `wf-*`); it is kept by the service, not in the repository, and without it nothing counts.
+- Kept 14 days and at most 1000 commits per project, in `<home>\receipts\` (Users may read, only administrators
+  write). The home of a reader: `--home`, else `GHORC_HOME`, else `C:\ProgramData\ghorc\<account>`; a CI runner
+  under another account passes `--home`.
+- Heavy places: `priority: 10` for a check before a merge (merge request, merge candidate), `0` for background work;
+  `ghorc submit --wait` runs a check through that queue and exits with its code (engine guide 3).
 
 ### readGuard
 - `maxRepeat` (3): reads of one file allowed between edits of it, per agent. A file changed by someone else starts a
@@ -598,8 +612,9 @@ as `off`; a value in another case, or with spaces around it, is unknown and stat
 
 ## Environment variables
 The ghorc Windows service reads no environment variable for its state directory or pipe (only `--home` and `--pipe` of
-its task); `GHORC_PIPE` is read by clients of the service only. The variables below are for the plugin's hooks and
-scripts.
+its task); `GHORC_PIPE` is read by clients of the service only. `ghorc receipt check` and `ghorc receipts` also read
+`GHORC_HOME` as the state directory of the service (without `--home`). The variables below are for the plugin's hooks
+and scripts.
 
 - `GHORC_ROLE`: optional. Empty on a main session means `lead` for most hooks; the sticky handoff block treats a roleless session as a lead only when its terminal proves it (see `stickyOnCompact`). `worker` marks a terminal worker (no lead reminder, heavy
   commands denied, reminder-only context guard). For a herdr tab set it with `herdr tab create --env GHORC_ROLE=worker`,
@@ -636,7 +651,8 @@ scripts.
 - `GHORC_CHECK_VERBOSE=1`: the pre-push hook of `check-public.cjs` prints how many commits a push held (default: silent).
 - `GHORC_DENYLIST=<text>`: the denylist as text, for CI only. `check-public.cjs --ci` uses it when it is set (it then
   also scans the tracked files for the terms); the workflow does not set it yet.
-- `GHORC_HOME=<dir>`: replaces the home directory, as it does for setup (tests set it to a temporary directory).
+- `GHORC_HOME=<dir>`: replaces the home directory, as it does for setup (tests set it to a temporary directory). For
+  `ghorc receipt check` it names the state directory of the service instead: with it set for the scripts, pass `--home`.
 - `GHORC_CAPACITY_CPU_PCT`, `GHORC_CAPACITY_FREE_GB`, `GHORC_CAPACITY_HERDR_JSON`, `GHORC_CAPACITY_HC_JSON`, `GHORC_HC_BIN`, `GHORC_HERDR_BIN`, `GHORC_CAPACITY_LEDGER`,
   `GHORC_CAPACITY_SAMPLE_MS`: test seams of the capacity guard ([hooks.md](hooks.md#capacity-guardcjs)).
 - `GHORC_SESSION`: the session id `heavy-slot.cjs run` writes into its claim (also read by `ctx.cjs`); without it

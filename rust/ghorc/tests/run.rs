@@ -11,7 +11,8 @@ use ghorc::proto::{EnvSpec, Outcome, StartFailure};
 use ghorc::run::{self, Hooks, Snapshot};
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Threading::{
-    BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, NORMAL_PRIORITY_CLASS, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 const LONG: Duration = Duration::from_secs(30);
@@ -167,6 +168,33 @@ fn deadline_counts_from_the_start() {
         "{took:?}"
     );
     assert_dead_within_2s(&pids_of(&s), Instant::now(), 1);
+}
+
+/// The alarm command: normal priority for the whole tree and no CPU ceiling; an attempt has
+/// both (the next test, and `cpu_ceiling_holds_and_changes_while_running`).
+#[test]
+fn an_urgent_run_is_at_normal_priority_with_no_cpu_ceiling() {
+    let tree = ["tree", "--parent-ms", "60000", "--linger-ms", "60000"];
+    let s = spec("urgent", &tree);
+    let r = run::start_urgent(&s, Hooks::default()).expect("start");
+    assert!(!r.cpu_capped());
+    let pids = pids_of(&s);
+    assert!(wait_lines(&pids, LONG, |l| count(l, "grandchild") == 1));
+    for p in records(&pids) {
+        // SAFETY: opening by PID; the handle is closed below.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p.pid) };
+        assert!(!h.is_null(), "{p:?}");
+        // SAFETY: the handle just opened, closed once.
+        let class = unsafe { GetPriorityClass(h) };
+        unsafe { CloseHandle(h) };
+        assert_eq!(class, NORMAL_PRIORITY_CLASS, "{p:?}");
+    }
+    r.cancel(None);
+    r.wait_timeout(LONG).expect("finished");
+    let capped = run::start(&spec("capped", &["exit", "--code", "0"]), Hooks::default());
+    let capped = capped.expect("start");
+    assert!(capped.cpu_capped());
+    capped.wait_timeout(LONG).expect("finished");
 }
 
 /// The children of the stub ask for the normal priority: the job does not give it.

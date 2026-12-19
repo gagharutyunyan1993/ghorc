@@ -393,7 +393,7 @@ pub struct ProjectRow {
     /// The probes of the flow: when each was started last, and its step that has not ended.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub flow_probes: BTreeMap<String, ProbeRow>,
-    /// The `watch` `orders_approve` recorded (protocol 4.17); `None`: nothing is watched.
+    /// The `watch` `orders_approve` recorded (protocol 4.18); `None`: nothing is watched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<super::watch::Approved>,
 }
@@ -465,8 +465,18 @@ pub struct HeadRow {
     pub draft: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_title: Option<String>,
+    /// The latest `ci` state of the head, whoever told it: the flow reads this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci: Option<String>,
+    /// A probe's fact (with `source`) moved the head here, and no fact of the owner has told of
+    /// it since: such a head starts no `review_cmd`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moved_by_probe: bool,
+    /// `ci` was written by a probe's fact; `owner_ci` then keeps what the owner's facts told.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ci_by_probe: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_ci: Option<String>,
     pub review: ReviewState,
     /// Failed runs of `review_cmd`.
     pub attempts: u32,
@@ -486,6 +496,25 @@ pub struct HeadRow {
 impl HeadRow {
     pub fn id(project: &str, branch: &str) -> String {
         format!("{project}\n{branch}")
+    }
+
+    /// The `ci` state the gate of `review_cmd` reads: only what a fact without `source` told.
+    pub fn owner_ci(&self) -> Option<&str> {
+        match self.ci_by_probe {
+            true => self.owner_ci.as_deref(),
+            false => self.ci.as_deref(),
+        }
+    }
+
+    /// Writes the `ci` state a fact tells; a probe's fact keeps the owner's state aside.
+    pub fn set_ci(&mut self, state: &str, by_probe: bool) {
+        if by_probe && !self.ci_by_probe {
+            self.owner_ci = self.ci.take();
+        } else if !by_probe {
+            self.owner_ci = None;
+        }
+        self.ci_by_probe = by_probe;
+        self.ci = Some(state.to_string());
     }
 }
 
@@ -725,7 +754,7 @@ pub trait Store: Sized {
         self.doc_put(Doc::Holds, "holds", &to_json(holds)?)
     }
 
-    /// What the watch keeps (protocol 4.17): one document.
+    /// What the watch keeps (protocol 4.18): one document.
     fn watch(&self) -> Result<super::watch::WatchRow> {
         let text = self.doc_get(Doc::Watch, "watch")?;
         Ok(text.and_then(|t| from_json(&t).ok()).unwrap_or_default())

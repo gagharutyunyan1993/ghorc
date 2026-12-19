@@ -9,7 +9,7 @@
 //! missing or unusable; 4 no `curl.exe`; 5 curl failed (the network, or an answer other than 2xx).
 //! `curl -q` comes first: a `.curlrc` of the profile must not turn the request into a trace.
 //!
-//! `--poll [--offset N]` asks Telegram for the messages of the owner instead (protocol 4.17) and
+//! `--poll [--offset N]` asks Telegram for the messages of the owner instead (protocol 4.18) and
 //! prints one JSON line: the next offset and the `ack` / `ack <id>` messages of the stored chat.
 //! A message of another chat is passed over, and its text is printed nowhere.
 

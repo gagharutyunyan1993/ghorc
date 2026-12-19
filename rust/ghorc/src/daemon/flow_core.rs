@@ -101,8 +101,14 @@ impl<S: Store, E: Executor> Core<S, E> {
         self.flow.last_ms = now;
         self.load_flows(now)?;
         self.flow_events(now)?;
+        // A project whose `flow` section went, with no item, is still walked while it has a
+        // probe on record: its step is closed and its file removed unread.
+        let probing = (self.store.projects()?.into_iter())
+            .filter(|p| !p.flow_probes.is_empty())
+            .map(|p| p.project);
         let projects: BTreeSet<String> = (self.flow_projects().into_iter().map(|(p, _)| p))
             .chain(self.store.flow_items()?.into_iter().map(|i| i.project))
+            .chain(probing)
             .collect();
         for project in projects {
             // A probe that went ends whatever became of the approval since; one that left the
@@ -195,12 +201,15 @@ impl<S: Store, E: Executor> Core<S, E> {
         for e in events {
             match e.body {
                 EventBody::FactReceived {
+                    project, branch, ..
+                } if self.main_counted(&project, &branch, e.seq)? => {}
+                EventBody::FactReceived {
                     id,
                     project,
                     branch,
                     fact_kind,
                     state,
-                } => self.flow_fact(now, &id, &project, &branch, fact_kind, &state)?,
+                } => self.flow_fact(now, e.seq, &id, &project, &branch, (fact_kind, &state))?,
                 EventBody::ReportReceived {
                     session_id,
                     project,
@@ -214,14 +223,25 @@ impl<S: Store, E: Executor> Core<S, E> {
         self.store.atomic(|s| s.put_holds(&holds))
     }
 
+    /// Whether the event `seq` of a fact of the main branch is already in the count of a red
+    /// main: the pass level counted every fact stored before it ran (`MainRed::seq`).
+    fn main_counted(&self, project: &str, branch: &str, seq: u64) -> Result<bool> {
+        let Some((_, f)) = self.flow_of(project) else {
+            return Ok(false);
+        };
+        let holds = self.store.holds()?;
+        let red = holds.flow.main_red.get(project);
+        Ok(branch == f.main && red.is_some_and(|r| seq <= r.seq))
+    }
+
     fn flow_fact(
         &mut self,
         now: u64,
+        seq: u64,
         id: &str,
         project: &str,
         branch: &str,
-        kind: FactKind,
-        state: &str,
+        (kind, state): (FactKind, &str),
     ) -> Result<()> {
         let Some((_, f)) = self.flow_of(project) else {
             return Ok(());
@@ -231,7 +251,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             return Ok(());
         };
         if kind == FactKind::Ci && branch == main {
-            return self.main_fact(now, project, &sha, state, red_cmd.as_deref());
+            return self.main_fact(now, project, &sha, state, red_cmd.as_deref(), seq);
         }
         if kind != FactKind::Review {
             return Ok(());
@@ -265,7 +285,9 @@ impl<S: Store, E: Executor> Core<S, E> {
             (Some("passed"), Some(_)) => "passed",
             _ => return Ok(()),
         };
-        self.main_fact(now, project, &head.sha, state, red_cmd.as_deref())
+        // Every fact stored by now is in `head.ci`: their events, read later, are counted here.
+        let seq = self.store.latest_seq()?;
+        self.main_fact(now, project, &head.sha, state, red_cmd.as_deref(), seq)
     }
 
     /// A `ci` fact of the main branch: `failed` on its head makes it red, `passed` on its head
@@ -278,6 +300,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         sha: &str,
         state: &str,
         red_cmd: Option<&str>,
+        seq: u64,
     ) -> Result<()> {
         let main = self.flow_of(project).map(|(_, f)| f.main.clone());
         let head = self
@@ -291,6 +314,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         match (state, was) {
             ("failed", Some(mut red)) if red.sha == sha => {
                 red.fails += 1;
+                red.seq = red.seq.max(seq);
                 holds.flow.main_red.insert(project.to_string(), red);
             }
             ("failed", was) => {
@@ -299,6 +323,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                     sha: sha.to_string(),
                     since_ms,
                     fails: 1,
+                    seq,
                 };
                 holds.flow.main_red.insert(project.to_string(), red);
                 let text = format!("main is red at {}", short(sha));
@@ -866,7 +891,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             Decision::Start { command } => {
                 unhold(&mut item);
                 // The line is made as it would be: a value not known yet (no head seen) waits
-                // for it; a value that breaks its rule asks for a decision instead of a start.
+                // for it; a value that breaks its rule asks for a decision instead of a start, and
+                // so does a missing `{cause}`: the cause is set on entering the stage, never later.
                 let template = self
                     .flow_of(project)
                     .and_then(|(_, f)| f.command(&command).map(|c| c.cmd.clone()));
@@ -878,12 +904,16 @@ impl<S: Store, E: Executor> Core<S, E> {
                     attempt: Some(item.attempt),
                     cause: item.cause.as_deref(),
                 };
-                if let Some(why) = template.as_ref().and_then(|t| missing_value(t, &vars)) {
-                    return self.apply(now, project, item, Decision::Wait(why));
-                }
-                if let Some(Err(why)) = template.map(|t| substitute(&t, &vars)) {
-                    (item.state, item.wait_reason) =
-                        (NEEDS_DECISION.into(), Some("bad_line".into()));
+                let asked = match template.as_ref().and_then(|t| missing_value(t, &vars)) {
+                    Some("cause") => Some(("no_cause", "{cause} has no value here".to_string())),
+                    Some(why) => return self.apply(now, project, item, Decision::Wait(why)),
+                    None => match template.map(|t| substitute(&t, &vars)) {
+                        Some(Err(why)) => Some(("bad_line", why)),
+                        _ => None,
+                    },
+                };
+                if let Some((reason, why)) = asked {
+                    (item.state, item.wait_reason) = (NEEDS_DECISION.into(), Some(reason.into()));
                     let text = format!("{command}: {why}");
                     self.journal(now, project, &name, &from, NEEDS_DECISION, "flow", &text)?;
                     self.store.atomic(|s| s.put_flow_item(&item))?;
