@@ -4,6 +4,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
@@ -15,7 +16,7 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_SHARE_READ, GetFileInformationByHandle,
-    GetFinalPathNameByHandleW, VOLUME_NAME_DOS, VOLUME_NAME_NONE,
+    GetFinalPathNameByHandleW, GetLongPathNameW, VOLUME_NAME_DOS, VOLUME_NAME_NONE,
 };
 
 /// `StartError::message` of a listed program that is not the listed file any more.
@@ -110,10 +111,23 @@ fn named_exe(path: &Path, file: &File) -> bool {
     plain_name(path) && final_name(file, VOLUME_NAME_NONE).is_ok_and(|n| is_exe(Path::new(&n)))
 }
 
-/// Whether the file system names the open file by exactly `path` (case aside): a junction or a
-/// link anywhere on the way gives it another name.
+/// `path` with its 8.3 short names written long; no junction or link is resolved. As written
+/// when the file system cannot say.
+fn long_name(path: &Path) -> String {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut buf = vec![0u16; 32 * 1024];
+    // SAFETY: a NUL-terminated name and a buffer given with its own length.
+    let n = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    match n {
+        n if n > 0 && n < buf.len() => String::from_utf16_lossy(&buf[..n]),
+        _ => path.to_string_lossy().into_owned(),
+    }
+}
+
+/// Whether the file system names the open file by exactly `path` (case and 8.3 short names
+/// aside): a junction or a link anywhere on the way gives it another name.
 pub(crate) fn named(file: &File, path: &Path) -> bool {
-    let path = bare_path(&path.to_string_lossy());
+    let path = bare_path(&long_name(path));
     final_name(file, VOLUME_NAME_DOS).is_ok_and(|n| bare_path(&n) == path)
 }
 
@@ -185,10 +199,13 @@ mod tests {
     use crate::proto::{EffectiveLimits, Outcome};
     use crate::run::{self, Hooks, Spec, build_env};
 
-    /// A folder with a copy of `cmd.exe` as `tool.exe`, and the hash of it.
+    /// A folder with a copy of `cmd.exe` as `tool.exe`, and the hash of it. The folder is given
+    /// by the name the file system has for it, whatever form the temp folder is written in.
     fn tool(name: &str) -> (PathBuf, PathBuf, String) {
         let dir = std::env::temp_dir().join(format!("ghorc-held-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        let dir = PathBuf::from(dir.to_str().unwrap().trim_start_matches(r"\\?\"));
         let exe = dir.join("tool.exe");
         let system = std::env::var("SystemRoot").unwrap();
         std::fs::copy(Path::new(&system).join(r"System32\cmd.exe"), &exe).unwrap();
@@ -257,6 +274,42 @@ mod tests {
             "the case of letters does not count"
         );
         assert!(!held.is(&link), "one file, another path");
+        let junction = dir.with_extension("junction");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&junction, &dir])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let through = junction.join("tool.exe");
+        assert!(!held.is(&through), "one file, through a junction");
+        std::fs::remove_dir(&junction).unwrap();
+        drop(held);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_program_written_by_its_short_path_is_the_held_file() {
+        let (dir, exe, hash) = tool("short");
+        let long = dir.join("a folder with a long name");
+        std::fs::create_dir_all(&long).unwrap();
+        let exe_long = long.join("tool.exe");
+        std::fs::rename(&exe, &exe_long).unwrap();
+        let short = short_name(&long).join("tool.exe");
+        if short == exe_long {
+            eprintln!(
+                "skipped: the volume of {} gives no short name",
+                dir.display()
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let held = Held::open(&short, &hash).expect("the listed file");
+        assert!(held.is(&short), "{}", short.display());
+        assert!(held.is(&exe_long));
+        let run = run::start_pinned(&spec(&dir, &short), &hash, Hooks::default())
+            .unwrap_or_else(|e| panic!("{}: {}", short.display(), e.message));
+        assert_eq!(run.wait().outcome, Some(Outcome::Succeeded));
         drop(held);
         std::fs::remove_dir_all(&dir).unwrap();
     }
