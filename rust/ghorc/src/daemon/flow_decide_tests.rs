@@ -267,10 +267,8 @@ fn an_ended_step_is_judged_by_its_outcome() {
         judge(&it, Some("cancelled"), NOW),
         Decision::Park("cancelled")
     );
-    assert_eq!(
-        judge(&it, Some("not_listed"), NOW),
-        Decision::Wait("formula_changed")
-    );
+    // Not approved as it was: once approved again (else the flow is off), the next attempt.
+    assert_eq!(judge(&it, Some("not_listed"), NOW), Decision::Again);
     assert_eq!(
         judge(&it, Some("interrupted"), NOW),
         Decision::Retry { spend: false }
@@ -343,13 +341,23 @@ fn spent_retries_follow_on_fail() {
 fn an_action_done_once_is_never_guessed_again() {
     let f = vids_formula();
     let it = item("merge");
-    for outcome in ["interrupted", "timed_out", "killed"] {
-        let s = step(FINISHED, Some(outcome), None);
+    for outcome in [
+        Some("interrupted"),
+        Some("timed_out"),
+        Some("killed"),
+        Some("claim_expired"),
+        Some("no_result"),
+        Some("lost"),
+        // Succeeded with no result word: what it did is not known either.
+        Some("succeeded"),
+        None,
+    ] {
+        let s = step(FINISHED, outcome, None);
         let i = Input {
             step: Some(&s),
             ..on(&f, &it)
         };
-        assert_eq!(decide(&i), asks("unclear_once"), "{outcome}");
+        assert_eq!(decide(&i), asks("unclear_once"), "{outcome:?}");
     }
     // A plain failure of it is retried as any other.
     let s = step(FINISHED, Some("failed"), None);
@@ -473,4 +481,72 @@ fn the_action_starts_once_and_after_its_gates() {
         .unwrap()
         .paid = true;
     assert_eq!(decide(&on(&f, &it)), asks("paid"));
+}
+
+#[test]
+fn a_pushing_stage_asks_when_its_result_names_the_head_it_started_on() {
+    let f = vids_formula();
+    let it = item("implement");
+    let judge = |word: &str, head_sha: &str, head: &str, stage: &str| {
+        let mut it = it.clone();
+        it.stage = stage.into();
+        let mut s = step(FINISHED, Some("succeeded"), Some(word));
+        s.key = format!("p|pkg:{stage}:{SHA}:1");
+        s.head_sha = Some(head_sha.into());
+        decide(&Input {
+            step: Some(&s),
+            head: Some(head),
+            act: true,
+            ..on(&f, &it)
+        })
+    };
+    // Nothing pushed: the head of the key, whatever the branch shows now.
+    assert_eq!(judge("done", SHA, SHA, "implement"), asks("head_unchanged"));
+    assert_eq!(judge("done", SHA, NEW, "implement"), asks("head_unchanged"));
+    // A new head named and seen: the result moves the item.
+    assert_eq!(
+        judge("done", NEW, NEW, "implement"),
+        mv("review", "result:done", Some("implement#0"))
+    );
+    // A word that pushes nothing goes its own way.
+    let gave_up = Decision::Move {
+        to: NEEDS_DECISION.into(),
+        cause: "result:gave_up".into(),
+        round: Some("steward#1".into()),
+        why: Some("formula".into()),
+    };
+    assert_eq!(judge("gave_up", SHA, SHA, "steward"), gave_up);
+}
+
+#[test]
+fn a_run_taken_back_before_it_started_takes_the_next_attempt_in_act() {
+    let f = vids_formula();
+    let it = item("review");
+    let s = step(WOULD, Some("rolled_back"), None);
+    let i = Input {
+        step: Some(&s),
+        act: true,
+        ..on(&f, &it)
+    };
+    assert_eq!(decide(&i), Decision::Again);
+    // Written as what would run, never submitted: it starts on its key.
+    let s = step(WOULD, None, None);
+    let i = Input {
+        step: Some(&s),
+        act: true,
+        ..on(&f, &it)
+    };
+    assert_eq!(
+        decide(&i),
+        Decision::Start {
+            command: "review".into()
+        }
+    );
+    // In the shadow it stays what would have run.
+    let s = step(WOULD, Some("rolled_back"), None);
+    let i = Input {
+        step: Some(&s),
+        ..on(&f, &it)
+    };
+    assert_eq!(decide(&i), Decision::Idle);
 }

@@ -148,7 +148,7 @@ ghorc не знает предмета работы проекта. `project`, `
 | `orders_approve` | лид, владелец | `{project, expect?}` | `{orders, truncated?, allowed}`, раздел 4.14 |
 | `alarm_test` | лид, владелец | `{project, notify?}` | `{line, sessions, blocked?, reason?, notify}`, раздел 4.5 |
 | `flow` | все | `{project?, item?, view?, limit?}` | вид `items`, `show`, `journal`, `diff` или `check`, раздел 4.16 |
-| `flow_edit` | лид, владелец; `claim`, `done` — воркер потока | `{project, op, item?, branch?, label?, stage?, state?, driver?, mode?, session_id?, pane?, renew?, generation?, outcome?, head_sha?, note?}` | пакет, `{project, mode}` или захват, раздел 4.16 |
+| `flow_edit` | лид, владелец; `claim`, `done` — воркер потока | `{project, op, item?, branch?, label?, stage?, state?, driver?, mode?, pane?, renew?, generation?, outcome?, head_sha?, note?}` | пакет, `{project, mode}` или захват, раздел 4.16 |
 | `receipt_put` | локальный прогон проверки (`ghorc receipt put`) | `{project, sha, profile, tests_hash, result, at, log?, tests_from_diff?}` | `{project, sha, profile, tests_hash, result, at, received_at, tests_from_diff?}`, раздел 4.17 |
 | `receipt_policy` | лид, владелец (`ghorc receipt policy set`) | `{project, never}` | `{project, never, received_at}`, раздел 4.17 |
 | `watch` | все | `{project?}` | `{last_pass_at?, projects}`, раздел 4.18 |
@@ -1205,15 +1205,18 @@ CLI: `ghorc flow [P]`, `ghorc flow show P ITEM`, `ghorc flow journal P [--diff]`
 (`task` = `flow-<стадия>`, `cwd` — корень проекта, слот по `slot` команды, `uses` команды) и переводит шаг в
 `submitted`. Перед подачей служба заново читает формулу и белый список: команда должна быть одобрена такой, какая она
 в файле (запись `flow:<name>`, тот же путь и хэш программы), строка — только из `cmd` с подстановками, без оболочки.
-Иначе запуск не подаётся: шаг `not_listed` (отметка `flow` в `differs`, пакет ждёт `formula_changed`). Отказ подачи —
+Иначе запуск не подаётся: шаг `not_listed` (отметка `flow` в `differs`, пакет ждёт `formula_changed`; после нового
+`orders approve` — следующая попытка, повтор не тратится, ведь шаг не шёл). Отказ подачи —
 `refused` (неудача). Перезапуск службы между `intended` и подачей подаёт тот же `run_id`: `submit` идемпотентен, ключ
-не исполняется дважды. Шаг `would` того же ключа (из тени) в act не считается: действие стартует на этом ключе.
+не исполняется дважды. Шаг `would` того же ключа (из тени) в act не считается: действие стартует на этом ключе. Шаг `intended`, ключ которого
+уже не ключ пакета (новая голова, новая попытка), закрывается `gone` и не подаётся.
 `paid` не запускается никогда (решение `paid`).
 
 **Исходы шага** (раздел 3 плана): `succeeded` с результатом — переход; без файла или с отказанным — `no_result`;
 `failed`, `timed_out`, `killed`, `start_failed`, `refused`, `lost` — неудача (пауза 60 с × 2^n, после `retries` —
 `on_fail` или решение); `interrupted` — новая попытка без траты повтора (третий подряд — решение `interrupted`);
-`once` после неясного исхода (`interrupted`, `timed_out`, `killed`) — решение `unclear_once`; `cancelled` — пакет
+`once` после неясного исхода (`interrupted`, `timed_out`, `killed`, `claim_expired`, `no_result`, `lost`) — решение
+`unclear_once`, никогда не повтор; `cancelled` — пакет
 ждёт `flow set`.
 
 **Красный main и ворота.** Пока main красный, `gate: main_green` не стартует; запуск такой команды, уже стоящий в
@@ -1227,28 +1230,38 @@ CLI: `ghorc flow [P]`, `ghorc flow show P ITEM`, `ghorc flow journal P [--diff]`
 
 **Буря и тормоз.** Три `start_failed` действия одной стадии пакета за 10 мин — буря (раздел 4.13): пакет ждёт
 `storm`, пока её не снимет `ghorc clear --storm <имя>` (имя `<project>/flow:<item>:<stage>`). Шестой старт одного
-имени за час — карантин того же вида. Больше 12 стартов потока проекта за 10 мин — тормоз: проект на паузе
+имени за час — карантин; он держится до того же `clear --storm`, сам по часам не снимается (в отличие от карантина
+сессии, раздел 4.13). Больше 12 стартов потока проекта за 10 мин — тормоз: проект на паузе
 (пакеты ждут `flow_storm`, строка журнала, тревога `flow_storm:<project>`), снимает `ghorc flow resume P`
 (ответ `{project, resumed}`).
 
 **Откат тремя ступенями**, каждая — с идущим шагом: `ghorc flow driver P ITEM lead` (один пакет),
 `ghorc flow mode P shadow` (проект), `ghorc config set flow 0` (машина). Идущий запуск служба не убивает: он доживает,
 его итог приходит, но ничего не двигает — шаг `void`, строка журнала «the flow stepped back». Если пакет потом снова в
-act, такой шаг — решение `rolled_back`. При `flow` 0 проход только судит идущие шаги, ничего не подаёт.
+act, такой шаг — решение `rolled_back`. Запуск, который ещё стоит в очереди (за слотом или за лимитом подписки), не
+стартует: служба отменяет его (`cancelled`, причина `rolled_back`) на проходе или при попытке старта, шаг снова
+`would` с исходом `rolled_back`; повтор не тратится, а когда пакет снова в act — следующая попытка (ключ потрачен). Так
+же и запуск `on_main_red` проекта, вышедшего из act. При `flow` 0 проход только судит идущие шаги, ничего не подаёт.
 
 **Захват.** Стадия с `claim: true` не запускает действие на пакет: пакет ждёт `pool`, а служба держит в очереди по
 запуску пула на каждый ждущий пакет (ключ `<project>|pool:<stage>:<n>`). Пакет выдаётся запуску **при его старте**, в
 той же записи базы, что и `starting`: самый старый готовый пакет, захват (`flow_claims`, держатель `run:<run_id>`,
 срок — `timeout_s` команды), шаг пакета `submitted` с поколением, поколение пакета + 1, строка команды с подстановками
 пакета. Запуск получает `GHORC_CLAIM` — путь к JSON `{item, branch, stage, sha, generation, cause, attempt}`, и
-`GHORC_RESULT` для итога. Готового пакета нет — запуск кончается `succeeded` без процесса (шаг пула `idle`).
+`GHORC_RESULT` для итога. Строка делается при старте из команды, одобренной **сейчас** (тот же разбор файла и белый
+список, что перед подачей): программа и хэш те же, что при подаче; иначе запуск кончается без процесса и без выдачи
+(`cancelled`, шаг пула `not_listed`, отметка `flow` в `differs`), а неудачная подстановка — шаг пула `refused`.
+Готового пакета нет — запуск кончается `succeeded` без процесса (шаг пула `idle`). Пул держит в очереди не больше
+запусков, чем готовых пакетов без живого захвата: пакет, который воркер ещё держит (и на старой голове), не готов.
 Перезапуск службы между `starting` и стартом процесса — исход `interrupted`: захват освобождается, повтор не тратится.
 
-Сессия-воркер берёт пакет сама: `flow_edit {op: "claim", project, stage?, item?, session_id? | pane?, renew?}` →
-`{item, branch, stage, sha, generation, cause}`; держатель — сессия, срок — 30 мин после её последнего пульса
+Сессия-воркер берёт пакет сама: `flow_edit {op: "claim", project, pane, stage?, item?, renew?}` →
+`{item, branch, stage, sha, generation, cause}`; держатель — сессия, которая сейчас в панели `pane` (CLI всегда
+шлёт панель вызывающего; имени сессии `flow claim` и `flow done` не берут, так что чужой захват воркер не продлит и
+не закроет). У сессии один живой захват: второй `claim` — `conflict`, пока первый не закрыт `done` или `release`. Срок — 30 мин после её последнего пульса
 (не раньше срока захвата; пока у сессии лимит, захват не истекает); `renew` продлевает свой захват. Пакет, который
 держит другой, — `conflict` с именем держателя; нет готового — `conflict`; проект в тени — `conflict` (`shadow`).
-Итог — `flow_edit {op: "done", project, item, generation, outcome, head_sha?, note?}` → `{item, outcome, result,
+Итог — `flow_edit {op: "done", project, pane, item, generation, outcome, head_sha?, note?}` → `{item, outcome, result,
 moves}`. Итог прежнего поколения (захват истёк, пакет выдан заново) — `conflict` `stale_generation` и строка журнала;
 ничего не двигается. `release` (лид) снимает захват: поколение + 1 и новая попытка (`{project, item, generation}`). Истёкший захват — шаг
 `claim_expired` (неудача), поколение + 1.
@@ -1256,7 +1269,9 @@ moves}`. Итог прежнего поколения (захват истёк, 
 **`needs_push`.** Итог стадии с `needs_push` называет `head_sha`, которую воркер запушил сам (служба не пушит).
 Переход применяется, только когда эта голова стала головой ветки по фактам пробы; до того пакет ждёт `push`, голова
 ветки пакета не двигается. Нет подтверждения 15 мин — неудача `not_pushed`. Итог без `head_sha` — `no_result`, кроме
-слова, которое ведёт в `needs_decision` (`gave_up` ничего не пушил).
+слова, которое ведёт в `needs_decision` (`gave_up` ничего не пушил). Итог, чья `head_sha` равна SHA ключа шага (той
+голове, на которой шаг начался), ничего не запушил: решение `head_unchanged` (не повтор и не переход), кроме того же
+слова в `needs_decision`.
 
 **Стюард** — обычная стадия с `needs_push` и `{cause}` (`ci_failed` или `conflict`): `ci failed` → `steward` →
 `fixed` с новой `head_sha` → `review` на новой голове.
@@ -1788,6 +1803,8 @@ queued ──> starting ──> running ──exit/limit/deadline/cancel──> 
 - `ghorc report --state S --text T`, `ghorc reports [--take]`, `ghorc wake done --outcome O --reason R` (это
   `wake_done`): без `--pane`, `--session` и `--project` CLI берёт панель вызывающего — `HERDR_PANE_ID`, затем
   `HC_TERMINAL_ID` (раздел 4.10); `reports --take` и `wake done` — панель вызывающего всегда.
+- `ghorc flow claim P ...` и `ghorc flow done P ITEM ...` (это `flow_edit`, раздел 4.16): панель вызывающего всегда;
+  `--session-id`, `--session` и `--pane` им — ошибка использования.
 - `ghorc fact --project P --branch B --head-sha S --kind ci|review --state S [...]` и `ghorc fact show <id>` (это
   `fact_show`) — раздел 4.11.
 - `ghorc submit ... --wait` — отдать попытку и ждать её конца (ниже).

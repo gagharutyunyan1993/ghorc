@@ -121,7 +121,11 @@ pub(super) fn decide(i: &Input<'_>) -> Decision {
         return ask("stage_gone");
     };
     // In act a step written as what would have run never ran: the action starts, on that key.
-    let step = i.step.filter(|s| !(i.act && s.state == WOULD));
+    // One whose run was taken back before it started (`rolled_back`) takes the next attempt:
+    // its run id is spent.
+    let step = i
+        .step
+        .filter(|s| !(i.act && s.state == WOULD && s.outcome.is_none()));
     // 2. The head. A stage that pushes its branch waits for the step that pushes: its result
     // names the head it pushed, and is judged on the key it ran with.
     let pushing = stage.needs_push && step.is_some_and(|s| s.state != WOULD && s.state != VOID);
@@ -159,10 +163,22 @@ pub(super) fn decide(i: &Input<'_>) -> Decision {
             // An action that ran and ended after the flow stepped back: nobody knows whether
             // its result still holds.
             VOID if i.act => return ask("rolled_back"),
+            WOULD if i.act => return Decision::Again,
             WOULD | VOID => result = item.observed.as_deref().map(|w| (w, "observed")),
             _ => {
                 let once = command.is_some_and(|c| c.once);
                 match (step.outcome.as_deref(), step.result.as_deref()) {
+                    // A stage that pushes its branch: a result that names the head its step
+                    // started on pushed nothing, whatever it says (a word that pushes nothing,
+                    // `gave_up`, goes its own way).
+                    (Some("succeeded"), Some(word))
+                        if stage.needs_push
+                            && !pushless(Some(stage), word)
+                            && step.head_sha.is_some()
+                            && step.head_sha.as_deref() == key_sha(&step.key) =>
+                    {
+                        return ask("head_unchanged");
+                    }
                     // The push is confirmed by the facts of the branch, not by the result. A
                     // result that names no head pushed nothing (`gave_up`): nothing to confirm.
                     (Some("succeeded"), Some(_))
@@ -181,13 +197,20 @@ pub(super) fn decide(i: &Input<'_>) -> Decision {
                     (Some("succeeded"), Some(word)) => result = Some((word, "result")),
                     (Some("gated"), _) => return Decision::Again,
                     (Some("cancelled"), _) => return Decision::Park("cancelled"),
-                    (Some("not_listed"), _) => return Decision::Wait("formula_changed"),
+                    // Approved again (else the flow is off above): it never ran, the next attempt.
+                    (Some("not_listed"), _) => return Decision::Again,
                     (Some("interrupted"), _) if once => return ask("unclear_once"),
                     (Some("interrupted"), _) if item.interrupted + 1 >= INTERRUPTED_MAX => {
                         return ask("interrupted");
                     }
                     (Some("interrupted"), _) => return Decision::Retry { spend: false },
-                    (Some("timed_out" | "killed"), _) if once => return ask("unclear_once"),
+                    // What a `once` command did is not known: it is never repeated.
+                    (Some("timed_out" | "killed" | "claim_expired" | "no_result" | "lost"), _)
+                    | (None | Some("succeeded"), None)
+                        if once =>
+                    {
+                        return ask("unclear_once");
+                    }
                     (outcome, _) => {
                         // `succeeded` here had no result word: the file was missing or refused.
                         let why = match outcome {
@@ -280,6 +303,25 @@ pub(super) fn decide(i: &Input<'_>) -> Decision {
     Decision::Start {
         command: cmd.name.clone(),
     }
+}
+
+/// Whether the result `word` of `stage` may name no head: the stage pushes nothing
+/// (no `needs_push`), or the word moves the item to `needs_decision` (`gave_up` pushed nothing).
+pub(super) fn pushless(stage: Option<&Stage>, word: &str) -> bool {
+    stage.is_none_or(|s| {
+        !s.needs_push
+            || (s.on.iter())
+                .any(|m| m.to == NEEDS_DECISION && matches!(&m.cond, Cond::Result(w) if w == word))
+    })
+}
+
+/// The head in the key of a step (`<project>|<item>:<stage>:<sha>:<attempt>`); `None` for `-`.
+fn key_sha(key: &str) -> Option<&str> {
+    let rest = key.split_once('|').map_or(key, |(_, k)| k);
+    let mut parts = rest.rsplitn(3, ':');
+    let (_attempt, sha) = (parts.next()?, parts.next()?);
+    parts.next()?;
+    (sha != "-").then_some(sha)
 }
 
 #[cfg(test)]

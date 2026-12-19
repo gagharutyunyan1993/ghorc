@@ -329,6 +329,18 @@ fn a_refused_submit_and_an_unlisted_program_are_told_apart() {
         (it.wait_reason.as_deref(), it.failures),
         (Some("formula_changed"), 0)
     );
+    // Approved again: the step never ran, the next attempt starts; no retry is spent.
+    let a = OrdersApproveArgs {
+        project: "p".into(),
+        expect: None,
+    };
+    c.orders_approve(T0 + 30 * SEC, a).unwrap();
+    c.run_flow(T0 + 40 * SEC).unwrap();
+    assert_eq!(
+        flow_runs(&c).last().unwrap().rec.run_id,
+        format!("flow:p|x:review:{A}:2")
+    );
+    assert_eq!(item(&c, "x").failures, 0);
     done(&dir);
 }
 
@@ -766,9 +778,20 @@ fn a_key_is_never_acted_on_twice_across_restarts() {
 
 // ---------------------------------------------------------------- claims
 
+/// The pane of the worker session `session`, seen by the service the first time it is named.
+fn pane_of<S: Store>(c: &mut Tested<S>, session: &str) -> String {
+    let pane = format!("w-{session}");
+    if c.store.session(session).unwrap().is_none() {
+        let row = crate::daemon::report::tests::session(session, &pane, Some(pane.as_str()));
+        c.store.atomic(|t| t.put_session(&row)).unwrap();
+    }
+    pane
+}
+
 fn claim<S: Store>(c: &mut Tested<S>, now: u64, session: &str, item: Option<&str>) -> Reply<Value> {
+    let pane = pane_of(c, session);
     edit(c, now, "claim", |a| {
-        a.session_id = Some(session.into());
+        a.pane = Some(pane);
         a.item = item.map(String::from);
     })
 }
@@ -782,8 +805,9 @@ fn finish_claim<S: Store>(
     word: &str,
     head: Option<&str>,
 ) -> Reply<Value> {
+    let pane = pane_of(c, session);
     edit(c, now, "done", |a| {
-        a.session_id = Some(session.into());
+        a.pane = Some(pane);
         a.item = Some(item.into());
         a.generation = Some(generation);
         a.outcome = Some(word.into());
@@ -978,7 +1002,9 @@ fn a_result_of_an_old_generation_moves_nothing() {
     // A new claim is generation 3, and its result counts.
     let got = claim(&mut c, T0 + 20 * SEC, "s2", None).unwrap();
     assert_eq!(got["generation"].as_u64(), Some(3));
-    finish_claim(&mut c, T0 + 21 * SEC, "s2", "x", 3, "done", Some(B)).unwrap();
+    // It started on B (the head the item took): it pushes C.
+    finish_claim(&mut c, T0 + 21 * SEC, "s2", "x", 3, "done", Some(C)).unwrap();
+    fact(&mut c, T0 + 22 * SEC, "feat/x", C, FactKind::Ci, "running");
     c.run_flow(T0 + 30 * SEC).unwrap();
     assert_eq!(item(&c, "x").stage, "review");
     done(&dir);
@@ -1017,8 +1043,9 @@ fn the_claim_of_a_session_and_of_a_run_expire() {
     let (dir, mut c) = claimed_by_session("expire-session");
     c.run_flow(T0 + 20 * MIN).unwrap();
     assert!(c.store.flow_claim(&item_id("p", "x")).unwrap().is_some());
+    let pane = pane_of(&mut c, "s1");
     edit(&mut c, T0 + 25 * MIN, "claim", |a| {
-        a.session_id = Some("s1".into());
+        a.pane = Some(pane);
         a.item = Some("x".into());
         a.renew = true;
     })
@@ -1180,5 +1207,281 @@ fn on_main_red_starts_once_per_red_head_in_act() {
         runs[0].rec.cmd[1..],
         ["scripts/wf/flow.mjs", "revert-main", M1]
     );
+    done(&dir);
+}
+
+// ---------------------------------------------------------------- fix round 1
+
+/// A run of the project `q` that holds the one slot of the machine.
+fn busy<S: Store>(c: &mut Tested<S>, dir: &Path) {
+    c.opts.slots = 1;
+    let req = RunRequest {
+        project: "q".into(),
+        run_id: "busy".into(),
+        task: None,
+        cmd: vec!["node".into()],
+        cwd: dir.display().to_string(),
+        stdin: None,
+        env: None,
+        limits: None,
+        timeout_s: 14_400,
+        start_within_s: None,
+        silence_s: None,
+        slot: None,
+        priority: None,
+        uses: Vec::new(),
+        report: None,
+    };
+    let raw = serde_json::to_value(&req).unwrap();
+    c.submit(T0, req, &raw).unwrap();
+}
+
+fn end_busy<S: Store>(c: &mut Tested<S>, now: u64) {
+    c.finish("q", "busy", now, Outcome::Succeeded).unwrap();
+}
+
+fn rolled_back(run: &RunRow) -> bool {
+    matches!(&run.rec.outcome, Some(Outcome::Cancelled { reason: Some(r) }) if r == "rolled_back")
+}
+
+/// P1: a run queued behind the limit of the subscription when the flow steps back (each of
+/// the three steps) is taken back; at the reset nothing starts. In act again the item takes
+/// the next attempt.
+#[test]
+fn a_run_queued_behind_the_limit_never_starts_after_a_step_back() {
+    for back in ["driver", "mode", "machine"] {
+        let (dir, mut c) = memory(&format!("queued-{back}"), &quiet());
+        busy(&mut c, &dir);
+        add(&mut c, T0, "x", "review", Some(A));
+        c.run_flow(T0 + SEC).unwrap();
+        let id = format!("flow:p|x:review:{A}:1");
+        assert_eq!(
+            c.store.run("p", &id).unwrap().unwrap().rec.state,
+            RunState::Queued
+        );
+        c.screen_limit(T0 + 60 * MIN).unwrap();
+        end_busy(&mut c, T0 + 2 * SEC);
+        assert_eq!(
+            c.store.run("p", &id).unwrap().unwrap().rec.state,
+            RunState::Queued,
+            "{back}: the limit holds it"
+        );
+        match back {
+            "driver" => {
+                edit(&mut c, T0 + 3 * SEC, "driver", |a| {
+                    a.item = Some("x".into());
+                    a.driver = Some("lead".into());
+                })
+                .unwrap();
+            }
+            "mode" => {
+                mode(&mut c, T0 + 3 * SEC, "shadow").unwrap();
+            }
+            _ => c.opts.flow = 0,
+        }
+        c.run_flow(T0 + 10 * SEC).unwrap();
+        // The reset: nothing starts.
+        for n in [61, 62, 63] {
+            c.tick(T0 + n * MIN).unwrap();
+            c.run_flow(T0 + n * MIN).unwrap();
+        }
+        let run = c.store.run("p", &id).unwrap().unwrap();
+        assert!(rolled_back(&run), "{back}: {:?}", run.rec.outcome);
+        assert!(run.rec.pid.is_none(), "{back}: it never ran");
+        assert_eq!(flow_runs(&c).len(), 1, "{back}: nothing else starts");
+        let s = step(&c, &format!("x:review:{A}:1"));
+        assert_eq!(
+            (s.state.as_str(), s.outcome.as_deref()),
+            (WOULD, Some("rolled_back")),
+            "{back}"
+        );
+        let it = item(&c, "x");
+        assert_eq!((it.stage.as_str(), it.failures), ("review", 0), "{back}");
+        // Acted on again: its key is spent, the next attempt starts.
+        match back {
+            "driver" => {
+                edit(&mut c, T0 + 70 * MIN, "driver", |a| {
+                    a.item = Some("x".into());
+                    a.driver = Some("controller".into());
+                })
+                .unwrap();
+            }
+            "mode" => {
+                mode(&mut c, T0 + 70 * MIN, "act").unwrap();
+            }
+            _ => c.opts.flow = 2,
+        }
+        c.run_flow(T0 + 70 * MIN + SEC).unwrap();
+        let last = flow_runs(&c).pop().unwrap();
+        assert_eq!(last.rec.run_id, format!("flow:p|x:review:{A}:2"), "{back}");
+        done(&dir);
+    }
+}
+
+/// P1: a run of a step taken out of act between two passes is refused at its start.
+#[test]
+fn a_queued_run_whose_item_is_not_acted_on_is_refused_at_its_start() {
+    let (dir, mut c) = memory("begin", &quiet());
+    busy(&mut c, &dir);
+    add(&mut c, T0, "x", "review", Some(A));
+    c.run_flow(T0 + SEC).unwrap();
+    let id = format!("flow:p|x:review:{A}:1");
+    mode(&mut c, T0 + 2 * SEC, "shadow").unwrap();
+    // No pass in between: the slot frees and the queue is walked.
+    end_busy(&mut c, T0 + 3 * SEC);
+    let run = c.store.run("p", &id).unwrap().unwrap();
+    assert!(rolled_back(&run), "{:?}", run.rec.outcome);
+    assert!(run.rec.pid.is_none());
+    assert_eq!(step(&c, &format!("x:review:{A}:1")).state, WOULD);
+    assert!(said(&c, "taken back before it started"));
+    done(&dir);
+}
+
+/// P2: a review pool whose worker still holds the item on an old head submits no run that
+/// would end idle, and the project is never paused for it.
+#[test]
+fn a_claimed_item_on_a_new_head_brings_no_idle_pool_runs() {
+    let flow = quiet().replace(
+        r#""review": {"run": "review", "per_sha": true,"#,
+        r#""review": {"run": "review", "per_sha": true, "claim": true,"#,
+    );
+    assert_ne!(flow, quiet());
+    let (dir, mut c) = memory("churn", &flow);
+    add(&mut c, T0, "x", "review", Some(A));
+    c.run_flow(T0 + SEC).unwrap();
+    let pools = |c: &Tested| {
+        (flow_runs(c).into_iter())
+            .filter(|r| pool_run(&r.rec.run_id))
+            .count()
+    };
+    assert_eq!(pools(&c), 1);
+    assert!(c.store.flow_claim(&item_id("p", "x")).unwrap().is_some());
+    fact(&mut c, T0 + 2 * SEC, "feat/x", B, FactKind::Ci, "running");
+    for n in 1..=40 {
+        c.run_flow(T0 + 2 * SEC + n * 10 * SEC).unwrap();
+    }
+    assert_eq!(item(&c, "x").sha.as_deref(), Some(B));
+    assert_eq!(pools(&c), 1, "no run that would end idle");
+    assert!(c.store.holds().unwrap().flow.paused.is_empty());
+    assert!(!said(&c, "paused"));
+    done(&dir);
+}
+
+/// P2: the line of a pool run is made at its start from what is approved then: a file edited
+/// after the submit starts nothing and hands nothing out.
+#[test]
+fn a_pool_run_takes_its_line_from_what_is_approved_at_its_start() {
+    let (dir, mut c) = memory("approved", &quiet());
+    busy(&mut c, &dir);
+    add(&mut c, T0, "x", "implement", Some(A));
+    c.run_flow(T0 + SEC).unwrap();
+    let id = flow_runs(&c)[0].rec.run_id.clone();
+    assert!(pool_run(&id));
+    let file = dir.join(".claude/ghorc.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let from = r#""implement","{item}","{branch}","{attempt}""#;
+    assert!(text.contains(from));
+    let edited = text.replace(from, r#""implement","{item}","{branch}","--all""#);
+    std::fs::write(&file, edited).unwrap();
+    end_busy(&mut c, T0 + 2 * SEC);
+    let run = c.store.run("p", &id).unwrap().unwrap();
+    assert!(
+        matches!(&run.rec.outcome, Some(Outcome::Cancelled { reason: Some(r) }) if r == "not_listed"),
+        "{:?}",
+        run.rec.outcome
+    );
+    assert!(run.rec.pid.is_none() && run.claim_file.is_none());
+    assert!(!run.rec.cmd.iter().any(|a| a == "--all"));
+    assert!(c.store.flow_claim(&item_id("p", "x")).unwrap().is_none());
+    assert_eq!(item(&c, "x").generation, 0, "nothing handed out");
+    let pool = (c.store.flow_steps().unwrap().into_iter())
+        .find(|s| s.run_id.as_deref() == Some(id.as_str()))
+        .unwrap();
+    assert_eq!(pool.outcome.as_deref(), Some("not_listed"));
+    done(&dir);
+}
+
+/// P2 (the lead's word): on a stage that pushes, a result naming the head its step started on
+/// asks for a decision.
+#[test]
+fn a_pushing_step_whose_result_names_its_own_head_asks() {
+    let (dir, mut c) = claimed_by_session("own-head");
+    finish_claim(&mut c, T0 + 3 * SEC, "s1", "x", 1, "done", Some(A)).unwrap();
+    c.run_flow(T0 + 10 * SEC).unwrap();
+    let it = item(&c, "x");
+    assert_eq!(
+        (
+            it.stage.as_str(),
+            it.state.as_str(),
+            it.wait_reason.as_deref()
+        ),
+        ("implement", NEEDS_DECISION, Some("head_unchanged"))
+    );
+    done(&dir);
+}
+
+/// P3: an `intended` step whose key is no longer the item's is closed, never submitted.
+#[test]
+fn an_intended_step_of_an_old_key_is_closed_gone() {
+    let (dir, mut c) = memory("intended", &quiet());
+    busy(&mut c, &dir);
+    add(&mut c, T0, "x", "review", Some(B));
+    let key = format!("p|x:review:{A}:1");
+    let row = StepRow {
+        key: key.clone(),
+        project: "p".into(),
+        item: Some("x".into()),
+        command: "review".into(),
+        run_id: Some(run_id_of(&key)),
+        state: INTENDED.into(),
+        at_ms: T0,
+        ..StepRow::default()
+    };
+    c.store.atomic(|s| s.put_flow_step(&row)).unwrap();
+    c.run_flow(T0 + SEC).unwrap();
+    let s = step(&c, &format!("x:review:{A}:1"));
+    assert_eq!(
+        (s.state.as_str(), s.outcome.as_deref()),
+        (FINISHED, Some("gone"))
+    );
+    assert!(c.store.run("p", &run_id_of(&key)).unwrap().is_none());
+    done(&dir);
+}
+
+/// P2 and P3: a worker acts for the session of its pane only, and holds one claim at a time.
+#[test]
+fn a_session_acts_for_itself_and_holds_one_claim() {
+    let (dir, mut c) = claimed_by_session("one");
+    add(&mut c, T0 + 3 * SEC, "y", "implement", Some(B));
+    c.run_flow(T0 + 4 * SEC).unwrap();
+    // A second claim while the first lives.
+    let e = claim(&mut c, T0 + 5 * SEC, "s1", None).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Conflict);
+    assert!(e.message.contains("this session holds x"), "{}", e.message);
+    // Another session cannot end, renew or take over the claim of s1.
+    let e = finish_claim(&mut c, T0 + 6 * SEC, "s2", "x", 1, "done", Some(B)).unwrap_err();
+    assert!(e.message.starts_with("stale_generation"), "{}", e.message);
+    let pane = pane_of(&mut c, "s2");
+    let e = edit(&mut c, T0 + 6 * SEC, "claim", |a| {
+        a.pane = Some(pane);
+        a.item = Some("x".into());
+        a.renew = true;
+    })
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Conflict);
+    let held = c.store.flow_claim(&item_id("p", "x")).unwrap().unwrap();
+    assert_eq!(held.holder, "session:s1");
+    // No pane, or a pane no session holds: refused.
+    let e = edit(&mut c, T0 + 7 * SEC, "claim", |_| {}).unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidRequest, "{}", e.message);
+    let e = edit(&mut c, T0 + 7 * SEC, "claim", |a| {
+        a.pane = Some("w-nobody".into())
+    })
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::NotFound);
+    // Done with x: s1 may take y.
+    finish_claim(&mut c, T0 + 8 * SEC, "s1", "x", 1, "done", Some(C)).unwrap();
+    let got = claim(&mut c, T0 + 9 * SEC, "s1", None).unwrap();
+    assert_eq!(got["item"].as_str(), Some("y"));
     done(&dir);
 }

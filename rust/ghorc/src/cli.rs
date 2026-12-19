@@ -433,17 +433,17 @@ fn parse_config(rest: &[String]) -> Result<Invocation, String> {
 /// `reports --take`, `wake done` and `clear` carry it always: they are refused by the pane of the
 /// caller.
 fn fill_pane(cmd: &str, args: &mut Map<String, Value>, var: &dyn Fn(&str) -> Option<String>) {
-    let worker = cmd == "flow_edit"
-        && matches!(
-            args.get("op").and_then(Value::as_str),
-            Some("claim" | "done")
-        );
+    // `flow claim` and `flow done` act for the session of the pane of the caller, always: the
+    // service knows the holder by that pane, never by a name given (`parse` refuses one).
+    let worker = flow_work(cmd, args);
     if !matches!(cmd, "report" | "reports" | "wake_done" | "clear") && !worker {
         return;
     }
     let leads = matches!(cmd, "wake_done" | "clear") || args.get("take") == Some(&json!(true));
     let named = |f: &&str| args.contains_key(*f);
-    if args.contains_key("pane") || !leads && ["session_id", "project"].iter().any(named) {
+    if !worker
+        && (args.contains_key("pane") || !leads && ["session_id", "project"].iter().any(named))
+    {
         return;
     }
     let pane = ["HERDR_PANE_ID", "HC_TERMINAL_ID"]
@@ -452,6 +452,15 @@ fn fill_pane(cmd: &str, args: &mut Map<String, Value>, var: &dyn Fn(&str) -> Opt
     if let Some(pane) = pane {
         args.insert("pane".into(), json!(pane));
     }
+}
+
+/// `flow claim` and `flow done`: the work of a worker of the flow.
+fn flow_work(cmd: &str, args: &Map<String, Value>) -> bool {
+    cmd == "flow_edit"
+        && matches!(
+            args.get("op").and_then(Value::as_str),
+            Some("claim" | "done")
+        )
 }
 
 fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
@@ -680,6 +689,15 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
         }
         args.insert(field.to_string(), value);
     }
+    if flow_work(cmd, &args)
+        && let Some(f) = ["session_id", "pane"]
+            .iter()
+            .find(|f| args.contains_key(**f))
+    {
+        return Err(format!(
+            "flow claim and flow done are for the session of the pane of the caller: {f} is not taken"
+        ));
+    }
     fill_pane(cmd, &mut args, &|name| std::env::var(name).ok());
     Ok(Invocation {
         cmd: cmd.clone(),
@@ -903,6 +921,15 @@ mod tests {
         // `take` is the lead's: the pane of the caller goes with it, a project named or not.
         let take = json!({"take": true, "project": "x"});
         assert_eq!(filled("reports", take, &both), Some(json!("h")));
+        // A worker of the flow: the pane of the caller goes, whatever is named.
+        for op in ["claim", "done"] {
+            let args = json!({"op": op, "project": "vids", "item": "x"});
+            assert_eq!(filled("flow_edit", args, &both), Some(json!("h")), "{op}");
+            let args = json!({"op": op, "project": "vids"});
+            assert_eq!(filled("flow_edit", args, &hc), Some(json!("c")), "{op}");
+        }
+        let release = json!({"op": "release", "project": "vids", "item": "x"});
+        assert_eq!(filled("flow_edit", release, &both), None);
         assert_eq!(filled("status", json!({}), &both), None);
     }
 
@@ -917,6 +944,34 @@ mod tests {
         // One name for the arguments file, as in the protocol: no alias.
         assert!(parse_err(&["get", "--request", "x.json"]).contains("unknown argument"));
         assert!(parse_ok(&["hold"]).args.is_empty());
+        // A worker of the flow names no session: it is that of its pane.
+        for argv in [
+            &["flow", "claim", "vids", "--session-id", "a"][..],
+            &[
+                "flow",
+                "claim",
+                "vids",
+                "--item",
+                "x",
+                "--renew",
+                "--session",
+                "a",
+            ][..],
+            &[
+                "flow",
+                "done",
+                "vids",
+                "x",
+                "--generation",
+                "1",
+                "--outcome",
+                "done",
+                "--pane",
+                "w",
+            ][..],
+        ] {
+            assert!(parse_err(argv).contains("is not taken"), "{argv:?}");
+        }
     }
 
     #[test]

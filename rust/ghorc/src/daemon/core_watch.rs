@@ -468,9 +468,12 @@ impl<S: Store, E: Executor> Core<S, E> {
             acked: None,
         };
         for (name, q) in &holds.storm.quarantine {
+            let until = match q.held {
+                true => "the word".to_string(),
+                false => rfc3339(q.until_ms),
+            };
             let message = format!(
-                "{name}: over 5 starts in an hour, refused until {} (`ghorc clear --storm {name}`)",
-                rfc3339(q.until_ms)
+                "{name}: over 5 starts in an hour, refused until {until} (`ghorc clear --storm {name}`)"
             );
             let project = q.project.as_deref();
             let w = of_project(SessionQuarantined, name, project, message, q.since_ms);

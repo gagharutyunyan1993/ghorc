@@ -340,14 +340,15 @@ impl<S: Store, E: Executor> Core<S, E> {
     /// `true`: the attempt holds a slot now (a failed start does not).
     fn start_run(&mut self, queued: &QueuedRun, now: u64) -> Result<bool> {
         let (project, run_id) = (queued.project.clone(), queued.run_id.clone());
-        // A run of a pool of a flow is handed its item in the write of `starting` (4.16).
+        // A run of a pool of a flow is handed its item in the write of `starting`; a run of the
+        // flow whose item is no longer acted on is taken back (4.16).
         match self.flow_begin(&project, &run_id, now)? {
             super::flow_act::Begin::Plain => {
                 if !self.store.begin_start(&project, &run_id)? {
                     return Err(StoreError(format!("{project}/{run_id} is not queued")));
                 }
             }
-            super::flow_act::Begin::Idle => return Ok(false),
+            super::flow_act::Begin::Idle | super::flow_act::Begin::Withdrawn => return Ok(false),
             super::flow_act::Begin::Handed => {}
         }
         let row = (self.store.run(&project, &run_id)?)

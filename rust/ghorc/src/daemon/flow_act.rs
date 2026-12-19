@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use super::check::{Reply, invalid, to_value};
 use super::core::{Core, Executor};
 use super::flow::*;
+use super::flow_decide::pushless;
 use super::orders::{FLOW_DIFFERS, flow_hash};
 use super::store::*;
 use crate::proto::*;
@@ -41,6 +42,9 @@ pub(super) enum Begin {
     Idle,
     /// An item was handed to it, in the same write as `starting`.
     Handed,
+    /// Ended before it started, with no process: its item (or project) is no longer acted on,
+    /// or its command is not approved as it is now.
+    Withdrawn,
 }
 
 /// The name of the starts of the action of `item` on `stage`, for the storm (4.13).
@@ -299,15 +303,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         item: &ItemRow,
         step: &mut StepRow,
     ) -> Result<()> {
-        let vars = Vars {
-            item: Some(&item.item),
-            branch: Some(&item.branch),
-            sha: item.sha.as_deref(),
-            stage: Some(&item.stage),
-            attempt: Some(item.attempt),
-            cause: item.cause.as_deref(),
-        };
-        self.submit_line(now, project, Some(item), &vars, step)
+        self.submit_line(now, project, Some(item), &item_vars(item), step)
     }
 
     fn submit_line(
@@ -400,17 +396,15 @@ impl<S: Store, E: Executor> Core<S, E> {
         if !self.project_acts(project)? || self.draining || self.flow_paused(project)? {
             return Ok(());
         }
-        let items = self.store.flow_items()?;
         let steps = self.store.flow_steps()?;
         for stage in f.stages.iter().filter(|s| s.claim) {
             let Some(command) = stage.run.clone() else {
                 continue;
             };
-            let ready = (items.iter())
-                .filter(|i| i.project == project && i.stage == stage.name && i.state == ACTIVE)
-                .filter(|i| i.wait_reason.as_deref() == Some(POOL))
-                .filter(|i| i.driver == Driver::Controller.word())
-                .count();
+            // Only what a run could be handed: an item a worker still holds (its claim lives
+            // while its run goes, also past a new head) is not ready, else every pass would
+            // submit a run that ends idle.
+            let ready = self.ready_items(project, Some(&stage.name), now)?.len();
             let mut waiting = 0;
             for s in steps
                 .iter()
@@ -530,29 +524,52 @@ impl<S: Store, E: Executor> Core<S, E> {
         Ok(out)
     }
 
-    /// A run is about to start. A run of a pool is handed the next ready item of its stage in
-    /// the same write as `starting` (its claim, its step, its line); with none it ends at once.
+    /// A run is about to start. A run of a step starts only while its item (or, for
+    /// `on_main_red`, its project) is acted on; else it is taken back. A run of a pool is handed
+    /// the next ready item of its stage in the same write as `starting` (its claim, its step, its
+    /// line, made from the command as it is approved now); with none it ends at once.
     pub(super) fn flow_begin(&mut self, project: &str, run_id: &str, now: u64) -> Result<Begin> {
         if !pool_run(run_id) {
-            return Ok(Begin::Plain);
+            return self.step_begin(project, run_id, now);
         }
         let key = run_id.strip_prefix(super::flow_core::KEY).unwrap_or(run_id);
         let stage = pool_stage(key).unwrap_or_default().to_string();
         let row = self.store.run(project, run_id)?;
         let acts = self.project_acts(project)? && !self.flow_paused(project)?;
         let mut pick = None;
-        if acts && row.is_some() {
+        if let Some(row) = row.as_ref().filter(|_| acts) {
+            let command = row_command(&self.store, key).unwrap_or_default();
+            // The line is made now, from what is approved now: never from the formula as read.
+            let approved = self.approved_cmd(project, &command)?.filter(|(a, _)| {
+                row.rec.cmd.first() == Some(&a.program) && row.pin.as_ref() == Some(&a.sha256)
+            });
+            let Some((allowed, cmd)) = approved else {
+                self.mark_differs(project, FLOW_DIFFERS)?;
+                self.lines.push(format!(
+                    "{project}: flow command {command} is not approved as it is: ghorc orders approve"
+                ));
+                return self.withdraw_pool(now, project, run_id, key, "not_listed");
+            };
             for item in self.ready_items(project, Some(&stage), now)? {
+                let mut line = match substitute(&cmd.cmd, &item_vars(&item)) {
+                    Ok(l) => l,
+                    Err(why) => {
+                        self.lines
+                            .push(format!("{project}: flow command {command}: {why}"));
+                        return self.withdraw_pool(now, project, run_id, key, "refused");
+                    }
+                };
+                line[0] = allowed.program.clone();
                 let name = storm_name(project, &item.item, &item.stage);
                 let mut ok = true;
                 self.edit_holds(|h| ok = h.storm.flow_start(&name, run_id, now, project))?;
                 if ok {
-                    pick = Some(item);
+                    pick = Some((item, line, cmd.name.clone()));
                     break;
                 }
             }
         }
-        let Some(mut item) = pick else {
+        let Some((mut item, line, command)) = pick else {
             if !self.store.begin_start(project, run_id)? {
                 return Err(StoreError(format!("{project}/{run_id} is not queued")));
             }
@@ -561,8 +578,6 @@ impl<S: Store, E: Executor> Core<S, E> {
             return Ok(Begin::Idle);
         };
         let timeout_s = row.as_ref().map_or(0, |r| r.rec.timeout_s);
-        let cmd = (self.flow_of(project))
-            .and_then(|(_, f)| f.command(&row_command(&self.store, key)?).cloned());
         let generation = item.generation + 1;
         let timeout_ms = timeout_s.saturating_mul(1000);
         let claim = ClaimRow {
@@ -579,7 +594,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             key: step_key(project, &item),
             project: project.to_string(),
             item: Some(item.item.clone()),
-            command: cmd.as_ref().map(|c| c.name.clone()).unwrap_or_default(),
+            command,
             run_id: Some(run_id.to_string()),
             state: SUBMITTED.into(),
             at_ms: now,
@@ -600,8 +615,8 @@ impl<S: Store, E: Executor> Core<S, E> {
                 e.kind()
             ));
         }
-        // The line of the run is the template it was submitted with, filled for the item; its
-        // program stays. All of it is one write with `starting`.
+        // The line of the run, filled for the item; the approved program. All of it is one
+        // write with `starting`.
         let begun = self.store.atomic(|s| {
             if !s.begin_start(project, run_id)? {
                 return Ok(false);
@@ -609,7 +624,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             let Some(mut now_row) = s.run(project, run_id)? else {
                 return Ok(false);
             };
-            now_row.rec.cmd = row_line(&now_row, &item, cmd.as_ref());
+            now_row.rec.cmd = line.clone();
             now_row.claim_file = Some(file.display().to_string());
             s.put_run(&now_row)?;
             s.put_flow_claim(&claim)?;
@@ -632,6 +647,101 @@ impl<S: Store, E: Executor> Core<S, E> {
             &text,
         )?;
         Ok(Begin::Handed)
+    }
+
+    /// Ends a queued run of a pool before it starts, handing out nothing: its step closes `word`.
+    fn withdraw_pool(
+        &mut self,
+        now: u64,
+        project: &str,
+        run_id: &str,
+        key: &str,
+        word: &str,
+    ) -> Result<Begin> {
+        let outcome = Outcome::Cancelled {
+            reason: Some(word.into()),
+        };
+        self.store.finish_run(project, run_id, now, outcome)?;
+        if let Some(mut step) = self.store.flow_step(key)? {
+            (step.state, step.outcome, step.at_ms) = (FINISHED.into(), Some(word.into()), now);
+            self.store.atomic(|s| s.put_flow_step(&step))?;
+        }
+        Ok(Begin::Withdrawn)
+    }
+
+    /// The step a `flow:` run was submitted for.
+    fn step_of_run(&self, project: &str, run_id: &str) -> Result<Option<StepRow>> {
+        let mine = |s: &StepRow| s.project == project && s.run_id.as_deref() == Some(run_id);
+        let key = run_id.strip_prefix(super::flow_core::KEY).unwrap_or(run_id);
+        if let Some(s) = self.store.flow_step(key)?.filter(mine) {
+            return Ok(Some(s));
+        }
+        // A long key is cut in its run id.
+        Ok(self.store.flow_steps()?.into_iter().find(mine))
+    }
+
+    /// A run of a step of an item or of `on_main_red` about to start: taken back when the flow
+    /// stepped back since it was submitted (any of the three switches). A probe starts in the
+    /// shadow too.
+    fn step_begin(&mut self, project: &str, run_id: &str, now: u64) -> Result<Begin> {
+        if !run_id.starts_with(super::flow_core::KEY) {
+            return Ok(Begin::Plain);
+        }
+        let Some(mut step) = self.step_of_run(project, run_id)? else {
+            return Ok(Begin::Plain);
+        };
+        match step.item.clone() {
+            Some(name) => match self.store.flow_item(&item_id(project, &name))? {
+                Some(item) if self.item_acts(&item)? => Ok(Begin::Plain),
+                Some(item) => {
+                    let stage = item.stage.clone();
+                    self.take_back(
+                        now,
+                        project,
+                        &mut step,
+                        run_id,
+                        (name.as_str(), stage.as_str()),
+                        false,
+                    )?;
+                    Ok(Begin::Withdrawn)
+                }
+                None => {
+                    self.take_back(now, project, &mut step, run_id, (name.as_str(), "-"), true)?;
+                    Ok(Begin::Withdrawn)
+                }
+            },
+            None if main_key(&step.key) && !self.project_acts(project)? => {
+                self.take_back(now, project, &mut step, run_id, ("main", "red"), false)?;
+                Ok(Begin::Withdrawn)
+            }
+            None => Ok(Begin::Plain),
+        }
+    }
+
+    /// Takes back the queued run of `step`: the flow stepped back before it started. It never
+    /// ran: no retry is spent, and the step is again what would have run (`rolled_back`; in act
+    /// again its item takes the next attempt). `gone`: its item went, the step closes.
+    fn take_back(
+        &mut self,
+        now: u64,
+        project: &str,
+        step: &mut StepRow,
+        run_id: &str,
+        (name, stage): (&str, &str),
+        gone: bool,
+    ) -> Result<()> {
+        let outcome = Outcome::Cancelled {
+            reason: Some("rolled_back".into()),
+        };
+        self.store.finish_run(project, run_id, now, outcome)?;
+        let _ = std::fs::remove_file(self.result_file(run_id));
+        (step.state, step.outcome, step.at_ms) = match gone {
+            true => (FINISHED.into(), Some("gone".into()), now),
+            false => (WOULD.into(), Some("rolled_back".into()), now),
+        };
+        self.store.atomic(|s| s.put_flow_step(step))?;
+        let text = format!("{run_id} taken back before it started: the flow stepped back");
+        self.journal(now, project, name, stage, stage, "rolled_back", &text)
     }
 
     // ------------------------------------------------------------ judging
@@ -665,11 +775,16 @@ impl<S: Store, E: Executor> Core<S, E> {
             };
             let acts = self.item_acts(&item)?;
             if step.state == INTENDED {
-                if !acts {
+                if step.key != step_key(project, &item) {
+                    // The item moved on (a new head, a new attempt) before it was submitted.
+                    (step.state, step.outcome, step.at_ms) =
+                        (FINISHED.into(), Some("gone".into()), now);
+                    self.store.atomic(|s| s.put_flow_step(&step))?;
+                } else if !acts {
                     // Never submitted: it stays what would have run.
                     step.state = WOULD.into();
                     self.store.atomic(|s| s.put_flow_step(&step))?;
-                } else if ready && step.key == step_key(project, &item) {
+                } else if ready {
                     self.submit_step(now, project, &item, &mut step)?;
                 }
                 continue;
@@ -684,6 +799,20 @@ impl<S: Store, E: Executor> Core<S, E> {
                 .is_none_or(|r| r.rec.state == RunState::Finished);
             if !finished {
                 let run = run.unwrap_or_else(|| unreachable!("checked above"));
+                if !acts && run.rec.state == RunState::Queued {
+                    // The flow stepped back before it started: it never starts (a step that runs
+                    // is left to end, its result moving nothing).
+                    let stage = item.stage.clone();
+                    self.take_back(
+                        now,
+                        project,
+                        &mut step,
+                        &run_id,
+                        (name.as_str(), stage.as_str()),
+                        false,
+                    )?;
+                    continue;
+                }
                 let gated = f
                     .and_then(|f| f.command(&step.command))
                     .is_some_and(|c| c.gate_main_green);
@@ -939,6 +1068,12 @@ impl<S: Store, E: Executor> Core<S, E> {
         }
         let run_id = step.run_id.clone().unwrap_or_default();
         let run = self.store.run(project, &run_id)?;
+        let queued = run
+            .as_ref()
+            .is_some_and(|r| r.rec.state == RunState::Queued);
+        if queued && !self.project_acts(project)? {
+            return self.take_back(now, project, step, &run_id, ("main", "red"), false);
+        }
         if run
             .as_ref()
             .is_some_and(|r| r.rec.state != RunState::Finished)
@@ -1076,18 +1211,16 @@ impl<S: Store, E: Executor> Core<S, E> {
         }
     }
 
-    /// The session of the caller: named, or the one live in its pane.
+    /// The session of the caller: the one live in its pane. A claim is never taken, renewed or
+    /// given back in the name of another session.
     fn caller(&self, a: &FlowEditArgs) -> Reply<String> {
-        if let Some(id) = a.session_id.as_deref().filter(|s| !s.is_empty()) {
-            return Ok(id.to_string());
-        }
-        let pane = a
-            .pane
-            .as_deref()
-            .ok_or_else(|| invalid("a claim needs session_id or pane", "session_id"))?;
-        let found = (self.store.sessions()?.into_iter())
-            .filter(|s| s.info.pane.as_deref() == Some(pane))
-            .max_by_key(|s| s.last_ms);
+        let pane = a.pane.as_deref().filter(|p| !p.is_empty()).ok_or_else(|| {
+            invalid(
+                "flow claim and flow done need the pane of the caller (HERDR_PANE_ID, HC_TERMINAL_ID)",
+                "pane",
+            )
+        })?;
+        let found = self.holder(pane)?;
         found.map(|s| s.info.session_id).ok_or_else(|| {
             ErrorBody::new(
                 ErrorCode::NotFound,
@@ -1123,6 +1256,16 @@ impl<S: Store, E: Executor> Core<S, E> {
                 ErrorCode::Conflict,
                 "shadow: the flow of this project hands out no claim".to_string(),
             ));
+        }
+        // One live claim per session: the work of one is done (or given back) first.
+        if let Some(c) = (self.store.flow_claims()?.into_iter()).find(|c| c.holder == holder) {
+            let why = format!(
+                "this session holds {} of {}, generation {}: flow done (or release) it first",
+                clip(&c.item),
+                c.project,
+                c.generation
+            );
+            return Err(ErrorBody::new(ErrorCode::Conflict, why));
         }
         if let Some(name) = a.item.as_deref()
             && let Some(c) = self.store.flow_claim(&item_id(p, name))?
@@ -1286,39 +1429,27 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 }
 
-/// Whether the result `word` of `stage` may name no head: the stage pushes nothing
-/// (no `needs_push`), or the word moves the item to `needs_decision` (`gave_up` pushed nothing).
-fn pushless(stage: Option<&Stage>, word: &str) -> bool {
-    stage.is_none_or(|s| {
-        !s.needs_push
-            || (s.on.iter())
-                .any(|m| m.to == NEEDS_DECISION && matches!(&m.cond, Cond::Result(w) if w == word))
-    })
-}
-
 /// The command a pool key was submitted for.
 fn row_command<S: Store>(store: &S, key: &str) -> Option<String> {
     store.flow_step(key).ok().flatten().map(|s| s.command)
 }
 
-/// The line of a pool run, filled for `item` from the template of `cmd`; the program stays.
-fn row_line(row: &RunRow, item: &ItemRow, cmd: Option<&FlowCmd>) -> Vec<String> {
-    let mut line = row.rec.cmd.clone();
-    let vars = Vars {
+/// The values of the line of the action of `item`.
+fn item_vars(item: &ItemRow) -> Vars<'_> {
+    Vars {
         item: Some(&item.item),
         branch: Some(&item.branch),
         sha: item.sha.as_deref(),
         stage: Some(&item.stage),
         attempt: Some(item.attempt),
         cause: item.cause.as_deref(),
-    };
-    if let Some(cmd) = cmd
-        && let Ok(filled) = substitute(&cmd.cmd, &vars)
-        && filled.len() == line.len()
-    {
-        line[1..].clone_from_slice(&filled[1..]);
     }
-    line
+}
+
+/// A key of a run of `on_main_red` (`<project>|main:<sha>`).
+fn main_key(key: &str) -> bool {
+    key.split_once('|')
+        .is_some_and(|(_, k)| k.starts_with("main:"))
 }
 
 fn clip(text: &str) -> String {

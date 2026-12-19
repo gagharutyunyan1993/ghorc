@@ -191,7 +191,7 @@ impl<S: Store, E: Executor> Core<S, E> {
 
     /// The session that holds the pane now. An hc session has no pane: it goes by the id of its
     /// terminal.
-    fn holder(&self, pane: &str) -> Result<Option<SessionRow>> {
+    pub(super) fn holder(&self, pane: &str) -> Result<Option<SessionRow>> {
         let mut rows = self.store.sessions()?;
         rows.retain(|r| r.info.status != SessionStatus::Ended);
         let holds = |r: &&SessionRow| r.info.pane.as_deref() == Some(pane);

@@ -2059,9 +2059,8 @@ pub struct FlowEditArgs {
     /// `shadow` or `act`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
-    /// Of `claim` and `done`: the session that holds the claim; the CLI fills `pane` instead.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
+    /// Of `claim` and `done`: the pane of the caller; the claim is held by the session in it,
+    /// never by one named (the CLI fills it always).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pane: Option<String>,
     /// Of `claim`: the claim of `item` is held on, not taken.
