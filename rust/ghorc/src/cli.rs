@@ -9,12 +9,13 @@ use serde_json::{Map, Value, json};
 
 use crate::daemon::screen;
 use crate::proto::{
-    Command, ErrorBody, ErrorCode, LIMITS, LimitSource, LimitsResult, MAX_FRAME_BYTES, PROTO, exit,
+    Command, ErrorBody, ErrorCode, GateState, GateTakeResult, LIMITS, LimitSource, LimitsResult,
+    MAX_FRAME_BYTES, PROTO, exit,
 };
 use crate::transport;
 
 /// Flags that fill one field of `args`: (flag, field, is a number).
-const FIELD_FLAGS: [(&str, &str, bool); 28] = [
+const FIELD_FLAGS: [(&str, &str, bool); 30] = [
     ("--expect", "expect", false),
     ("--project", "project", false),
     ("--run-id", "run_id", false),
@@ -43,6 +44,8 @@ const FIELD_FLAGS: [(&str, &str, bool); 28] = [
     ("--item", "item", false),
     ("--stage", "stage", false),
     ("--label", "label", false),
+    ("--gate", "gate", false),
+    ("--subject", "subject", false),
 ];
 
 const USAGE: &str = "usage: ghorc <cmd> [--json] [--args FILE|-] [--project P] [--run-id R] \
@@ -62,6 +65,8 @@ the flow of the stages: flow [--project P] | flow show P ITEM | flow journal P [
 (the changes: the lead or the owner's console)\n\
 the watch of the flow: watch [--project P] | ack ALERT-ID [--by WHO] (stops the repeats of that burn; the \
 lead or the owner's console)\n\
+gates of the owner: gate ask --project P --gate G --subject S [--reason R] (the owner answers in Telegram) | \
+gate take --project P --gate G --subject S (0: a grant, used now; 1: none; 2: cannot tell) | gates [--project P]\n\
 facts of a project: fact --project P --branch B --head-sha S --kind ci|review --state X \
 [--check C --url U --log-file F --owner-title T --draft] | fact show ID\n\
 reports of workers: report --state checkpoint|needs_input|stuck|blocked|done|waiting --text T | \
@@ -214,6 +219,9 @@ fn print(
     stderr: &mut dyn Write,
 ) -> i32 {
     let ok = v.get("ok").and_then(Value::as_bool) == Some(true);
+    if inv.cmd == "gate_take" {
+        return print_take(inv.json, raw, v, stdout, stderr);
+    }
     if inv.json {
         let _ = writeln!(stdout, "{raw}");
     } else if ok {
@@ -245,6 +253,59 @@ fn print(
     match v.pointer("/error/retry").and_then(Value::as_str) {
         Some("never") => exit::FAILED,
         _ => exit::LATER,
+    }
+}
+
+/// `gate take` (section 4.19): 0 a grant was there and is used, 1 there is none (the line says
+/// why), 2 it cannot be judged: no service, a refusal of the request, an answer that is not one.
+fn print_take(
+    json: bool,
+    raw: &str,
+    v: &Value,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let taken = (v.get("result"))
+        .filter(|_| v["ok"] == true)
+        .and_then(|r| GateTakeResult::deserialize(r).ok());
+    if json {
+        let _ = writeln!(stdout, "{raw}");
+    }
+    let Some(result) = taken else {
+        let field = |name: &str| v["error"][name].as_str().unwrap_or("?").to_string();
+        let _ = writeln!(stderr, "error {}: {}", field("code"), field("message"));
+        return exit::USAGE;
+    };
+    if !json {
+        let _ = writeln!(stdout, "{}", take_line(&result));
+    }
+    match result.taken {
+        true => exit::OK,
+        false => exit::FAILED,
+    }
+}
+
+fn take_line(r: &GateTakeResult) -> String {
+    let Some(ask) = &r.ask else {
+        return "no: no ask and no grant of this gate and subject".into();
+    };
+    let at = |time: &Option<String>| time.clone().unwrap_or_else(|| ask.asked_at.clone());
+    let (id, asked) = (&ask.id, &ask.asked_at);
+    if r.taken {
+        let allowed = at(&ask.answered_at);
+        return format!("taken: the grant of ask {id}, allowed at {allowed}, is used now");
+    }
+    match ask.state {
+        GateState::Open => format!("no: ask {id} of {asked} is open, no answer yet"),
+        GateState::Refused => format!("no: refused at {} (ask {id})", at(&ask.answered_at)),
+        GateState::Used => format!("no: the grant was used at {} (ask {id})", at(&ask.used_at)),
+        // A grant ends at `until`; an ask without an answer 2 h after it was made.
+        GateState::Expired => match &ask.until {
+            Some(until) => format!("no: the grant expired at {until} (ask {id})"),
+            None => format!("no: ask {id} of {asked} expired without an answer"),
+        },
+        GateState::Unsent => format!("no: ask {id} of {asked} could not be sent"),
+        GateState::Granted => format!("no: the grant of ask {id} is over"),
     }
 }
 
@@ -382,6 +443,7 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
     let (joined, shows) = (String::from("wake_done"), String::from("fact_show"));
     let (orders, approve) = (String::from("order_run"), String::from("orders_approve"));
     let alarm = String::from("alarm_test");
+    let (ask, take) = (String::from("gate_ask"), String::from("gate_take"));
     let (flow, edit) = (String::from("flow"), String::from("flow_edit"));
     let mut shown = Vec::new();
     let mut owned: Vec<String>;
@@ -394,6 +456,10 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
             let (id, after) = after.split_first().ok_or("fact show needs an id")?;
             (shown, rest) = (vec![("id", json!(id))], after);
             &shows
+        }
+        ("gate", Some((word, after))) if word == "ask" || word == "take" => {
+            rest = after;
+            if word == "ask" { &ask } else { &take }
         }
         ("order", Some((run, after))) if run == "run" => {
             let [project, name, after @ ..] = after else {
@@ -637,6 +703,46 @@ mod tests {
         let inv = parse_ok(&["watch", "--project", "vids"]);
         assert_eq!((inv.cmd.as_str(), inv.args.len()), ("watch", 1));
         assert_eq!(refused_here("watch", &worker), None);
+    }
+
+    #[test]
+    fn the_gate_commands_read_their_flags_and_are_for_every_role() {
+        let flags = ["--project", "p", "--gate", "ci-retry", "--subject", "job 1"];
+        for (word, cmd) in [("ask", "gate_ask"), ("take", "gate_take")] {
+            let argv: Vec<&str> = [&["gate", word][..], &flags].concat();
+            let inv = parse_ok(&argv);
+            assert_eq!((inv.cmd.as_str(), inv.args.len()), (cmd, 3));
+            let worker = |_: &str| Some("worker".into());
+            assert_eq!(refused_here(cmd, &worker), None);
+        }
+        assert_eq!(parse_ok(&["gates", "--project", "p"]).cmd, "gates");
+        parse_err(&["gate"]);
+        parse_err(&["gate", "allow", "abcde12345"]);
+        parse_err(&["gate", "grant"]);
+    }
+
+    #[test]
+    fn gate_take_exits_0_for_a_grant_1_for_none_and_2_when_it_cannot_tell() {
+        let ask = json!({"id": "abcde12345", "project": "p", "gate": "g", "subject": "s",
+            "state": "refused", "asked_at": "A", "answered_at": "B"});
+        let said = |frame: Value| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = print_take(false, "", &frame, &mut out, &mut err);
+            (code, String::from_utf8(out).unwrap())
+        };
+        let ok = |result: Value| json!({"ok": true, "result": result});
+        let (code, line) = said(ok(json!({"taken": true, "ask": ask})));
+        assert_eq!(code, 0);
+        assert!(line.starts_with("taken:"), "{line}");
+        let (code, line) = said(ok(json!({"taken": false, "ask": ask})));
+        assert_eq!(
+            (code, line.as_str()),
+            (1, "no: refused at B (ask abcde12345)\n")
+        );
+        assert_eq!(said(ok(json!({"taken": false}))).0, 1);
+        assert_eq!(said(ok(json!({}))).0, 2);
+        let error = json!({"ok": false, "error": {"code": "daemon_unavailable", "message": "m"}});
+        assert_eq!(said(error).0, 2);
     }
 
     #[test]

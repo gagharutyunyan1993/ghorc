@@ -13,6 +13,8 @@
 //! once somebody has acked it (protocol 4.18). A command that fails is an alarm of its own
 //! (`alarm_undelivered`). While an alert waits for an ack, `notify telegram --poll` runs the same
 //! way and brings what the owner answered: the service itself has no network code.
+//! The owner gates (protocol 4.19) go the same way: one message per ask, and while an ask is open
+//! the poll runs every 15 s.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -22,6 +24,7 @@ use serde_json::{Value, json};
 use super::check::rfc3339;
 use super::core::{Core, Executor};
 use super::core_watch::kind_name;
+use super::gates::{GateAnswer, GateRow};
 use super::store::*;
 use super::watch::{EVERY_MS, PolledAck, waits_for_ack};
 use crate::proto::{Alert, EffectiveLimits, Notified};
@@ -31,6 +34,10 @@ use crate::run::{self, EnvVars, Hooks, Run, Spec};
 pub const COMMAND_S: u64 = 90;
 /// The flight of the poll of Telegram: no alert has this id.
 const POLL: &str = "poll";
+/// The flight of the message of the ask `<id>` is `gate:<id>`: no alert has such an id.
+const GATE: &str = "gate:";
+/// The time between two polls while an ask of a gate is open.
+pub const GATE_POLL_MS: u64 = 15_000;
 /// The longest repeat of any alert: a call is remembered at least this long.
 const CALLED_MS: u64 = 24 * 3600 * 1000;
 
@@ -63,11 +70,23 @@ pub struct Alarm {
 pub struct Polled {
     pub offset: u64,
     pub acks: Vec<PolledAck>,
+    /// Answers to the asks of the owner gates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<GateAnswer>,
 }
 
 /// Whether `cmd` is `ghorc notify telegram`, whose exit codes and token are known.
 fn is_telegram(cmd: &[String]) -> bool {
     matches!(cmd, [_, a, b, ..] if a == "notify" && b == "telegram")
+}
+
+/// Where the token and the chat id are when `cmd` is `notify telegram`: as the command reads
+/// them (`--home`), else in `state`, the state directory. `None`: another command.
+pub(super) fn telegram_home(cmd: &[String], state: &Path) -> Option<PathBuf> {
+    let named = (cmd.windows(2))
+        .find(|w| w[0] == "--home")
+        .map(|w| PathBuf::from(&w[1]));
+    is_telegram(cmd).then(|| named.unwrap_or_else(|| state.to_path_buf()))
 }
 
 /// Whether the command is to be called for `a` at `now`; `last` is the last call of its `id` that
@@ -149,16 +168,12 @@ impl Alarm {
     /// Asks Telegram for the owner's `ack` with `notify telegram --poll`, when the alarm command
     /// is that one.
     pub fn with_poll(mut self) -> Alarm {
-        if is_telegram(&self.cmd) {
-            // Where the token is: as the command reads it, else the state directory, beside the
-            // directory of the alarm files.
-            let named = (self.cmd.windows(2))
-                .find(|w| w[0] == "--home")
-                .map(|w| PathBuf::from(&w[1]));
-            let home = named.or_else(|| self.dir.parent().map(Path::to_path_buf));
+        // The state directory is beside the directory of the alarm files.
+        let state = self.dir.parent().unwrap_or(&self.dir);
+        if let Some(home) = telegram_home(&self.cmd, state) {
             let mut poll = self.cmd.clone();
             poll.push("--poll".into());
-            self.poll = Some((poll, home));
+            self.poll = Some((poll, Some(home)));
         }
         self
     }
@@ -238,13 +253,23 @@ impl Alarm {
             }
             if id == POLL {
                 match said.map(|t| serde_json::from_str::<Polled>(t.trim())) {
-                    Some(Ok(p)) => core.polled(now, p.offset, &p.acks)?,
+                    Some(Ok(p)) => {
+                        core.polled(now, p.offset, &p.acks)?;
+                        // `polled_ms` is still the start of this very poll: one at a time.
+                        core.gate_answers(now, self.polled_ms, &p.answers)?;
+                    }
                     Some(Err(e)) => log(&format!("alarm poll: not an answer: {e}")),
                     None => {}
                 }
                 continue;
             }
             core.delivery(now, code, is_telegram(&self.cmd))?;
+            if let Some(ask) = id.strip_prefix(GATE) {
+                if code != 0 {
+                    core.gate_unsent(ask, now)?;
+                }
+                continue;
+            }
             if let Some(mut a) = core.store.alert(&id)? {
                 if let Some(n) = a.notified.as_mut() {
                     n.last_exit_code = Some(code);
@@ -300,10 +325,57 @@ impl Alarm {
                 self.flights.insert(a.id, f);
             }
         }
+        self.send_gates(core, now, log)?;
         self.ask(core, now, log)
     }
 
-    /// Starts the poll, once a minute, while an alert waits for an ack and there is a token.
+    /// Starts the message of every open ask that has none yet: the alarm command with the ask
+    /// on its stdin. Another command than `notify telegram` gets none (`gate_ask` refuses then).
+    fn send_gates<S: Store, E: Executor>(
+        &mut self,
+        core: &mut Core<S, E>,
+        now: u64,
+        log: &dyn Fn(&str),
+    ) -> Result<()> {
+        if self.poll.is_none() {
+            return Ok(());
+        }
+        for row in core.gates_unsent()? {
+            let GateRow {
+                id,
+                project,
+                gate,
+                subject,
+                reason,
+                ..
+            } = row;
+            let body = json!({"kind": "gate", "id": id, "project": project, "gate": gate,
+                              "subject": subject, "reason": reason});
+            let flight = format!("{GATE}{id}");
+            core.gate_sent(&id, now)?;
+            match start_command(
+                &self.cmd,
+                &self.dir,
+                &stem(&flight),
+                &body,
+                &self.env,
+                self.timeout_s,
+            ) {
+                Ok((run, files)) => {
+                    self.flights.insert(flight, Flight { run, files });
+                }
+                Err(e) => {
+                    log(&format!("gate ask {id}: cannot start: {e}"));
+                    core.delivery(now, -1, true)?;
+                    core.gate_unsent(&id, now)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts the poll while there is a token and somebody waits for the owner: every 15 s while
+    /// an ask of a gate is open, else once a minute while an alert waits for an ack.
     fn ask<S: Store, E: Executor>(
         &mut self,
         core: &mut Core<S, E>,
@@ -313,8 +385,10 @@ impl Alarm {
         let Some((poll, home)) = &self.poll else {
             return Ok(());
         };
-        let early = self.polled_ms <= now && now < self.polled_ms.saturating_add(EVERY_MS);
-        if early || self.flights.contains_key(POLL) || !core.awaits_ack()? {
+        let gates = core.awaits_answer()?;
+        let every = if gates { GATE_POLL_MS } else { EVERY_MS };
+        let early = self.polled_ms <= now && now < self.polled_ms.saturating_add(every);
+        if early || self.flights.contains_key(POLL) || !(gates || core.awaits_ack()?) {
             return Ok(());
         }
         let token = home.as_ref().map(|h| h.join("telegram-token.txt"));

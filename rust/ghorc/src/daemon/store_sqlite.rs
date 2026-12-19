@@ -154,6 +154,10 @@ impl SqliteStore {
         db(conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS watch(id TEXT PRIMARY KEY, data TEXT NOT NULL);",
         ))?;
+        // Added in 2.3.2: the asks of the owner gates (protocol 4.19).
+        db(conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS gates(id TEXT PRIMARY KEY, data TEXT NOT NULL);",
+        ))?;
         crash_point();
         Ok(SqliteStore {
             conn,

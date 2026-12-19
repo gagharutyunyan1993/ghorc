@@ -1,0 +1,10 @@
+{
+  "proto": 1,
+  "id": "c-0033",
+  "cmd": "gate_take",
+  "args": {
+    "project": "demo",
+    "gate": "ci-retry",
+    "subject": "job 1"
+  }
+}

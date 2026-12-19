@@ -735,6 +735,103 @@ fn a_silent_engine_is_told_to_the_alarm_command_and_the_token_stays_out() {
     }
 }
 
+/// The owner gates on the real service (protocol 4.19): `gate ask` sends one message with two
+/// buttons, the poll brings the owner's tap, the owner is told, and of two `gate take` at once one
+/// exits 0 and one 1. The invented token is nowhere on disk or in what the commands print.
+#[test]
+fn a_gate_is_asked_allowed_by_a_button_and_taken_once() {
+    const TOKEN: &str = "T0KEN-3322:CCRt_secret-part";
+    let home = dir("svc-gate");
+    let profile = profile("svc-gate-profile", TOKEN, "4242");
+    // The stand-in of the Bot API: the owner taps «allow» as soon as the message is there.
+    let asked = std::sync::Mutex::new(None::<String>);
+    let api = Receiver::replying(move |request| {
+        let mut asked = asked.lock().unwrap();
+        if let Some((_, rest)) = request.split_once("gate%3Aallow%3A") {
+            *asked = Some(rest.chars().take(10).collect());
+        }
+        match asked.as_ref().filter(|_| request.contains("/getUpdates")) {
+            Some(id) => json!({"ok": true, "result": [{"update_id": 7, "callback_query": {
+                "id": "cb-1", "from": {"id": 4242}, "message": {"chat": {"id": 4242}},
+                "data": format!("gate:allow:{id}")}}]})
+            .to_string(),
+            None => json!({"ok": true, "result": []}).to_string(),
+        }
+    });
+    let secrets = profile.join(".ghorc");
+    let cmd = json!([
+        GHORC, "notify", "telegram", "--api", api.url, "--home", secrets
+    ])
+    .to_string();
+    let pipe = pipe_of("gate");
+    let env = [("USERPROFILE", profile.to_string_lossy().into_owned())];
+    let svc = start_at(&home, &pipe, &["--alarm-cmd", &cmd], &env);
+    let gate = |words: &[&str]| {
+        let mut c = Command::new(GHORC);
+        c.args(words)
+            .args(["--project", "p", "--gate", "ci-retry", "--subject", "job 1"])
+            .env("GHORC_PIPE", &pipe)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+    let said = |o: std::process::Output| {
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(!text.contains("T0KEN"), "{text}");
+        (o.status.code(), text)
+    };
+    let (code, text) = said(gate(&["gate", "take"]).output().unwrap());
+    assert_eq!(code, Some(1), "{text}");
+    let (code, text) = said(gate(&["gate", "ask"]).output().unwrap());
+    assert_eq!(code, Some(0), "{text}");
+    let granted = || {
+        let gates = rpc(&pipe, "gates", json!({}));
+        gates["result"]["gates"][0]["state"] == "granted"
+    };
+    // The first poll may run before the message is in: the next comes 15 s later, not 60.
+    let end = Instant::now() + Duration::from_secs(40);
+    while !granted() {
+        assert!(Instant::now() < end, "no grant in time\n{}", log_of(&home));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let both = [(); 2].map(|()| gate(&["gate", "take"]).spawn().unwrap());
+    let mut codes = both.map(|c| said(c.wait_with_output().unwrap()).0);
+    codes.sort_unstable();
+    assert_eq!(codes, [Some(0), Some(1)]);
+    // The confirmation and the answer to the tap went.
+    let got = |what: &str| {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let found = api.got.lock().unwrap().iter().any(|r| r.contains(what));
+            if found || Instant::now() >= end {
+                return found;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    assert!(
+        got("granted+until") || got("granted%20until"),
+        "{:?}",
+        api.got.lock().unwrap()
+    );
+    assert!(got("/answerCallbackQuery"));
+    assert!(got(
+        "allowed_updates=%5B%22message%22%2C%22callback_query%22%5D"
+    ));
+    // No service: it cannot be judged.
+    drop(svc);
+    let (code, text) = said(gate(&["gate", "take"]).output().unwrap());
+    assert_eq!(code, Some(2), "{text}");
+    for text in [all_text(&home), log_of(&home)] {
+        assert!(!text.contains("T0KEN"), "the token was written");
+    }
+}
+
 /// G3 on the real service: `report`, `reports --take` and `wake done --outcome tell` through the
 /// pipe; the message of the lead goes to the alarm command, and only it.
 #[test]
