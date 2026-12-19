@@ -1372,8 +1372,9 @@ pub mod tests {
     }
 
     #[test]
-    fn the_file_holds_the_two_lines() {
-        assert_eq!(LINES.lines().count(), 2);
+    fn the_file_holds_the_lines() {
+        // The third is the line of the ladder (`ladder`).
+        assert_eq!(LINES.lines().count(), 3);
         assert!(!limit_line().is_empty() && !limit_line().contains("STATE.md"));
         assert!(next_line().contains("STATE.md") && next_line().contains("HANDOFF.md"));
     }
