@@ -50,8 +50,13 @@ fn seen_alive(rows: &[ClaudeRow], table: &[Proc], at: u64) -> BTreeMap<String, S
         .collect();
     all.extend(table.iter().cloned());
     let mut memory = BTreeMap::new();
-    remember(&all, rows, &mut memory, at);
+    remember(&all, rows, &mut memory, at, &by_clock);
     memory
+}
+
+/// The sequence numbers of a machine whose clock never stepped back: in the order of creation.
+fn by_clock(_: u32, created_ms: u64) -> Option<u64> {
+    Some(created_ms)
 }
 
 fn guard_me() -> Guard<'static> {
@@ -65,6 +70,7 @@ fn guard_me() -> Guard<'static> {
         own_pid: std::process::id(),
         held: &free,
         user: &mine,
+        seq: &by_clock,
     }
 }
 
@@ -82,6 +88,7 @@ fn found_with(
         own_pid: std::process::id(),
         held: &held,
         user: &user,
+        seq: &by_clock,
     };
     let mut pids: Vec<u32> = candidates(procs, rows, memory, &g)
         .iter()
@@ -212,6 +219,7 @@ fn what_is_never_a_candidate() {
         own_pid: std::process::id(),
         held: &|_| false,
         user: &|_| None,
+        seq: &by_clock,
     };
     assert!(candidates(&table, &rows, &memory, &g).is_empty());
     // The service and everything under it.
@@ -251,10 +259,12 @@ fn a_process_older_than_the_claude_is_not_its_child() {
     let table = [
         p(101, 100, T0 - SEC, "node.exe"),
         p(102, 101, T0 + SEC, "node.exe"),
-        p(103, 100, T0, "node.exe"),
+        // The same millisecond as the claude is told apart by the sequence numbers, which
+        // `by_clock` takes from the clock: one millisecond later here.
+        p(103, 100, T0 + 1, "node.exe"),
     ];
     let memory = seen_alive(&rows, &table, T0 + 5 * SEC);
-    assert_eq!(memory[&rows[0].id()].children, [(103, T0)]);
+    assert_eq!(memory[&rows[0].id()].children, [(103, T0 + 1)]);
     assert_eq!(found(&table, &rows, &memory), [103]);
 }
 
@@ -283,6 +293,8 @@ struct Table {
     boot: Arc<Mutex<Option<u64>>>,
     others: Arc<Mutex<BTreeSet<u32>>>,
     killed: Arc<Mutex<Vec<u32>>>,
+    /// `processes` gives no table.
+    broken: Arc<Mutex<bool>>,
 }
 
 impl Table {
@@ -305,7 +317,15 @@ impl Host for Table {
         None
     }
     fn processes(&self) -> Option<Vec<Proc>> {
-        Some(self.procs.lock().unwrap().clone())
+        let broken = *self.broken.lock().unwrap();
+        (!broken).then(|| self.procs.lock().unwrap().clone())
+    }
+    fn sequence_of(&self, pid: u32, created_ms: u64) -> Option<u64> {
+        let procs = self.procs.lock().unwrap();
+        procs
+            .iter()
+            .find(|p| p.pid == pid && p.created_ms == created_ms)?;
+        Some(created_ms)
     }
     fn user_of(&self, pid: u32, created_ms: u64) -> Option<String> {
         let procs = self.procs.lock().unwrap();
@@ -652,4 +672,212 @@ fn the_limit_sweep_is_0_to_2() {
     let r = call(&mut c, T0, "set_limits", json!({"sweep": 2}));
     assert_eq!(r["limits"]["sweep"]["value"], 2);
     assert_eq!(c.opts.sweep, 2);
+}
+
+/// Review N1: the clock stepped back between the birth of a child C of a process Q (PID 100)
+/// and that of a herdr claude that got PID 100 after Q exited. By the clock C looks younger than
+/// the claude; by the sequence numbers it is older: never remembered, never a candidate.
+#[test]
+fn a_clock_stepped_back_with_a_pid_coincidence_gives_no_candidate() {
+    let rows = [row(100, T0, true)];
+    // C was created at T0 + 30 s by the clock before the step, with sequence 400; the claude at
+    // T0 by the clock after the step, with sequence 500; D under C at T0 + 40 s, sequence 410.
+    let c = p(201, 100, T0 + 30 * SEC, "cmd.exe");
+    let d = p(202, 201, T0 + 40 * SEC, "node.exe");
+    let stepped = |pid: u32, _: u64| match pid {
+        100 => Some(500),
+        201 => Some(400),
+        202 => Some(410),
+        _ => None,
+    };
+    let alive = [p(100, 1, T0, "claude.exe"), c.clone(), d.clone()];
+    let mut memory = BTreeMap::new();
+    remember(&alive, &rows, &mut memory, T0 + 60 * SEC, &stepped);
+    assert!(memory[&rows[0].id()].children.is_empty(), "{memory:?}");
+    assert!(found(&[c.clone(), d.clone()], &rows, &memory).is_empty());
+    // A sequence number that cannot be read, of the claude or of the child: not remembered.
+    for unread in [100, 201] {
+        let seq = |pid: u32, at: u64| (pid != unread).then_some(at);
+        let mut memory = BTreeMap::new();
+        remember(&alive, &rows, &mut memory, T0 + 60 * SEC, &seq);
+        assert!(memory[&rows[0].id()].children.is_empty(), "unread {unread}");
+    }
+    // A remembered root whose PID was taken over the same way: the older process under it by the
+    // sequence numbers is not its descendant.
+    let memory = seen_alive(&rows, std::slice::from_ref(&c), T0 + 60 * SEC);
+    let g = Guard {
+        seq: &|pid, at| if pid == 202 { Some(1) } else { Some(at) },
+        ..guard_me()
+    };
+    let f: Vec<u32> = (candidates(&[c, d], &rows, &memory, &g).iter())
+        .map(|f| f.proc.pid)
+        .collect();
+    assert_eq!(f, [201]);
+}
+
+/// Review N2: a pass that fails, and any change of the limit `sweep` (also to the same value, or
+/// 2 -> 0 -> 2 within one interval), clear the list: the next pass ends nothing, the one after it
+/// ends what both listed.
+#[test]
+fn a_failed_pass_or_a_change_of_the_limit_makes_the_next_pass_end_nothing() {
+    for how in ["failed", "same", "off and on"] {
+        let table = Table::default();
+        table.set(machine());
+        let mut c = boot(&table, 2);
+        report(&mut c, T0 + 5 * SEC, "s1", true, (CLAUDE_PID, T0));
+        c.sweep_pass(T0 + 10 * SEC).unwrap();
+        for pid in [CLAUDE_PID, HOOK, 9_000_150] {
+            table.remove(pid);
+        }
+        let mut at = T0 + 10 * SEC + PASS_EVERY_MS;
+        c.sweep_pass(at).unwrap();
+        assert_eq!(c.sweep.candidates.len(), 2, "{how}: listed");
+        at += PASS_EVERY_MS;
+        match how {
+            "failed" => {
+                *table.broken.lock().unwrap() = true;
+                c.sweep_pass(at).unwrap();
+                *table.broken.lock().unwrap() = false;
+                at += PASS_EVERY_MS;
+            }
+            "same" => {
+                call(&mut c, at, "set_limits", json!({"sweep": 2}));
+            }
+            _ => {
+                call(&mut c, at, "set_limits", json!({"sweep": 0}));
+                call(&mut c, at, "set_limits", json!({"sweep": 2}));
+            }
+        }
+        c.sweep_pass(at).unwrap();
+        assert!(table.killed.lock().unwrap().is_empty(), "{how}");
+        assert_eq!(c.sweep.candidates.len(), 2, "{how}: listed again");
+        at += PASS_EVERY_MS;
+        c.sweep_pass(at).unwrap();
+        assert_eq!(table.killed.lock().unwrap().len(), 2, "{how}");
+    }
+}
+
+/// Review N3: `start powershell` from a pane: claude.exe <- powershell.exe <- powershell.exe <-
+/// herdr.exe, three steps. Not in herdr, never swept; two steps are.
+#[test]
+fn a_claude_three_steps_below_herdr_is_not_herdr() {
+    let table = Table::default();
+    let mut m = machine();
+    m.push(p(9_000_004, 9_000_003, T0 - 4 * SEC, "powershell.exe"));
+    let claude = m.iter_mut().find(|p| p.pid == CLAUDE_PID).unwrap();
+    claude.ppid = 9_000_004;
+    table.set(m);
+    let mut c = boot(&table, 1);
+    report(&mut c, T0 + 5 * SEC, "s1", true, (CLAUDE_PID, T0));
+    let rows = c.store.claudes().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].herdr);
+    let t = machine();
+    assert!(crate::procs::herdr_above(&t, CLAUDE_PID, HERDR_DEPTH));
+}
+
+/// Review N5: 70 candidates, the report shows 64 (`truncated`): mode 2 ends only those 64; the
+/// other 6 only after a report has shown them.
+#[test]
+fn of_70_candidates_only_the_64_reported_are_ended() {
+    let table = Table::default();
+    let mut m = machine();
+    let many: Vec<u32> = (0..70).map(|i| 9_001_000 + i).collect();
+    for (i, pid) in many.iter().enumerate() {
+        m.push(p(*pid, CLAUDE_PID, T0 + 3 * SEC + i as u64, "cmd.exe"));
+    }
+    m.retain(|p| p.pid != 9_000_300 && p.pid != 9_000_301);
+    table.set(m);
+    let mut c = boot(&table, 2);
+    report(&mut c, T0 + 5 * SEC, "s1", true, (CLAUDE_PID, T0));
+    c.sweep_pass(T0 + 10 * SEC).unwrap();
+    for pid in [CLAUDE_PID, HOOK, 9_000_150] {
+        table.remove(pid);
+    }
+    let mut at = T0 + 10 * SEC + PASS_EVERY_MS;
+    c.sweep_pass(at).unwrap();
+    assert_eq!(c.sweep.candidates.len(), 64);
+    assert!(c.sweep.truncated);
+    let reported: BTreeSet<u32> = c.sweep.candidates.iter().map(|x| x.pid).collect();
+    assert_eq!(reported, many[..64].iter().copied().collect());
+    at += PASS_EVERY_MS;
+    c.sweep_pass(at).unwrap();
+    let killed: BTreeSet<u32> = table.killed.lock().unwrap().iter().copied().collect();
+    assert_eq!(killed, reported);
+    let shown: Vec<u32> = c.sweep.candidates.iter().map(|x| x.pid).collect();
+    assert_eq!(shown, many[64..]);
+    at += PASS_EVERY_MS;
+    c.sweep_pass(at).unwrap();
+    assert_eq!(table.killed.lock().unwrap().len(), 70);
+}
+
+/// Review F1: dead claude A -> bash.exe X created at T0 + 30 s; the clock steps back 40 s and X
+/// starts a live print-mode claude B at T0 + 10 s by the clock. B looks older than X, but it is
+/// under X by the parent link: X is kept, with all under it.
+#[test]
+fn a_live_claude_that_looks_older_than_its_parent_still_keeps_it() {
+    let rows = [row(100, T0, true)];
+    let x = p(101, 100, T0 + 30 * SEC, "bash.exe");
+    let memory = seen_alive(&rows, std::slice::from_ref(&x), T0 + 35 * SEC);
+    assert_eq!(memory[&rows[0].id()].children, [(101, T0 + 30 * SEC)]);
+    let table = [
+        x,
+        p(102, 101, T0 + 10 * SEC, "claude.exe"),
+        p(103, 102, T0 + 11 * SEC, "node.exe"),
+    ];
+    assert!(found(&table, &rows, &memory).is_empty());
+}
+
+/// Review F2: a pass of mode 2 lists; the clock steps back 1 h. The next pass runs at once, ends
+/// nothing and lists afresh; the one after it ends what both listed.
+#[test]
+fn a_clock_stepped_back_between_two_passes_ends_nothing() {
+    let table = Table::default();
+    table.set(machine());
+    let mut c = boot(&table, 2);
+    report(&mut c, T0 + 5 * SEC, "s1", true, (CLAUDE_PID, T0));
+    c.sweep_pass(T0 + 10 * SEC).unwrap();
+    for pid in [CLAUDE_PID, HOOK, 9_000_150] {
+        table.remove(pid);
+    }
+    let listed = T0 + 10 * SEC + PASS_EVERY_MS;
+    c.sweep_pass(listed).unwrap();
+    assert_eq!(c.sweep.candidates.len(), 2);
+    let back = listed + 2 * SEC - 3_600 * SEC;
+    c.sweep_pass(back).unwrap();
+    assert!(table.killed.lock().unwrap().is_empty());
+    assert_eq!(c.sweep.last_pass_ms, Some(back));
+    assert_eq!(c.sweep.candidates.len(), 2, "listed afresh");
+    // Not due again until an interval after the step.
+    c.sweep_pass(back + SEC).unwrap();
+    assert!(table.killed.lock().unwrap().is_empty());
+    c.sweep_pass(back + PASS_EVERY_MS).unwrap();
+    assert_eq!(table.killed.lock().unwrap().len(), 2);
+}
+
+/// Review F3: a row stored by 2.3.4 says `herdr` for a claude three steps below herdr.exe. The
+/// next pass sees it alive and clears `herdr`; a row two steps below keeps it.
+#[test]
+fn a_live_row_loses_herdr_when_herdr_is_not_within_two_steps() {
+    for (steps, herdr) in [(3, false), (2, true)] {
+        let table = Table::default();
+        let mut m = machine();
+        if steps == 3 {
+            m.push(p(9_000_004, 9_000_003, T0 - 4 * SEC, "powershell.exe"));
+            let claude = m.iter_mut().find(|p| p.pid == CLAUDE_PID).unwrap();
+            claude.ppid = 9_000_004;
+        }
+        table.set(m);
+        let mut c = boot(&table, 1);
+        c.store
+            .atomic(|s| s.put_claude(&row(CLAUDE_PID, T0, true)))
+            .unwrap();
+        c.sweep_pass(T0 + 10 * SEC).unwrap();
+        let rows = c.store.claudes().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].herdr, herdr, "{steps} steps");
+        // Not in herdr: its children are not remembered, so never swept.
+        let remembered = c.sweep.memory.contains_key(&rows[0].id());
+        assert_eq!(remembered, herdr, "{steps} steps");
+    }
 }

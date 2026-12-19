@@ -40,6 +40,26 @@
 - The hook and the CLI keep `flow resume|release` for the lead and the owner's console; `flow claim|done` are open to
   a worker session.
 
+## 2.3.5 - 2026-12-20
+
+### Fixed
+- The sweep (protocol 4.20) tells which process was created first by the Windows process sequence number, not by the
+  clock alone: after the clock steps back, a process created before a herdr `claude.exe` that got a reused PID is
+  never remembered as its child, nor a process as the descendant of a younger one. A number that cannot be read: the
+  child is not taken.
+- Mode 2 needs two good mode-2 passes in a row, under 10 minutes apart: a failed pass and any change of the limit
+  `sweep` (also to the same value) clear the list of the previous pass.
+- A session is in herdr only if `herdr.exe` is the parent or the grandparent of its `claude.exe`: a terminal started
+  with `start powershell` from a pane (3 steps) is not, and is never swept.
+- Mode 2 ends only what the previous report showed (the first 64), never a candidate hidden by `truncated`.
+- The kept-subtree check follows the parent links whatever the clock says: a live `claude.exe` that looks older than
+  its parent after the clock stepped back still keeps that parent.
+- A pass that finds the clock behind the previous pass runs at once, ends nothing and lists afresh.
+- Each pass clears `herdr` on a live record whose `claude.exe` no longer has `herdr.exe` as its parent or grandparent
+  (a record of 2.3.4 allowed 4 steps); the mark is only ever cleared.
+- Protocol 4.20 states the limits of the kept-subtree check (live parent links only) and that a new descendant of an
+  ended candidate is never swept later.
+
 ## 2.3.4 - 2026-12-20
 
 ### Added

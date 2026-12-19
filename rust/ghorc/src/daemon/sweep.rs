@@ -2,7 +2,9 @@
 //! of its session; the service checks it against the process table and keeps it (`claudes`).
 //! While that `claude.exe` lives, every pass remembers its children; when it is gone, those of
 //! them still running, and what runs under them, are the candidates. Its PID alone never names a
-//! child: once the `claude.exe` is dead, the PID says nothing about who started a process. Rules
+//! child: once the `claude.exe` is dead, the PID says nothing about who started a process. Who
+//! came first is told by the sequence numbers Windows gives processes, never by the clock alone,
+//! which can step back. Rules
 //! 2 and 3 of the section are the contract; `candidates` is all of them, and a fake table tests
 //! it. No command line is read, stored or logged.
 
@@ -23,6 +25,9 @@ use crate::proto::{
 pub const PASS_EVERY_MS: u64 = 5 * 60_000;
 /// The hook looks this many steps up for its `claude.exe` (a shell may stand between).
 pub const CLAUDE_DEPTH: usize = 4;
+/// A session is in herdr only if `herdr.exe` is the parent or the grandparent of its
+/// `claude.exe` (the pane shell between): a terminal started from a pane is one step more.
+pub const HERDR_DEPTH: usize = 2;
 const CANDIDATES_MAX: usize = 64;
 /// The children a pass remembers of one live `claude.exe`.
 pub const CHILDREN_MAX: usize = 256;
@@ -61,27 +66,53 @@ impl ClaudeRow {
 /// restart of the service forgets it, which only misses processes, never ends a wrong one.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Seen {
-    /// Its direct children, `(pid, created_ms)`, each created at or after it; at most
+    /// Its direct children, `(pid, created_ms)`, each created after it (sequence numbers); at most
     /// `CHILDREN_MAX`, and only those still running at the last pass that saw it alive.
     pub children: Vec<(u32, u64)>,
     /// The last pass that saw it alive.
     pub last_alive_ms: u64,
 }
 
+/// The sequence number of a process (`Host::sequence_of`); `None`: not readable.
+pub type Sequence<'a> = &'a dyn Fn(u32, u64) -> Option<u64>;
+
+/// Whether `child` was created after `parent`: by the sequence numbers, which a clock step does
+/// not reorder, and by the clock too. Either number not readable: no.
+fn after(seq: Sequence, parent: &Proc, child: &Proc) -> bool {
+    child.created_ms >= parent.created_ms
+        && seq(parent.pid, parent.created_ms)
+            .is_some_and(|p| seq(child.pid, child.created_ms).is_some_and(|c| c > p))
+}
+
 /// One pass looks at the live recorded `claude.exe` (of a session with a pane) and remembers
-/// their direct children: the PID names that `claude.exe` now, so a child created at or after it
-/// is its own.
-pub fn remember(procs: &[Proc], rows: &[ClaudeRow], memory: &mut BTreeMap<String, Seen>, now: u64) {
+/// their direct children: the PID names that `claude.exe` now, so a child created after it (by
+/// the sequence numbers) is its own.
+pub fn remember(
+    procs: &[Proc],
+    rows: &[ClaudeRow],
+    memory: &mut BTreeMap<String, Seen>,
+    now: u64,
+    seq: Sequence,
+) {
     for row in rows.iter().filter(|r| r.herdr && alive(procs, r)) {
         let seen = memory.entry(row.id()).or_default();
         seen.last_alive_ms = now;
         (seen.children).retain(|&(pid, at)| exists(procs, pid, at));
+        let Some(claude) = procs
+            .iter()
+            .find(|p| p.pid == row.pid && p.created_ms == row.created_ms)
+        else {
+            continue;
+        };
         for c in procs
             .iter()
-            .filter(|c| c.ppid == row.pid && c.pid != row.pid && c.created_ms >= row.created_ms)
+            .filter(|c| c.ppid == row.pid && c.pid != row.pid)
         {
             let key = (c.pid, c.created_ms);
-            if seen.children.len() < CHILDREN_MAX && !seen.children.contains(&key) {
+            if seen.children.len() < CHILDREN_MAX
+                && !seen.children.contains(&key)
+                && after(seq, claude, c)
+            {
                 seen.children.push(key);
             }
         }
@@ -102,6 +133,8 @@ pub struct Guard<'a> {
     pub held: &'a dyn Fn(u32) -> bool,
     /// The account of a process; `None`: not readable, so kept.
     pub user: &'a dyn Fn(&Proc) -> Option<String>,
+    /// The sequence number of a process: a descendant counts only if created after its parent.
+    pub seq: Sequence<'a>,
 }
 
 /// A candidate with what the pass needs to end it.
@@ -122,18 +155,14 @@ fn alive(procs: &[Proc], row: &ClaudeRow) -> bool {
     exists(procs, row.pid, row.created_ms)
 }
 
-/// The processes under `root` (itself not included), each younger than its parent.
+/// The processes under `root` (itself not included) by the parent links alone, whatever the
+/// clock says of their creation times: this set only keeps processes, so a clock step back
+/// (a child that looks older than its parent) must not hide one.
 fn under(procs: &[Proc], root: u32) -> BTreeSet<u32> {
     let mut out = BTreeSet::new();
     let mut next = vec![root];
     while let Some(pid) = next.pop() {
-        let Some(parent) = procs.iter().find(|p| p.pid == pid) else {
-            continue;
-        };
-        for c in procs
-            .iter()
-            .filter(|c| c.ppid == pid && c.pid != pid && c.created_ms >= parent.created_ms)
-        {
+        for c in procs.iter().filter(|c| c.ppid == pid && c.pid != pid) {
             if out.insert(c.pid) {
                 next.push(c.pid);
             }
@@ -147,7 +176,8 @@ fn under(procs: &[Proc], root: u32) -> BTreeSet<u32> {
 /// 2. The `claude.exe` of a session with a pane is dead: its PID names no process, or names one
 ///    of another creation time. The roots are its children that a pass saw while it was alive
 ///    (`remember`) and that still run with the same PID and creation time; nothing else, its PID
-///    alone never picks one. Then the descendants of a root, each created at or after its parent.
+///    alone never picks one. Then the descendants of a root, each created after its parent (by
+///    the sequence numbers and by the clock).
 /// 3. Never: a process of an attempt's Job, the service and what runs under it, herdr, any
 ///    `claude.exe`, PIDs 0 and 4, a process of another account or Windows session, anything
 ///    created before the recorded `claude.exe`; nor anything under a process kept so, nor a
@@ -211,7 +241,7 @@ pub fn candidates(
             });
             for y in procs
                 .iter()
-                .filter(|y| y.ppid == x.pid && y.pid != x.pid && y.created_ms >= x.created_ms)
+                .filter(|y| y.ppid == x.pid && y.pid != x.pid && after(g.seq, x, y))
             {
                 walk.push((y, depth + 1, SweepRule::Descendant));
             }
@@ -247,11 +277,17 @@ fn age_s(p: &Proc, now: u64) -> u64 {
     now.saturating_sub(p.created_ms) / 1000
 }
 
-/// The rows of the report, the oldest first, at most `CANDIDATES_MAX`.
-fn listed(found: &[Found], now: u64) -> (Vec<SweepCandidate>, bool) {
+/// What the report shows: the oldest first, at most `CANDIDATES_MAX`.
+fn shown(found: &[Found]) -> Vec<&Found> {
     let mut all: Vec<&Found> = found.iter().collect();
     all.sort_by_key(|f| (f.proc.created_ms, f.proc.pid));
-    let rows = all.iter().take(CANDIDATES_MAX).map(|f| SweepCandidate {
+    all.truncate(CANDIDATES_MAX);
+    all
+}
+
+/// The rows of the report, the oldest first, at most `CANDIDATES_MAX`.
+fn listed(found: &[Found], now: u64) -> (Vec<SweepCandidate>, bool) {
+    let rows = shown(found).into_iter().map(|f| SweepCandidate {
         pid: f.proc.pid,
         image: f.proc.image.clone(),
         age_s: age_s(&f.proc, now),
@@ -268,7 +304,9 @@ pub struct SweepState {
     pub last_pass_ms: Option<u64>,
     /// The mode of the last pass.
     pub last_mode: Option<u64>,
-    /// Every candidate of the last pass, `(pid, created_ms)`: mode 2 ends only those.
+    /// The candidates the report of the last good pass showed (not those cut by `truncated`),
+    /// `(pid, created_ms)`: mode 2 ends only those. A failed pass and any change of the limit
+    /// `sweep` clear it.
     pub listed: BTreeSet<(u32, u64)>,
     /// What the passes saw of each live recorded `claude.exe`, by `ClaudeRow::id`.
     pub memory: BTreeMap<String, Seen>,
@@ -359,7 +397,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             return Err(format!("not the claude above the client {client}"));
         }
         let user = (self.host.user_of(pid, created_ms)).ok_or("the account is not readable")?;
-        let herdr = crate::procs::herdr_above(&procs, pid, CLAUDE_DEPTH);
+        let herdr = crate::procs::herdr_above(&procs, pid, HERDR_DEPTH);
         Ok((claude.win_session, user, herdr))
     }
 
@@ -367,10 +405,12 @@ impl<S: Store, E: Executor> Core<S, E> {
         let rows = self.store.claudes()?;
         let user = |p: &Proc| self.host.user_of(p.pid, p.created_ms);
         let held = |pid: u32| self.exec.holds_process(pid);
+        let seq = |pid: u32, created_ms: u64| self.host.sequence_of(pid, created_ms);
         let guard = Guard {
             own_pid: std::process::id(),
             held: &held,
             user: &user,
+            seq: &seq,
         };
         Ok(candidates(procs, &rows, &self.sweep.memory, &guard))
     }
@@ -381,11 +421,17 @@ impl<S: Store, E: Executor> Core<S, E> {
     pub fn sweep_pass(&mut self, now: u64) -> Result<()> {
         let mode = self.opts.sweep;
         let previous = self.sweep.last_pass_ms;
-        let due = previous.is_none_or(|at| now >= at + PASS_EVERY_MS);
+        // The clock went back past the last pass: how long ago that list was made is unknown.
+        // This pass runs at once, lists afresh and ends nothing.
+        let stepped_back = previous.is_some_and(|at| now < at);
+        let due = stepped_back || previous.is_none_or(|at| now >= at + PASS_EVERY_MS);
         if mode == 0 || !due {
             return Ok(());
         }
         self.sweep.last_pass_ms = Some(now);
+        // Taken now: a pass that fails on the way leaves nothing listed, so mode 2 needs two good
+        // passes in a row again.
+        let before = std::mem::take(&mut self.sweep.listed);
         let Some(procs) = self.host.processes() else {
             self.lines.push("sweep: no process table".into());
             return Ok(());
@@ -398,17 +444,34 @@ impl<S: Store, E: Executor> Core<S, E> {
             .map(ClaudeRow::id)
             .collect();
         self.forget(&stale)?;
-        let rows = self.store.claudes()?;
+        let mut rows = self.store.claudes()?;
+        // A live claude is in herdr only while a herdr.exe stands within `HERDR_DEPTH` above it
+        // (a row of 2.3.4 may say so from 4 steps): a row only ever loses `herdr`.
+        let lost: Vec<ClaudeRow> = (rows.iter_mut())
+            .filter(|r| r.herdr && alive(&procs, r))
+            .filter(|r| !crate::procs::herdr_above(&procs, r.pid, HERDR_DEPTH))
+            .map(|r| {
+                r.herdr = false;
+                r.clone()
+            })
+            .collect();
+        if !lost.is_empty() {
+            self.store.atomic(|s| {
+                for r in &lost {
+                    s.put_claude(r)?;
+                }
+                Ok(())
+            })?;
+        }
         let ids: BTreeSet<String> = rows.iter().map(ClaudeRow::id).collect();
         self.sweep.memory.retain(|id, _| ids.contains(id));
-        remember(&procs, &rows, &mut self.sweep.memory, now);
+        let seq = |pid: u32, created_ms: u64| self.host.sequence_of(pid, created_ms);
+        remember(&procs, &rows, &mut self.sweep.memory, now, &seq);
         let mut found = self.found(&procs)?;
-        let this_pass: BTreeSet<(u32, u64)> = (found.iter())
-            .map(|f| (f.proc.pid, f.proc.created_ms))
-            .collect();
         // Mode 2 ends only what the previous pass, of mode 2 and not long ago, listed too: the
         // first pass after a start or a change to mode 2 ends nothing.
         let armed = mode >= 2
+            && !stepped_back
             && self.sweep.last_mode == Some(2)
             && previous.is_some_and(|at| now < at + 2 * PASS_EVERY_MS);
         let mut ended = BTreeSet::new();
@@ -417,7 +480,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             let mut left = Vec::new();
             for f in found {
                 let p = &f.proc;
-                if !self.sweep.listed.contains(&(p.pid, p.created_ms)) {
+                if !before.contains(&(p.pid, p.created_ms)) {
                     left.push(f);
                     continue;
                 }
@@ -459,7 +522,10 @@ impl<S: Store, E: Executor> Core<S, E> {
             .map(ClaudeRow::id)
             .collect();
         self.forget(&spent)?;
-        self.sweep.listed = this_pass;
+        // Only what the report shows: never a process `truncated` hides.
+        self.sweep.listed = (shown(&found).iter())
+            .map(|f| (f.proc.pid, f.proc.created_ms))
+            .collect();
         self.sweep.last_mode = Some(mode);
         (self.sweep.candidates, self.sweep.truncated) = listed(&found, now);
         Ok(())

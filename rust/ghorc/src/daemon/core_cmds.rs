@@ -887,6 +887,10 @@ impl<S: Store, E: Executor> Core<S, E> {
         for (name, value) in &asked {
             self.opts.put_limit(name, *value);
         }
+        // Any change of `sweep` starts mode 2 afresh: the next pass ends nothing (protocol 4.20).
+        if asked.contains_key("sweep") {
+            self.sweep.listed.clear();
+        }
         // A new limit of processes is judged afresh, without the band of the old one.
         (self.crowded).set(self.crowded.get() && !asked.contains_key("max_processes"));
         if let Some(&threshold) = asked.get("min_free_memory_mib") {

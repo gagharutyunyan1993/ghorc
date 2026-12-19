@@ -220,6 +220,10 @@ impl Host for SystemHost {
         crate::procs::user_of(pid, created_ms)
     }
 
+    fn sequence_of(&self, pid: u32, created_ms: u64) -> Option<u64> {
+        crate::procs::sequence_of(pid, created_ms)
+    }
+
     fn terminate(&self, pid: u32, created_ms: u64) -> Result<(), String> {
         crate::procs::terminate(pid, created_ms)
     }

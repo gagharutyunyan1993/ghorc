@@ -239,6 +239,12 @@ pub trait Host {
     fn user_of(&self, _pid: u32, _created_ms: u64) -> Option<String> {
         None
     }
+    /// The sequence number Windows gave process `pid` created at `created_ms` (rising since the
+    /// boot, untouched by a clock step); `None`: not readable, and the sweep then takes nothing
+    /// for a child (protocol 4.20).
+    fn sequence_of(&self, _pid: u32, _created_ms: u64) -> Option<u64> {
+        None
+    }
     /// When the machine booted (Unix ms; `now_ms` is the present); `None`: unknown. A recorded
     /// `claude.exe` created before it is gone (protocol 4.20).
     fn boot_ms(&self, _now_ms: u64) -> Option<u64> {
