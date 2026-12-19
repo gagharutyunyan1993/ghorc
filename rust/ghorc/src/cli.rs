@@ -402,19 +402,59 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
             // `--diff` turns `journal` into `diff`.
             let diff = after.iter().any(|a| a == "--diff");
             owned = after.iter().filter(|a| *a != "--diff").cloned().collect();
-            let (cmd, fields): (&String, Vec<(&'static str, Value)>) = match (word.as_str(), &owned[..]) {
-                ("show", [p, i, ..]) => (&flow, vec![("view", json!("show")), ("project", json!(p)), ("item", json!(i))]),
-                ("journal", [p, ..]) => {
-                    let view = if diff { "diff" } else { "journal" };
-                    (&flow, vec![("view", json!(view)), ("project", json!(p))])
-                }
-                ("check", [p, ..]) => (&flow, vec![("view", json!("check")), ("project", json!(p))]),
-                ("add", [p, i, b, ..]) => (&edit, vec![("op", json!("add")), ("project", json!(p)), ("item", json!(i)), ("branch", json!(b))]),
-                ("set", [p, i, ..]) => (&edit, vec![("op", json!("set")), ("project", json!(p)), ("item", json!(i))]),
-                ("driver", [p, i, d, ..]) => (&edit, vec![("op", json!("driver")), ("project", json!(p)), ("item", json!(i)), ("driver", json!(d))]),
-                ("mode", [p, m, ..]) => (&edit, vec![("op", json!("mode")), ("project", json!(p)), ("mode", json!(m))]),
-                _ => return Err(format!("flow {word}: see the usage of flow")),
-            };
+            let (cmd, fields): (&String, Vec<(&'static str, Value)>) =
+                match (word.as_str(), &owned[..]) {
+                    ("show", [p, i, ..]) => (
+                        &flow,
+                        vec![
+                            ("view", json!("show")),
+                            ("project", json!(p)),
+                            ("item", json!(i)),
+                        ],
+                    ),
+                    ("journal", [p, ..]) => {
+                        let view = if diff { "diff" } else { "journal" };
+                        (&flow, vec![("view", json!(view)), ("project", json!(p))])
+                    }
+                    ("check", [p, ..]) => {
+                        (&flow, vec![("view", json!("check")), ("project", json!(p))])
+                    }
+                    ("add", [p, i, b, ..]) => (
+                        &edit,
+                        vec![
+                            ("op", json!("add")),
+                            ("project", json!(p)),
+                            ("item", json!(i)),
+                            ("branch", json!(b)),
+                        ],
+                    ),
+                    ("set", [p, i, ..]) => (
+                        &edit,
+                        vec![
+                            ("op", json!("set")),
+                            ("project", json!(p)),
+                            ("item", json!(i)),
+                        ],
+                    ),
+                    ("driver", [p, i, d, ..]) => (
+                        &edit,
+                        vec![
+                            ("op", json!("driver")),
+                            ("project", json!(p)),
+                            ("item", json!(i)),
+                            ("driver", json!(d)),
+                        ],
+                    ),
+                    ("mode", [p, m, ..]) => (
+                        &edit,
+                        vec![
+                            ("op", json!("mode")),
+                            ("project", json!(p)),
+                            ("mode", json!(m)),
+                        ],
+                    ),
+                    _ => return Err(format!("flow {word}: see the usage of flow")),
+                };
             let used = match word.as_str() {
                 "add" | "driver" => 3,
                 "show" | "set" | "mode" => 2,

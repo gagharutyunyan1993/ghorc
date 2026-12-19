@@ -995,6 +995,7 @@ fn writes_need_atomic<S: Store>(make: Make<S>) {
         stdin: None,
         pin: None,
         report: false,
+        result_file: None,
     };
     let ev = Event {
         seq: 1,

@@ -340,7 +340,11 @@ pub(super) fn item_ok(item: &str) -> bool {
 /// The rules of a branch of `fact` (protocol 4.11): never a flag.
 pub(super) fn branch_ok(b: &str) -> bool {
     let good = |c: char| c.is_ascii_alphanumeric() || "._/+@-".contains(c);
-    !b.is_empty() && b.len() <= 200 && !b.starts_with('-') && !b.contains("..") && b.chars().all(good)
+    !b.is_empty()
+        && b.len() <= 200
+        && !b.starts_with('-')
+        && !b.contains("..")
+        && b.chars().all(good)
 }
 
 pub(super) fn sha_ok(s: &str) -> bool {
@@ -546,7 +550,9 @@ fn check(raw: RawFlow) -> Result<Formula, String> {
     for (name, s) in raw.stages.0 {
         let at = |why: String| format!("stage {}: {why}", clip(&name));
         if !name_ok(&name) || name == NEEDS_DECISION {
-            return Err(at("a name is 1-40 of a-z, 0-9, _ and -, not needs_decision".into()));
+            return Err(at(
+                "a name is 1-40 of a-z, 0-9, _ and -, not needs_decision".into(),
+            ));
         }
         if let Some(run) = &s.run {
             if !exists(run) {
@@ -572,7 +578,9 @@ fn check(raw: RawFlow) -> Result<Formula, String> {
         }
         let leaves = s.run.is_some() || !s.on.is_empty() || s.on_fail.is_some();
         if s.is_final && (leaves || s.on_timeout.is_some() || s.per_sha || timeout_s.is_some()) {
-            return Err(at("a final stage has no run, moves, times or per_sha".into()));
+            return Err(at(
+                "a final stage has no run, moves, times or per_sha".into()
+            ));
         }
         for to in [&s.on_fail, &s.on_timeout].into_iter().flatten() {
             if !target(to) {
@@ -677,19 +685,27 @@ pub(super) fn substitute(cmd: &[String], v: &Vars<'_>) -> Result<Vec<String>, St
         let value = match name {
             "item" => {
                 let item = v.item.ok_or_else(missing)?;
-                (item_ok(item)).then(|| item.to_string()).ok_or("item is not a name")?
+                (item_ok(item))
+                    .then(|| item.to_string())
+                    .ok_or("item is not a name")?
             }
             "branch" => {
                 let b = v.branch.ok_or_else(missing)?;
-                (branch_ok(b)).then(|| b.to_string()).ok_or("branch is not a branch name")?
+                (branch_ok(b))
+                    .then(|| b.to_string())
+                    .ok_or("branch is not a branch name")?
             }
             "sha" => {
                 let s = v.sha.ok_or_else(missing)?;
-                (sha_ok(s)).then(|| s.to_string()).ok_or("sha is not hexadecimal")?
+                (sha_ok(s))
+                    .then(|| s.to_string())
+                    .ok_or("sha is not hexadecimal")?
             }
             "stage" => {
                 let s = v.stage.ok_or_else(missing)?;
-                (name_ok(s)).then(|| s.to_string()).ok_or("stage is not a name")?
+                (name_ok(s))
+                    .then(|| s.to_string())
+                    .ok_or("stage is not a name")?
             }
             "attempt" => v.attempt.ok_or_else(missing)?.to_string(),
             _ => {
@@ -794,7 +810,9 @@ pub(super) fn check_result(bytes: &[u8], probe: bool) -> Result<FlowResult, Stri
         let label = it.label.as_deref().is_some_and(|l| !item_ok(l));
         let outcome = it.outcome.as_deref().is_some_and(|w| !word_ok(w));
         if !item_ok(&it.item) || !branch_ok(&it.branch) || label || outcome {
-            return Err(format!("item #{i}: item, branch, label or outcome is refused"));
+            return Err(format!(
+                "item #{i}: item, branch, label or outcome is refused"
+            ));
         }
     }
     Ok(r)
@@ -999,7 +1017,10 @@ pub(super) fn cause_word(cause: &str) -> Option<&'static str> {
 /// The key of the action of `item` on its stage, head and attempt.
 pub(super) fn step_key(project: &str, item: &ItemRow) -> String {
     let sha = item.sha.as_deref().unwrap_or("-");
-    format!("{project}|{}:{}:{sha}:{}", item.item, item.stage, item.attempt)
+    format!(
+        "{project}|{}:{}:{sha}:{}",
+        item.item, item.stage, item.attempt
+    )
 }
 
 /// `flow:` + the key; a long one is cut and ends with a part of its hash, so it stays one.
@@ -1020,4 +1041,4 @@ pub(super) fn run_id_of(key: &str) -> String {
 
 #[cfg(test)]
 #[path = "flow_tests.rs"]
-mod tests;
+pub(super) mod tests;

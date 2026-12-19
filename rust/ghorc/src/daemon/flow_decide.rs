@@ -201,7 +201,10 @@ pub(super) fn decide(i: &Input<'_>) -> Decision {
     // 5. The time of the stage; time `held` does not count.
     if let Some(limit) = stage.timeout_s {
         let held = item.held_ms + item.held_since_ms.map_or(0, |s| i.now.saturating_sub(s));
-        let spent = i.now.saturating_sub(item.entered_at_ms).saturating_sub(held);
+        let spent = i
+            .now
+            .saturating_sub(item.entered_at_ms)
+            .saturating_sub(held);
         if spent >= limit.saturating_mul(1000) {
             return match &stage.on_timeout {
                 Some(to) => Decision::Move {

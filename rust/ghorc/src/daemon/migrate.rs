@@ -512,6 +512,7 @@ mod tests {
             stdin: None,
             pin: None,
             report: false,
+            result_file: None,
         }
     }
 

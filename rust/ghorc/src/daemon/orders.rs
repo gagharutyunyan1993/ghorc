@@ -463,7 +463,8 @@ impl<S: Store, E: Executor> Core<S, E> {
                 None => Ok(None),
             };
             if let Err(why) = &formula {
-                self.lines.push(format!("{name}: the flow is not read: {why}"));
+                self.lines
+                    .push(format!("{name}: the flow is not read: {why}"));
             }
             let (orders, review, read) = match parsed {
                 Ok(Some((orders, lines, review))) => {
@@ -1185,7 +1186,12 @@ impl<S: Store, E: Executor> Core<S, E> {
         let hash = match file.and_then(|(root, f)| Some((root, read(&f)?))) {
             Some((root, ((orders, _, review), formula))) => {
                 let root = root.display().to_string();
-                Some(list_hash(&root, &orders, review.as_deref(), formula.as_ref())?)
+                Some(list_hash(
+                    &root,
+                    &orders,
+                    review.as_deref(),
+                    formula.as_ref(),
+                )?)
             }
             None => None,
         };
