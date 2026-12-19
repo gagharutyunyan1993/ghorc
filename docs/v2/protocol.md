@@ -1458,16 +1458,22 @@ herdr и у того, что запустила не сессия Claude. Ком
 Тогда она хранит запись в таблице `claudes` (схема базы та же, версия 1; таблица добавлена): PID, время создания,
 последний `session_id` (после `/clear` в том же процессе он новый), `title`, сеанс Windows и учётную запись (SID)
 `claude.exe`, и признак herdr — **все** `session` от этого `claude.exe` пришли с `pane` **и** служба при каждой из них
-видит `herdr.exe` над `claude.exe` в своей таблице (не дальше 4 шагов вверх, каждый шаг старше нижнего; на машине
-владельца цепочка `claude.exe` ← `powershell.exe` ← `herdr.exe` ← `herdr.exe`). Проверка идёт на каждом `session`, и для
-уже известного `claude.exe`: не прошла — запись не создаётся и не меняется, причина — строка
+видит `herdr.exe` родителем или дедом `claude.exe` в своей таблице (каждый шаг старше нижнего; на машине владельца
+цепочка `claude.exe` ← `powershell.exe` ← `herdr.exe` ← `herdr.exe`; `start powershell` из панели даёт 3 шага, и такая
+сессия не в herdr, с 2.3.5). Проверка идёт на каждом `session`, и для уже известного `claude.exe`; с 2.3.5 и каждый
+проход проверяет живой записанный `claude.exe` так же (родитель или дед — `herdr.exe`) и, если нет, снимает признак
+herdr (запись 2.3.4, где допускалось 4 шага); признак только снимается, не ставится. Проверка на `session` не прошла —
+запись не создаётся и не меняется, причина — строка
 `sweep: claude pid=… of session … not recorded: …` в `service.log`, одна на `claude.exe` (`pid:created`). При пределе
 `sweep` 0 служба не записывает ничего. Сессия без `pane` или без `herdr.exe` выше (сессия владельца вне herdr) не
 подметается никогда.
 
 **Увиденное живым.** На каждом проходе (режимы 1 и 2) служба для каждого записанного `claude.exe` сессии в herdr,
 который жив (PID называет процесс записанного времени создания), запоминает его прямых детей — `(pid, время
-создания)`, созданных не раньше него, не больше 256 на запись, — и время прохода (`last_alive_ms`). Только в памяти:
+создания)`, созданных после него, не больше 256 на запись, — и время прохода (`last_alive_ms`). Кто родился раньше,
+решает порядковый номер процесса Windows (`ProcessSequenceNumber`: растёт с загрузки, перевод часов назад его не
+трогает), и часы тоже не должны говорить обратное (с 2.3.5); номер не читается у `claude.exe` или у ребёнка — ребёнок
+не запоминается. Только в памяти:
 перезапуск службы это забывает, и тогда служба лишь пропускает процессы, лишнего не завершает. При 0 проходов нет —
 ничего не запоминается, и завершить потом нечего.
 
@@ -1475,9 +1481,10 @@ herdr и у того, что запустила не сессия Claude. Ком
 
 > 2. The `claude.exe` of a session in herdr is dead: its PID names no process, or names one with another creation
 >    time. The roots are the children a pass saw while that `claude.exe` was alive (same PID and creation time as
->    remembered, created at or after it and not after the last pass that saw it alive). Nothing else: once the
->    `claude.exe` is dead, its PID says nothing about who started a process, and never picks a root. Then the
->    descendants of a root, each created at or after its parent. Never match by image name or command line alone.
+>    remembered, created after it by the Windows process sequence number and not before it by the clock, and not after
+>    the last pass that saw it alive). Nothing else: once the `claude.exe` is dead, its PID says nothing about who
+>    started a process, and never picks a root. Then the descendants of a root, each created after its parent (by the
+>    sequence number and not before it by the clock). Never match by image name or command line alone.
 > 3. Never touch: a process in a Job of a service attempt, the service's own processes, herdr, any `claude.exe`, PIDs
 >    0/4, a process of another user or session id (Windows session), and anything created before the recorded claude;
 >    nor a process whose subtree holds one of those (a live `claude.exe`, herdr, `ghorcd.exe`, a Job process, the
@@ -1496,8 +1503,21 @@ herdr — образ `herdr.exe`; учётная запись, которую н
   вверх (сначала самые глубокие) через `TerminateProcess`, и только если PID ещё называет процесс того же времени
   создания (время читается на том же дескрипторе, которым процесс завершается). На каждый процесс — строка `sweep: killed pid=… image=… session=…` в
   `service.log` и событие `sweep_killed`; неудача — строка `sweep: not killed …`, следующий проход попробует снова.
+- Часы ушли назад за время прошлого прохода — проход идёт сразу, ничего не завершает и перечисляет заново (с 2.3.5):
+  сколько реально прошло с прошлого списка, по часам не узнать. Следующий проход — через интервал после этого.
+- С 2.3.5 «перечислил» — значит показал в отчёте (первые 64, раздел «Отчёт»): процесс, скрытый `truncated`, не
+  завершается, пока его не покажет отчёт прохода перед завершающим. Список прошлого прохода стирается при неудачном
+  проходе (нет таблицы процессов, ошибка базы) и при любом изменении предела `sweep`, даже на то же значение: режим 2
+  всегда требует двух удачных проходов режима 2 подряд, не дальше 10 минут друг от друга.
 - Запись `claudes` забывается, когда её `claude.exe` мёртв и ни один из запомненных детей не жив, и сразу, если
   `claude.exe` создан раньше загрузки машины. Пока `claude.exe` жив, запись остаётся.
+
+**Пределы.** Проверка поддерева по правилу 3 идёт только по живым связям «родитель — ребёнок», и с 2.3.5 без оглядки
+на часы: ребёнок, который по часам старше родителя (часы ушли назад), всё равно держит родителя. Процесс, который
+трогать нельзя, под вышедшим промежуточным процессом не виден (мёртвый A → `bash` X → вышедший `sh` → живой `claude.exe` B: X
+завершается, B теряет свой канал); не виден и `claude.exe`, запущенный между снимком таблицы и `TerminateProcess`.
+Новый потомок кандидата, родившийся после прохода, который его перечислил, остаётся сиротой, когда кандидат завершён,
+и потом не подметается никогда: корни — только запомненные дети живого `claude.exe`.
 
 **Отчёт.** `sweep {orphans?}` — чтение: считает заново по таблице процессов и ничего не завершает, в любом режиме.
 Ответ `{limit, last_pass_at?, candidates, killed?, orphans?, truncated?}`; `candidates` — `{pid, image, age_s,

@@ -7,6 +7,7 @@ use std::ptr::null_mut;
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemProcessInformation,
 };
+use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
@@ -20,6 +21,10 @@ use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 pub const CLAUDE: &str = "claude.exe";
 /// The image of the herdr multiplexer.
 pub const HERDR: &str = "herdr.exe";
+/// `ProcessSequenceNumber`: a number Windows gives each process at its creation, rising since
+/// the boot and never reused; a clock step does not touch it. Not in `windows-sys`; read with
+/// `PROCESS_QUERY_LIMITED_INFORMATION` (checked on Windows 11 26300: System 1, lsass 15).
+const PROCESS_SEQUENCE_NUMBER: PROCESSINFOCLASS = 92;
 
 /// One process of the table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +164,18 @@ fn open_same(pid: u32, created_ms: u64, access: u32) -> Option<Handle> {
     (crate::daemon::host::filetime_to_unix_ms(ft) == created_ms).then_some(h)
 }
 
+/// The sequence number of the process (`PROCESS_SEQUENCE_NUMBER`), read on a handle that is
+/// shown to be the process created at `created_ms`; `None`: not readable.
+pub fn sequence_of(pid: u32, created_ms: u64) -> Option<u64> {
+    let h = open_same(pid, created_ms, 0)?;
+    let (mut seq, mut len) = (0u64, 0u32);
+    let at = (&mut seq as *mut u64).cast();
+    // SAFETY: a valid process handle and an 8-byte out-buffer.
+    let status =
+        unsafe { NtQueryInformationProcess(h.0, PROCESS_SEQUENCE_NUMBER, at, 8, &mut len) };
+    (status >= 0 && len == 8 && seq > 0).then_some(seq)
+}
+
 /// The account of the process (its SID as text); `None`: not readable.
 pub fn user_of(pid: u32, created_ms: u64) -> Option<String> {
     let process = open_same(pid, created_ms, 0)?;
@@ -270,6 +287,30 @@ mod tests {
         );
         let none = [p(3, 9, 30, "explorer.exe"), t[3].clone()];
         assert!(!herdr_above(&none, 4, 4));
+    }
+
+    #[test]
+    fn the_sequence_number_of_a_child_is_above_that_of_its_parent() {
+        let me = std::process::id();
+        let born = crate::run::creation_time(me)
+            .map(crate::daemon::host::filetime_to_unix_ms)
+            .unwrap();
+        let mine = sequence_of(me, born).expect("the sequence number of this process");
+        assert_eq!(
+            sequence_of(me, born + 1),
+            None,
+            "another birth: another process"
+        );
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "ping", "-n", "2", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let at = crate::run::creation_time(pid).map(crate::daemon::host::filetime_to_unix_ms);
+        let seq = at.and_then(|at| sequence_of(pid, at));
+        child.wait().unwrap();
+        assert!(seq.is_some_and(|s| s > mine), "{seq:?} after {mine}");
     }
 
     #[test]
