@@ -528,13 +528,13 @@ test('D2 D3 D4 D6 D7: the texts state the expected counts, full SHAs, EVIDENCE a
   assert.match(docs, /each VERIFY line is followed directly by one EVIDENCE line/);
 });
 
-test('1.1.0 audit: verifier git grep at the head, effort max, and the brief agrees with the agent file', () => {
-  assert.match(agent, /^effort: max$/m);
+test('1.1.0 audit: verifier git grep at the head, effort medium, and the brief agrees with the agent file', () => {
+  assert.match(agent, /^effort: medium$/m);
   assert.match(flat(agent), /`git grep -n <pattern> <sha>` \(read-only, it searches the head itself/);
   assert.doesNotMatch(agent, /Do not run `git grep`/);
   assert.doesNotMatch(engine, /Do not run git grep/);
   assert.match(flat(engine), /find callers and uses with git grep -n <pattern> <head> \(never -O or --no-index\)/);
-  assert.match(flat(engine), /One `ghorc:finding-verifier` run \(opus, max\) per finder report/);
+  assert.match(flat(engine), /One `ghorc:finding-verifier` run \(opus, medium\) per finder report/);
 });
 
 test('1.1.0 audit: a detached review tree outside the project, removed after the map; the lead tree is untouched', () => {

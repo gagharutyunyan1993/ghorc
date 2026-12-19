@@ -1313,9 +1313,9 @@ test('corrected form: model and effort come from the role in the name, never a b
   const p = project();
   const fix = (name) => reasonOf(pre(p, START(name, `-n ${name} ${PERM}`)));
   assert.match(fix('a-reviewer'), /Corrected form: .*--model sonnet .*--effort medium/);
-  assert.match(fix('a-reviewer-critical'), /--model opus .*--effort high/);
+  assert.match(fix('a-reviewer-critical'), /--model opus .*--effort medium/);
   assert.match(fix('a-log-reader'), /--model haiku .*--effort medium/);
-  assert.match(fix('mr123-finding-verifier'), /--model opus .*--effort max/);
+  assert.match(fix('mr123-finding-verifier'), /--model opus .*--effort medium/);
   assert.equal(tabs.parseName('mr123-verifier', 'lead-').ok, false); // only the kind finding-verifier exists
   assert.match(fix('a-consult'), /--model sonnet .*--effort low/);
   assert.match(fix('lead-next'), /--model opus .*--effort medium/);

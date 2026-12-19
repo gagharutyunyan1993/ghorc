@@ -1292,14 +1292,14 @@ const ROLE_ROW = {
   lead: ['opus', 'medium'],
   implementer: ['sonnet', 'medium'],
   reviewer: ['sonnet', 'medium'],
-  'reviewer-critical': ['opus', 'high'],
+  'reviewer-critical': ['opus', 'medium'],
   scout: ['sonnet', 'medium'],
   integrator: ['sonnet', 'medium'],
   release: ['sonnet', 'medium'],
   consult: ['sonnet', 'low'],
   media: ['sonnet', 'medium'],
   'log-reader': ['haiku', 'medium'],
-  'finding-verifier': ['opus', 'max'],
+  'finding-verifier': ['opus', 'medium'],
 };
 // An interlocutor starts on the row of the lead (the owner talks to it like to a lead); its permission args are the worker's.
 function roleRow(name, leadPrefix, talkPrefix) {

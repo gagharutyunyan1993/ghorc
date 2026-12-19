@@ -42,14 +42,14 @@ run the gap between Fable and Opus comes down to uncached input and output, beca
 | Migration, performance optimization | `implementer` | opus / medium | high, then fable / medium | "A clear spec alone does not justify Sonnet": migrations and performance work need Opus |
 | Major migration (many modules, a data model, a contract) | `implementer` | fable / medium | high | Guide: "or Fable if major"; the critical reviewer is then Opus |
 | Investigation, a cause unclear across subsystems (ordinary packages) | `implementer` | opus / medium | high | "Everyday engineering, debugging": Opus |
-| Ordinary review, re-check of fixes | `reviewer` | sonnet / medium | high | "Repeated agent tasks: investigation, review, drafting": Sonnet at medium |
-| Critical review of Sonnet work (money, recovery, contracts, policy, hooks) | `reviewer-critical` | opus / high | a disputed P0 goes to the arbiter | Effort post: high where verification and edge cases matter |
+| Ordinary review, re-check of fixes | `reviewer` | sonnet / medium | none | "Repeated agent tasks: investigation, review, drafting": Sonnet at medium |
+| Critical review of Sonnet work (money, recovery, contracts, policy, hooks) | `reviewer-critical` | opus / medium | a disputed P0 goes to the arbiter | The owner's decision: every review runs at medium (the effort post would use high here) |
 | Critical review of Opus work (migration, performance) | `reviewer-critical`, `model: fable` | fable / medium | a disputed P0 goes to the arbiter | ghorc's own rule, not the guide's: a critical reviewer runs on another model than the implementer, and is not the weaker one; past Opus that is the guide's next model up at a lower effort |
-| Critical review of Fable work | `reviewer-critical` | opus / high | a disputed P0 goes to the arbiter | ghorc's rule (another model); Opus at high is the strongest other model |
+| Critical review of Fable work | `reviewer-critical` | opus / medium | a disputed P0 goes to the arbiter | ghorc's rule (another model); Opus is the strongest other model |
 | Scouting: facts about code and git | `scout` | sonnet / medium | high | "Subagents that search files, read logs, or summarize": Haiku or Sonnet at the model's default; ghorc keeps Sonnet because scout facts become briefs, and a wrong fact costs a whole package |
 | Logs and test output: which cases failed, first error line | `log-reader` | haiku / medium | `scout` on sonnet | "Subagents that read logs": Haiku; a mistake is cheap to spot against the log |
-| One review finding checked against code | `finding-verifier` | opus / max | none | Read-only; tries to refute each finding first, so it runs at `max` |
-| A bundled review skill in a review (`code-review`, `security-review`) | `skill-reviewer` | opus / high | none | `code-review` picks its recipe by the model it runs on |
+| One review finding checked against code | `finding-verifier` | opus / medium | none | Read-only; tries to refute each finding first |
+| A bundled review skill in a review (`code-review`, `security-review`) | `skill-reviewer` | opus / medium | none | `code-review` picks its recipe by the model it runs on |
 | The bundled `simplify` skill in a review, report only | `skill-reviewer` | sonnet / medium | none | Its suggestions are optional, so the cheaper model |
 | Mechanical work with a machine check | ad hoc (brief Template 3) | haiku / medium | sonnet / low | "Classification, routing, extraction": Haiku at its default |
 | Attachments: PDFs, images | `media` | sonnet / medium | high; opus / medium for a long vision-heavy loop | "Everyday documents": Sonnet; "Computer use and vision-heavy workflows": Opus |
@@ -61,6 +61,9 @@ run the gap between Fable and Opus comes down to uncached input and output, beca
 | Sourced facts for product, market or vendor questions | `ghorc:evidence-scout` | sonnet / medium | high | Search work at the model's default; the facts feed a decision, so Sonnet rather than Haiku |
 | Merge conflict, red check | `integrator` | sonnet / medium | high, then opus / medium | Conflicts are well-scoped; an unclear red cause is debugging |
 | Release (only on the owner's word) | `release` | sonnet / medium | none | A fixed procedure |
+
+Every review role (`reviewer`, `reviewer-critical`, `finding-verifier`, `skill-reviewer`) runs at effort `medium`
+in every mode. This is the owner's decision (1.1.6); the models differ by role as the table says.
 
 ## Escalation
 
@@ -74,10 +77,9 @@ The guide's order, in ghorc terms:
    `high` at 2.5 times the cost). Higher effort does not add knowledge the model lacks: a wrong approach needs a
    different brief or a bigger model, not more effort.
 4. A second `CHANGES_REQUIRED` changes the task statement or splits it; nothing is raised further. This is also the
-   end of every path once the "Next step" column is used up. The critical reviewer never moves past its start effort.
+   end of every path once the "Next step" column is used up. Review roles never move past `medium`.
 
-`xhigh` and `max` are not used by default anywhere except `finding-verifier` (`max`, since 1.1.0: one verifier per
-report decides what reaches the verdict). Elsewhere they need a measured gain in the ledger for that role.
+`xhigh` and `max` are not used by default anywhere. They need a measured gain in the ledger for that role.
 
 ## Cascade
 

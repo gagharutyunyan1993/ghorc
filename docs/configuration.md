@@ -456,7 +456,7 @@ Project roles: if the project has `.claude/agents/*.md`, `setup --check` lists t
 `--apply claudemd` appends a table of them (name, model / effort from the frontmatter, first sentence of the
 description) under the roles table of the CLAUDE.md section. Those roles take precedence over the `ghorc:*` roles for
 the same purpose; the lead launches them by name with explicit `model` and `effort`, and the critical reviewer may be
-the project's own role at opus / high (fable / medium on work implemented by Opus). Without `.claude/agents/` nothing changes.
+the project's own role at opus / medium (fable / medium on work implemented by Opus). Without `.claude/agents/` nothing changes.
 
 ### agentGuard
 `enabled` (true): the agent guard ([hooks.md](hooks.md#agent-guardcjs)) denies the lead the built-in `Explore`, `Plan` and

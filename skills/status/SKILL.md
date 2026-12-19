@@ -15,7 +15,7 @@ exception: show its report in full.
    `status: comment guard warning: ...` line when `GHORC_COMMENT_GUARD` or the user value `commentGuard` is invalid;
    then one line `status: review: <enabled|disabled> (level <word|none>, <project|user|default>)`: without a project
    file it prints `enabled` (the review is always available there); the depth is the
-   project's `review.level`, else the depth stored for this repository's origin in the user file, else `high`
+   project's `review.level`, else the depth stored for this repository's origin in the user file, else `medium`
    (the install setting `reviewLevel` is not read by the script; the review skill applies it before the default);
    a `status: review warning: ...` line follows when a value is not one of the five words and was ignored;
    then one line `status: host: <id> (<mode>, verified|weak)`, the terminal host workers would start in;

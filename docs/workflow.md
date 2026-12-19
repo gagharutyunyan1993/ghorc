@@ -59,9 +59,9 @@ Tool sets: **edit** = Read, Edit, Write, Grep, Glob, Bash; **review** = Read, Gr
 | `ghorc:implementer` | sonnet / medium | 120 | edit | code, tests, documents from a brief |
 | `ghorc:reviewer` | sonnet / medium | 100 | review | ordinary diff review; writes only the review file |
 | `ghorc:scout` | sonnet / medium | 40 | review | read-only facts with `file:line`, into a file |
-| `ghorc:reviewer-critical` | opus / high (fable / medium on Opus work) | 100 | review | adversarial review: money, contracts, migrations, hooks, policy |
-| `ghorc:finding-verifier` | opus / max | 40 | Read, Grep, Glob, Bash | checks one review finding at a head SHA |
-| `ghorc:skill-reviewer` | opus / high (sonnet / medium for simplify) | 60 | Skill, Agent, Read, Grep, Glob, Bash | runs one bundled review skill on a pinned range, report only |
+| `ghorc:reviewer-critical` | opus / medium (fable / medium on Opus work) | 100 | review | adversarial review: money, contracts, migrations, hooks, policy |
+| `ghorc:finding-verifier` | opus / medium | 40 | Read, Grep, Glob, Bash | checks one review finding at a head SHA |
+| `ghorc:skill-reviewer` | opus / medium (sonnet / medium for simplify) | 60 | Skill, Agent, Read, Grep, Glob, Bash | runs one bundled review skill on a pinned range, report only |
 | `ghorc:integrator` | sonnet / medium | 100 | edit | merge conflicts, red checks on an accepted branch |
 | `ghorc:release` | sonnet / medium | 100 | edit | version, changelog, tag; only on the owner's word |
 | `ghorc:consult` | sonnet / low | 60 | Read, Write, Bash, browser MCP | asks external models in a browser |
@@ -117,7 +117,7 @@ drafts only, after your explicit go. See [review.md](review.md).
 2. The implementer is Sonnet/medium for well-scoped work; money and recovery: Sonnet/high; migrations and performance
    optimization: Opus/medium; a major migration: Fable/medium.
 3. Ordinary review and re-check of fixes of an ordinary package: Sonnet/medium. Critical review runs on a model other
-   than the implementer's: Opus/high for Sonnet or Fable work, Fable/medium for Opus work. On a critical package the
+   than the implementer's: Opus/medium for Sonnet or Fable work, Fable/medium for Opus work. On a critical package the
    final verdict and the check of money findings stay with the critical reviewer; Sonnet checks only non-critical
    findings.
 4. The critical reviewer again if a fix changes a money invariant.

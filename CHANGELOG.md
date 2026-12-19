@@ -4,6 +4,7 @@
 
 ### Changed
 - The default review depth is medium (was high).
+- Every review role runs at effort medium (reviewer-critical, finding-verifier, skill-reviewer); the models stay.
 
 ## 1.1.5 - 2026-12-18
 

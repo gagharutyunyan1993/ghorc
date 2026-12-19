@@ -115,7 +115,7 @@ report folder, edits no project file, and nothing is posted by a finder or a ver
 
 ## 6. Verify
 Mode `each` (the default): when every finder is done, run `ghorc:finding-verifier` once per finder report
-(opus, max) on the findings of that report, with the check of that report (correctness, security, simplification or
+(opus, medium) on the findings of that report, with the check of that report (correctness, security, simplification or
 the lens focus); every report gets
 one, `sr` included, also when it is empty. Run it in its own tab `mr<n>-<lens>-finding-verifier`
 (`mr<n>-<code>-finding-verifier` for a skill report) or as an Agent call, in batches of at most `tabs.maxWorkers`,
@@ -129,7 +129,7 @@ change the verdict is checked. In place of the paragraph above, when every finde
 findings of all finder reports,
 `[pre-existing]` ones included, without those of `ghorc:reviewer-critical` (already confirmed) and of the `simplify`
 runner (they count as P2). None: start no verifier. Otherwise run exactly one `ghorc:finding-verifier` (opus, effort
-high) with all of them in one brief, a VERIFY line for each; MISSED lines are optional. Its answer is one file with
+medium) with all of them in one brief, a VERIFY line for each; MISSED lines are optional. Its answer is one file with
 the same grammar, named `mr<n>-p0p1-finding-verifier`.
 
 In both modes, run both `git status --porcelain`

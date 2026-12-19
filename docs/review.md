@@ -74,8 +74,8 @@ one the verifier leaves open is listed as UNVERIFIED and never counts as confirm
 ## Verification mode
 
 `review.verify` in the project file chooses how findings are checked.
-- `each` (default): one verifier (Opus, max) per finder report, also for an empty one. The steps below describe it.
-- `p0p1`: one verifier (Opus, high) for all P0 and P1 findings of all reports together, none when there are no such
+- `each` (default): one verifier (Opus, medium) per finder report, also for an empty one. The steps below describe it.
+- `p0p1`: one verifier (Opus, medium) for all P0 and P1 findings of all reports together, none when there are no such
   findings. A verifier after every step adds much cost and little accuracy, and only P0 and P1 can require changes.
   Critical reviewer findings are confirmed already and `/simplify` findings count as P2, so neither is sent. P2 and P3
   findings stay unverified, so they give at least `ACCEPT_WITH_NOTES` with a reason line. A P0 or P1 without an answer
