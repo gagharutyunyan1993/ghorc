@@ -902,7 +902,13 @@ pub trait Store: Sized {
                 let exited = matches!(outcome, Outcome::Succeeded | Outcome::Failed { .. });
                 let was = s.holds()?;
                 let mut holds = was.clone();
-                holds.claude_ran(started, now_ms, exited);
+                // A review of the service says nothing: one broken command would hold the queue.
+                let rec = &row.rec;
+                let review =
+                    rec.task.as_deref() == Some("review") && rec.run_id.starts_with("review:");
+                let work = rec.task.as_deref().unwrap_or(&rec.run_id);
+                let key = (!review).then(|| format!("{}/{work}", rec.project));
+                holds.claude_ran(key.as_deref(), started, now_ms, exited);
                 if holds != was {
                     s.put_holds(&holds)?;
                 }

@@ -2,21 +2,38 @@
 //! subscription, the fuse of the watch pass, the trouble of herdr and the storms of starts. A
 //! restart loses none of it and raises no alarm a second time.
 
+use std::hash::{BuildHasher, Hasher, RandomState};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::check::{Reply, invalid, rfc3339, to_value};
 use super::core::{Core, Executor};
+use super::core_watch::waits_limit;
 use super::store::*;
 use super::storm::Storm;
 use crate::proto::*;
 
 /// A run with `uses: claude` that ends sooner than this after its start is short.
 const SHORT_MS: u64 = 10_000;
+/// Two short runs further apart than this say nothing of each other.
+const SHORT_APART_MS: u64 = 600_000;
 /// How long a guessed limit stands.
 const GUESS_MS: u64 = 3_600_000;
-/// Failures of herdr in a row from which the service holds off and the alarm rings.
-pub const FAILS: u32 = 5;
+/// Failures of the link to herdr in a row that open the breaker: only a probe goes to herdr.
+pub const FAILS: u32 = 3;
+/// A probe comes no sooner than this after the last failure.
+const PROBE_MS: u64 = 15_000;
+/// The longest pause before a probe.
+const PAUSE_MAX_MS: u64 = 60_000;
+/// The first backoff; it doubles with each failed probe, up to `PAUSE_MAX_MS`.
+const BACKOFF_MS: u64 = 1_000;
+/// The alarm rings once the breaker has been open this long.
+pub const OPEN_ALARM_MS: u64 = 120_000;
+/// The version of a herdr that answered with an error or could not be read: never verified.
+pub const UNKNOWN: &str = "unknown";
+/// The version is asked again this long after it was.
+const VERSION_EVERY_MS: u64 = 600_000;
 /// Versions told of, and codes logged, that are remembered.
 const VERSIONS_KEPT: usize = 8;
 const CODES_KEPT: usize = 16;
@@ -25,11 +42,29 @@ const CODES_KEPT: usize = 16;
 #[serde(default)]
 pub struct Holds {
     pub limit: Option<SubLimit>,
-    /// The last run with `uses: claude` was short, and ended then.
-    short_ms: Option<u64>,
+    /// The last run with `uses: claude` that was short: when it ended and its key.
+    short: Option<(u64, String)>,
     pub fuse: Fuse,
     pub herdr: HerdrHold,
     pub storm: Storm,
+    /// The sessions of an older build have been looked at (`adopt_sessions`).
+    adopted: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_probe_waits_15_s_then_the_backoff_with_a_spread() {
+        // 1, 2, 4, 8 s: under the floor whatever the spread.
+        for failed in 0..4 {
+            assert_eq!(probe_wait(failed, 400), PROBE_MS, "{failed}");
+        }
+        assert_eq!((probe_wait(5, 0), probe_wait(5, 400)), (25_600, 38_400));
+        assert_eq!((probe_wait(6, 0), probe_wait(30, 0)), (48_000, 48_000));
+        assert_eq!(probe_wait(30, 400), PAUSE_MAX_MS);
+    }
 }
 
 /// The limit of the subscription: one for the machine.
@@ -56,15 +91,30 @@ pub struct HerdrHold {
     pub version: Option<String>,
     /// The versions the alarm has rung for.
     pub alarmed: Vec<String>,
-    /// Failures in a row, and the first of them.
+    /// Failures of the link in a row.
     pub fails: u32,
+    /// Since when the breaker is open.
     pub since_ms: Option<u64>,
-    /// No call before this moment.
+    /// While it is open: no probe before this moment.
     pause_ms: u64,
-    /// The version is to be asked again.
-    recheck: bool,
     /// Unknown error codes that are in the log already.
     codes: Vec<String>,
+}
+
+/// What a call of herdr changed.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Called {
+    /// An open breaker closed.
+    pub closed: bool,
+    /// An unknown error code, met for the first time.
+    pub new_code: bool,
+}
+
+/// The wait before the next probe after `failed` probes: the backoff with a spread of 20 % either
+/// way (`dice`), at least `PROBE_MS` and at most `PAUSE_MAX_MS`.
+fn probe_wait(failed: u32, dice: u64) -> u64 {
+    let backoff = (BACKOFF_MS << failed.min(6)).min(PAUSE_MAX_MS);
+    (backoff * (800 + dice % 401) / 1000).clamp(PROBE_MS, PAUSE_MAX_MS)
 }
 
 fn keep(list: &mut Vec<String>, value: &str, kept: usize) {
@@ -76,19 +126,26 @@ fn keep(list: &mut Vec<String>, value: &str, kept: usize) {
 
 impl Holds {
     /// A started run with `uses: claude` has ended. `exited`: by itself, with any code; only
-    /// such a short one says anything about the subscription.
-    pub fn claude_ran(&mut self, started_ms: u64, now: u64, exited: bool) {
+    /// such a short one says anything about the subscription. `key`: what a retry of the same
+    /// work shares; none for a review of the service, whose broken command is no limit.
+    pub fn claude_ran(&mut self, key: Option<&str>, started_ms: u64, now: u64, exited: bool) {
         if now.saturating_sub(started_ms) >= SHORT_MS {
-            self.short_ms = None;
+            self.short = None;
             return;
         }
+        let Some(key) = key else {
+            return;
+        };
         if !exited || self.limit.is_some_and(|l| now < l.until_ms) {
             return;
         }
-        if self.short_ms.take().is_none() {
-            self.short_ms = Some(now);
+        let second = (self.short.as_ref())
+            .is_some_and(|(at, one)| now.saturating_sub(*at) < SHORT_APART_MS && one != key);
+        if !second {
+            self.short = Some((now, key.to_string()));
             return;
         }
+        self.short = None;
         self.limit = Some(SubLimit {
             until_ms: now + GUESS_MS,
             source: ResetSource::Guess,
@@ -97,6 +154,26 @@ impl Holds {
 }
 
 impl<S: Store, E: Executor> Core<S, E> {
+    /// The first start over a base of 2.0.14, which showed a quiet session as `lost` and marked
+    /// none: they are marked now, with no event and no report, so the fuse does not count them.
+    pub(super) fn adopt_sessions(&mut self, now: u64) -> Result<()> {
+        if self.store.holds()?.adopted {
+            return Ok(());
+        }
+        let ttl_ms = defaults::SESSION_TTL_S * 1000;
+        self.store.atomic(|s| {
+            for mut row in s.sessions()? {
+                if now.saturating_sub(row.last_ms) > ttl_ms && !waits_limit(&row, now, false) {
+                    (row.lost, row.reported_ms) = (true, Some(now));
+                    s.put_session(&row)?;
+                }
+            }
+            let mut holds = s.holds()?;
+            holds.adopted = true;
+            s.put_holds(&holds)
+        })
+    }
+
     pub(super) fn edit_holds(&mut self, change: impl FnOnce(&mut Holds)) -> Result<()> {
         self.store.atomic(|s| {
             let was = s.holds()?;
@@ -114,23 +191,20 @@ impl<S: Store, E: Executor> Core<S, E> {
         Ok((self.store.holds()?.limit).filter(|l| now < l.until_ms))
     }
 
-    /// A session shows the limit screen, or a reset time read on a screen.
+    /// A new reading of a limit screen. It replaces what stood, also with an earlier reset.
     pub(super) fn screen_limit(&mut self, until_ms: u64) -> Result<()> {
         self.edit_holds(|h| {
-            let later = (h.limit)
-                .is_some_and(|l| l.source == ResetSource::Screen && l.until_ms >= until_ms);
-            if !later {
-                h.limit = Some(SubLimit {
-                    until_ms,
-                    source: ResetSource::Screen,
-                });
-            }
+            h.limit = Some(SubLimit {
+                until_ms,
+                source: ResetSource::Screen,
+            });
         })
     }
 
-    /// `true`: the version of herdr is one the owner has verified, or none is known.
+    /// `true`: the version of herdr is one the owner has verified, or none was ever asked for.
     fn verified(&self, herdr: &HerdrHold) -> bool {
-        (herdr.version.as_ref()).is_none_or(|v| self.screen.herdr_verified.contains(v))
+        let known = |v: &String| v != UNKNOWN && self.screen.herdr_verified.contains(v);
+        herdr.version.as_ref().is_none_or(known)
     }
 
     /// Whether G1 and G2 press keys: `screen_act`, and a herdr that was verified.
@@ -138,48 +212,69 @@ impl<S: Store, E: Executor> Core<S, E> {
         self.screen.screen_act && self.store.holds().is_ok_and(|h| self.verified(&h.herdr))
     }
 
-    /// The failures in a row, while the service holds off at `now`.
+    /// The failures in a row, while the breaker lets no probe through at `now`.
     pub(super) fn herdr_paused(&self, now: u64) -> Option<u32> {
         let herdr = self.store.holds().ok()?.herdr;
         (now < herdr.pause_ms).then_some(herdr.fails)
     }
 
-    /// What a call of herdr came to. `true`: an unknown error code, met for the first time.
+    /// What a call of herdr came to. `failed`: the link to it broke; any answer closes the
+    /// breaker.
     pub(super) fn herdr_called(
         &mut self,
         now: u64,
         failed: bool,
         code: Option<&str>,
-    ) -> Result<bool> {
-        let mut new = false;
+    ) -> Result<Called> {
+        let mut said = Called::default();
         self.edit_holds(|h| {
             let herdr = &mut h.herdr;
             if failed {
                 herdr.fails = herdr.fails.saturating_add(1);
-                herdr.since_ms.get_or_insert(now);
                 if herdr.fails >= FAILS {
-                    // 1, 2, then 4 minutes.
-                    herdr.pause_ms = now + (60_000 << (herdr.fails - FAILS).min(2));
-                    herdr.recheck |= herdr.fails == FAILS;
+                    herdr.since_ms.get_or_insert(now);
+                    let dice = RandomState::new().build_hasher().finish();
+                    herdr.pause_ms = now + probe_wait(herdr.fails - FAILS, dice);
                 }
             } else if herdr.fails > 0 {
-                herdr.recheck |= herdr.fails >= FAILS;
+                said.closed = herdr.fails >= FAILS;
                 (herdr.fails, herdr.since_ms, herdr.pause_ms) = (0, None, 0);
             }
             if let Some(code) = code
                 && !herdr.codes.iter().any(|c| c == code)
             {
                 keep(&mut herdr.codes, code, CODES_KEPT);
-                new = true;
+                said.new_code = true;
             }
         })?;
-        Ok(new)
+        Ok(said)
     }
 
-    /// Takes the wish to ask for the version again.
-    pub fn herdr_recheck(&mut self) -> bool {
-        let wanted = self.store.holds().is_ok_and(|h| h.herdr.recheck);
-        wanted && self.edit_holds(|h| h.herdr.recheck = false).is_ok()
+    /// `true`: the version of herdr is to be asked now: at the start and every 10 minutes. While
+    /// the breaker is open nothing but the probe goes to herdr, and its closing asks.
+    pub(super) fn version_due(&mut self, now: u64) -> bool {
+        if let Some(at) = self.version_asked {
+            let early = now >= at && now - at < VERSION_EVERY_MS;
+            if early || self.store.holds().is_ok_and(|h| h.herdr.fails >= FAILS) {
+                return false;
+            }
+        }
+        self.version_asked = Some(now);
+        true
+    }
+
+    /// A clock that went back: a guessed limit and the pause of herdr reach no further from `now`
+    /// than they did when they were set.
+    pub(super) fn clamp_holds(&mut self, now: u64) -> Result<()> {
+        self.edit_holds(|h| {
+            if let Some(limit) = &mut h.limit
+                && limit.source == ResetSource::Guess
+            {
+                limit.until_ms = limit.until_ms.min(now + GUESS_MS);
+            }
+            h.herdr.pause_ms = h.herdr.pause_ms.min(now + PAUSE_MAX_MS);
+            h.herdr.since_ms = h.herdr.since_ms.map(|at| at.min(now));
+        })
     }
 
     /// Keeps what `herdr --version` said; the version, when it is another one. `None` leaves
@@ -194,9 +289,7 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 
     pub(super) fn herdr_info(&self, herdr: &HerdrHold) -> Option<HerdrInfo> {
-        let failing_since = (herdr.since_ms)
-            .filter(|_| herdr.fails >= FAILS)
-            .map(rfc3339);
+        let failing_since = herdr.since_ms.map(rfc3339);
         (herdr.version.is_some() || failing_since.is_some()).then(|| HerdrInfo {
             version: herdr.version.clone(),
             verified: self.verified(herdr),
@@ -226,16 +319,20 @@ impl<S: Store, E: Executor> Core<S, E> {
         if !a.limit && !a.probe && a.storm.is_none() {
             return Err(invalid("clear needs limit, probe or storm", "args"));
         }
+        if a.screen && !a.limit {
+            return Err(invalid("screen goes with limit", "screen"));
+        }
         let mut done = ClearResult::default();
         if a.limit {
-            let guess = (self.subscription(now)?).is_some_and(|l| l.source == ResetSource::Guess);
+            let taken = (self.subscription(now)?)
+                .is_some_and(|l| a.screen || l.source == ResetSource::Guess);
             self.edit_holds(|h| {
-                h.short_ms = None;
-                if guess {
+                h.short = None;
+                if taken {
                     h.limit = None;
                 }
             })?;
-            done.limit = guess;
+            done.limit = taken;
         }
         if a.probe {
             done.probe = self.store.holds()?.fuse.suspect.is_some();

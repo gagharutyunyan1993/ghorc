@@ -455,19 +455,17 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
             let (mut last, mut said) = (Instant::now(), Default::default());
             let (mut looked, mut reported) = (Instant::now(), Instant::now());
             let say = |m: &str| log.line(m);
-            // Failures in a row are counted, and the service holds off (protocol 4.13).
+            // All calls of herdr share one breaker (protocol 4.13).
             let guarded = herdr::Guarded {
                 inner: &herdr::Cli,
                 core: &core,
                 now: &now_ms,
                 log: &say,
             };
-            herdr::check_version(&core, &herdr::Cli, &say);
             while !quit.load(Ordering::SeqCst) {
+                // At the start, then every 10 minutes; before any pass may press a key.
+                herdr::version_pass(&core, &herdr::Cli, now_ms(), &say);
                 std::thread::sleep(CLOCK);
-                if lock(&core).herdr_recheck() {
-                    herdr::check_version(&core, &herdr::Cli, &say);
-                }
                 // A starting session waits at its dialog: a look each second, while one is expected.
                 if looked.elapsed() >= EXPECT_EVERY && lock(&core).has_expects() {
                     looked = Instant::now();

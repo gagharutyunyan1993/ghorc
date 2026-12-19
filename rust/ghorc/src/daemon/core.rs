@@ -233,6 +233,8 @@ pub struct Core<S: Store, E: Executor> {
     pub(super) started: BTreeMap<(String, String), u64>,
     /// What the watchers (`core_watch.rs`) remember between ticks.
     pub(super) watch: WatchState,
+    /// When the version of herdr was asked for last (`holds`).
+    pub(super) version_asked: Option<u64>,
     /// Second lines of handoff nudges, by pane (`nudge`); a restart forgets them.
     pub(super) followups: BTreeMap<String, super::nudge::Followup>,
     /// Alert lines, by alert and session (`notice`); a restart forgets them.
@@ -317,6 +319,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             min_free_mib,
             started: BTreeMap::new(),
             watch: WatchState::default(),
+            version_asked: None,
             followups: BTreeMap::new(),
             notices: BTreeMap::new(),
             outbox: Vec::new(),
@@ -326,6 +329,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             busy: Cell::new(false),
             swollen: Cell::new(false),
         };
+        // Before the first watch pass (section 4.12).
+        core.adopt_sessions(now_ms)?;
         core.tick(now_ms)?;
         Ok(core)
     }
@@ -387,6 +392,7 @@ impl<S: Store, E: Executor> Core<S, E> {
     /// (`watch_alerts`).
     /// The daemon calls it on every request and from its clock.
     pub fn tick(&mut self, now_ms: u64) -> Result<()> {
+        self.clamp_holds(now_ms)?;
         let queued = self.advance_view(now_ms)?;
         self.schedule_at(now_ms, false, queued)?;
         self.watch_alerts(now_ms)

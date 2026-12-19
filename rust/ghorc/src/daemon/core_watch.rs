@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::check::rfc3339;
 use super::core::{CALM_MS, CALM_RUN, Core, Executor};
-use super::holds::FAILS;
+use super::holds::{OPEN_ALARM_MS, UNKNOWN};
 use super::report;
 use super::store::*;
 use crate::proto::*;
@@ -31,7 +31,7 @@ const SUSPECT_EVERY_MS: u64 = 3_600_000;
 
 /// A session that stands because of a usage limit: not silent and not lost. `limited`: the
 /// limit of the subscription stands.
-fn waits_limit(row: &SessionRow, now: u64, limited: bool) -> bool {
+pub(super) fn waits_limit(row: &SessionRow, now: u64, limited: bool) -> bool {
     let ttl_ms = defaults::SESSION_TTL_S * 1000;
     let own = row.limit.as_ref().is_some_and(|l| {
         matches!(l.state, LimitState::Waiting | LimitState::Resuming)
@@ -110,7 +110,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             let quiet = now.saturating_sub(row.last_ms);
             if quiet > keep_ms {
                 gone.push(row);
-                marked += 1;
+                // The removal of one that was marked already is no news.
+                marked += usize::from(!row.lost);
                 continue;
             }
             let goes = quiet > ttl_ms && !row.lost;
@@ -130,7 +131,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             return self.edit_holds(|h| h.fuse.suspect = Some(message));
         }
         self.edit_holds(|h| h.fuse.suspect = None)?;
-        if marked == 0 {
+        if lost.is_empty() && gone.is_empty() && silent.is_empty() {
             return Ok(());
         }
         self.store.atomic(|s| {
@@ -375,13 +376,20 @@ impl<S: Store, E: Executor> Core<S, E> {
             if !burns {
                 self.told_version(version)?;
             }
+            let what = match version {
+                UNKNOWN => "the version of herdr cannot be read".to_string(),
+                _ => format!("herdr {version} is not verified"),
+            };
             let message = format!(
-                "herdr {version} is not verified: no key is pressed (docs/v2/troubleshooting.md, then `ghorc config set herdr_verified`)"
+                "{what}: no key is pressed (docs/v2/troubleshooting.md, then `ghorc config set herdr_verified`)"
             );
             want(HerdrUnverified, Some(version), message, now);
         }
-        if let Some(since) = holds.herdr.since_ms.filter(|_| holds.herdr.fails >= FAILS) {
-            let message = "herdr fails again and again: the service holds off between its calls";
+        // A short break rings nothing; once it rings, it burns until the breaker closes.
+        let rung = burning.contains(&kind_name(HerdrFailing));
+        let long = |at: &u64| rung || now.saturating_sub(*at) >= OPEN_ALARM_MS;
+        if let Some(since) = holds.herdr.since_ms.filter(long) {
+            let message = "herdr does not answer: the service only probes it now and then";
             want(HerdrFailing, None, message.into(), since);
         }
         for (name, since) in &holds.storm.blocked {

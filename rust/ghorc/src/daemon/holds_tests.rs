@@ -30,6 +30,7 @@ const ODD: &str = r#"herdr failed: {"error":{"code":"weird_thing"},"id":"cli:pan
 struct Says {
     answer: Cell<std::result::Result<&'static str, &'static str>>,
     calls: Cell<u32>,
+    last: RefCell<String>,
 }
 
 impl Says {
@@ -37,13 +38,15 @@ impl Says {
         Says {
             answer: Cell::new(answer),
             calls: Cell::new(0),
+            last: RefCell::default(),
         }
     }
 }
 
 impl Herdr for Says {
-    fn call(&self, _: &[&str]) -> std::result::Result<String, String> {
+    fn call(&self, args: &[&str]) -> std::result::Result<String, String> {
         self.calls.set(self.calls.get() + 1);
+        *self.last.borrow_mut() = args.join(" ");
         let answer = self.answer.get();
         answer.map(str::to_string).map_err(str::to_string)
     }
@@ -65,8 +68,21 @@ fn memory() -> Core<MemoryStore, Starts> {
 }
 
 fn submit<S: Store>(c: &mut Core<S, Starts>, now: u64, id: &str, claude: bool) {
+    submit_as(c, now, id, claude, None);
+}
+
+fn submit_as<S: Store>(
+    c: &mut Core<S, Starts>,
+    now: u64,
+    id: &str,
+    claude: bool,
+    task: Option<&str>,
+) {
     let mut args = json!({"project": "p", "run_id": id, "cmd": ["x"], "cwd": "C:/w",
                           "timeout_s": 36000});
+    if let Some(task) = task {
+        args["task"] = json!(task);
+    }
     if claude {
         args["uses"] = json!([USES_CLAUDE]);
     }
@@ -159,6 +175,82 @@ fn clear_takes_a_guess_and_leaves_a_screen_limit() {
     assert_eq!(source(&c), Some(ResetSource::Screen));
 }
 
+/// A short run of task `task` that starts at `at`.
+fn short_of(c: &mut Core<MemoryStore, Starts>, id: &str, task: &str, at: u64) {
+    submit_as(c, at, id, true, Some(task));
+    let outcome = Outcome::Failed { exit_code: 1 };
+    c.finish("p", id, at + SEC, outcome).unwrap();
+}
+
+#[test]
+fn two_short_runs_of_one_work_or_of_the_review_are_no_limit() {
+    let mut c = memory();
+    short_of(&mut c, "a:1", "a", T0);
+    short_of(&mut c, "a:2", "a", T0 + 2 * SEC);
+    assert_eq!(source(&c), None);
+    short_of(&mut c, "b:1", "b", T0 + 4 * SEC);
+    assert_eq!(source(&c), Some(ResetSource::Guess), "another work");
+
+    let mut c = memory();
+    short_of(&mut c, "review:x:1", "review", T0);
+    short_of(&mut c, "review:y:1", "review", T0 + 2 * SEC);
+    short_of(&mut c, "a:1", "a", T0 + 4 * SEC);
+    short_of(&mut c, "review:z:1", "review", T0 + 6 * SEC);
+    assert_eq!(source(&c), None);
+}
+
+#[test]
+fn two_short_runs_more_than_ten_minutes_apart_are_no_limit() {
+    let mut c = memory();
+    short_of(&mut c, "a", "a", T0);
+    short_of(&mut c, "b", "b", T0 + 11 * MIN);
+    assert_eq!(source(&c), None);
+    short_of(&mut c, "c", "c", T0 + 20 * MIN);
+    assert_eq!(source(&c), Some(ResetSource::Guess), "nine minutes");
+}
+
+#[test]
+fn a_later_reading_of_a_screen_replaces_also_with_an_earlier_reset() {
+    let mut c = memory();
+    c.screen_limit(T0 + 24 * HOUR).unwrap();
+    c.screen_limit(T0 + MIN).unwrap();
+    let until = c.store.holds().unwrap().limit.unwrap().until_ms;
+    assert_eq!(until, T0 + MIN);
+}
+
+#[test]
+fn clear_with_screen_takes_a_screen_limit_from_the_lead_only() {
+    let mut c = memory();
+    let worker = session("s1", "a1", Some("p1"));
+    c.store.atomic(|s| s.put_session(&worker)).unwrap();
+    c.screen_limit(T0 + HOUR).unwrap();
+    let both = json!({"limit": true, "screen": true, "pane": "p1"});
+    let said = send(&mut c, T0, "clear", both);
+    assert_eq!(said["error"]["code"], "invalid_request", "{said}");
+    assert_eq!(source(&c), Some(ResetSource::Screen));
+    let said = send(&mut c, T0, "clear", json!({"screen": true}));
+    assert_eq!(said["error"]["code"], "invalid_request", "{said}");
+    let said = send(&mut c, T0, "clear", json!({"limit": true, "screen": true}));
+    assert_eq!(said["result"]["limit"], true, "{said}");
+    assert_eq!(source(&c), None);
+}
+
+#[test]
+fn a_clock_that_went_back_stretches_neither_a_guess_nor_a_pause() {
+    let mut c = memory();
+    ran(&mut c, "a", T0, SEC);
+    ran(&mut c, "b", T0 + 2 * SEC, SEC);
+    for _ in 0..3 {
+        c.herdr_called(T0, true, None).unwrap();
+    }
+    let back = T0 - 5 * HOUR;
+    c.tick(back).unwrap();
+    let until = c.store.holds().unwrap().limit.unwrap().until_ms;
+    assert_eq!(until, back + HOUR);
+    assert_eq!(c.herdr_paused(back + MIN - 1), Some(3));
+    assert_eq!(c.herdr_paused(back + MIN), None);
+}
+
 /// Six sessions, the first `stale` of them past their time to live.
 fn six(stale: usize) -> Core<MemoryStore, Idle> {
     let rows: Vec<SessionRow> = (0..6)
@@ -199,11 +291,45 @@ fn clear_probe_applies_one_pass() {
     assert_eq!(said["result"]["probe"], true, "{said}");
     assert_eq!(lost(&c), 4);
     assert!(!burns(&c, "probe_suspect"));
-    // Much later most of them would be forgotten: the fuse holds again, nothing is removed.
+    // A day later the four are forgotten: they were marked, so the fuse does not count them.
     let later = T0 + STALE + (defaults::SESSION_LOST_KEEP_S + 1) * 1000;
+    for mut row in c.store.sessions().unwrap() {
+        if !row.lost {
+            row.last_ms = later;
+            c.store.atomic(|s| s.put_session(&row)).unwrap();
+        }
+    }
     c.tick(later).unwrap();
-    assert_eq!(c.store.sessions().unwrap().len(), 6);
-    assert!(burns(&c, "probe_suspect"));
+    assert_eq!(c.store.sessions().unwrap().len(), 2);
+    assert!(!burns(&c, "probe_suspect"));
+}
+
+/// The sessions of a base of 2.0.14: quiet longer than their time to live and not marked.
+#[test]
+fn the_first_start_over_an_older_base_marks_without_a_word() {
+    let mut store = MemoryStore::new("e", 64);
+    for i in 0..6 {
+        let mut row = session(&format!("s{i}"), &format!("a{i}"), Some(&format!("p{i}")));
+        row.last_ms = if i < 5 { T0 - STALE } else { T0 };
+        // Stopped long ago without a report: the silent worker of the watch pass.
+        row.stopped_ms = Some(T0 - STALE);
+        row.info.status = SessionStatus::Idle;
+        store.atomic(|s| s.put_session(&row)).unwrap();
+    }
+    let opts = CoreOptions::default();
+    let mut c = Core::new(store, Idle, Box::new(NoHost), opts, T0).unwrap();
+    c.tick(T0 + SEC).unwrap();
+    assert_eq!(lost(&c), 5);
+    assert!(!burns(&c, "probe_suspect"));
+    let events = c.store.events_after(0, usize::MAX).unwrap();
+    let told = |e: &Event| matches!(e.body, EventBody::SessionStatus { .. });
+    assert!(!events.iter().any(told), "{events:?}");
+    // Only the one that lives may be reported silent.
+    let reports = c.store.reports().unwrap();
+    assert!(
+        reports.iter().all(|r| r.info.session_id == "s5"),
+        "{reports:?}"
+    );
 }
 
 #[test]
@@ -283,46 +409,143 @@ fn a_gone_pane_takes_the_line_and_a_broken_link_does_not() {
     assert_eq!(line_after(LATE), (NudgeLineState::Waiting, 0));
 }
 
-#[test]
-fn five_failures_in_a_row_are_a_pause_and_one_alarm() {
-    let core = line_due();
-    let herdr = Says::new(Err(LATE));
-    let now = Cell::new(T0);
-    let clock = || now.get();
-    let guarded = Guarded {
-        inner: &herdr,
-        core: &core,
-        now: &clock,
-        log: &|_| {},
+/// A core behind `Guarded` with a clock of its own.
+macro_rules! guarded {
+    ($core:ident, $herdr:ident, $now:ident, $call:ident) => {
+        let $core = line_due();
+        let $now = Cell::new(T0);
+        let clock = || $now.get();
+        let guarded = Guarded {
+            inner: &$herdr,
+            core: &$core,
+            now: &clock,
+            log: &|_| {},
+        };
+        let $call = || guarded.call(&["pane", "get", "p"]);
     };
-    let call = || guarded.call(&["pane", "get", "p"]);
-    let tick = || core.lock().unwrap().tick(now.get()).unwrap();
-    for _ in 0..5 {
+}
+
+#[test]
+fn three_broken_links_open_the_breaker_and_one_probe_closes_it() {
+    let herdr = Says::new(Err(LATE));
+    guarded!(core, herdr, now, call);
+    for _ in 0..3 {
         assert!(call().is_err());
     }
     let paused = call().unwrap_err();
-    assert_eq!(herdr.calls.get(), 5, "{paused}");
+    assert_eq!(herdr.calls.get(), 3, "{paused}");
+    // A paused call is a broken link too: a line costs no try for it.
     assert_eq!(herdr::classify(&paused), herdr::Trouble::Link);
+    // The first probe: 15 s after, and only one.
+    now.set(T0 + 15 * SEC - 1);
+    let _ = call();
+    assert_eq!(herdr.calls.get(), 3);
+    now.set(T0 + 15 * SEC);
+    let _ = call();
+    let _ = call();
+    assert_eq!(herdr.calls.get(), 4);
+    // The later ones: the backoff, never more than a minute.
+    for _ in 0..8 {
+        let from = now.get();
+        now.set(from + 15 * SEC - 1);
+        let before = herdr.calls.get();
+        let _ = call();
+        assert_eq!(herdr.calls.get(), before);
+        now.set(from + MIN);
+        let _ = call();
+        assert_eq!(herdr.calls.get(), before + 1);
+    }
+    // A probe that is answered closes it, and the version is asked at once.
+    now.set(now.get() + MIN);
+    herdr.answer.set(Ok("herdr 0.9.6"));
+    let before = herdr.calls.get();
+    assert!(call().is_ok());
+    assert_eq!(herdr.calls.get(), before + 2);
+    assert_eq!(*herdr.last.borrow(), "--version");
+    assert!(!core.lock().unwrap().may_press(), "the new version");
+    assert!(call().is_ok());
+    assert_eq!(herdr.calls.get(), before + 3);
+}
+
+#[test]
+fn an_answer_that_is_an_error_is_no_broken_link() {
+    let herdr = Says::new(Err("herdr failed: no such option"));
+    guarded!(core, herdr, now, call);
+    for _ in 0..7 {
+        let _ = call();
+    }
+    assert_eq!(herdr.calls.get(), 7);
+    assert_eq!(core.lock().unwrap().herdr_paused(now.get()), None);
+}
+
+#[test]
+fn a_breaker_open_for_two_minutes_rings_once() {
+    let herdr = Says::new(Err(LATE));
+    guarded!(core, herdr, now, call);
+    let tick = || core.lock().unwrap().tick(now.get()).unwrap();
+    for _ in 0..3 {
+        let _ = call();
+    }
+    now.set(T0 + 2 * MIN - 1);
     tick();
+    assert!(!burns(&core.lock().unwrap(), "herdr_failing"));
+    now.set(T0 + 2 * MIN);
+    tick();
+    assert!(burns(&core.lock().unwrap(), "herdr_failing"));
     let shown = send(&mut core.lock().unwrap(), now.get(), "status", json!({}));
     let since = &shown["result"]["herdr"]["failing_since"];
     assert_eq!(since, &json!(super::check::rfc3339(T0)), "{shown}");
-    // 1 minute, then 2, then 4 and no more.
-    for (pause, calls) in [(MIN, 6), (2 * MIN, 7), (4 * MIN, 8), (4 * MIN, 9)] {
-        now.set(now.get() + pause - 1);
+    for _ in 0..3 {
+        now.set(now.get() + MIN);
         let _ = call();
-        assert_eq!(herdr.calls.get(), calls - 1);
-        now.set(now.get() + 1);
-        let _ = call();
-        assert_eq!(herdr.calls.get(), calls);
         tick();
     }
     assert_eq!(raised(&core.lock().unwrap(), "herdr_failing"), 1);
-    now.set(now.get() + 4 * MIN);
+    now.set(now.get() + MIN);
     herdr.answer.set(Ok(""));
     assert!(call().is_ok());
     tick();
     assert!(!burns(&core.lock().unwrap(), "herdr_failing"));
+}
+
+#[test]
+fn the_version_is_asked_every_ten_minutes_and_not_while_the_breaker_is_open() {
+    let core = Mutex::new(memory());
+    let herdr = Says::new(Ok("herdr 0.9.5"));
+    let pass = |now: u64| herdr::version_pass(&core, &herdr, now, &|_| {});
+    pass(T0);
+    pass(T0 + 10 * MIN - 1);
+    assert_eq!(herdr.calls.get(), 1);
+    herdr.answer.set(Ok("herdr 0.9.6"));
+    pass(T0 + 10 * MIN);
+    assert_eq!(herdr.calls.get(), 2);
+    assert!(!core.lock().unwrap().may_press());
+    for _ in 0..3 {
+        let mut c = core.lock().unwrap();
+        c.herdr_called(T0 + 10 * MIN, true, None).unwrap();
+    }
+    pass(T0 + HOUR);
+    assert_eq!(herdr.calls.get(), 2);
+}
+
+#[test]
+fn a_version_that_cannot_be_read_is_not_verified() {
+    for answer in [Err("herdr failed: unexpected argument"), Ok("herdr dev")] {
+        let core = Mutex::new(memory());
+        herdr::check_version(&core, &Says::new(Ok("herdr 0.9.5")), &|_| {});
+        // No answer changes nothing.
+        herdr::check_version(&core, &Says::new(Err(LATE)), &|_| {});
+        assert!(core.lock().unwrap().may_press());
+        herdr::check_version(&core, &Says::new(answer), &|_| {});
+        let mut c = core.lock().unwrap();
+        assert!(!c.may_press(), "{answer:?}");
+        let list = json!({"herdr_verified": ["0.9.5", "unknown"]});
+        send(&mut c, T0, "set_screen", list);
+        assert!(!c.may_press(), "{answer:?}");
+        c.tick(T0).unwrap();
+        c.tick(T0 + SEC).unwrap();
+        assert_eq!(raised(&c, "herdr_unverified:unknown"), 1);
+    }
 }
 
 #[test]
@@ -391,6 +614,16 @@ fn three_expects_of_one_title_are_a_storm() {
 }
 
 #[test]
+fn a_repeated_expect_is_one_start() {
+    let mut c = memory();
+    for n in 0..4 {
+        let said = expect(&mut c, T0 + n * SEC, "p1");
+        assert_eq!(said["ok"], true, "{said}");
+    }
+    assert!(!burns(&c, "spawn_storm:a9"));
+}
+
+#[test]
 fn a_restart_keeps_what_holds_and_rings_nothing_twice() {
     let dir = std::env::temp_dir().join(format!("ghorc-holds-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -429,20 +662,21 @@ fn a_restart_keeps_what_holds_and_rings_nothing_twice() {
             let _ = guarded.call(&["pane", "get", "p"]);
         }
         let mut c = core.lock().unwrap();
-        c.tick(T0 + 5 * SEC).unwrap();
+        // The alarm of herdr rings after two minutes of an open breaker.
+        c.tick(T0 + 3 * MIN).unwrap();
         for id in ids {
             assert_eq!(raised(&c, id), 1, "{id}");
         }
     }
     let mut c = starts(open());
-    c.tick(T0 + 6 * SEC).unwrap();
+    assert_eq!(c.herdr_paused(T0 + 6 * SEC), Some(3));
+    c.tick(T0 + 3 * MIN + SEC).unwrap();
     for id in ids {
         assert!(burns(&c, id), "{id}");
         assert_eq!(raised(&c, id), 1, "{id}");
     }
     assert_eq!(source(&c), Some(ResetSource::Guess));
-    assert_eq!(c.herdr_paused(T0 + 6 * SEC), Some(5));
-    let refused = expect(&mut c, T0 + 6 * SEC, "p4");
+    let refused = expect(&mut c, T0 + 3 * MIN + SEC, "p4");
     assert_eq!(refused["error"]["code"], "conflict", "{refused}");
     drop(c);
     let _ = std::fs::remove_dir_all(&dir);

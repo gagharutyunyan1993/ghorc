@@ -800,6 +800,7 @@ pub mod tests {
                 state,
                 pressed: false,
                 spent: false,
+                told: false,
                 would: None,
             });
             r

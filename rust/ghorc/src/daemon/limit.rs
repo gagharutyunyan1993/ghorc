@@ -49,6 +49,10 @@ pub struct LimitRow {
     /// `BLIND_RUNS` lines in a row have not ended the limit: nothing more is typed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub spent: bool,
+    /// Its reading of the screen is the limit of the machine already (section 4.12): a row is
+    /// read once, so that an old one does not undo a newer reading or a `clear`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told: bool,
     /// The keys it would press while `screen_act` is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub would: Option<String>,
@@ -209,6 +213,7 @@ pub(super) fn new_limit(
         state: LimitState::Waiting,
         pressed: false,
         spent: source != ResetSource::Screen && runs >= BLIND_RUNS,
+        told: false,
         would: None,
     }
 }
@@ -354,10 +359,16 @@ pub(super) fn step<S: Store, E: Executor>(
     };
     let hit = limit.hit_ms;
     // The limit of the subscription, for the runs that use it: read on the screen.
-    if (menu.is_some() || limit.source == ResetSource::Screen)
-        && let Err(e) = lock().screen_limit(limit.until_ms)
-    {
-        (io.log)(&format!("limit of {id}: {e}"));
+    if (menu.is_some() || limit.source == ResetSource::Screen) && !limit.told {
+        let mut core = lock();
+        // One whose reset has passed lifts no newer one.
+        if limit.until_ms > now_ms()
+            && let Err(e) = core.screen_limit(limit.until_ms)
+        {
+            (io.log)(&format!("limit of {id}: {e}"));
+        } else {
+            core.limit_set(id, hit, |l| l.told = true);
+        }
     }
     if limit.far() || limit.spent {
         return Done::default();
@@ -636,6 +647,19 @@ mod tests {
             (limit.source, limit.until_ms),
             (ResetSource::Screen, lead.limit().until_ms)
         );
+    }
+
+    /// Read once: an old row does not undo a newer reading or a `clear`.
+    #[test]
+    fn a_limit_that_was_cleared_is_not_read_again_from_the_same_row() {
+        let lead = Lead::new(LIMIT);
+        lead.round();
+        (lead.core.lock().unwrap())
+            .edit_holds(|h| h.limit = None)
+            .unwrap();
+        lead.round();
+        let holds = lead.core.lock().unwrap().store.holds().unwrap();
+        assert_eq!(holds.limit, None);
     }
 
     #[test]

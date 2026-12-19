@@ -1071,9 +1071,12 @@ pub const USES_CLAUDE: &str = "claude";
 /// `clear`: what to let go of (sections 4.12 and 4.13).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClearArgs {
-    /// A guessed limit of the subscription; one read on a screen stays.
+    /// A guessed limit of the subscription; one read on a screen stays without `screen`.
     #[serde(default)]
     pub limit: bool,
+    /// With `limit`: a limit read on a screen goes too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub screen: bool,
     /// The next watch pass may apply what the fuse held back.
     #[serde(default)]
     pub probe: bool,

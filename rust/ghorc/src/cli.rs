@@ -46,7 +46,7 @@ const USAGE: &str = "usage: ghorc <cmd> [--json] [--args FILE|-] [--project P] [
 [--session-id ID] [--ttl S]]\n\
 cmd: hello submit get list cancel logs events heartbeat drain status session hold unhold limits set_limits \
 set_screen expect report reports wake_done fact clear\n\
-let go of what holds the service: clear [--limit] [--probe] [--storm TITLE-OR-KEY] (the lead or the owner)\n\
+let go of what holds the service: clear [--limit [--screen]] [--probe] [--storm TITLE-OR-KEY] (the lead or the owner)\n\
 facts of a project: fact --project P --branch B --head-sha S --kind ci|review --state X \
 [--check C --url U --log-file F --owner-title T --draft] | fact show ID\n\
 reports of workers: report --state checkpoint|needs_input|stuck|blocked|done|waiting --text T | \
@@ -363,6 +363,8 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
             flags.push(("limit", json!(true)));
         } else if cmd == "clear" && flag == "--probe" {
             flags.push(("probe", json!(true)));
+        } else if cmd == "clear" && flag == "--screen" {
+            flags.push(("screen", json!(true)));
         } else if cmd == "clear" && flag == "--storm" {
             let name = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
             flags.push(("storm", json!(name)));
@@ -574,14 +576,14 @@ mod tests {
             ("set_screen", json!({"herdr_verified": ["0.9.5", "0.9.6"]}))
         );
         let mut inv = parse_ok(&[
-            "clear", "--limit", "--probe", "--storm", "a1", "--pane", "p",
+            "clear", "--limit", "--screen", "--probe", "--storm", "a1", "--pane", "p",
         ]);
         let pane = inv.args.remove("pane");
         assert_eq!(
             (pane, Value::Object(inv.args)),
             (
                 Some(json!("p")),
-                json!({"limit": true, "probe": true, "storm": "a1"})
+                json!({"limit": true, "screen": true, "probe": true, "storm": "a1"})
             )
         );
         assert!(parse_err(&["config", "set", "accept_bypass", "yes"]).contains("0 or 1"));

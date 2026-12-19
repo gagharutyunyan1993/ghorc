@@ -1,5 +1,5 @@
-//! herdr as the service uses it (protocol 4.13): the program, what its errors mean, the pause
-//! after failures in a row and the check of its version.
+//! herdr as the service uses it (protocol 4.13): the program, what its errors mean, the breaker
+//! that opens after failures of the link and the check of its version.
 
 use std::io::Read;
 use std::os::windows::process::CommandExt;
@@ -11,6 +11,7 @@ use serde_json::Value;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use super::core::{Core, Executor};
+use super::holds::UNKNOWN;
 use super::store::Store;
 
 /// One call of herdr.
@@ -71,8 +72,9 @@ pub fn classify(error: &str) -> Trouble {
     }
 }
 
-/// The calls of the passes: a failure in a row is counted, and after `herdr::FAILS` of them the
-/// service holds off. Never call it with the core locked.
+/// The calls of the passes, all through one breaker: after `holds::FAILS` failures of the link in
+/// a row only a probe goes to herdr, and the call that closes it asks for the version at once, so
+/// that no key follows on a herdr that was changed meanwhile. Never call it with the core locked.
 pub struct Guarded<'a, S: Store, E: Executor> {
     pub inner: &'a dyn Herdr,
     pub core: &'a Mutex<Core<S, E>>,
@@ -90,18 +92,22 @@ impl<S: Store, E: Executor> Herdr for Guarded<'_, S, E> {
         let done = self.inner.call(args);
         let trouble = done.as_ref().err().map(|e| classify(e));
         // An answer of any kind: herdr is there.
-        let failed = matches!(trouble, Some(Trouble::Link | Trouble::Other));
+        let failed = trouble == Some(Trouble::Link);
         let code = match &trouble {
             Some(Trouble::Code(code)) => Some(code.as_str()),
             _ => None,
         };
         let new = lock().herdr_called((self.now)(), failed, code);
         match new {
-            Ok(true) => {
-                let why = done.as_ref().err().map_or("", |e| e.as_str());
-                (self.log)(&format!("herdr: an unknown error code: {why}"));
+            Ok(said) => {
+                if said.new_code {
+                    let why = done.as_ref().err().map_or("", |e| e.as_str());
+                    (self.log)(&format!("herdr: an unknown error code: {why}"));
+                }
+                if said.closed {
+                    check_version(self.core, self.inner, self.log);
+                }
             }
-            Ok(false) => {}
             Err(e) => (self.log)(&format!("herdr: {e}")),
         }
         done
@@ -109,34 +115,49 @@ impl<S: Store, E: Executor> Herdr for Guarded<'_, S, E> {
 }
 
 /// The version in the answer of `herdr --version`: the first word that starts with a digit.
-fn version_of(answer: &str) -> String {
-    let word = (answer.split_whitespace())
-        .find(|w| w.starts_with(|c: char| c.is_ascii_digit()))
-        .unwrap_or_else(|| answer.trim());
-    word.chars().take(32).collect()
+fn version_of(answer: &str) -> Option<String> {
+    let mut words = answer.split_whitespace();
+    let word = words.find(|w| w.starts_with(|c: char| c.is_ascii_digit()))?;
+    Some(word.chars().take(32).collect())
 }
 
 /// Asks `herdr` for its version, with the core unlocked; not through `Guarded`: this call says
-/// nothing of the server. A version that cannot be read leaves the last one.
+/// nothing of the server. No answer changes nothing; an error of herdr, or an answer with no
+/// version in it, is the version `unknown`.
 pub fn check_version<S: Store, E: Executor>(
     core: &Mutex<Core<S, E>>,
     herdr: &dyn Herdr,
     log: &dyn Fn(&str),
 ) {
     let done = herdr.call(&["--version"]);
-    let mut core = core.lock().unwrap_or_else(|e| e.into_inner());
-    let version = match done.map(|a| version_of(&a)) {
-        Ok(v) if !v.is_empty() => Some(v),
-        Ok(_) => None,
+    let version = match &done {
+        Ok(answer) => Some(version_of(answer).unwrap_or_else(|| UNKNOWN.to_string())),
         Err(e) => {
             log(&format!("herdr --version: {e}"));
-            None
+            (classify(e) != Trouble::Link).then(|| UNKNOWN.to_string())
         }
     };
+    let mut core = core.lock().unwrap_or_else(|e| e.into_inner());
     match core.herdr_version(version) {
         Ok(Some(v)) => log(&format!("herdr: version {v}")),
         Ok(None) => {}
         Err(e) => log(&format!("herdr: {e}")),
+    }
+}
+
+/// `check_version` when it is due: at the start of the service and every 10 minutes.
+pub fn version_pass<S: Store, E: Executor>(
+    core: &Mutex<Core<S, E>>,
+    herdr: &dyn Herdr,
+    now: u64,
+    log: &dyn Fn(&str),
+) {
+    let due = core
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .version_due(now);
+    if due {
+        check_version(core, herdr, log);
     }
 }
 
