@@ -146,6 +146,7 @@
       "cpu_percent": 23,
       "pool_mib": 2150,
       "max_cpu_percent": 70,
+      "max_cpu_urgent_percent": 85,
       "max_pool_mib": 14336,
       "max_processes": 1500,
       "max_spawn_ms": 1000,

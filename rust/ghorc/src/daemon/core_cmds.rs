@@ -139,7 +139,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             cmd: req.cmd,
             cwd: req.cwd,
             slot: req.slot.unwrap_or_default(),
-            priority: req.priority.unwrap_or(0),
+            // Clamped, not refused: an old client keeps working, and no value outranks K0.
+            priority: (req.priority.unwrap_or(priority::K3)).clamp(priority::K4, priority::K0),
             limits: req.limits.unwrap_or_default().effective(),
             timeout_s: req.timeout_s,
             start_within_s: req.start_within_s,
@@ -742,7 +743,8 @@ impl<S: Store, E: Executor> Core<S, E> {
         // Unreadable is as absent: the start has warned, and `set_limits` writes it anew.
         let saved = self.store.saved_limits().unwrap_or_default();
         let o = &self.opts;
-        let values = [
+        // Typed to `LIMITS`: a name without a value does not compile.
+        let values: [u64; LIMITS.len()] = [
             u64::from(o.slots),
             u64::from(o.heavy_slots),
             u64::from(o.heavy_reserve),
@@ -754,6 +756,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             o.ladder,
             o.ladder_max,
             o.run_reports,
+            o.flow,
         ];
         let limits = LIMITS.iter().zip(values).map(|(&name, value)| {
             let source = if o.pinned.contains(&name) {
@@ -842,11 +845,12 @@ impl<S: Store, E: Executor> Core<S, E> {
                     .with_details(json!({ "field": "heavy_reserve", "min": 0, "max": max })));
             }
         }
-        let kept_of = [
+        let kept_of: [Option<u64>; LIMITS.len()] = [
             None,
             Some(current[0]),
             None,
             Some(current[1]),
+            None,
             None,
             None,
             None,

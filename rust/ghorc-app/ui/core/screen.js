@@ -77,10 +77,10 @@ function memory(run, t) {
 const below = (value, max) => !max || (value ?? 0) < max - Math.floor(max / 20);
 
 /** The wait is only for the quick starts that end it: the last one is quick and the rest is low. */
-function recovering(load) {
+function recovering(load, maxCpu) {
   if (!load?.pressure || !(load.spawn_ms < load.max_spawn_ms)) return false;
   return below(load.processes, load.max_processes)
-    && below(load.cpu_percent, load.max_cpu_percent)
+    && below(load.cpu_percent, maxCpu)
     && below(load.pool_mib, load.max_pool_mib);
 }
 
@@ -88,13 +88,15 @@ function recovering(load) {
 export function waitReason(run, runs, snapshot, t) {
   const { slots, load } = snapshot;
   const holder = slots.heavy.holders[0];
+  // Priority 10 (K2) and above waits for the processor only from the higher limit.
+  const maxCpu = (run.priority >= 10 && load?.max_cpu_urgent_percent) || load?.max_cpu_percent;
   const values = {
     project: run.project,
     count: runs.filter((r) => r.project === run.project && (r.state === 'running' || r.state === 'starting')).length,
     used: slots.used,
     total: slots.total,
     cpu: load?.cpu_percent ?? '?',
-    max_cpu: load?.max_cpu_percent ?? '?',
+    max_cpu: maxCpu ?? '?',
     pool: load?.pool_mib === undefined ? '?' : gb(load.pool_mib, t),
     max_pool: load?.max_pool_mib === undefined ? '?' : gb(load.max_pool_mib, t),
     processes: load?.processes ?? '?',
@@ -105,7 +107,7 @@ export function waitReason(run, runs, snapshot, t) {
   };
   if (run.wait_reason === 'heavy_slot' && !holder) return t['wait.heavy_free'];
   if (run.wait_reason === 'machine_slots') return plural(t, 'wait.machine_slots', slots.used, values);
-  if (run.wait_reason === 'machine_pressure' && recovering(load)) return fill(t['wait.machine_recovering'], values);
+  if (run.wait_reason === 'machine_pressure' && recovering(load, maxCpu)) return fill(t['wait.machine_recovering'], values);
   const template = t[`wait.${run.wait_reason}`];
   return template ? fill(template, values) : null;
 }

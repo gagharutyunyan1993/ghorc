@@ -216,10 +216,11 @@ impl<S: Store, E: Executor> Core<S, E> {
         l.max_processes = self.opts.max_processes;
         l.max_spawn_ms = self.opts.max_spawn_ms;
         (l.max_cpu_percent, l.max_pool_mib) = (MAX_CPU_PERCENT, MAX_POOL_MIB);
+        l.max_cpu_urgent_percent = MAX_CPU_URGENT_PERCENT;
         let crowded = over(&self.crowded, l.processes, l.max_processes);
         let cpu = l.cpu_percent.unwrap_or(0);
         let busy = over(&self.busy, cpu, l.max_cpu_percent);
-        over(&self.busy_urgent, cpu, MAX_CPU_URGENT_PERCENT);
+        over(&self.busy_urgent, cpu, l.max_cpu_urgent_percent);
         let swollen = over(&self.swollen, l.pool_mib, l.max_pool_mib);
         l.pressure = crowded || busy || swollen || slow_start(&l);
         Some(l)

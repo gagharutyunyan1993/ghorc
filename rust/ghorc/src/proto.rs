@@ -555,7 +555,8 @@ pub struct RunRequest {
     pub silence_s: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<SlotClass>,
-    /// Higher starts first; equal priority keeps submit order. Default 0.
+    /// Higher starts first; equal priority keeps submit order. Default 0. A value outside
+    /// `priority::K4` to `priority::K0` is taken as the nearer of the two.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
     /// What the attempt needs of the machine; `claude`: the subscription, so it waits while
@@ -1518,6 +1519,9 @@ pub struct Load {
     pub pool_mib: u64,
     #[serde(default)]
     pub max_cpu_percent: u64,
+    /// The processor limit of priority 10 and above; `max_cpu_percent` is that of the rest.
+    #[serde(default)]
+    pub max_cpu_urgent_percent: u64,
     #[serde(default)]
     pub max_pool_mib: u64,
     /// The limits in force; 0: not checked.

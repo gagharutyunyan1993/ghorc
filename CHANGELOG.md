@@ -16,6 +16,12 @@
 - With something of the service running, K2 and above waits for the processor only from 85 %; work (0 to 9) from 70 %
   as before. Background (below 0) does not start at 70 % or above even when nothing runs.
 
+### Fixed
+- A `submit` priority outside -10 to 30 is clamped to it (not refused), so no value outranks K0.
+- The window shows the processor limit that applies to the waiting run (85 % from priority 10, else 70 %);
+  `load` has `max_cpu_urgent_percent`.
+- `limits` lists `flow`, and `set_limits` checks its range.
+
 ## 2.3.1 - 2026-12-19
 
 ### Added

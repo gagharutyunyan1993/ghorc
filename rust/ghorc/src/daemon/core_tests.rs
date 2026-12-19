@@ -1556,6 +1556,9 @@ fn a_refused_write_changes_nothing<S: Store>(make: Make<S>) {
         (0, "flag".to_string())
     );
     assert_eq!(before["result"]["memory_total_mib"], 1000);
+    assert_eq!(limit(&before, "flow"), (1, "default".to_string()));
+    let listed = before["result"]["limits"].as_object().unwrap().len();
+    assert_eq!(listed, LIMITS.len(), "{before}");
     assert_eq!(before["result"].get("warning"), None);
     for (args, field) in [
         (json!({"slots": 0}), "slots"),
@@ -1570,6 +1573,7 @@ fn a_refused_write_changes_nothing<S: Store>(make: Make<S>) {
         (json!({"min_free_memory_mib": 1}), "min_free_memory_mib"),
         (json!({"slots": 8, "slotz": 1}), "args"),
         (json!({"slots": -1}), "args"),
+        (json!({"flow": 2}), "flow"),
     ] {
         let r = call(&mut c, 1, "set_limits", args.clone());
         assert_eq!(r["error"]["code"], "invalid_request", "{args}: {r}");
@@ -2104,6 +2108,47 @@ fn a_busy_processor_holds_work_from_70_and_k2_from_85<S: Store>(make: Make<S>) {
     assert_eq!(state_of(&c, "p", "work").state, RunState::Queued);
 }
 
+/// A `submit` priority outside the classes is clamped, not refused: 500 is stored and gated as
+/// 30, -500 as -10.
+fn a_submit_priority_is_clamped_to_the_classes<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    let cpu = |percent: u64| {
+        *machine.load.lock().unwrap() = Some(Load {
+            cpu_percent: Some(percent),
+            ..Load::default()
+        });
+    };
+    let run = |id: &str, priority: i32| {
+        let mut args = run_args("p", id);
+        args["priority"] = json!(priority);
+        args
+    };
+    cpu(10);
+    let mut c = boot(make(), &machine, opts(8), T0);
+    call(&mut c, 0, "submit", run("going", 0));
+    cpu(80);
+    for (id, asked) in [("over", 500), ("top", priority::K0), ("under", -500)] {
+        let r = call(&mut c, 1, "submit", run(id, asked));
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    assert_eq!(state_of(&c, "p", "over").priority, priority::K0);
+    assert_eq!(state_of(&c, "p", "under").priority, priority::K4);
+    assert_eq!(c.exec.started, ["going", "over", "top"]);
+    let status = call(&mut c, 2, "status", json!({}));
+    let load = &status["result"]["load"];
+    assert_eq!(
+        (&load["max_cpu_percent"], &load["max_cpu_urgent_percent"]),
+        (&json!(MAX_CPU_PERCENT), &json!(MAX_CPU_URGENT_PERCENT)),
+        "{status}"
+    );
+    cpu(90);
+    for (id, asked) in [("over2", 500), ("top2", priority::K0)] {
+        call(&mut c, 3, "submit", run(id, asked));
+        let waits = state_of(&c, "p", id).wait_reason;
+        assert_eq!(waits, Some(WaitReason::MachinePressure), "{id}");
+    }
+}
+
 /// Background never starts on a busy processor, also when nothing of the service runs.
 fn background_waits_for_a_quiet_processor<S: Store>(make: Make<S>) {
     let machine = Machine::default();
@@ -2337,6 +2382,7 @@ both!(
     a_busy_machine_lets_one_of_its_own_start,
     the_reserved_heavy_slot_goes_to_k2_past_an_earlier_k4,
     a_busy_processor_holds_work_from_70_and_k2_from_85,
+    a_submit_priority_is_clamped_to_the_classes,
     background_waits_for_a_quiet_processor,
     a_long_wait_changes_the_order_only,
     an_aged_run_goes_first_and_may_take_the_reserve,

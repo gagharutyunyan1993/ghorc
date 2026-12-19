@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { recheck, sessionDetail } from './detail.js';
 import { level } from './level.js';
-import { classOf, plural, screen, select, span } from './screen.js';
+import { classOf, plural, screen, select, span, waitReason } from './screen.js';
 import { clock, fill, view } from './tray.js';
 
 const t = JSON.parse(readFileSync(new URL('../strings.ru.json', import.meta.url), 'utf8'));
@@ -326,6 +326,24 @@ test('a loaded machine: the wait and the alarm say why, with the numbers', () =>
     assert.ok(text.includes(part), part);
   }
   assert.ok(!shown.verdict.button);
+});
+
+test('a wait for the processor shows the limit of its priority', () => {
+  const load = {
+    processes: 400, max_processes: 1500, spawn_ms: 12, max_spawn_ms: 1000, pressure: true,
+    cpu_percent: 87, max_cpu_percent: 70, max_cpu_urgent_percent: 85,
+  };
+  for (const lang of ['en', 'ru']) {
+    const words = JSON.parse(readFileSync(new URL(`../strings.${lang}.json`, import.meta.url), 'utf8'));
+    for (const [priority, limit] of [[10, 85], [30, 85], [9, 70], [0, 70], [-10, 70]]) {
+      const item = run('a-2', 'queued', { wait_reason: 'machine_pressure', priority });
+      const { snapshot } = poll({ runs: [item] });
+      snapshot.load = load;
+      const why = waitReason(item, [item], snapshot, words);
+      const start = fill(words['wait.machine_pressure'].split(';')[0], { cpu: 87, max_cpu: limit });
+      assert.ok(why.startsWith(start), `${lang} ${priority}: ${why}`);
+    }
+  }
 });
 
 test('a machine that recovers after a slow start says so instead of the numbers', () => {
