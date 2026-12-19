@@ -253,6 +253,26 @@ fn finished(pipe: &str, run_id: &str) -> Value {
     get(pipe, run_id)
 }
 
+/// Each of `lines`, started with a restricted token, ends with 0.
+fn ends_well_without_elevation(lines: &[&str], home: &Path) {
+    for line in lines {
+        let code = ghorc::elev::run_restricted(line, home).unwrap();
+        // STATUS_DLL_INIT_FAILED: the restricted child did not get through its start, as in
+        // the non-interactive session of a CI runner. Only there is that not a failure.
+        if code == 0xC000_0142 && std::env::var_os("CI").is_some() {
+            // Not `eprintln!`: the harness hides it for a test that passes.
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "NOT CHECKED reading receipts without elevation: this environment cannot start \
+                 a restricted process ({line} ended with 0xC0000142)"
+            );
+            return;
+        }
+        assert_eq!(code, 0, "{line}");
+    }
+}
+
 #[test]
 fn a_receipt_is_written_by_the_service_and_read_without_the_pipe() {
     let mut svc = Svc::start("rcpt-cycle");
@@ -348,15 +368,13 @@ fn a_receipt_is_written_by_the_service_and_read_without_the_pipe() {
     // Without elevation: the files and the policy are read, nothing is written, the rest
     // stays closed.
     repo.own();
-    let line = format!(
+    let check = format!(
         "\"{GHORC}\" receipt check --project vids --sha {sha} --profile fast --base main \
          --repo \"{dir}\" --home \"{home}\""
     );
-    assert_eq!(ghorc::elev::run_restricted(&line, &svc.home).unwrap(), 0);
-    for words in ["receipts", "receipt policy show"] {
-        let line = format!("\"{GHORC}\" {words} --project vids --home \"{home}\"");
-        assert_eq!(ghorc::elev::run_restricted(&line, &svc.home).unwrap(), 0);
-    }
+    let reads = ["receipts", "receipt policy show"]
+        .map(|words| format!("\"{GHORC}\" {words} --project vids --home \"{home}\""));
+    ends_well_without_elevation(&[&check, &reads[0], &reads[1]], &svc.home);
     let file = svc.home.join(format!(r"receipts\vids\{sha}.json"));
     let policy = svc.home.join(r"receipts\vids\policy.json");
     let denied = ghorc::elev::as_restricted(|| {
