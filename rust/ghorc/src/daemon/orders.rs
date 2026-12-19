@@ -16,6 +16,7 @@ use serde_json::Value;
 use super::allow::{self, REVIEW, order_kind};
 use super::check::{Reply, invalid, rfc3339, to_value};
 use super::core::{Core, Executor};
+use super::flow::{self, Formula};
 use super::limit::utc_offset_ms;
 use super::store::*;
 use crate::hook::{config, paths};
@@ -80,7 +81,6 @@ impl Order {
     }
 }
 
-#[derive(Default)]
 struct Loaded {
     root: PathBuf,
     /// Modification time and length of the file; `None`: no file.
@@ -90,17 +90,50 @@ struct Loaded {
     review: Option<Vec<String>>,
     /// A file was there and was read.
     read: bool,
+    /// `flow` of the file (protocol 4.16): `Ok(None)` when it has none.
+    pub(super) flow: std::result::Result<Option<Formula>, String>,
+}
+
+impl Default for Loaded {
+    fn default() -> Self {
+        Loaded {
+            root: PathBuf::new(),
+            stamp: None,
+            orders: Vec::new(),
+            review: None,
+            read: false,
+            flow: Ok(None),
+        }
+    }
 }
 
 /// What `orders_approve` would record of a file read from `root`, as one hash: `orders` shows
 /// it and `orders approve --expect` holds the approval to it.
-fn list_hash(root: &str, orders: &[Order], review: Option<&[String]>) -> Result<String> {
+fn list_hash(
+    root: &str,
+    orders: &[Order],
+    review: Option<&[String]>,
+    flow: Option<&Formula>,
+) -> Result<String> {
     let orders: Vec<Value> = (orders.iter())
         .map(|o| serde_json::json!([o.name, o.cmd, o.trigger_text(), o.cooldown_s, o.timeout_s]))
         .collect();
-    let all = serde_json::json!({ "root": root, "orders": orders, "review_cmd": review });
+    let mut all = serde_json::json!({ "root": root, "orders": orders, "review_cmd": review });
+    // A file without a flow has the hash it had before 2.3.
+    if let Some(flow) = flow {
+        all["flow"] = flow.canonical();
+    }
     allow::sha256(all.to_string().as_bytes())
 }
+
+/// What an approval holds the flow of `root` to (`ProjectRow::flow_hash`).
+pub(super) fn flow_hash(root: &str, flow: &Formula) -> Result<String> {
+    let all = serde_json::json!({ "root": root, "flow": flow.canonical() });
+    allow::sha256(all.to_string().as_bytes())
+}
+
+/// How `ProjectRow::differs` and the alarm name the flow.
+pub(super) const FLOW_DIFFERS: &str = "flow";
 
 /// How `ProjectRow::differs` and the alarm name `reactions.review_cmd`.
 pub(super) const REVIEW_DIFFERS: &str = "review_cmd";
@@ -195,8 +228,31 @@ pub(super) fn review_of(data: &Value) -> Option<Vec<String>> {
 /// `Err`: the file is unreadable.
 type Parsed = (Vec<Order>, Vec<String>, Option<Vec<String>>);
 
+/// `.claude/ghorc.json` is at most this long (1 MiB, far above any real file): a longer one is
+/// not read at all, for the orders, the flow and `review_cmd` alike.
+pub(super) const CONFIG_MAX_BYTES: u64 = 1024 * 1024;
+
+/// The text of `.claude/ghorc.json`: its length is checked on the open handle before the read,
+/// and the read stops past the cap whatever the length said.
+pub(super) fn read_config(file: &Path) -> std::result::Result<String, String> {
+    use std::io::Read;
+    let f = std::fs::File::open(file).map_err(|e| e.to_string())?;
+    let long = || format!("the file is longer than {CONFIG_MAX_BYTES} bytes");
+    if f.metadata().map_err(|e| e.to_string())?.len() > CONFIG_MAX_BYTES {
+        return Err(long());
+    }
+    let mut text = String::new();
+    (f.take(CONFIG_MAX_BYTES + 1))
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() as u64 > CONFIG_MAX_BYTES {
+        return Err(long());
+    }
+    Ok(text)
+}
+
 fn parse_file(file: &Path) -> std::result::Result<Parsed, String> {
-    let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+    let text = read_config(file)?;
     let data: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("not JSON: {e}"))?;
     let raw = (data.get("orders").cloned()).unwrap_or_else(|| Value::Array(Vec::new()));
@@ -341,6 +397,9 @@ impl<S: Store, E: Executor> Core<S, E> {
                 approved: None,
                 changed: false,
                 differs: Vec::new(),
+                flow_hash: None,
+                flow_mode: None,
+                flow_probes: BTreeMap::new(),
             },
         };
         self.store.atomic(|s| s.put_project(&row))
@@ -422,6 +481,14 @@ impl<S: Store, E: Executor> Core<S, E> {
                 None => Ok(None),
             };
             let name = p.project.clone();
+            let formula = match stamp {
+                Some(_) => flow::parse_file(&file),
+                None => Ok(None),
+            };
+            if let Err(why) = &formula {
+                self.lines
+                    .push(format!("{name}: the flow is not read: {why}"));
+            }
             let (orders, review, read) = match parsed {
                 Ok(Some((orders, lines, review))) => {
                     let lines = lines.into_iter();
@@ -436,7 +503,9 @@ impl<S: Store, E: Executor> Core<S, E> {
                     // A mark stays until `orders_approve`: a file that says the listed line
                     // again, or a restart, does not take it away.
                     let mut differs = p.differs.clone();
-                    for what in self.differing(&name, &p.root, &orders, review.as_deref())? {
+                    let found =
+                        self.differing(&name, &p.root, &orders, review.as_deref(), &formula)?;
+                    for what in found {
                         if !differs.contains(&what) {
                             differs.push(what);
                         }
@@ -466,6 +535,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 orders,
                 review,
                 read,
+                flow: if read { formula } else { Ok(None) },
             };
             self.orders.loaded.insert(name, loaded);
         }
@@ -580,6 +650,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         root: &str,
         orders: &[Order],
         review: Option<&[String]>,
+        formula: &std::result::Result<Option<Formula>, String>,
     ) -> Result<Vec<String>> {
         let listed = self.listed(project)?;
         let mut out = Vec::new();
@@ -594,7 +665,78 @@ impl<S: Store, E: Executor> Core<S, E> {
         {
             out.push(REVIEW_DIFFERS.to_string());
         }
+        if self.flow_differs(project, root, formula)? {
+            out.push(FLOW_DIFFERS.to_string());
+        }
         Ok(out)
+    }
+
+    /// Whether the flow of the file is not the one approved, or one of its commands is not
+    /// the program listed. A project with no flow approved and none in the file says nothing.
+    fn flow_differs(
+        &self,
+        project: &str,
+        root: &str,
+        formula: &std::result::Result<Option<Formula>, String>,
+    ) -> Result<bool> {
+        let approved = (self.store.project(project)?).and_then(|p| p.flow_hash);
+        Ok(match (formula, approved) {
+            (Ok(None), None) => false,
+            (Ok(Some(_)) | Err(_), None) => self.listed(project)?,
+            (Ok(None) | Err(_), Some(_)) => true,
+            (Ok(Some(f)), Some(hash)) => {
+                hash != flow_hash(root, f)? || self.flow_entries(project, root, f)?.is_none()
+            }
+        })
+    }
+
+    /// The entries of the commands and probes of `f` as listed, when each says what the file
+    /// says and its program is unchanged: by kind.
+    pub(super) fn flow_entries(
+        &self,
+        project: &str,
+        root: &str,
+        f: &Formula,
+    ) -> Result<Option<BTreeMap<String, AllowedRow>>> {
+        let mut out = BTreeMap::new();
+        let wanted = (f.commands.iter())
+            .filter(|c| !c.paid)
+            .map(|c| (flow::command_kind(&c.name), &c.cmd, c.timeout_s))
+            .chain((f.probes.iter()).map(|p| (flow::probe_kind(&p.name), &p.cmd, p.timeout_s)));
+        for (kind, cmd, timeout_s) in wanted {
+            let row = self.entry(project, &kind)?.filter(|r| {
+                r.root == root && r.argv == *cmd && r.timeout_s == timeout_s && allow::unchanged(r)
+            });
+            match row {
+                Some(row) => out.insert(kind, row),
+                None => return Ok(None),
+            };
+        }
+        Ok(Some(out))
+    }
+
+    /// The formula of `project` as read, its root, and whether it may act: approved as it is
+    /// and nothing of it found changed.
+    pub(super) fn flow_of(&self, project: &str) -> Option<(PathBuf, &Formula)> {
+        let loaded = self.orders.loaded.get(project)?;
+        let f = loaded.flow.as_ref().ok()?.as_ref()?;
+        Some((loaded.root.clone(), f))
+    }
+
+    /// The projects whose file has a flow, or failed to give one.
+    pub(super) fn flow_projects(&self) -> Vec<(String, std::result::Result<bool, String>)> {
+        (self.orders.loaded.iter())
+            .filter_map(|(p, l)| match &l.flow {
+                Ok(Some(_)) => Some((p.clone(), Ok(true))),
+                Ok(None) => None,
+                Err(e) => Some((p.clone(), Err(e.clone()))),
+            })
+            .collect()
+    }
+
+    /// Loads the files that changed (the round of the orders does it too).
+    pub(super) fn load_flows(&mut self, now: u64) -> Result<()> {
+        self.load_orders(now)
     }
 
     /// The entry of `review_cmd` of `project`, when `cmd` of `root` is what it lists, its
@@ -906,8 +1048,23 @@ impl<S: Store, E: Executor> Core<S, E> {
             .filter(|l| l.read)
             .ok_or_else(none)?;
         let root = loaded.root.display().to_string();
+        let formula = match &loaded.flow {
+            Ok(f) => f.clone(),
+            Err(why) => {
+                let why = format!(
+                    "the flow of {0} is refused: {why}; nothing was approved: ghorc flow check {0}",
+                    a.project
+                );
+                return Err(invalid(why, "project"));
+            }
+        };
         if let Some(expect) = &a.expect {
-            let now_is = list_hash(&root, &loaded.orders, loaded.review.as_deref())?;
+            let now_is = list_hash(
+                &root,
+                &loaded.orders,
+                loaded.review.as_deref(),
+                formula.as_ref(),
+            )?;
             if !expect.eq_ignore_ascii_case(&now_is) {
                 let why = format!(
                     "the orders of {0} are not those of --expect (their list_hash is {now_is}): \
@@ -933,6 +1090,23 @@ impl<S: Store, E: Executor> Core<S, E> {
             })
             .collect();
         rows.extend(loaded.review.as_deref().map(|c| entry(REVIEW.into(), c)));
+        // The commands of the flow and its probes, as templates: a placeholder is checked when
+        // the line is made. A paid command is never started, so it is not listed.
+        if let Some(f) = &formula {
+            for c in f.commands.iter().filter(|c| !c.paid) {
+                rows.push(AllowedRow {
+                    timeout_s: c.timeout_s,
+                    ..entry(flow::command_kind(&c.name), &c.cmd)
+                });
+            }
+            for p in &f.probes {
+                rows.push(AllowedRow {
+                    trigger: Some(format!("every {}s", p.every_s)),
+                    timeout_s: p.timeout_s,
+                    ..entry(flow::probe_kind(&p.name), &p.cmd)
+                });
+            }
+        }
         let ids: Vec<String> = (loaded.orders.iter())
             .map(|o| row_id(&a.project, &o.name))
             .collect();
@@ -944,6 +1118,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         let mut project = self.store.project(&a.project)?.ok_or_else(none)?;
         (project.approved, project.changed) = (None, false);
         project.differs.clear();
+        project.flow_hash = formula.as_ref().map(|f| flow_hash(&root, f)).transpose()?;
         let old: Vec<String> = (self.store.allowed_rows()?.into_iter())
             .filter(|r| r.project == a.project)
             .map(|r| format!("{}\n{}", r.project, r.kind))
@@ -1030,10 +1205,16 @@ impl<S: Store, E: Executor> Core<S, E> {
         // Of the file as it is now, not as the last round saw it.
         let loaded = a.project.as_ref().and_then(|p| self.orders.loaded.get(p));
         let file = loaded.map(|l| (&l.root, l.root.join(".claude").join("ghorc.json")));
-        let hash = match file.and_then(|(root, f)| Some((root, parse_file(&f).ok()?))) {
-            Some((root, (orders, _, review))) => {
+        let read = |f: &Path| Some((parse_file(f).ok()?, flow::parse_file(f).ok()?));
+        let hash = match file.and_then(|(root, f)| Some((root, read(&f)?))) {
+            Some((root, ((orders, _, review), formula))) => {
                 let root = root.display().to_string();
-                Some(list_hash(&root, &orders, review.as_deref())?)
+                Some(list_hash(
+                    &root,
+                    &orders,
+                    review.as_deref(),
+                    formula.as_ref(),
+                )?)
             }
             None => None,
         };

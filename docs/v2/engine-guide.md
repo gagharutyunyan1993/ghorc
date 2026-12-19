@@ -84,7 +84,8 @@ const reply = await client.submit(request); // { kind, attempts, result: { creat
 - попытке с тяжёлыми командами ставьте `slot: "heavy"`;
 - тяжёлые команды — по одной, не параллельно из субагентов (служба это внутри попытки не проверяет).
 
-Из попытки служба принимает только чтение: `hello`, `get`, `list`, `status`, `logs`, `events`, `limits`; `submit`, `cancel`,
+Из попытки служба принимает только чтение: `hello`, `get`, `list`, `status`, `logs`, `events`, `limits`, `reports` (без
+`take`), `fact_show`, `orders`, `flow`; `submit`, `cancel`, `flow_edit`,
 `hold` и прочее получают `invalid_request` с `details.field: "cmd"` (§9). Это не граница безопасности (§9).
 Попытке передаются `GHORC_RUN_ID`, `GHORC_PROJECT` (§5.2) и, начиная с S6-2, `GHORC_PIPE`.
 
@@ -217,7 +218,86 @@ ghorc fact --project vids --branch t50 --head-sha <sha> --kind review --state ap
 - Записи и логи запусков: 50 последних на заказ, не старше 7 дней.
 - Из попытки заказа менять ничего нельзя (`submit`, `report`, `fact` отказаны): это чтение и файлы проекта.
 
-## 11. Чего служба не делает
+## 11. Поток стадий: формула проекта (2.3.0 — тень)
+
+Стадии пакетов (реализация, ревью, CI, слияние) проект описывает формулой `flow` в том же `.claude/ghorc.json`
+(§4.16 протокола). Служба держит пакеты на стадиях и решает, что запустить дальше, только по фактам. В 2.3.0 она
+**ничего не запускает**, кроме проб: решения идут в журнал, лид работает как раньше, а `ghorc flow journal P --diff`
+показывает, совпали ли решения службы с тем, что сделал лид.
+
+```json
+{
+  "orders": [],
+  "flow": {
+    "version": 1, "main": "main", "driver": "lead", "on_main_red": "revert",
+    "commands": {
+      "implement": {"cmd": ["node","scripts/wf/flow.mjs","implement","{item}","{branch}","{attempt}"], "uses": ["claude"], "timeout_s": 7200},
+      "review":    {"cmd": ["node","scripts/wf/flow.mjs","review","{item}","{branch}","{sha}"], "uses": ["claude"], "timeout_s": 3600},
+      "merge":     {"cmd": ["node","scripts/wf/flow.mjs","merge","{item}","{branch}","{sha}"], "timeout_s": 600, "gate": "main_green", "once": true},
+      "steward":   {"cmd": ["node","scripts/wf/flow.mjs","steward","{item}","{branch}","{sha}","{cause}"], "uses": ["claude"], "timeout_s": 3600},
+      "revert":    {"cmd": ["node","scripts/wf/flow.mjs","revert-main","{sha}"], "timeout_s": 600, "once": true}
+    },
+    "probes": [{"name": "gitlab", "cmd": ["node","scripts/wf/flow.mjs","probe"], "every_s": 120, "timeout_s": 60}],
+    "stages": {
+      "implement": {"run": "implement", "claim": true, "needs_push": true, "on": [{"result": "done", "to": "review"}]},
+      "review":    {"run": "review", "per_sha": true, "on": [
+                      {"result": "approved", "to": "ci"},
+                      {"result": "changes_requested", "to": "implement", "max_rounds": 2}]},
+      "ci":        {"timeout_s": 5400, "on": [
+                      {"fact": "ci", "state": "passed", "to": "merge"},
+                      {"fact": "ci", "state": "failed", "to": "steward", "max_rounds": 3}]},
+      "merge":     {"run": "merge", "on": [{"result": "merged", "to": "merged"}, {"result": "conflict", "to": "steward", "max_rounds": 2}]},
+      "steward":   {"run": "steward", "needs_push": true, "on": [{"result": "fixed", "to": "review"}, {"result": "gave_up", "to": "needs_decision"}]},
+      "merged":    {"final": true}
+    }
+  }
+}
+```
+
+Как писать:
+
+- Стадии идут в порядке файла; вход — первая (или `start`). Переход — либо `result` (слово из файла результата
+  действия стадии), либо `fact` `ci`/`review` с `state` на текущей голове ветки. Нет перехода — пакет ждёт.
+  `max_rounds` ограничивает петли; исчерпан — пакет в `needs_decision`.
+- `per_sha` — стадия, которую новая голова ветки повторяет (ревью); `needs_push` — стадия, которая сама пушит
+  (её новая голова — её работа). `gate: "main_green"` — не запускать при красном main; `once` — не повторять после
+  неясного исхода; `paid` — служба не запускает никогда (правило «не платить дважды»).
+- Подстановки — только целым аргументом: `{item}`, `{branch}`, `{sha}`, `{stage}`, `{attempt}`, `{cause}`.
+  Значения проверяются (ветка не с `-`, `sha` из hex, `{cause}` — `ci_failed` или `conflict`). Значения ещё нет
+  (головы ветки не видно, причины нет) — пакет ждёт его (`wait_reason` `head`, `cause`); значение, нарушающее своё
+  правило, — `needs_decision` (`bad_line`).
+- `on_main_red` и `decider` не могут называть команду с `paid: true`: такую формулу служба отказывает.
+- Красный main: последний факт `ci` `failed` на голове `main` (из события или из уровня, который проход читает сам) —
+  держание; `passed` на голове `main` снимает его — на более новой голове или на той же красной (перезапущенный
+  пайплайн).
+- Ошибку видно сразу: `ghorc flow check P` разбирает файл и говорит, что не так и одобрена ли формула.
+- Одобрить — как заказы: `ghorc orders P` даёт `list_hash` (в нём и `flow`), потом
+  `ghorc orders approve P --expect <list_hash>`. Правка формулы останавливает пробы до нового одобрения.
+
+**Проба** — команда проекта, которая ходит в GitLab (или куда угодно) и приносит факты и пакеты: служба туда не ходит
+(граница 1.7). Служба запускает её раз в `every_s` и даёт путь в `GHORC_RESULT`. Проба пишет туда JSON:
+
+```json
+{"outcome": "ok",
+ "facts": [{"branch": "main", "head_sha": "4f2a9c1e", "kind": "ci", "state": "failed"}],
+ "items": [{"item": "pkg-19", "branch": "feat/pkg-19", "label": "artem", "outcome": "merged"}]}
+```
+
+Файл строгий: лишнее поле, слово не из `[a-z0-9_]`, больше 16 КиБ — отказ целиком (строка в `service.log`, проба
+`no_result`). Факты ложатся как `ghorc fact` (без `url`); новый пакет встаёт на стадию входа; `outcome` известного
+пакета в тени считается результатом его стадии. Текст из файла никуда не печатается. Голова, которую сдвинул факт
+пробы, `review_cmd` не запускает (в тени единственные процессы потока — пробы). Проба, убранная из формулы,
+закрывается: её файл удаляется непрочитанным, проба с тем же именем позже старый файл не прочтёт.
+
+`.claude/ghorc.json` длиннее 1 МиБ служба не читает вовсе (ни заказы, ни формулу, ни `review_cmd`).
+
+**Что смотреть:** `ghorc flow` (пакеты и стадии), `ghorc flow show P ITEM` (шаги и журнал пакета),
+`ghorc flow journal P --diff` (`matched` — служба угадала, `other` — пакет ушёл иначе, `nothing` — ещё стоит;
+смотрит последние 5 000 строк журнала проекта), `status.flow`. Ответ `ghorc flow` несёт не больше 200 пакетов
+(`truncated: true`, если есть ещё). Поправить: `ghorc flow add|set|driver` (лид или консоль владельца). `ghorc config set flow 0`
+выключает поток целиком.
+
+## 12. Чего служба не делает
 
 - Не ходит в GitLab и GitHub, не считает деньги и не выпускает релизы: это у движка (граница 1.7 сводного плана).
 - Не проверяет, сделала ли попытка работу, и ничего не повторяет сама (§5.3, §5.4): отчёт о конце попытки (раздел 5)

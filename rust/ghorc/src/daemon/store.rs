@@ -192,6 +192,10 @@ pub struct RunRow {
     /// `submit.args.report`: its outcome becomes a report for the lead (protocol 4.10).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub report: bool,
+    /// A run of a command of a flow (protocol 4.16): the file of its result, in the home of the
+    /// service, given to the process as `GHORC_RESULT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_file: Option<String>,
 }
 
 /// What is remembered about a key forever (section 5.3): its fingerprint, and whether it was
@@ -359,6 +363,9 @@ pub struct FactRow {
     pub at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<CiLine>,
+    /// Who brought it when it was not `fact`: `probe:<name>` of a flow (protocol 4.16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// A project the service has seen: the main checkout its orders come from (protocol 4.14).
@@ -377,6 +384,26 @@ pub struct ProjectRow {
     /// What of the file of the project is not on the list: `order NAME`, `review_cmd`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub differs: Vec<String>,
+    /// The hash of the flow `orders_approve` recorded (protocol 4.16); `None`: none approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_hash: Option<String>,
+    /// `shadow` or `act`; absent: `shadow`. Kept here, never in the file of the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_mode: Option<String>,
+    /// The probes of the flow: when each was started last, and its step that has not ended.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub flow_probes: BTreeMap<String, ProbeRow>,
+}
+
+/// One probe of a flow, as the service remembers it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProbeRow {
+    pub last_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    /// Probe runs in a row that failed or brought a result that was refused.
+    #[serde(default)]
+    pub failures: u32,
 }
 
 /// One command of a project that the service may run (protocol 4.14), as `orders_approve`
@@ -499,6 +526,11 @@ pub enum Doc {
     Projects,
     Orders,
     Allowed,
+    FlowItems,
+    FlowSteps,
+    FlowJournal,
+    FlowCards,
+    FlowClaims,
 }
 
 impl Doc {
@@ -517,6 +549,11 @@ impl Doc {
             Doc::Projects => "projects",
             Doc::Orders => "orders",
             Doc::Allowed => "allowed",
+            Doc::FlowItems => "flow_items",
+            Doc::FlowSteps => "flow_steps",
+            Doc::FlowJournal => "flow_journal",
+            Doc::FlowCards => "flow_cards",
+            Doc::FlowClaims => "flow_claims",
         }
     }
 }
@@ -774,6 +811,51 @@ pub trait Store: Sized {
         remove_allowed_row
     );
     typed_docs!(
+        Doc::FlowItems,
+        super::flow::ItemRow,
+        |r: &super::flow::ItemRow| format!("{}\n{}", r.project, r.item),
+        flow_item,
+        flow_items,
+        put_flow_item,
+        remove_flow_item
+    );
+    typed_docs!(
+        Doc::FlowSteps,
+        super::flow::StepRow,
+        |r: &super::flow::StepRow| r.key.clone(),
+        flow_step,
+        flow_steps,
+        put_flow_step,
+        remove_flow_step
+    );
+    typed_docs!(
+        Doc::FlowJournal,
+        super::flow::JournalRow,
+        |r: &super::flow::JournalRow| super::flow::JournalRow::id(r.seq),
+        flow_line,
+        flow_journal,
+        put_flow_line,
+        remove_flow_line
+    );
+    typed_docs!(
+        Doc::FlowCards,
+        super::flow::CardRow,
+        |r: &super::flow::CardRow| r.id.clone(),
+        flow_card,
+        flow_cards,
+        put_flow_card,
+        remove_flow_card
+    );
+    typed_docs!(
+        Doc::FlowClaims,
+        super::flow::ClaimRow,
+        |r: &super::flow::ClaimRow| format!("{}\n{}", r.project, r.item),
+        flow_claim,
+        flow_claims,
+        put_flow_claim,
+        remove_flow_claim
+    );
+    typed_docs!(
         Doc::Leases,
         LeaseRow,
         |l: &LeaseRow| l.lease.key.clone(),
@@ -840,10 +922,11 @@ pub trait Store: Sized {
         run_id: &str,
         pin: Option<String>,
         report: bool,
+        result_file: Option<String>,
     ) -> Result<()> {
         self.atomic(|s| match s.run(project, run_id)? {
             Some(mut row) => {
-                (row.pin, row.report) = (pin, report);
+                (row.pin, row.report, row.result_file) = (pin, report, result_file);
                 s.put_run(&row)
             }
             None => Ok(()),
@@ -891,6 +974,7 @@ pub trait Store: Sized {
                 stdin,
                 pin: None,
                 report: false,
+                result_file: None,
             };
             s.put_run(&row)?;
             Ok(Submit::Created)

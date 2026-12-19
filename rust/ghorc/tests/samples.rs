@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-const COMMANDS: [&str; 27] = Command::NAMES;
+const COMMANDS: [&str; 29] = Command::NAMES;
 
 const ERRORS: [ErrorCode; 8] = [
     ErrorCode::VersionMismatch,
@@ -80,6 +80,9 @@ fn response_for(cmd: &str, name: &str, value: &Value) {
         "orders" | "orders_approve" => check::<Response<OrdersResult>>(name, value),
         "order_run" => check::<Response<OrderRunResult>>(name, value),
         "alarm_test" => check::<Response<AlarmTestResult>>(name, value),
+        // `flow` answers with one of its views (protocol 4.16): their rows are plain JSON.
+        "flow" => check::<Response<Value>>(name, value),
+        "flow_edit" => check::<Response<FlowItemInfo>>(name, value),
         other => panic!("no result type for {other}"),
     }
 }

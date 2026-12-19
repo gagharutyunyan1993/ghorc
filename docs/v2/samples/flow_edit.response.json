@@ -1,0 +1,16 @@
+{
+  "proto": 1,
+  "id": "c-0032",
+  "ok": true,
+  "result": {
+    "project": "demo",
+    "item": "pkg-19",
+    "branch": "feat/pkg-19",
+    "label": "artem",
+    "stage": "implement",
+    "attempt": 1,
+    "driver": "lead",
+    "state": "active",
+    "since": "2026-12-11T09:45:00.000Z"
+  }
+}

@@ -71,7 +71,7 @@ fn review_cmd(cwd: &str) -> Option<(PathBuf, Vec<String>)> {
         true => (config::common_root(&dot_git)?.join(".claude")).join("ghorc.json"),
         false => config::find_config(cwd, None).ok()??,
     };
-    let text = std::fs::read_to_string(&file).ok()?;
+    let text = orders::read_config(&file).ok()?;
     let data: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
     let root = file.parent()?.parent()?.to_path_buf();
     Some((root, orders::review_of(&data)?))
@@ -804,6 +804,35 @@ pub(super) mod tests {
         let alarms = [alarms, core.lock().unwrap().store.alerts().unwrap()].concat();
         let storm = "spawn_storm:vids/review:t50";
         assert!(alarms.iter().any(|a| a.id == storm), "{alarms:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// In the shadow of the flow a probe is the only process it starts: a head a probe's fact
+    /// moved starts no `review_cmd`, though the head before it had an owner who is done.
+    #[test]
+    fn a_head_moved_by_a_probe_starts_no_review() {
+        let (dir, core) = project("probehead");
+        let fake = pane("working");
+        let mut approved = ci(A, "approved", "r");
+        approved.kind = FactKind::Review;
+        fact(&core, T0, approved);
+        assert_eq!(head(&core).owner_title.as_deref(), Some("a1"));
+        done(&core, T0, "r.md");
+        let mut moved = ci(B, "running", "unit");
+        moved.owner_title = None;
+        let probe = Some("probe:gitlab".to_string());
+        (core.lock().unwrap())
+            .fact_from(T0 + MIN, moved, probe)
+            .unwrap();
+        assert_eq!(head(&core).sha, B);
+        round(&core, &fake, T0 + 3 * MIN);
+        round(&core, &fake, T0 + 5 * MIN);
+        assert!(runs(&core).is_empty(), "a probe's head started a review");
+        // The same move told by `ghorc fact` is the 2.2 reaction: the owner's review starts.
+        let c_sha = "cccccccccccccccccccccccccccccccccccccccc";
+        fact(&core, T0 + 6 * MIN, ci(c_sha, "running", "unit"));
+        round(&core, &fake, T0 + 8 * MIN);
+        assert_eq!(runs(&core).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

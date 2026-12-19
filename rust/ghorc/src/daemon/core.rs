@@ -77,6 +77,8 @@ pub struct CoreOptions {
     pub ladder_max: u64,
     /// 0: the outcome of an attempt makes no report (protocol 4.10).
     pub run_reports: u64,
+    /// The flow of the stages (protocol 4.16): 0 off, 1 the shadow at most.
+    pub flow: u64,
     /// Names of `LIMITS` given by a start flag: the saved value does not replace them.
     pub pinned: Vec<&'static str>,
 }
@@ -95,6 +97,7 @@ impl CoreOptions {
             "ladder" => self.ladder = value,
             "ladder_max" => self.ladder_max = value,
             "run_reports" => self.run_reports = value,
+            "flow" => self.flow = value,
             _ => {}
         }
     }
@@ -121,6 +124,7 @@ impl Default for CoreOptions {
             ladder: 1,
             ladder_max: 8,
             run_reports: 1,
+            flow: 1,
             pinned: Vec::new(),
         }
     }
@@ -133,7 +137,8 @@ pub(super) fn limit_range(name: &str, slots: u64, memory: u64) -> (u64, u64) {
         "min_free_memory_mib" => (0, memory),
         "max_processes" => (0, 1_000_000),
         "max_spawn_ms" => (0, super::host::PROBE_TIMEOUT.as_millis() as u64),
-        "orders" | "run_reports" => (0, 1),
+        // Act (2) comes with 2.3.1.
+        "orders" | "run_reports" | "flow" => (0, 1),
         "ladder" => (0, 2),
         "ladder_max" => (1, 24),
         _ => (1, slots),
@@ -254,6 +259,8 @@ pub struct Core<S: Store, E: Executor> {
     pub(super) started: BTreeMap<(String, String), u64>,
     /// The files of the orders as read, and what else a round keeps (`orders`).
     pub(super) orders: super::orders::OrdersState,
+    /// What a pass of the flow keeps (`flow_core`); a restart forgets it.
+    pub(super) flow: super::flow_core::FlowState,
     /// What the watchers (`core_watch.rs`) remember between ticks.
     pub(super) watch: WatchState,
     /// When the version of herdr was asked for last (`holds`).
@@ -348,6 +355,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             min_free_mib,
             started: BTreeMap::new(),
             orders: Default::default(),
+            flow: Default::default(),
             watch: WatchState::default(),
             version_asked: None,
             version_misses: 0,
@@ -404,8 +412,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             Ok(()) => match (!reads).then(may_control) {
                 Some(Err(who)) => Err(invalid(
                     format!(
-                        "{who} may only read (hello, get, list, status, logs, events, limits, reports, fact_show, orders): \
-                         {name} is refused"
+                        "{who} may only read ({}): {name} is refused",
+                        Command::READS.join(", ")
                     ),
                     "cmd",
                 )),
@@ -509,6 +517,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             Command::OrderRun(a) => self.order_run(now, a),
             Command::OrdersApprove(a) => self.orders_approve(now, a),
             Command::AlarmTest(a) => self.alarm_test(now, a),
+            Command::Flow(a) => self.flow_cmd(now, a),
+            Command::FlowEdit(a) => self.flow_edit(now, a),
             Command::Get(r) => {
                 check_key(&r.project, &r.run_id)?;
                 let row = self.find(&r.project, &r.run_id)?;

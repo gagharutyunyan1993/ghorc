@@ -114,6 +114,8 @@ fn p3_new_and_kept_forms() {
         "ghorc alarm test --project vids",
         "ghorc.exe --json alarm_test --project vids",
         "ghorc.exe --json orders_approve --project vids",
+        "ghorc flow add vids pkg-1 --branch feat/pkg-1",
+        "ghorc.exe --json flow_edit --args e.json",
         "ghorc reports --take",
         "ghorc.exe --json reports --project demo --take",
         "ghorc reports --args t.json",
