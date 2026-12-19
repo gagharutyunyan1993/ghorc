@@ -34,6 +34,9 @@ pub const ADMINISTRATORS: &str = "S-1-5-32-544";
 pub const SERVICE_SDDL: &str = "O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;HI)";
 /// The state directory: SYSTEM and Administrators, inherited by everything below.
 pub const HOME_DACL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+/// The whole descriptor a new `C:\ProgramData\ghorc` and state directory are made with: owned by
+/// Administrators and protected from the first moment.
+pub const HOME_SDDL: &str = "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 /// What a refused command says.
 pub const NEED_ADMIN: &str = "needs a terminal with administrator rights (Win+X, Terminal (Admin))";
 
@@ -89,6 +92,61 @@ pub fn elevated() -> bool {
     }
     // SAFETY: the pseudo handle of this process needs no closing.
     process_elevated(unsafe { GetCurrentProcess() }).unwrap_or(false)
+}
+
+/// Makes Administrators the owner of what this process creates from now on (`TokenOwner`). A
+/// terminal of Git Bash (MSYS) sets the account as the default owner even when elevated, and an
+/// owner may rewrite the DACL of its file at any time. An elevated token holds Administrators
+/// with `SE_GROUP_OWNER`; any other one fails here. The first step of `install`, `uninstall`,
+/// `update` and of the service.
+pub fn own_as_administrators() -> io::Result<()> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+    use windows_sys::Win32::Security::{
+        SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_OWNER, TokenOwner,
+    };
+    let text = wide(ADMINISTRATORS);
+    // SAFETY: the token and the SID are checked and freed here.
+    unsafe {
+        let mut token: HANDLE = null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_DEFAULT | TOKEN_QUERY,
+            &mut token,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut sid = null_mut();
+        if ConvertStringSidToSidW(text.as_ptr(), &mut sid) == 0 {
+            let e = io::Error::last_os_error();
+            CloseHandle(token);
+            return Err(e);
+        }
+        let owner = TOKEN_OWNER { Owner: sid };
+        let ok = SetTokenInformation(
+            token,
+            TokenOwner,
+            (&owner as *const TOKEN_OWNER).cast(),
+            size_of::<TOKEN_OWNER>() as u32,
+        );
+        let e = io::Error::last_os_error();
+        LocalFree(sid);
+        CloseHandle(token);
+        match ok {
+            0 => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// `own_as_administrators` for a command: the line it ends with when that fails.
+pub fn own_or_refuse(who: &str) -> Result<(), String> {
+    own_as_administrators().map_err(|e| {
+        format!(
+            "{who}: cannot make Administrators the owner of new files ({e}); nothing was changed"
+        )
+    })
 }
 
 /// Whether the process `pid` runs elevated: the belt of the service behind the DACL of its pipe.

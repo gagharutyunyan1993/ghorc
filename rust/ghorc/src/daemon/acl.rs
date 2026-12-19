@@ -4,32 +4,40 @@
 //! elevation may not write there.
 
 use std::io;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW,
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
-    GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    GetNamedSecurityInfoW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
 use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorDacl,
-    GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR,
+    DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorOwner, OBJECT_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    SECURITY_ATTRIBUTES, SetKernelObjectSecurity,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
 };
 
-use crate::elev::{ADMINISTRATORS, HOME_DACL};
+use crate::elev::{ADMINISTRATORS, HOME_DACL, HOME_SDDL};
 use crate::pipe::wide;
 
-/// The owner and the DACL of `path`, as SDDL text (`O:<sid>D:P(A;OICI;FA;;;<sid>)`).
+/// The owner and the DACL of `path`, as SDDL text (`O:<sid>D:P(A;OICI;FA;;;<sid>)`). Follows a
+/// reparse point: for the directory of programs, where its link leads is what runs.
 fn security_text(path: &Path) -> io::Result<String> {
     let path = wide(&path.to_string_lossy());
     let info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-    // SAFETY: out-pointers are valid; both buffers are freed before returning.
-    unsafe {
-        let code = GetNamedSecurityInfoW(
+    // SAFETY: out-pointers are valid; the descriptor is freed in `descriptor_text`.
+    let code = unsafe {
+        GetNamedSecurityInfoW(
             path.as_ptr(),
             SE_FILE_OBJECT,
             info,
@@ -38,10 +46,21 @@ fn security_text(path: &Path) -> io::Result<String> {
             null_mut(),
             null_mut(),
             &mut descriptor,
-        );
-        if code != 0 {
-            return Err(io::Error::from_raw_os_error(code as i32));
-        }
+        )
+    };
+    if code != 0 {
+        return Err(io::Error::from_raw_os_error(code as i32));
+    }
+    descriptor_text(descriptor, info)
+}
+
+/// `descriptor` (allocated by the system, freed here) as SDDL text.
+fn descriptor_text(
+    descriptor: PSECURITY_DESCRIPTOR,
+    info: OBJECT_SECURITY_INFORMATION,
+) -> io::Result<String> {
+    // SAFETY: a descriptor from the system; both buffers are freed before returning.
+    unsafe {
         let mut text: *mut u16 = null_mut();
         let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
             descriptor,
@@ -62,6 +81,15 @@ fn security_text(path: &Path) -> io::Result<String> {
         LocalFree(text.cast());
         Ok(out)
     }
+}
+
+/// The owner and the DACL parts of SDDL text.
+fn split_text(text: &str) -> (String, String) {
+    let at = text.find("D:").unwrap_or(text.len());
+    (
+        text[..at].trim_start_matches("O:").to_string(),
+        text[at..].to_string(),
+    )
 }
 
 /// Whether two SIDs are the same one, by value. SDDL writes a well-known account as an alias
@@ -89,7 +117,7 @@ fn entries(dacl: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The DACL part of `security_text` is the one `protect_dir` sets: protected, two entries, full
+/// The DACL part of `security_text` is the one `HOME_SDDL` sets: protected, two entries, full
 /// access for SYSTEM and for Administrators, inherited by files and folders.
 fn is_protected(dacl: &str) -> bool {
     const HEAD: &str = "A;OICI;FA;;;";
@@ -111,33 +139,7 @@ fn owner_ok(owner: &str) -> bool {
 fn owner_and_dacl(dir: &Path) -> Result<(String, String), String> {
     let text = security_text(dir)
         .map_err(|e| format!("cannot read the access of {}: {e}", dir.display()))?;
-    let at = text.find("D:").unwrap_or(text.len());
-    Ok((
-        text[..at].trim_start_matches("O:").to_string(),
-        text[at..].to_string(),
-    ))
-}
-
-/// An `Err` with one line when `dir` is not owned by Administrators or SYSTEM.
-pub fn check_owner(dir: &Path) -> Result<(), String> {
-    let (owner, _) = owner_and_dacl(dir)?;
-    match owner_ok(&owner) {
-        true => Ok(()),
-        false => Err(format!(
-            "{} belongs to another account ({owner}): delete the folder from a terminal with administrator rights",
-            dir.display()
-        )),
-    }
-}
-
-/// What `doctor` says of the state directory: its owner and its DACL.
-pub fn check_home(dir: &Path) -> Result<(), String> {
-    check_owner(dir)?;
-    let (_, dacl) = owner_and_dacl(dir)?;
-    match is_protected(&dacl) {
-        true => Ok(()),
-        false => Err(format!("{} has another access: {dacl}", dir.display())),
-    }
+    Ok(split_text(&text))
 }
 
 /// Well-known accounts that may write a directory of programs: SYSTEM, Administrators,
@@ -179,12 +181,10 @@ pub fn check_programs(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Tests: makes Administrators the owner of `path` (the DACL stays). A test service refuses a
-/// directory that the account itself owns, which is what an elevated token without a default
-/// owner of Administrators makes.
+/// Tests: makes `sid` (SDDL text: `BA`, `S-1-...`) the owner of `path` (the DACL stays).
 #[doc(hidden)]
-pub fn give_to_administrators(path: &Path) -> Result<(), String> {
-    let sddl = wide("O:BA");
+pub fn set_owner(path: &Path, sid: &str) -> Result<(), String> {
+    let sddl = wide(&format!("O:{sid}"));
     let name = wide(&path.to_string_lossy());
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
     // SAFETY: out-pointers are valid; `descriptor` is freed here.
@@ -217,67 +217,324 @@ pub fn give_to_administrators(path: &Path) -> Result<(), String> {
     }
 }
 
-/// What the service needs of its state directory before it goes on: owned by Administrators or
-/// SYSTEM, else an `Err` with one line; and protected (`protect_dir`) when it was just `created`,
-/// or when its own DACL is not the protected one. A protected directory is not walked again:
-/// `runs\` may hold gigabytes of logs.
-pub fn secure_dir(dir: &Path, created: bool) -> Result<(), String> {
-    check_owner(dir)?;
-    let (_, dacl) = owner_and_dacl(dir)?;
-    if created || !is_protected(&dacl) {
-        protect_dir(dir).map_err(|e| format!("cannot protect the state directory: {e}"))?;
-    }
-    Ok(())
+/// Tests: makes Administrators the owner of `path` (the DACL stays). A test service refuses a
+/// directory that the account itself owns.
+#[doc(hidden)]
+pub fn give_to_administrators(path: &Path) -> Result<(), String> {
+    set_owner(path, "BA")
 }
 
-/// Gives `dir` and everything below it to SYSTEM and Administrators alone, nothing inherited,
-/// and makes Administrators its owner.
-fn protect_dir(dir: &Path) -> io::Result<()> {
-    let sddl = wide(&format!("O:BA{HOME_DACL}"));
-    let path = wide(&dir.to_string_lossy());
-    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-    // SAFETY: out-pointers are valid; `descriptor` is freed once the call that reads it is done.
+/// What lies at a path, seen through a handle opened without following a reparse point.
+#[derive(Debug)]
+pub struct Seen {
+    /// A junction, a symbolic link or another reparse point.
+    pub reparse: bool,
+    pub dir: bool,
+    pub owner: String,
+    pub dacl: String,
+}
+
+/// A handle of `path` itself (never where a reparse point leads); `None` when nothing is there.
+fn open_raw(path: &Path, access: u32) -> io::Result<Option<OwnedHandle>> {
+    let name = wide(&path.to_string_lossy());
+    // SAFETY: a NUL-terminated name; the handle is owned by the result.
     unsafe {
-        let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        let h = CreateFileW(
+            name.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            null_mut(),
+        );
+        if h == INVALID_HANDLE_VALUE {
+            let e = io::Error::last_os_error();
+            return match e.kind() {
+                io::ErrorKind::NotFound => Ok(None),
+                _ => Err(e),
+            };
+        }
+        Ok(Some(OwnedHandle::from_raw_handle(h)))
+    }
+}
+
+/// The owner and the DACL of an open object, as SDDL text.
+fn handle_text(h: &OwnedHandle) -> io::Result<String> {
+    let info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: a valid handle with READ_CONTROL and out-pointers; freed in `descriptor_text`.
+    let code = unsafe {
+        GetSecurityInfo(
+            h.as_raw_handle(),
+            SE_FILE_OBJECT,
+            info,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if code != 0 {
+        return Err(io::Error::from_raw_os_error(code as i32));
+    }
+    descriptor_text(descriptor, info)
+}
+
+fn seen_by(h: &OwnedHandle) -> io::Result<Seen> {
+    // SAFETY: a valid handle and a zeroed structure of the size the call fills.
+    let attrs = unsafe {
+        let mut i: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(h.as_raw_handle(), &mut i) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        i.dwFileAttributes
+    };
+    let (owner, dacl) = split_text(&handle_text(h)?);
+    Ok(Seen {
+        reparse: attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+        dir: attrs & FILE_ATTRIBUTE_DIRECTORY != 0,
+        owner,
+        dacl,
+    })
+}
+
+/// What lies at `path` itself, without following a reparse point; `None` when nothing is there.
+pub fn inspect(path: &Path) -> Result<Option<Seen>, String> {
+    let err = |e: io::Error| format!("cannot read the access of {}: {e}", path.display());
+    let Some(h) = open_raw(path, READ_CONTROL | FILE_READ_ATTRIBUTES).map_err(err)? else {
+        return Ok(None);
+    };
+    seen_by(&h).map(Some).map_err(err)
+}
+
+/// What a refusal of a root or a state directory that is not ours tells the owner to do.
+fn remove_root(root: &Path) -> String {
+    format!(
+        "remove {} from an administrator terminal and run install again",
+        root.display()
+    )
+}
+
+/// Ours: no reparse point, a directory, owned by Administrators or SYSTEM, the DACL that
+/// `HOME_SDDL` sets.
+fn ours(s: &Seen) -> bool {
+    !s.reparse && s.dir && owner_ok(&s.owner) && is_protected(&s.dacl)
+}
+
+/// An `Err` with one line unless `dir` exists and is ours; nothing is repaired. `root` is
+/// `C:\ProgramData\ghorc` (a test: a temporary root), named in the line.
+fn check_ours(dir: &Path, root: &Path) -> Result<(), String> {
+    match inspect(dir)? {
+        None => Err(format!(
+            "no state directory {}: run ghorc install from a terminal with administrator rights",
+            dir.display()
+        )),
+        Some(s) if s.reparse => Err(format!(
+            "{} is a link (reparse point): {}",
+            dir.display(),
+            remove_root(root)
+        )),
+        Some(s) if !ours(&s) => Err(format!(
+            "{} is not the one install makes (owner {}, {}): {}",
+            dir.display(),
+            s.owner,
+            s.dacl,
+            remove_root(root)
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Makes `dir` with `HOME_SDDL` at once: no moment with the access of its parent.
+fn create_protected(dir: &Path) -> io::Result<()> {
+    let sddl = wide(HOME_SDDL);
+    let name = wide(&dir.to_string_lossy());
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: NUL-terminated texts; `descriptor` is freed once the directory is made.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.as_ptr(),
             SDDL_REVISION_1,
             &mut descriptor,
             null_mut(),
-        );
-        if ok == 0 {
+        ) == 0
+        {
             return Err(io::Error::last_os_error());
         }
-        let (mut present, mut defaulted, mut dacl) = (0, 0, null_mut::<ACL>());
-        GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted);
-        let mut owner = null_mut();
-        GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted);
-        let code = SetNamedSecurityInfoW(
-            path.as_ptr(),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION
-                | DACL_SECURITY_INFORMATION
-                | PROTECTED_DACL_SECURITY_INFORMATION,
-            owner,
-            null_mut(),
-            dacl,
-            null_mut(),
-        );
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let ok = CreateDirectoryW(name.as_ptr(), &sa);
+        let e = io::Error::last_os_error();
         LocalFree(descriptor.cast());
-        if code != 0 {
-            return Err(io::Error::from_raw_os_error(code as i32));
+        match ok {
+            0 => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Makes `dir` protected when nothing is there (one that appears meanwhile is judged as found).
+fn make_if_missing(dir: &Path) -> Result<(), String> {
+    if inspect(dir)?.is_none() {
+        match create_protected(dir) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+                return Err(format!("cannot create {}: {e}", dir.display()));
+            }
+            _ => {}
         }
     }
     Ok(())
+}
+
+/// `install`, the default state directory: `root` (`C:\ProgramData\ghorc`; a test passes a
+/// temporary one) and `home` below it are made owned by Administrators and protected at once, or
+/// taken as they are when they are ours. A reparse point or one that is not ours is refused,
+/// never repaired: its owner may have prepared files in it.
+pub fn make_default_home(root: &Path, home: &Path) -> Result<(), String> {
+    for dir in [root, home] {
+        make_if_missing(dir)?;
+        check_ours(dir, root)?;
+    }
+    Ok(())
+}
+
+/// The start of the service and `doctor`, the default state directory: `root` and `home` exist
+/// and are ours; nothing is made or repaired.
+pub fn check_default_home(root: &Path, home: &Path) -> Result<(), String> {
+    check_ours(root, root)?;
+    check_ours(home, root)
+}
+
+/// A state directory named by `--home` (a test or a choice of the administrator): made
+/// protected when missing; an existing one must be no reparse point and owned by Administrators
+/// or SYSTEM, and gets the protected DACL on itself alone when it has another (nothing below it
+/// is walked: `runs\` may hold gigabytes of logs).
+pub fn make_named_home(home: &Path) -> Result<(), String> {
+    if inspect(home)?.is_none() {
+        if let Some(parent) = home.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        make_if_missing(home)?;
+    }
+    let err = |e: io::Error| format!("cannot protect {}: {e}", home.display());
+    let access = READ_CONTROL | FILE_READ_ATTRIBUTES | WRITE_DAC;
+    let h = open_raw(home, access)
+        .map_err(err)?
+        .ok_or_else(|| format!("{} is gone", home.display()))?;
+    let s = seen_by(&h).map_err(err)?;
+    if s.reparse || !s.dir {
+        return Err(format!(
+            "{} is a link (reparse point) or not a directory: delete it from a terminal with administrator rights",
+            home.display()
+        ));
+    }
+    if !owner_ok(&s.owner) {
+        return Err(foreign(home, &s.owner));
+    }
+    if !is_protected(&s.dacl) {
+        protect_handle(&h).map_err(err)?;
+    }
+    Ok(())
+}
+
+/// What `doctor` says of the state directory: `root` is `Some` for the default one.
+pub fn check_home(root: Option<&Path>, home: &Path) -> Result<(), String> {
+    if let Some(root) = root {
+        return check_default_home(root, home);
+    }
+    match inspect(home)? {
+        None => Err(format!("no state directory {}", home.display())),
+        Some(s) if s.reparse => Err(format!("{} is a link (reparse point)", home.display())),
+        Some(s) if !owner_ok(&s.owner) => Err(foreign(home, &s.owner)),
+        Some(s) if !is_protected(&s.dacl) => {
+            Err(format!("{} has another access: {}", home.display(), s.dacl))
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+fn foreign(path: &Path, owner: &str) -> String {
+    format!(
+        "{} belongs to another account ({owner}): delete it from a terminal with administrator rights",
+        path.display()
+    )
+}
+
+/// An `Err` with one line when `file` exists and is a reparse point or is owned by another
+/// than Administrators or SYSTEM: the service takes what it holds as an instruction.
+pub fn check_file_owner(file: &Path) -> Result<(), String> {
+    match inspect(file)? {
+        Some(s) if s.reparse => Err(format!("{} is a link (reparse point)", file.display())),
+        Some(s) if !owner_ok(&s.owner) => Err(foreign(file, &s.owner)),
+        _ => Ok(()),
+    }
+}
+
+/// The files of the state directory the service trusts: the database (and its journal) and
+/// the Telegram token and chat id the alarm command reads.
+pub const TRUSTED_FILES: [&str; 5] = [
+    "ghorc.db",
+    "ghorc.db-wal",
+    "ghorc.db-shm",
+    "telegram-token.txt",
+    "telegram-chat-id.txt",
+];
+
+/// `check_file_owner` of each of `TRUSTED_FILES` in `home`: the first refusal.
+pub fn check_trusted_files(home: &Path) -> Result<(), String> {
+    TRUSTED_FILES
+        .iter()
+        .try_for_each(|f| check_file_owner(&home.join(f)))
+}
+
+/// A program the service runs (the copy of herdr), when it exists: owned by Administrators or
+/// SYSTEM, written by administrators only, and so is its directory.
+pub fn check_trusted_program(file: &Path) -> Result<(), String> {
+    if inspect(file)?.is_none() {
+        return Ok(());
+    }
+    check_file_owner(file)?;
+    check_programs(file)?;
+    file.parent().map_or(Ok(()), check_programs)
+}
+
+/// Gives the open directory the protected DACL of SYSTEM and Administrators, on itself alone.
+fn protect_handle(h: &OwnedHandle) -> io::Result<()> {
+    let sddl = wide(HOME_DACL);
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: a handle with WRITE_DAC; `descriptor` is freed here.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let ok = SetKernelObjectSecurity(
+            h.as_raw_handle(),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            descriptor,
+        );
+        let e = io::Error::last_os_error();
+        LocalFree(descriptor.cast());
+        match ok {
+            0 => Err(e),
+            _ => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn dacl_text(path: &Path) -> io::Result<String> {
-        let text = security_text(path)?;
-        Ok(text[text.find("D:").unwrap_or(0)..].to_string())
-    }
 
     fn fresh(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("ghorc-acl-{name}-{}", std::process::id()));
@@ -286,49 +543,109 @@ mod tests {
         dir
     }
 
-    /// Plan 2.2: after `secure_dir` the directory and a file made before it are owned by
-    /// Administrators and have two entries, SYSTEM and Administrators, inheriting nothing.
-    /// Needs administrator rights (the owner is set to Administrators).
-    #[test]
-    fn the_state_directory_is_for_administrators_only() {
-        let dir = fresh("one");
-        std::fs::write(dir.join("ghorc.db"), b"x").unwrap();
-        // Made by this test, it is owned by the account: refused until Administrators own it.
-        assert!(secure_dir(&dir, true).is_err());
-        give_to_administrators(&dir).unwrap();
-        secure_dir(&dir, true).unwrap();
-        for path in [dir.clone(), dir.join("ghorc.db")] {
-            let text = dacl_text(&path).unwrap();
-            assert_eq!(text.matches('(').count(), 2, "{text}");
-            assert!(
-                text.contains("FA;;;SY)") && text.contains("FA;;;BA)"),
-                "{text}"
-            );
-        }
-        assert!(is_protected(&dacl_text(&dir).unwrap()));
-        let (owner, _) = owner_and_dacl(&dir).unwrap();
-        assert!(same_sid(&owner, ADMINISTRATORS), "{owner}");
-        check_home(&dir).unwrap();
-        std::fs::write(dir.join("later.log"), b"x").unwrap();
-        assert_eq!(
-            dacl_text(&dir.join("later.log"))
-                .unwrap()
-                .matches('(')
-                .count(),
-            2
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+    fn owner_of(path: &Path) -> String {
+        inspect(path).unwrap().unwrap().owner
     }
 
-    /// An existing directory is protected only when its own DACL is not the protected one.
+    /// A junction at `link` to `target`, made by `cmd /c mklink /J`.
+    fn junction(link: &Path, target: &Path) {
+        let cmd = crate::elev::system_root().join("System32").join("cmd.exe");
+        let out = std::process::Command::new(cmd)
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    /// Plan 2.2: a fresh default state directory, made from this process as `install` makes it
+    /// (Administrators made the default owner first, no `give_to_administrators`), is owned by
+    /// Administrators with two entries from the first moment, and so is a file made in it,
+    /// also when the process runs under Git Bash, whose default owner is the account.
     #[test]
-    fn an_existing_directory_is_protected_once() {
-        let dir = fresh("two");
+    fn a_fresh_default_home_and_its_files_belong_to_administrators() {
+        crate::elev::own_as_administrators().unwrap();
+        let root = std::env::temp_dir().join(format!("ghorc-acl-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("account");
+        make_default_home(&root, &home).unwrap();
+        std::fs::write(home.join("ghorc.db"), b"x").unwrap();
+        for path in [root.clone(), home.clone(), home.join("ghorc.db")] {
+            assert!(same_sid(&owner_of(&path), ADMINISTRATORS), "{path:?}");
+            let dacl = inspect(&path).unwrap().unwrap().dacl;
+            assert_eq!(dacl.matches('(').count(), 2, "{dacl}");
+            assert!(
+                dacl.contains("FA;;;SY)") && dacl.contains("FA;;;BA)"),
+                "{dacl}"
+            );
+        }
+        assert!(is_protected(&inspect(&home).unwrap().unwrap().dacl));
+        check_default_home(&root, &home).unwrap();
+        check_trusted_files(&home).unwrap();
+        // Again: taken as it is.
+        make_default_home(&root, &home).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A junction in place of the root: refused by `install`, the service and `doctor`, and
+    /// where it leads is not changed.
+    #[test]
+    fn a_junction_in_place_of_the_root_is_refused() {
+        let target = fresh("target");
+        let before = security_text(&target).unwrap();
+        let link = std::env::temp_dir().join(format!("ghorc-acl-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir(&link);
+        junction(&link, &target);
+        let home = link.join("account");
+        let e = make_default_home(&link, &home).unwrap_err();
+        assert!(
+            e.contains("reparse point") && e.contains("run install again"),
+            "{e}"
+        );
+        assert!(check_default_home(&link, &home).is_err());
+        assert!(check_home(Some(&link), &home).is_err());
+        assert!(make_named_home(&link).is_err());
+        assert!(!target.join("account").exists());
+        assert_eq!(security_text(&target).unwrap(), before);
+        std::fs::remove_dir(&link).unwrap();
+        let _ = std::fs::remove_dir_all(&target);
+    }
+
+    /// A root made before `install` by the account, or one owned by Administrators with another
+    /// access, is refused and not repaired.
+    #[test]
+    fn a_root_made_before_is_refused() {
+        let me = crate::pipe::current_sid_text().unwrap();
+        let root = fresh("before");
+        set_owner(&root, &me).unwrap();
+        let e = make_default_home(&root, &root.join("account")).unwrap_err();
+        assert!(e.contains("run install again"), "{e}");
+        assert!(!root.join("account").exists());
+        set_owner(&root, "BA").unwrap();
+        let before = security_text(&root).unwrap();
+        assert!(make_default_home(&root, &root.join("account")).is_err());
+        assert_eq!(security_text(&root).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A home named by `--home` gets the protected DACL on itself alone; what lies below is not
+    /// walked.
+    #[test]
+    fn an_existing_named_home_is_protected_alone() {
+        let dir = fresh("named");
+        std::fs::write(dir.join("before.log"), b"x").unwrap();
+        let below = security_text(&dir.join("before.log")).unwrap();
         give_to_administrators(&dir).unwrap();
-        assert!(!is_protected(&dacl_text(&dir).unwrap()));
-        secure_dir(&dir, false).unwrap();
-        assert!(is_protected(&dacl_text(&dir).unwrap()));
-        secure_dir(&dir, false).unwrap();
+        assert!(check_home(None, &dir).is_err());
+        make_named_home(&dir).unwrap();
+        check_home(None, &dir).unwrap();
+        assert_eq!(security_text(&dir.join("before.log")).unwrap(), below);
+        make_named_home(&dir).unwrap();
+        let fresh_home = dir.join("sub").join("home");
+        make_named_home(&fresh_home).unwrap();
+        assert!(same_sid(&owner_of(&fresh_home), ADMINISTRATORS));
+        check_home(None, &fresh_home).unwrap();
         assert!(is_protected("D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"));
         assert!(is_protected(
             "D:P(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)"
@@ -338,6 +655,36 @@ mod tests {
             "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;WD)"
         ));
         assert!(!is_protected("D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The database, the token of Telegram or a program the service runs, owned by the account,
+    /// is refused.
+    #[test]
+    fn a_trusted_file_of_the_account_is_refused() {
+        let me = crate::pipe::current_sid_text().unwrap();
+        let dir = fresh("files");
+        give_to_administrators(&dir).unwrap();
+        make_named_home(&dir).unwrap();
+        check_trusted_files(&dir).unwrap();
+        for name in ["ghorc.db", "telegram-token.txt"] {
+            let file = dir.join(name);
+            std::fs::write(&file, b"x").unwrap();
+            set_owner(&file, &me).unwrap();
+            let e = check_trusted_files(&dir).unwrap_err();
+            assert!(e.contains(name) && e.contains("another account"), "{e}");
+            set_owner(&file, "BA").unwrap();
+        }
+        check_trusted_files(&dir).unwrap();
+        let exe = dir.join("herdr.exe");
+        check_trusted_program(&exe).unwrap();
+        std::fs::write(&exe, b"x").unwrap();
+        set_owner(&exe, &me).unwrap();
+        assert!(
+            check_trusted_program(&exe)
+                .unwrap_err()
+                .contains("another account")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

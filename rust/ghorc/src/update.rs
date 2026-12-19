@@ -18,7 +18,7 @@ use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::VERSION;
-use crate::autostart::{ask, in_plugin_cache, quote_arg, task_exec};
+use crate::autostart::{ask, in_plugin_cache, quote_arg, schtasks_exe, task_exec};
 use crate::proto::exit;
 use crate::transport;
 
@@ -332,11 +332,11 @@ fn step(p: &Plan, step: Step) -> Result<i32, String> {
             args.extend(options.iter().map(String::as_str));
             let registered = command(&p.dir.join("ghorc.exe"), &args);
             // A task that could not be written anew may still be there: started all the same.
-            let started = command(Path::new("schtasks"), &["/run", "/tn", TASK]);
+            let started = command(&schtasks_exe(), &["/run", "/tn", TASK]);
             registered.and_then(|code| if code == 0 { started } else { Ok(code) })
         }
         // The window runs with the highest rights from its task, not as a child of this terminal.
-        Step::Window => command(Path::new("schtasks"), &["/run", "/tn", WINDOW_TASK]),
+        Step::Window => command(&schtasks_exe(), &["/run", "/tn", WINDOW_TASK]),
     }
 }
 
@@ -379,6 +379,13 @@ pub fn main(args: &[String]) -> i32 {
     // Before anything is changed, `drain` above all: it cannot be undone.
     if !has("--check") && !crate::elev::elevated() {
         eprintln!("ghorc update: {}", crate::elev::NEED_ADMIN);
+        return exit::FAILED;
+    }
+    // What it makes is owned by Administrators, also from a terminal of Git Bash.
+    if !has("--check")
+        && let Err(m) = crate::elev::own_or_refuse("ghorc update")
+    {
+        eprintln!("{m}");
         return exit::FAILED;
     }
     let task = task_exec(TASK);

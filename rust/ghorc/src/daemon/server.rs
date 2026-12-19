@@ -330,30 +330,29 @@ fn drain_over(
 /// before the first request is an `Err` with one line; the database is not opened if another
 /// instance holds the directory.
 pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Exit, String> {
-    let created = !o.home.exists();
-    if created && !o.home_named {
-        return Err(format!(
-            "no state directory {}: run ghorc install from a terminal with administrator rights",
-            o.home.display()
-        ));
+    // What the service makes (the database, the logs, the files of the alarm) is owned by
+    // Administrators: an owner may rewrite the DACL of its file.
+    crate::elev::own_or_refuse("the ghorc service")?;
+    // The default directory is made by `install` alone; here it and `C:\ProgramData\ghorc` above
+    // it must be ours (no reparse point, Administrators' own), never repaired.
+    match (o.home_named, o.home.parent()) {
+        (false, Some(root)) => super::acl::check_default_home(root, &o.home)?,
+        _ => super::acl::make_named_home(&o.home)?,
     }
-    if !o.home_named
-        && let Some(root) = o.home.parent()
-    {
-        // `C:\ProgramData\ghorc` itself: its owner could replace the directory of the account.
-        super::acl::check_owner(root)?;
-    }
-    std::fs::create_dir_all(&o.home)
-        .map_err(|e| format!("cannot create the state directory: {e}"))?;
-    // The lock comes first: an instance that loses writes nothing and changes no access.
+    // The lock comes first: an instance that loses writes nothing.
     let mut instance = Instance::take(&o.home)?;
     instance.lock_file(&o.home)?;
-    super::acl::secure_dir(&o.home, created)?;
     let log = Arc::new(ServiceLog::new(o.home.join("service.log"), LOG_MAX_BYTES));
     let fail = |m: String| {
         log.line(&format!("start failed: {m}"));
         m
     };
+    // What the service takes as an instruction: the database and the token of the alarm in the
+    // state directory, the copy of herdr it runs.
+    super::acl::check_trusted_files(&o.home).map_err(&fail)?;
+    if let Ok(herdr) = crate::elev::herdr_copy() {
+        super::acl::check_trusted_program(&herdr).map_err(&fail)?;
+    }
     let clock = Arc::new(Clock::default());
     let db = o.home.join("ghorc.db");
     let store = SqliteStore::open(&db, EVENT_WINDOW, clock.now())
@@ -570,6 +569,53 @@ pub fn run(o: &ServerOptions, stop: &Arc<Stop>, conns: &Arc<Conns>) -> Result<Ex
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plan 2.2: the service does not start on a junction in place of `C:\ProgramData\ghorc`
+    /// (where it leads stays as it was) nor on a database owned by the account; the second is
+    /// told in its log.
+    #[test]
+    fn the_service_refuses_what_is_not_ours() {
+        let base = std::env::temp_dir().join(format!("ghorc-srv-refuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (target, link) = (base.join("target"), base.join("link"));
+        std::fs::create_dir_all(&target).unwrap();
+        let cmd = crate::elev::system_root().join("System32").join("cmd.exe");
+        let made = std::process::Command::new(cmd)
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let start = |home: PathBuf, named: bool| {
+            let mut o = ServerOptions::defaults();
+            o.home = home;
+            o.home_named = named;
+            o.pipe = format!(r"\\.\pipe\ghorc-refuse-{}", std::process::id());
+            o.alarm_cmd = Some(Vec::new());
+            let stop = Arc::new(Stop::new().unwrap());
+            run(&o, &stop, &Arc::new(Conns::default()))
+                .err()
+                .unwrap_or_default()
+        };
+        let e = start(link.join("account"), false);
+        assert!(e.contains("reparse point"), "{e}");
+        assert!(!target.join("account").exists());
+        let me = crate::pipe::current_sid_text().unwrap();
+        let home = base.join("home");
+        super::super::acl::make_named_home(&home).unwrap();
+        std::fs::write(home.join("ghorc.db"), b"").unwrap();
+        super::super::acl::set_owner(&home.join("ghorc.db"), &me).unwrap();
+        let e = start(home.clone(), true);
+        assert!(
+            e.contains("ghorc.db") && e.contains("another account"),
+            "{e}"
+        );
+        let log = std::fs::read_to_string(home.join("service.log")).unwrap();
+        assert!(log.contains("start failed: "), "{log}");
+        std::fs::remove_dir(&link).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn a_client_that_cannot_be_checked_may_only_read() {

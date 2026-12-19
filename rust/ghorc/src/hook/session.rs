@@ -160,7 +160,7 @@ pub fn service_note(pipe: &str) -> Option<String> {
         ),
         Err(e) => {
             // With no pipe at all there may be no service yet.
-            let none = matches!(e, transport::CallError::NoDaemon).then_some("; without that task run the ghorc installer, then %LOCALAPPDATA%\\Programs\\ghorc-app\\ghorc.exe install");
+            let none = matches!(e, transport::CallError::NoDaemon).then_some("; without that task run the ghorc installer, then \"C:\\Program Files\\ghorc\\ghorc.exe\" install");
             Some(format!(
                 "ghorc: the ghorc service does not answer ({e}), this program is {}: run `schtasks /run /tn ghorc-daemon`{}. The guards work without it.",
                 crate::VERSION,
