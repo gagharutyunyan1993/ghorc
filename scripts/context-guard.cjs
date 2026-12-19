@@ -46,6 +46,7 @@ const { isWorker, provenLead } = require('./lib/role.cjs');
 const { matches, AGENT_START, inWorkersDir } = require('./lib/cmd.cjs');
 const { unpushed, pending, originDefaultBranch } = require('./lib/unpushed.cjs');
 const confine = require('./lib/confine.cjs');
+const { refuse, refuseStop } = require('./lib/guard.cjs');
 
 if (process.argv.includes('--help')) {
   console.log(
@@ -72,6 +73,9 @@ if (process.argv.includes('--help')) {
       'additionalContext of UserPromptSubmit. Without a ctx file, or with one older than 10 minutes, and without a ' +
       'flag, it only warns (fail-open). The transcript size and unread watchdog alerts are secondary signals ' +
       '(watchdog.warnMiB); they never block. Any internal error allows the call. ' +
+      'The handoff denies and Stop blocks follow guards.context.mode (off, observe, enforce; default enforce) and pass on the ' +
+      'third identical try after two of them in a session; the confinement, the workers directory and the cancel of a worker ' +
+      'ignore both. ' +
       'PreToolUse calls of a subagent (agent_id) are checked by subagent confinement when isolation.subagents is "on" ' +
       '(lib/confine.cjs; fail-closed). In a profiled worker session (GHORC_ROLE=worker and GHORC_PROFILE=1) every PreToolUse call, ' +
       'the session\'s own and its subagents\', is confined the same way whatever isolation.subagents says (texts with the prefix "worker profile: ").',
@@ -332,18 +336,21 @@ run(refusing((input) => {
   if (event === 'PreToolUse') {
     const tool = String(input.tool_name || '');
     if (stage === 'drain') {
+      // soft: true = refused (the decision is printed)
+      const stop = (rule, reason) => refuse(input, { guard: 'context', rule, cfg, reason });
       if (AGENT_TOOLS.has(tool)) {
-        return deny(
+        const why =
           `Handoff mode (${denyWhere}): no new agents. Resume a running agent with SendMessage, ` +
-            'or hand the shift over: ghorc:handoff, then /clear.',
-        );
+          'or hand the shift over: ghorc:handoff, then /clear.';
+        if (stop('handoff-agent', why)) return;
       }
       if (EDIT_TOOLS.has(tool)) {
         const ti = input.tool_input || {};
         const given = ti.file_path || ti.notebook_path;
         const abs = typeof given === 'string' && given ? path.resolve(cwd, given) : null;
         if (!abs || !(samePath(abs, statePath) || samePath(abs, handoffPath))) {
-          return deny(
+          stop(
+            'handoff-edit',
             `Handoff mode (${denyWhere}): only ${stateName} and ${handoffName} ` +
               'may be edited; hand the work to the next shift (ghorc:handoff).',
           );
@@ -352,7 +359,7 @@ run(refusing((input) => {
       }
       if ((tool === 'Bash' || tool === 'PowerShell') && hand.pushGuard === true) {
         const g = pushGuardCheck(input, cwd, statePath);
-        if (g && g.deny) return deny(g.deny);
+        if (g && g.deny && stop('push-guard', g.deny)) return;
         if (g && g.note) return context('PreToolUse', [g.note]);
       }
     }
@@ -388,8 +395,10 @@ run(refusing((input) => {
     const st = readState(sid, 'ctxguard.json');
     if (now - (st.stopBlockAt || 0) < STOP_BACKSTOP_MS) return;
     writeState(sid, 'ctxguard.json', { ...st, stopBlockAt: now });
-    return out({
-      decision: 'block',
+    return refuseStop(input, {
+      guard: 'context',
+      rule: 'handoff-stop',
+      cfg,
       reason:
         `Handoff is due${compacted ? ' (the context was compacted, so token numbers are unreliable)' : ''}. Before stopping, ` +
         `update ${stateName} and ${handoffName} with the in-flight work and open owner messages: ghorc:handoff. ` +
@@ -414,8 +423,10 @@ run(refusing((input) => {
     return out({ systemMessage: `the lead did not hand over the shift: context ${kTokens(tokens)}` });
   }
   cg.writeFlag(sid, { ...flag, stopBlocks: (flag.stopBlocks || 0) + 1 });
-  out({
-    decision: 'block',
+  refuseStop(input, {
+    guard: 'context',
+    rule: 'handoff-stop',
+    cfg,
     reason:
       `Handoff threshold reached (context ${kTokens(tokens)}). Before stopping, update ${stateName} ` +
       `(and ${handoffName}) with the in-flight work and open owner messages: ghorc:handoff. Then stop; the owner runs /clear.`,

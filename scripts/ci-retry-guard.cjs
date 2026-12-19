@@ -4,14 +4,17 @@
 // first ciRetry.freeRetries restarts pass; after that a restart needs a fresh reason file (written within 30 minutes and
 // after the last restart); from ciRetry.hardCap restarts every restart is denied. A restart of a failed runner or other
 // CI infrastructure (an `infra:` line in the reason file, see infraTarget/infraSignature) is not counted, once per id and at
-// most ciRetry.infraMax per window. The ledger is a plain file: nothing protects it from being edited or deleted
-// (docs/hooks.md).
+// most ciRetry.infraMax per window.
+// Modes (lib/guard.cjs): the hard cap is hard (paid CI minutes); the needs-a-reason refusal is soft and follows
+// guards.ciRetry.mode with the escape. A restart that is let through that way is recorded in the ledger like any other.
+// The ledger is a plain file: nothing protects it from being edited or deleted (docs/hooks.md).
 const fs = require('node:fs');
 const path = require('node:path');
 const { deny, run } = require('./lib/hook-io.cjs');
 const { load, optedIn } = require('./lib/config.cjs');
 const { matches } = require('./lib/cmd.cjs');
 const { projectRoot } = require('./lib/root.cjs');
+const { refuse } = require('./lib/guard.cjs');
 
 const LEDGER_REL = path.join('.claude', 'ghorc-out', 'ci-retry-ledger.jsonl');
 const REASON_REL = path.join('.claude', 'ghorc-out', 'ci-retry-reason.md');
@@ -52,6 +55,8 @@ if (process.argv.includes('--help')) {
       ') or a quoted log line with ' +
       INFRA_LOG.map((parts) => `"${parts.join('" and "')}"`).join(', or ') +
       '; once per id, at most ciRetry.infraMax (6, never more) per window, and the restart must be the only command on the line. ' +
+      'The needs-a-reason deny follows guards.ciRetry.mode (off, observe, enforce; default enforce) and ' +
+      'passes on the third identical try after two denials in a session; the hard cap ignores both. ' +
       'The ledger is not protected from edits. Every deny is appended to <tmp>/ghorc-<user>/denials.log. ' +
       'Any internal error allows the call.',
   );
@@ -234,7 +239,8 @@ if (require.main === module) {
     if (!isRestart(input)) return;
     const cwd = input.cwd || process.cwd();
     if (!optedIn(cwd)) return; // a project without .claude/ghorc.json never opted in
-    const lim = limits(load(cwd));
+    const cfg = load(cwd);
+    const lim = limits(cfg);
     if (!lim.enabled) return;
 
     const root = projectRoot(cwd);
@@ -267,11 +273,12 @@ if (require.main === module) {
     const m = mtime(reasonFile);
     const last = entries.length ? entries[entries.length - 1].t : 0;
     if (m !== null && m >= now - REASON_FRESH_MS && m > last) return record(ledger, input, true);
-    return deny(
+    const reason =
       `${head} Another restart needs a reason first: write ${reasonFile} with what failed, the error signature (the failing ` +
-        'log line, quoted) and why a retry and not a fix, then run the command again. The file counts for 30 minutes and only ' +
-        'when written after the last restart.',
-    );
+      'log line, quoted) and why a retry and not a fix, then run the command again. The file counts for 30 minutes and only ' +
+      'when written after the last restart.';
+    if (refuse(input, { guard: 'ciRetry', rule: 'reason', cfg, reason })) return;
+    record(ledger, input, false); // observed, off or escaped: the restart runs, so it counts
   }, 'ci-retry-guard');
 }
 

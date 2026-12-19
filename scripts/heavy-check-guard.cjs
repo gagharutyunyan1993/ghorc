@@ -1,9 +1,13 @@
 'use strict';
 // PreToolUse(Bash|PowerShell): heavy commands from heavyCommands are denied to subagents and workers.
+// Modes (lib/guard.cjs): hard are the built-in agent-start and hc send refusals (they start paid sessions or drive another
+// one) and a heavy command of a subagent or worker. The slot, lead-env and invalid-config refusals are soft and follow
+// guards.heavyCheck.mode with the escape.
 const { deny, run } = require('./lib/hook-io.cjs');
 const { load, optedIn } = require('./lib/config.cjs');
 const { isWorker, isInterlocutor, isLead } = require('./lib/role.cjs');
 const slots = require('./lib/slots.cjs');
+const { refuse } = require('./lib/guard.cjs');
 const { BUILTIN_SUBAGENT_DENY, DEFAULT_HEAVY, matches, compile, hcSendTargets, isPaneSend } = require('./lib/cmd.cjs');
 const backend = require('./lib/backend.cjs');
 const { projectRoot } = require('./lib/root.cjs');
@@ -21,6 +25,9 @@ if (process.argv.includes('--help')) {
       'heavyGuard.requireLeadEnv=true: also denies without GHORC_ROLE=lead. ' +
       'heavySlots.slots > 0: the lead is also denied a heavy command while every slot holds a live claim of another session (the holder is named; scripts/heavy-slot.cjs is the real lock; read errors fail open). ' +
       'heavyGuard.agentsWhenFree=true with heavySlots.slots > 0: a subagent or worker may start a heavy command while a slot is free and is denied only when all slots are taken. ' +
+      'The slot, lead-env and invalid-config denies follow guards.heavyCheck.mode (off, observe, enforce; default enforce) and pass ' +
+      'on the third identical try after two denials in a session. The agent-start and hc send denies, and the deny of a heavy ' +
+      'command of a subagent or worker, ignore both. ' +
       'Every deny is appended to <tmp>/ghorc-<user>/denials.log. An invalid project config makes it deny the built-in default heavy commands, with the reason. No project config: nothing is denied.',
   );
   process.exit(0);
@@ -56,9 +63,11 @@ run((input) => {
     }
   }
 
+  const soft = (rule, reason) => refuse(input, { guard: 'heavyCheck', rule, cfg, reason });
+
   if (cfg.invalid) {
     if (matches(command, [...configured, ...DEFAULT_HEAVY], ps)) {
-      return deny(`config invalid: ${cfg.invalid}. Heavy-command rules cannot be trusted: fix .claude/ghorc.json (node scripts/check-config.cjs).`);
+      soft('invalid-config', `config invalid: ${cfg.invalid}. Heavy-command rules cannot be trusted: fix .claude/ghorc.json (node scripts/check-config.cjs).`);
     }
     return;
   }
@@ -78,17 +87,17 @@ run((input) => {
       if (sc && sc.slots > 0) {
         try {
           const p = slots.plan(sc, '\0agent');
-          if (!p.ok) return deny(`heavy-check slots are full (heavyGuard.agentsWhenFree): ${p.message}. Wait for a slot (node scripts/heavy-slot.cjs status).${sc.warning ? ` Note: ${sc.warning}.` : ''}`);
+          if (!p.ok) soft('slots', `heavy-check slots are full (heavyGuard.agentsWhenFree): ${p.message}. Wait for a slot (node scripts/heavy-slot.cjs status).${sc.warning ? ` Note: ${sc.warning}.` : ''}`);
         } catch {
           /* fail open */
         }
         return;
       }
     }
-    return deny('only the lead runs heavy checks.');
+    return deny('only the lead runs heavy checks.'); // hard: no mode, no escape
   }
   if (cfg.heavyGuard && cfg.heavyGuard.requireLeadEnv && !isLead()) {
-    return deny('only the lead runs heavy checks (GHORC_ROLE=lead is not set).');
+    if (soft('lead-env', 'only the lead runs heavy checks (GHORC_ROLE=lead is not set).')) return;
   }
 
   // slots: an early hint only (heavy-slot.cjs holds the lock); any read problem lets the command through
@@ -96,7 +105,7 @@ run((input) => {
     const sc = slots.slotConfig(cfg);
     if (sc.slots) {
       const p = slots.plan(sc, input.session_id);
-      if (!p.ok) return deny(`${p.message}. Wait for a slot (node scripts/heavy-slot.cjs status).${sc.warning ? ` Note: ${sc.warning}.` : ''}`);
+      if (!p.ok) soft('slots', `${p.message}. Wait for a slot (node scripts/heavy-slot.cjs status).${sc.warning ? ` Note: ${sc.warning}.` : ''}`);
     }
   } catch {
     /* fail open */

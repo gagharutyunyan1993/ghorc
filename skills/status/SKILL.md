@@ -19,7 +19,8 @@ exception: show its report in full.
    (the install setting `reviewLevel` is not read by the script; the review skill applies it before the default);
    a `status: review warning: ...` line follows when a value is not one of the five words and was ignored;
    then one line `status: host: <id> (<mode>, verified|weak)`, the terminal host workers would start in;
-   the project file is found from a linked worktree too) and the denial log (last 5 lines, counts per hook).
+   the project file is found from a linked worktree too) and the denial log (counts per hook, the would-deny and escape totals,
+   the last 5 lines), plus one `status: guard modes: ...` line when a `guards.<name>.mode` is not `enforce`.
 2. `node "${CLAUDE_PLUGIN_ROOT}/scripts/ctx.cjs" --session <id>`, where `<id>` is the `session=` value of the SessionStart
    line or the `#id` status line segment. It prints the context numbers and unread watchdog alerts.
 

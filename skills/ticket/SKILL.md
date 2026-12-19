@@ -95,7 +95,7 @@ back a third time, say there is an impasse and ask the owner to decide. Gate app
 
 ## Delegation
 - Every agent call names `subagent_type` and `model` (and effort from the lead's Routing table); the agent guard
-  denies a call without them. Roles: `ghorc:scout` to read, `ghorc:implementer` to code, `ghorc:reviewer` and
+  denies a call without `model`. Roles: `ghorc:scout` to read, `ghorc:implementer` to code, `ghorc:reviewer` and
   `ghorc:reviewer-critical`, `ghorc:skill-reviewer` and `ghorc:finding-verifier` to review, `ghorc:red-team-critic` to
   attack a plan. The built-in `Explore`, `Plan` and
   `general-purpose` agents are not used.

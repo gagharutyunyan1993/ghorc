@@ -10,7 +10,8 @@
 //                                 checks a saved report (tests, CI); exit code 1 when it does not match.
 //
 // It acts for the exact agent types in AGENTS and nothing else: any other agent, tool or event writes nothing. It acts in
-// every project (no project file needed), except where .claude/ghorc.json sets methods.enabled to false. The log
+// every project (no project file needed), except where .claude/ghorc.json sets methods.enabled to false or
+// guards.reportCheck.mode to off; with mode observe nothing is sent back and the denial log gets a would-deny line. The log
 // <tmp>/ghorc-<user>/report-checks.jsonl holds {time, event, agent, attempt, ok, retry, kinds}: `kinds` are words of a fixed
 // list (KINDS_LOGGED), never the report or a string copied from it; the log is renamed to .jsonl.1 at 1 MB. An agent is sent
 // back only after its counter file was written (and read back) in a private tmp directory; otherwise nothing is written, nothing
@@ -19,6 +20,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { run, safeId, block } = require('./lib/hook-io.cjs');
 const { tmpDir, privateDir, privateReady, plainOrMissing } = require('./lib/tmp.cjs');
+const { modeOf, judge } = require('./lib/guard.cjs');
 
 // The plugin-prefixed agent types the hook acts for, as the client reports them in `agent_type`. This is the only place in
 // the code that names them; the matcher of the SubagentStop group in hooks/hooks.json is the other.
@@ -195,18 +197,19 @@ function decide(payload, priorRetries = 0) {
   return null;
 }
 
-// The project's .claude/ghorc.json (found like every hook finds it, a linked worktree included) says methods.enabled: false.
-// No project, no file, an unreadable or invalid file: the check stays on.
-function methodsOff(cwd) {
+// The project's .claude/ghorc.json, found like every hook finds it (a linked worktree included); null when there is none or it
+// cannot be read. No project, no file, an unreadable or invalid file: the check stays on.
+function projectFile(cwd) {
   try {
     const config = require('./lib/config.cjs');
     const file = config.findConfig(cwd || process.cwd());
-    const project = file ? config.readJson(file) : null;
-    return !!project && !!project.methods && project.methods.enabled === false;
+    return file ? config.readJson(file) : null;
   } catch {
-    return false;
+    return null;
   }
 }
+// The file says methods.enabled: false.
+const methodsOff = (cwd, project = projectFile(cwd)) => !!project && !!project.methods && project.methods.enabled === false;
 
 const stateDir = () => path.join(tmpDir(), 'report-retries');
 const stateFile = (id, ext) => path.join(stateDir(), `${safeId(id)}.${ext}`);
@@ -229,7 +232,11 @@ const rmQuiet = (file) => {
 function handle(payload, mode) {
   if (!payload.hook_event_name) payload.hook_event_name = mode === 'stop' ? 'SubagentStop' : 'PreToolUse';
   if (!ours(payload.agent_type)) return; // not ours: read and write nothing
-  if (methodsOff(payload.cwd)) return;
+  const project = projectFile(payload.cwd);
+  if (methodsOff(payload.cwd, project)) return;
+  const guardMode = modeOf(project, 'reportCheck');
+  if (guardMode === 'off') return;
+  const observe = guardMode === 'observe';
   const id = payload.agent_id;
   const counter = id ? stateFile(id, 'count') : null;
   const handedBack = id ? stateFile(id, 'handback') : null;
@@ -241,8 +248,15 @@ function handle(payload, mode) {
   }
   const prior = counter ? readCount(counter) : 0;
   // Without an agent id there is no place to count retries: never send a report back, a loop is worse than a bad report.
-  const result = decide(payload, counter ? prior : MAX_RETRIES);
+  const result = decide(payload, observe ? 0 : counter ? prior : MAX_RETRIES);
   if (!result) return;
+  if (observe && result.retry) {
+    // only the kinds of the errors are logged: a denial log must not copy a string of a report
+    const kinds = errorKinds(result.errors).join(',');
+    judge(payload, { guard: 'reportCheck', cfg: project, rule: 'contract', reason: kinds, log: kinds });
+    result.retry = false;
+    result.output = null;
+  }
   // The agent is sent back only when everything this run has to write was written: a private tmp directory, the counter, the
   // log. Any problem with that (not private, a link in the way, a write error) means no send-back, no output, exit 0.
   const written = persist(payload, result, prior, counter, handedBack);

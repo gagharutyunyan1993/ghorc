@@ -1,9 +1,12 @@
 'use strict';
 // PreToolUse(Read, MCP screenshot/snapshot tools): per-path read counts, PDF page and image byte budgets, media roles.
 // PostToolUse(Edit|Write|NotebookEdit): resets the counter of the edited path only.
+// Modes (lib/guard.cjs): every refusal here is soft and follows guards.read.mode with the escape. A call that is let through
+// that way goes on to the next rules and is counted like an allowed one.
 const fs = require('node:fs');
 const path = require('node:path');
-const { deny, readState, writeState, run } = require('./lib/hook-io.cjs');
+const { readState, writeState, run } = require('./lib/hook-io.cjs');
+const { refuse } = require('./lib/guard.cjs');
 const { load, optedIn } = require('./lib/config.cjs');
 const { isLead } = require('./lib/role.cjs');
 
@@ -15,7 +18,8 @@ if (process.argv.includes('--help')) {
       'PDF pages above pdfPageBudget, image bytes above mediaByteBudget. MCP screenshot/snapshot/read_page tools count toward ' +
       'readGuard.maxScreenshots. PostToolUse(Edit|Write|NotebookEdit) resets the counter of the edited path only; a file whose mtime or size ' +
       'changed since the last counted read (another agent, a script, a log) also starts a new count. ' +
-      'Every deny is appended to <tmp>/ghorc-<user>/denials.log. Settings: readGuard.* in <project>/.claude/ghorc.json.',
+      'guards.read.mode (off, observe, enforce; default enforce) applies, and the third identical try passes after two denials in a ' +
+      'session. Every deny is appended to <tmp>/ghorc-<user>/denials.log. Settings: readGuard.* in <project>/.claude/ghorc.json.',
   );
   process.exit(0);
 }
@@ -66,16 +70,17 @@ run((input) => {
     return;
   }
 
-  const cfg = load(input.cwd).readGuard || {};
+  const all = load(input.cwd);
+  const cfg = all.readGuard || {};
+  // true = refused (the decision is printed)
+  const stop = (rule, reason) => refuse(input, { guard: 'read', rule, cfg: all, reason });
 
   if (MCP_READ.test(String(input.tool_name || ''))) {
     if (!sid) return;
     const max = num(cfg.maxScreenshots, 60);
     const st = readState(sid, stateName);
     const n = (Number(st.screenshots) || 0) + 1;
-    if (n > max) {
-      return deny(`more than ${max} screenshot/snapshot calls in this session: stop capturing, work from what you have or ask the lead.`);
-    }
+    if (n > max && stop('screenshots', `more than ${max} screenshot/snapshot calls in this session: stop capturing, work from what you have or ask the lead.`)) return;
     writeState(sid, stateName, { ...st, screenshots: n });
     return;
   }
@@ -101,17 +106,16 @@ run((input) => {
 
   if (isMedia) {
     if (input.agent_id) {
-      if (!isMediaRole) return deny('media is read by the media role: hand this file to ghorc:media.');
+      if (!isMediaRole && stop('media-role', 'media is read by the media role: hand this file to ghorc:media.')) return;
     } else if (leadNoMedia && isLead()) {
-      return deny('the lead (GHORC_ROLE=lead) does not read media: hand it to the media role.');
+      if (stop('lead-media', 'the lead (GHORC_ROLE=lead) does not read media: hand it to the media role.')) return;
     }
   }
   if (isPdf && !ti.pages) {
-    return deny(
-      isMediaRole
-        ? 'Do not read a PDF without pages: run pdftotext or pdftoppm first, then read by page (pages).'
-        : 'Do not read a PDF without pages: run pdftotext/pdftoppm or set pages, or better hand it to the media role.',
-    );
+    const why = isMediaRole
+      ? 'Do not read a PDF without pages: run pdftotext or pdftoppm first, then read by page (pages).'
+      : 'Do not read a PDF without pages: run pdftotext/pdftoppm or set pages, or better hand it to the media role.';
+    if (stop('pdf-pages', why)) return;
   }
   let bytes = 0;
   let stamp = null; // mtime:size; a file changed since the last counted read (by anyone) starts a new read count
@@ -124,10 +128,8 @@ run((input) => {
   }
   if (isImage) {
     if (bytes > maxImage) {
-      return deny(
-        `image of ${bytes} bytes exceeds the limit ${maxImage}: shrink it (pdftoppm -r, resize)` +
-          (isMediaRole ? '.' : ' or hand it to the media role.'),
-      );
+      const why = `image of ${bytes} bytes exceeds the limit ${maxImage}: shrink it (pdftoppm -r, resize)` + (isMediaRole ? '.' : ' or hand it to the media role.');
+      if (stop('image-size', why)) return;
     }
   }
 
@@ -139,13 +141,13 @@ run((input) => {
   const pages = isPdf ? countPages(ti.pages) : 0;
 
   if (e.reads + 1 > maxRepeat) {
-    return deny(`${path.basename(abs)} was already read ${e.reads} times: do not re-read it, use what you have or edit it first. For a long file the lead sends a scout (ghorc:scout); any other role reports to its lead instead of re-reading.`);
+    if (stop('max-repeat', `${path.basename(abs)} was already read ${e.reads} times: do not re-read it, use what you have or edit it first. For a long file the lead sends a scout (ghorc:scout); any other role reports to its lead instead of re-reading.`)) return;
   }
   if (isPdf && sum(byPath, 'pages') + pages > pdfBudget) {
-    return deny(`PDF page budget of ${pdfBudget} pages is used up: stop reading PDFs, report what you have.`);
+    if (stop('pdf-budget', `PDF page budget of ${pdfBudget} pages is used up: stop reading PDFs, report what you have.`)) return;
   }
   if (isImage && sum(byPath, 'bytes') + bytes > mediaBudget) {
-    return deny(`image byte budget of ${mediaBudget} is used up: stop reading images, report what you have.`);
+    if (stop('media-budget', `image byte budget of ${mediaBudget} is used up: stop reading images, report what you have.`)) return;
   }
   byPath[abs] = { reads: e.reads + 1, bytes: (e.bytes || 0) + bytes, pages: (e.pages || 0) + pages, stamp };
   writeState(sid, stateName, { ...st, byPath });
