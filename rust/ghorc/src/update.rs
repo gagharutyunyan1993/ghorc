@@ -1,5 +1,5 @@
-//! `ghorc update` (docs/v2/update.md): the installer that lies beside this program replaces the
-//! installed service and window. The service is drained first; its attempts are waited for, never
+//! `ghorc update` (docs/v2/update.md): the installer that lies beside this program (the plugin's
+//! `bin`), or else a newer one of the plugin cache, replaces the installed service and window. The service is drained first; its attempts are waited for, never
 //! ended. Everything outside the pipe goes through `Step`, so that tests run no installer and no task.
 
 use std::io::Write;
@@ -107,6 +107,44 @@ pub fn newest(config: &Path) -> Option<(String, PathBuf)> {
         })
         .max_by_key(|f| f.0)
         .map(|(_, version, bin)| (version, bin))
+}
+
+/// The installer to run and its version: the one beside `exe` is of `version`, its own. The
+/// installed program has none beside it and takes the newest of the plugin cache under `config`
+/// that is above `version`.
+pub fn installer(exe: &Path, version: &str, config: &Path) -> Result<(String, PathBuf), String> {
+    let beside = exe.with_file_name(SETUP);
+    if beside.is_file() {
+        return Ok((version.into(), beside));
+    }
+    match newest(config).filter(|(found, _)| newer(found, version)) {
+        Some((found, bin)) => Ok((found, bin.join(SETUP))),
+        None => Err(format!(
+            "no installer newer than {version} in {}: update the ghorc plugin in Claude Code, then run this again",
+            config.join("plugins").join("cache").display()
+        )),
+    }
+}
+
+/// Windows lets a running program be renamed but not written. `exe` moves aside and a copy that
+/// nothing runs takes its name: the installer stops the service with it and replaces it.
+pub fn step_aside(exe: &Path) -> std::io::Result<()> {
+    let mut name = exe.file_name().unwrap_or_default().to_os_string();
+    name.push(".old-");
+    let prefix = name.to_string_lossy().into_owned();
+    // What earlier updates left; one that still runs stays.
+    let beside = exe.parent().map(std::fs::read_dir).transpose()?;
+    for entry in beside.into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    name.push(std::process::id().to_string());
+    let old = exe.with_file_name(name);
+    std::fs::rename(exe, &old)?;
+    std::fs::copy(&old, exe).map(drop).inspect_err(|_| {
+        let _ = std::fs::rename(&old, exe);
+    })
 }
 
 /// What Ctrl+C says: empty until there is something that cannot be undone.
@@ -353,6 +391,14 @@ fn step(p: &Plan, step: Step) -> Result<i32, String> {
             if p.relaunch {
                 sleep(Duration::from_secs(2));
             }
+            let own = std::env::current_exe().and_then(std::fs::canonicalize);
+            let installed = std::fs::canonicalize(p.dir.join("ghorc.exe"));
+            if let (Ok(own), Ok(installed)) = (own, installed)
+                && own == installed
+            {
+                let exe = p.dir.join("ghorc.exe");
+                step_aside(&exe).map_err(|e| format!("{} cannot be moved: {e}", exe.display()))?;
+            }
             let args: &[&str] = if update { &["/S", "/UPDATE"] } else { &["/S"] };
             command(&p.setup, args)
         }
@@ -445,14 +491,22 @@ pub fn main(args: &[String]) -> i32 {
             && crate::elev::under_program_files(d)
             && crate::daemon::acl::check_programs(d).is_ok()
     });
+    let exe = std::env::current_exe().unwrap_or_default();
+    let found = installer(&exe, VERSION, &config_dir());
+    // `--check` answers also when there is nothing to install.
+    if !has("--check")
+        && let Err(e) = &found
+    {
+        eprintln!("ghorc update: not updated: {e}");
+        return exit::FAILED;
+    }
+    let (version, setup) = found.unwrap_or_else(|_| (VERSION.into(), exe.with_file_name(SETUP)));
     let p = Plan {
-        version: VERSION.into(),
+        version,
         yes: has("--yes"),
         lock: r"Local\ghorc-update".into(),
         pipe,
-        setup: std::env::current_exe()
-            .unwrap_or_default()
-            .with_file_name(SETUP),
+        setup,
         dir: dir.unwrap_or_else(|| crate::elev::program_dir().unwrap_or_default()),
         options,
         force: has("--force"),

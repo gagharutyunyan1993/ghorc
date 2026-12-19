@@ -50,6 +50,8 @@
   system gives the file.
 - `ghorc update` prints the path and SHA-256 of the installer and does nothing more until `--yes`; `--force` no longer
   takes a 2.2 service back to 2.1. The button of the window copies `ghorc update --relaunch-window`.
+- `ghorc update` of the installed program (Program Files) takes the installer of the newest plugin of the cache above its
+  own version, and moves its running exe to `ghorc.exe.old-N` so that the installer can replace it.
 - An existing state directory named by `--home` is taken only with the protected access or when empty.
 - `doctor --alarm` that cannot make Administrators the owner of its files writes none and ends with 1.
 

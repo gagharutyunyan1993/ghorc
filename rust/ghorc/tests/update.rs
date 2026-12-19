@@ -10,7 +10,8 @@ use ghorc::VERSION;
 use ghorc::pipe::Stop;
 use ghorc::transport::{Conns, Incoming, bind, serve_until};
 use ghorc::update::{
-    BUSY, Exec, INSTALLING, Plan, Step, WAITING, check, interrupted, newer, newest, run, window,
+    BUSY, Exec, INSTALLING, Plan, Step, WAITING, check, installer, interrupted, newer, newest, run,
+    step_aside, window,
 };
 use serde_json::{Value, json};
 
@@ -427,6 +428,96 @@ fn the_window_holds_no_output_pipe_of_the_update() {
     assert!(out.status.success(), "{out:?}");
     let waited = started.elapsed();
     assert!(waited < Duration::from_secs(10), "{waited:?}");
+}
+
+#[test]
+fn the_installed_program_takes_only_a_newer_installer_of_the_cache() {
+    let root = std::env::temp_dir().join(format!("ghorc-update-own-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let installed = root.join("installed");
+    std::fs::create_dir_all(&installed).unwrap();
+    let exe = installed.join("ghorc.exe");
+    let put = |version: &str| {
+        let bin = root.join("plugins/cache/m/ghorc").join(version).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for file in ["ghorc.exe", "ghorc-setup.exe"] {
+            std::fs::write(bin.join(file), "x").unwrap();
+        }
+    };
+    let refused = || {
+        let e = installer(&exe, "2.2.0", &root).unwrap_err();
+        assert!(
+            e.contains("no installer newer than 2.2.0")
+                && e.contains("plugins")
+                && e.contains("update the ghorc plugin"),
+            "{e}"
+        );
+    };
+    refused();
+    // Its own version and an older one do not count.
+    put("2.1.0");
+    put("2.2.0");
+    refused();
+    put("2.2.5");
+    put("2.3.0");
+    let (version, setup) = installer(&exe, "2.2.0", &root).unwrap();
+    assert_eq!(version, "2.3.0");
+    assert!(
+        setup.ends_with(Path::new("2.3.0/bin/ghorc-setup.exe")),
+        "{setup:?}"
+    );
+    // One beside the program (the plugin's `bin`) is its own, whatever the cache holds.
+    let beside = installed.join("ghorc-setup.exe");
+    std::fs::write(&beside, "x").unwrap();
+    assert_eq!(
+        installer(&exe, "2.2.0", &root).unwrap(),
+        ("2.2.0".to_string(), beside)
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_running_program_is_moved_aside_and_its_name_can_be_written() {
+    const RUNS: &str = "GHORC_TEST_STAYS_RUNNING";
+    // The second process of this test: a copy of it that stays for a while.
+    if std::env::var_os(RUNS).is_some() {
+        std::thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ghorc-update-aside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("ghorc.exe");
+    std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+    let mut child = Command::new(&exe)
+        .args([
+            "--exact",
+            "a_running_program_is_moved_aside_and_its_name_can_be_written",
+        ])
+        .env(RUNS, "1")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let written = || std::fs::OpenOptions::new().write(true).open(&exe).is_ok();
+    let held = !written();
+    let moved = step_aside(&exe);
+    let free = written();
+    let alive = child.try_wait().unwrap().is_none();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(held, "a running program could be written");
+    moved.unwrap();
+    assert!(free && alive, "written: {free}, running: {alive}");
+    // What the earlier update left goes with the next one.
+    std::fs::rename(
+        dir.join(format!("ghorc.exe.old-{}", std::process::id())),
+        dir.join("ghorc.exe.old-1"),
+    )
+    .unwrap();
+    step_aside(&exe).unwrap();
+    assert!(!dir.join("ghorc.exe.old-1").exists());
+    assert!(exe.is_file());
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
