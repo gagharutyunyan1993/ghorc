@@ -99,6 +99,10 @@ pub struct MainRed {
     pub since_ms: u64,
     /// `failed` facts on this head in a row.
     pub fails: u32,
+    /// The last event already in `fails`: the pass level counts the facts stored before it ran,
+    /// so their events, read later, do not count again (one failure counts once).
+    #[serde(default)]
+    pub seq: u64,
 }
 
 #[cfg(test)]

@@ -14,11 +14,13 @@
 - A red main branch (a `failed` `ci` fact on its head) holds the commands with `gate: "main_green"`; after two
   failures in a row on the same head `on_main_red` would start. `passed` on the head of main clears it, on a newer
   head or on the red one (a pipeline run again); each pass also reads the last `ci` of the head of main, so a missed
-  event heals. `on_main_red` and `decider` may not name a `paid` command.
-- A line whose value is not known yet (`{sha}` before a head is seen, `{cause}`) waits for it (`wait_reason` `head`
-  or the name); only a value that breaks its rule asks for a decision (`bad_line`). A step that succeeded with no
+  event heals. One failure counts once, whether the pass or its event saw it first. `on_main_red` and `decider` may not name a `paid` command.
+- A line whose value is not known yet (`{sha}` before a head is seen) waits for it (`wait_reason` `head`); a line
+  with `{cause}` and no cause asks for a decision (`no_cause`): the cause is set on entering the stage, never later;
+  a value that breaks its rule asks too (`bad_line`). A step that succeeded with no
   result word fails with the cause `no_result`.
-- A probe taken out of the formula is closed when its run ends: its result file is removed unread. The result file
+- A probe taken out of the formula, or whose whole `flow` section went (also in a project with no item), is closed
+  when its run ends: its result file is removed unread. The result file
   is opened first (a link itself, never followed) and the open handle is checked. `flow` replies carry at most 200
   items (`truncated`), and `flow journal --diff` looks through the newest 5 000 lines of the project.
 - The limit of the subscription holds what uses `claude`; time held does not count for the stage.
@@ -28,8 +30,10 @@
   opens the database and reads none of them).
 
 ### Changed
-- A head moved by a fact of a probe starts no `review_cmd`, and a probe does not change whether a head is a draft:
-  in the shadow the probes are the only processes of the flow.
+- A fact of a probe neither opens nor closes the gate of `review_cmd`: a head it moves keeps the owner of the branch
+  but starts no review until a fact without a source tells of it, and its `ci` is kept apart from the owner's, which
+  is the one the gate reads. A probe does not change whether a head is a draft: in the shadow the probes are the only
+  processes of the flow.
 - `.claude/ghorc.json` longer than 1 MiB is not read at all (orders, flow, `review_cmd`); its length is checked on
   the open file before the read.
 - The refusal of a command to an attempt lists every read, `flow` among them.

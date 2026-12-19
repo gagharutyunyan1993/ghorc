@@ -151,9 +151,11 @@ impl<S: Store, E: Executor> Core<S, E> {
     }
 
     /// The head of the branch as this fact leaves it. `None`: the fact names no head, or one the
-    /// branch has left already (a late result of an old pipeline). A head a probe moves keeps no
-    /// owner, and a probe does not change whether a head is a draft: in the shadow a probe is the
-    /// only process the flow starts, so what it brings never starts `review_cmd`.
+    /// branch has left already (a late result of an old pipeline). A head a probe moves keeps the
+    /// owner of the branch but is marked as moved by a probe until a fact of the owner tells of
+    /// it; a probe's `ci` is kept apart from the owner's; a probe does not change whether a head
+    /// is a draft. In the shadow a probe is the only process the flow starts, so what it brings
+    /// never starts `review_cmd`: it neither opens nor closes its gate.
     fn head_after(
         &self,
         now: u64,
@@ -178,8 +180,11 @@ impl<S: Store, E: Executor> Core<S, E> {
                 branch: a.branch.clone(),
                 sha: sha.clone(),
                 draft: false,
-                owner_title: old.and_then(|h| h.owner_title).filter(|_| !by_probe),
+                owner_title: old.and_then(|h| h.owner_title),
                 ci: None,
+                moved_by_probe: by_probe,
+                ci_by_probe: false,
+                owner_ci: None,
                 review: ReviewState::NeedsReview,
                 attempts: 0,
                 run_id: None,
@@ -190,11 +195,12 @@ impl<S: Store, E: Executor> Core<S, E> {
         };
         if !by_probe {
             head.draft = a.draft;
+            head.moved_by_probe = false;
         }
         head.at_ms = now;
         head.owner_title = a.owner_title.clone().or(head.owner_title);
         match a.kind {
-            FactKind::Ci => head.ci = Some(a.state.clone()),
+            FactKind::Ci => head.set_ci(&a.state, by_probe),
             FactKind::Review if !a.draft => {
                 head.run_id = None;
                 head.review = match a.state.as_str() {
