@@ -10,13 +10,15 @@
         "trigger": "every 600s",
         "next_due": "2026-12-11T09:50:00.000Z",
         "last_result": "succeeded",
-        "failures": 0
+        "failures": 0,
+        "approved": true
       },
       {
         "project": "demo",
         "name": "on-ci",
         "trigger": "on fact_received",
-        "failures": 0
+        "failures": 0,
+        "approved": true
       }
     ]
   }

@@ -163,6 +163,8 @@ pub trait Executor {
     }
     /// The run is finished: drop what is kept for it.
     fn forget(&mut self, _project: &str, _run_id: &str) {}
+    /// The record of the run is removed: its logs go too.
+    fn drop_logs(&mut self, _project: &str, _run_id: &str) {}
     /// The executor runs real processes: it reports ends when they happen, so a moment
     /// already gone (`schedule_at(.., past: true)`) starts nothing, whatever memory says.
     fn real_time(&self) -> bool {
@@ -483,6 +485,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             }
             Command::Orders(a) => self.orders_cmd(now, a),
             Command::OrderRun(a) => self.order_run(now, a),
+            Command::OrdersApprove(a) => self.orders_approve(now, a),
             Command::Get(r) => {
                 check_key(&r.project, &r.run_id)?;
                 let row = self.find(&r.project, &r.run_id)?;

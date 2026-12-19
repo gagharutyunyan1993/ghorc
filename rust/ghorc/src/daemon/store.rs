@@ -325,6 +325,12 @@ pub struct ProjectRow {
     pub project: String,
     pub root: String,
     pub seen_ms: u64,
+    /// The hash of (project, root, `orders`) that `orders_approve` recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved: Option<String>,
+    /// The orders or the root are not what was approved.
+    #[serde(default)]
+    pub changed: bool,
 }
 
 /// What the service remembers of one order.
@@ -343,6 +349,9 @@ pub struct OrderRow {
     /// The run that has not been judged yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// The last run made, judged or not; the alarm about failures names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<String>,
     /// Failed runs in a row.
     pub failures: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -562,6 +571,8 @@ pub trait Store: Sized {
 
     fn key(&self, project: &str, run_id: &str) -> Result<Option<KeyRow>>;
     fn put_key(&mut self, project: &str, run_id: &str, key: &KeyRow) -> Result<()>;
+    /// Only for a run that is removed for good: its key is free again.
+    fn delete_key(&mut self, project: &str, run_id: &str) -> Result<()>;
     /// Keys whose closed mark was set before `ms`.
     fn keys_closed_before(&self, ms: u64) -> Result<Vec<(String, String)>>;
 

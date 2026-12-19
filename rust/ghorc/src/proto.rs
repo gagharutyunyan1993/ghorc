@@ -228,6 +228,7 @@ pub enum Command {
     Clear(ClearArgs),
     Orders(OrdersArgs),
     OrderRun(OrderRunArgs),
+    OrdersApprove(OrdersApproveArgs),
 }
 
 /// Why `cmd` and `args` do not make a command of this version.
@@ -252,7 +253,7 @@ impl std::fmt::Display for CommandError {
 
 impl Command {
     /// Wire names of the commands of this version.
-    pub const NAMES: [&'static str; 25] = [
+    pub const NAMES: [&'static str; 26] = [
         "hello",
         "submit",
         "get",
@@ -278,6 +279,7 @@ impl Command {
         "clear",
         "orders",
         "order_run",
+        "orders_approve",
     ];
 
     /// The commands that change nothing; `reports` with `take` is not one of them.
@@ -322,6 +324,7 @@ impl Command {
             Command::Clear(_) => "clear",
             Command::Orders(_) => "orders",
             Command::OrderRun(_) => "order_run",
+            Command::OrdersApprove(_) => "orders_approve",
         }
     }
 
@@ -1485,12 +1488,14 @@ pub enum AlertKind {
     SpawnStorm,
     /// An order of a project failed three times in a row (section 4.14).
     OrderFailing,
+    /// The orders of a project or their folder are not what was approved (section 4.14).
+    OrdersChanged,
     /// A kind of a later version, met in its database.
     #[serde(other)]
     Unknown,
 }
 
-// ---------------------------------------------------------------- orders, order_run
+// ---------------------------------------------------------------- orders, order_run, orders_approve
 
 /// One order of a project (section 4.14).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1506,6 +1511,13 @@ pub struct OrderInfo {
     pub last_result: Option<String>,
     /// Failed runs in a row.
     pub failures: u32,
+    /// `false`: the orders of the project wait for `orders_approve`.
+    pub approved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrdersApproveArgs {
+    pub project: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

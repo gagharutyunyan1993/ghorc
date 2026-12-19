@@ -393,6 +393,12 @@ impl Store for SqliteStore {
         self.write(sql, p).map(|_| ())
     }
 
+    fn delete_key(&mut self, project: &str, run_id: &str) -> Result<()> {
+        self.guard("delete_key")?;
+        let sql = "DELETE FROM keys WHERE project = ?1 AND run_id = ?2";
+        self.write(sql, [project, run_id]).map(|_| ())
+    }
+
     fn keys_closed_before(&self, ms: u64) -> Result<Vec<(String, String)>> {
         let sql = "SELECT project, run_id FROM keys WHERE closed_at < ?1";
         self.pairs(sql, [int(ms)])

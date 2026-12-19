@@ -4,18 +4,21 @@
 //!
 //! `orders` comes from `.claude/ghorc.json` of the main checkout of a project the service has
 //! seen (the `cwd` of a session or a `submit`); a linked worktree or a branch never chooses it.
+//! One folder is one project, and nothing runs before `orders_approve` recorded the hash of the
+//! project, the folder and the array.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde_json::Value;
+use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 
 use super::check::{Reply, invalid, rfc3339, to_value};
 use super::core::{Core, Executor};
 use super::limit::utc_offset_ms;
 use super::store::*;
-use crate::hook::config;
+use crate::hook::{config, paths};
 use crate::proto::*;
 
 /// The first part of the key of a run of an order; their events wake no order.
@@ -29,7 +32,15 @@ const PROJECT_FRESH_MS: u64 = 7 * 24 * 3600 * 1000;
 const SEEN_STEP_MS: u64 = 60_000;
 const DAY_MS: u64 = 24 * 3600 * 1000;
 const NAME_MAX: usize = 40;
+/// The least `every_s` and `cooldown_s`.
 const EVERY_MIN_S: u64 = 60;
+/// `on` orders are looked at once in this time, and read at most `ON_EVENTS` events then.
+const ON_STEP_MS: u64 = 1_000;
+const ON_EVENTS: usize = 1_000;
+/// Finished runs of one order that are kept, records and logs: the newest, none older than this.
+const KEEP_RUNS: usize = 50;
+const KEEP_RUNS_MS: u64 = 7 * DAY_MS;
+const PRUNE_STEP_MS: u64 = 60_000;
 const TIMEOUT_DEFAULT_S: u64 = 60;
 const TIMEOUT_MAX_S: u64 = 600;
 const COOLDOWN_DEFAULT_S: u64 = 60;
@@ -74,6 +85,8 @@ struct Loaded {
     /// Modification time and length of the file; `None`: no file.
     stamp: Option<(SystemTime, u64)>,
     orders: Vec<Order>,
+    /// Of (project, root, the `orders` array); `None`: no file was read.
+    hash: Option<String>,
 }
 
 /// What the core remembers between rounds; a restart forgets it.
@@ -83,6 +96,11 @@ pub(super) struct OrdersState {
     /// When this process first looked at an order, by row id: a time of day before it was missed.
     since: BTreeMap<String, u64>,
     stale: BTreeSet<String>,
+    /// (refused name, holder of the folder) pairs already said.
+    claimed: BTreeSet<(String, String)>,
+    /// The last look at the `on` orders, and the last cleanup of runs.
+    on_ms: u64,
+    pruned_ms: u64,
 }
 
 fn parse_order(v: &Value) -> std::result::Result<Order, String> {
@@ -121,6 +139,10 @@ fn parse_order(v: &Value) -> std::result::Result<Order, String> {
         }
         _ => return Err("exactly one of every_s, at and on".into()),
     };
+    let cooldown_s = number("cooldown_s", COOLDOWN_DEFAULT_S)?;
+    if cooldown_s < EVERY_MIN_S {
+        return Err("cooldown_s must be at least 60".into());
+    }
     let timeout_s = number("timeout_s", TIMEOUT_DEFAULT_S)?;
     if !(1..=TIMEOUT_MAX_S).contains(&timeout_s) {
         return Err("timeout_s must be from 1 to 600".into());
@@ -129,7 +151,7 @@ fn parse_order(v: &Value) -> std::result::Result<Order, String> {
         name: name.to_string(),
         cmd,
         trigger,
-        cooldown_s: number("cooldown_s", COOLDOWN_DEFAULT_S)?,
+        cooldown_s,
         timeout_s,
     })
 }
@@ -144,17 +166,16 @@ fn minute_of(text: &str) -> Option<u32> {
     (h < 24 && m < 60).then_some(h * 60 + m)
 }
 
-/// The orders of `file`, and a line for each that is left out. `Err`: the file is unreadable.
-type Parsed = (Vec<Order>, Vec<String>);
+/// The orders of `file`, a line for each that is left out, and the array as it is written.
+/// `Err`: the file is unreadable.
+type Parsed = (Vec<Order>, Vec<String>, Value);
 
 fn parse_file(file: &Path) -> std::result::Result<Parsed, String> {
     let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
     let data: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("not JSON: {e}"))?;
-    let list = match data.get("orders") {
-        None => return Ok((Vec::new(), Vec::new())),
-        Some(v) => v.as_array().ok_or("orders must be a list")?,
-    };
+    let raw = (data.get("orders").cloned()).unwrap_or_else(|| Value::Array(Vec::new()));
+    let list = raw.as_array().ok_or("orders must be a list")?;
     let (mut orders, mut lines) = (Vec::<Order>::new(), Vec::new());
     for (i, v) in list.iter().enumerate() {
         match parse_order(v) {
@@ -165,7 +186,39 @@ fn parse_file(file: &Path) -> std::result::Result<Parsed, String> {
             Err(why) => lines.push(format!("order #{i}: {why}")),
         }
     }
-    Ok((orders, lines))
+    Ok((orders, lines, raw))
+}
+
+/// SHA-256 in hex: whoever can edit the file must not be able to make another array pass for the
+/// approved one.
+fn sha256(data: &[u8]) -> Result<String> {
+    let mut out = [0u8; 32];
+    // SAFETY: both buffers live for the call and are given with their own lengths.
+    let status = unsafe {
+        BCryptHash(
+            BCRYPT_SHA256_ALG_HANDLE,
+            std::ptr::null(),
+            0,
+            data.as_ptr(),
+            data.len() as u32,
+            out.as_mut_ptr(),
+            out.len() as u32,
+        )
+    };
+    if status != 0 {
+        return Err(StoreError(format!("BCryptHash failed: {status:#x}")));
+    }
+    Ok(out.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub(super) fn fresh(now: u64, seen_ms: u64) -> bool {
+    now.saturating_sub(seen_ms) <= PROJECT_FRESH_MS
+}
+
+/// `main_root` as the file system names it: one folder has one spelling.
+fn real_root(cwd: &str) -> Option<String> {
+    let root = main_root(cwd)?.display().to_string();
+    Some(paths::real(&root).ok().flatten().unwrap_or(root))
 }
 
 /// The main checkout of `cwd`: the git root, or of a linked worktree the root of the
@@ -228,8 +281,11 @@ fn woken(body: &EventBody) -> Option<(&'static str, &str)> {
     let own = |run_id: &str| run_id.starts_with(KEY);
     match body {
         EventBody::AlertRaised { alert } => {
-            let skip =
-                alert.kind == AlertKind::OrderFailing || alert.run_id.as_deref().is_some_and(own);
+            let about_orders = matches!(
+                alert.kind,
+                AlertKind::OrderFailing | AlertKind::OrdersChanged
+            );
+            let skip = about_orders || alert.run_id.as_deref().is_some_and(own);
             (!skip).then_some(("alert_raised", alert.project.as_deref()?))
         }
         EventBody::SessionStatus { project, .. } => Some(("session_status", project.as_deref()?)),
@@ -248,41 +304,74 @@ impl<S: Store, E: Executor> Core<S, E> {
         if project.is_empty() || project.len() > defaults::PROJECT_MAX_BYTES {
             return Ok(());
         }
-        let Some(root) = main_root(cwd) else {
+        let Some(root) = real_root(cwd) else {
             return Ok(());
         };
-        let root = root.display().to_string();
-        if let Some(p) = self.store.project(project)? {
-            let fresh = now.saturating_sub(p.seen_ms) <= PROJECT_FRESH_MS;
-            // Another folder of the same name does not take over the orders of a live one.
-            let taken = p.root != root && fresh && Path::new(&p.root).is_dir();
-            if taken || p.root == root && now < p.seen_ms.saturating_add(SEEN_STEP_MS) {
-                return Ok(());
-            }
+        if self.held(now, project, &root)? {
+            return Ok(());
         }
-        let row = ProjectRow {
-            project: project.to_string(),
-            root,
-            seen_ms: now,
+        let row = match self.store.project(project)? {
+            Some(p) if p.root == root => {
+                if now < p.seen_ms.saturating_add(SEEN_STEP_MS) {
+                    return Ok(());
+                }
+                ProjectRow { seen_ms: now, ..p }
+            }
+            // Another folder of the same name does not take over the orders of a live one.
+            Some(p) if fresh(now, p.seen_ms) && Path::new(&p.root).is_dir() => return Ok(()),
+            // The approval was given to the folder it had.
+            Some(p) => ProjectRow {
+                changed: p.changed || p.approved.is_some(),
+                root,
+                seen_ms: now,
+                ..p
+            },
+            None => ProjectRow {
+                project: project.to_string(),
+                root,
+                seen_ms: now,
+                approved: None,
+                changed: false,
+            },
         };
         self.store.atomic(|s| s.put_project(&row))
     }
 
+    /// One folder, one project: `true` when another one, seen within 7 days, has `root`.
+    fn held(&mut self, now: u64, project: &str, root: &str) -> Result<bool> {
+        let holder = (self.store.projects()?.into_iter())
+            .find(|p| p.project != project && p.root == root && fresh(now, p.seen_ms));
+        let Some(holder) = holder else {
+            return Ok(false);
+        };
+        let pair = (project.to_string(), holder.project);
+        if !self.orders.claimed.contains(&pair) {
+            let line = format!(
+                "orders of {project} are not read: {root} is the folder of {}",
+                pair.1
+            );
+            self.lines.push(line);
+            self.orders.claimed.insert(pair);
+        }
+        Ok(true)
+    }
+
     /// A heartbeat names a project and no folder: a known one is seen again.
     pub(super) fn seen_project(&mut self, now: u64, project: &str) -> Result<()> {
-        match self.store.project(project)? {
-            Some(mut row) if now >= row.seen_ms.saturating_add(SEEN_STEP_MS) => {
-                row.seen_ms = now;
-                self.store.atomic(|s| s.put_project(&row))
-            }
-            _ => Ok(()),
+        let Some(mut row) = self.store.project(project)? else {
+            return Ok(());
+        };
+        if now < row.seen_ms.saturating_add(SEEN_STEP_MS) || self.held(now, project, &row.root)? {
+            return Ok(());
         }
+        row.seen_ms = now;
+        self.store.atomic(|s| s.put_project(&row))
     }
 
     /// Reads the files that changed. Rows of orders that left their file are dropped.
     fn load_orders(&mut self, now: u64) -> Result<()> {
         for p in self.store.projects()? {
-            if now.saturating_sub(p.seen_ms) > PROJECT_FRESH_MS {
+            if !fresh(now, p.seen_ms) {
                 if self.orders.stale.insert(p.project.clone()) {
                     let loaded = self.orders.loaded.remove(&p.project);
                     let mut had = loaded.is_some_and(|l| !l.orders.is_empty());
@@ -311,37 +400,44 @@ impl<S: Store, E: Executor> Core<S, E> {
                 continue;
             }
             let parsed = match stamp {
-                Some(_) => parse_file(&file),
-                None => Ok((Vec::new(), Vec::new())),
+                Some(_) => parse_file(&file).map(Some),
+                None => Ok(None),
             };
-            let orders = match parsed {
-                Ok((orders, lines)) => {
+            let name = p.project.clone();
+            let (orders, hash) = match parsed {
+                Ok(Some((orders, lines, raw))) => {
                     let lines = lines.into_iter();
-                    (self.lines).extend(lines.map(|l| format!("{}: {l}", p.project)));
-                    // A missing file says nothing: a checkout may lose it for a moment.
-                    if stamp.is_some() {
-                        for row in self.store.order_rows()? {
-                            let kept = orders.iter().any(|o| o.name == row.name);
-                            if row.project == p.project && !kept {
-                                let id = row_id(&row.project, &row.name);
-                                self.store.atomic(|s| s.remove_order_row(&id))?;
-                            }
+                    (self.lines).extend(lines.map(|l| format!("{name}: {l}")));
+                    for row in self.store.order_rows()? {
+                        let kept = orders.iter().any(|o| o.name == row.name);
+                        if row.project == name && !kept {
+                            let id = row_id(&row.project, &row.name);
+                            self.store.atomic(|s| s.remove_order_row(&id))?;
                         }
                     }
-                    orders
+                    let hash = sha256(&serde_json::to_vec(&(&name, &p.root, &raw))?)?;
+                    let changed = p.approved.as_ref().is_some_and(|a| *a != hash);
+                    if changed != p.changed {
+                        let row = ProjectRow { changed, ..p };
+                        self.store.atomic(|s| s.put_project(&row))?;
+                    }
+                    (orders, Some(hash))
                 }
+                // A missing file says nothing: a checkout may lose it for a moment.
+                Ok(None) => (Vec::new(), None),
                 Err(why) => {
-                    let line = format!("{}: orders are not read: {why}", p.project);
+                    let line = format!("{name}: orders are not read: {why}");
                     self.lines.push(line);
-                    Vec::new()
+                    (Vec::new(), None)
                 }
             };
             let loaded = Loaded {
                 root,
                 stamp,
                 orders,
+                hash,
             };
-            self.orders.loaded.insert(p.project, loaded);
+            self.orders.loaded.insert(name, loaded);
         }
         Ok(())
     }
@@ -372,20 +468,79 @@ impl<S: Store, E: Executor> Core<S, E> {
         Ok(())
     }
 
-    /// One round of the clock: outcomes first, then every order that is due starts.
+    /// Removes the finished runs of orders beyond the newest `KEEP_RUNS` of each and those older
+    /// than `KEEP_RUNS_MS`, records, keys and logs. A run that is not judged yet stays.
+    fn prune_order_runs(&mut self, now: u64) -> Result<()> {
+        let last = self.orders.pruned_ms;
+        if now >= last && now < last.saturating_add(PRUNE_STEP_MS) {
+            return Ok(());
+        }
+        self.orders.pruned_ms = now;
+        let held: BTreeSet<(String, String)> = (self.store.order_rows()?.into_iter())
+            .filter_map(|r| Some((r.project, r.run_id?)))
+            .collect();
+        let states = [RunState::Finished];
+        let query = RunQuery {
+            states: Some(&states),
+            newest_first: true,
+            ..RunQuery::ALL
+        };
+        let mut counts = BTreeMap::<(String, String), usize>::new();
+        for row in self.store.query_runs(&query)? {
+            let (project, id) = (row.rec.project, row.rec.run_id);
+            // `order:<project>:<name>:<slice>`: all but the slice names the order.
+            let series = (id.strip_prefix(KEY))
+                .filter(|_| row.rec.task.as_deref() == Some("order"))
+                .and_then(|rest| rest.rsplit_once(':'));
+            let Some((series, _)) = series else {
+                continue;
+            };
+            let count = counts
+                .entry((project.clone(), series.to_string()))
+                .or_default();
+            *count += 1;
+            let old = (row.finished_ms).is_some_and(|t| now.saturating_sub(t) > KEEP_RUNS_MS);
+            if (*count <= KEEP_RUNS && !old) || held.contains(&(project.clone(), id.clone())) {
+                continue;
+            }
+            self.store.atomic(|s| {
+                s.delete_run(&project, &id)?;
+                s.delete_key(&project, &id)
+            })?;
+            self.exec.drop_logs(&project, &id);
+        }
+        Ok(())
+    }
+
+    /// Whether the orders of `project` as read are the ones `orders_approve` recorded.
+    fn approved(&self, project: &str, loaded: &Loaded) -> Result<bool> {
+        let row = self.store.project(project)?;
+        Ok(loaded.hash.is_some() && row.is_some_and(|r| r.approved == loaded.hash))
+    }
+
+    /// One round of the clock: outcomes first, then every approved order that is due starts.
     pub fn run_orders(&mut self, now: u64) -> Result<()> {
         self.load_orders(now)?;
         self.judge_orders()?;
+        self.prune_order_runs(now)?;
         if self.opts.orders == 0 || self.draining {
             return Ok(());
         }
-        let due: Vec<(String, PathBuf, Order)> = (self.orders.loaded.iter())
-            .flat_map(|(p, l)| {
-                l.orders
-                    .iter()
-                    .map(|o| (p.clone(), l.root.clone(), o.clone()))
-            })
-            .collect();
+        // A second has passed, or the clock went back.
+        let on_ms = self.orders.on_ms;
+        let on_pass = now < on_ms || now >= on_ms.saturating_add(ON_STEP_MS);
+        if on_pass {
+            self.orders.on_ms = now;
+        }
+        let mut due: Vec<(String, PathBuf, Order)> = Vec::new();
+        for (p, l) in &self.orders.loaded {
+            if !self.approved(p, l)? {
+                continue;
+            }
+            let looked =
+                (l.orders.iter()).filter(|o| on_pass || !matches!(o.trigger, Trigger::On(_)));
+            due.extend(looked.map(|o| (p.clone(), l.root.clone(), o.clone())));
+        }
         for (project, root, order) in due {
             self.run_order(now, &project, &root, &order)?;
         }
@@ -412,7 +567,13 @@ impl<S: Store, E: Executor> Core<S, E> {
         let fresh = self.store.order_row(&id)?.is_none();
         let mut row = self.order_row_of(project, &order.name)?;
         let was = row.clone();
-        let since = *self.orders.since.entry(id).or_insert(now);
+        // The clock may be set back: what now lies ahead counts from now.
+        let since = self.orders.since.entry(id).or_insert(now);
+        *since = (*since).min(now);
+        let since = *since;
+        if row.last_ms.is_some_and(|at| at > now) {
+            row.last_ms = Some(now);
+        }
         let busy = row.run_id.is_some();
         let slice = match &order.trigger {
             Trigger::Every(every) => {
@@ -425,7 +586,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             }
             Trigger::At(minute) => {
                 let (day, at) = at_today(now, *minute);
-                if now < at || row.day == Some(day) {
+                if now < at || row.day.is_some_and(|d| d >= day) {
                     None
                 } else {
                     row.day = Some(day);
@@ -444,18 +605,20 @@ impl<S: Store, E: Executor> Core<S, E> {
             }
             Trigger::On(kinds) => {
                 let latest = self.store.latest_seq()?;
-                let first = (self.store.events_after(row.cursor, usize::MAX)?.iter())
+                let events = self.store.events_after(row.cursor, ON_EVENTS)?;
+                let first = (events.iter())
                     .find(|e| {
                         woken(&e.body).is_some_and(|(kind, p)| {
                             p == project && kinds.iter().any(|k| k == kind)
                         })
                     })
                     .map(|e| e.seq);
-                let cooled = (row.last_ms)
-                    .is_none_or(|at| now >= at.saturating_add(order.cooldown_s * 1000));
+                let cooled = (row.last_ms).is_none_or(|at| {
+                    now >= at.saturating_add(order.cooldown_s.saturating_mul(1000))
+                });
                 match first {
                     None => {
-                        row.cursor = latest;
+                        row.cursor = events.last().map_or(latest, |e| e.seq);
                         None
                     }
                     Some(seq) if busy || !cooled => {
@@ -507,6 +670,7 @@ impl<S: Store, E: Executor> Core<S, E> {
         let id = run_id(&row.project, &order.name, slice);
         row.last_ms = Some(now);
         row.run_id = Some(id.clone());
+        row.last_run = Some(id.clone());
         self.store.atomic(|s| s.put_order_row(&row))?;
         let req = RunRequest {
             project: row.project.clone(),
@@ -529,7 +693,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             Ok(_) => return Ok(Ok(id)),
             Err(e) => e,
         };
-        row.run_id = None;
+        (row.run_id, row.last_run) = (None, None);
         row.failures = row.failures.saturating_add(1);
         row.last_result = Some("refused".into());
         self.store.atomic(|s| s.put_order_row(&row))?;
@@ -545,10 +709,17 @@ impl<S: Store, E: Executor> Core<S, E> {
         };
         let loaded = self.orders.loaded.get(&a.project).ok_or_else(none)?;
         let order = (loaded.orders.iter().find(|o| o.name == a.name)).ok_or_else(none)?;
-        let (order, root) = (order.clone(), loaded.root.clone());
         if self.opts.orders == 0 {
             return Err(invalid("orders are off: config set orders 1", "name"));
         }
+        if !self.approved(&a.project, loaded)? {
+            let why = format!(
+                "the orders of {0} are not approved: ghorc orders approve {0}",
+                a.project
+            );
+            return Err(invalid(why, "project"));
+        }
+        let (order, root) = (order.clone(), loaded.root.clone());
         let row = self.order_row_of(&a.project, &a.name)?;
         if let Some(id) = &row.run_id {
             let why = format!("{id} still runs");
@@ -559,6 +730,31 @@ impl<S: Store, E: Executor> Core<S, E> {
         }
         let run_id = self.start_order(now, &root, &order, row, &format!("m{now}"))??;
         to_value(&OrderRunResult { run_id })
+    }
+
+    /// Records what is read now as approved; the runs start from here on.
+    pub(super) fn orders_approve(&mut self, now: u64, a: OrdersApproveArgs) -> Reply<Value> {
+        self.load_orders(now)?;
+        let read = self.orders.loaded.get(&a.project).and_then(|l| {
+            let ids = l.orders.iter().map(|o| row_id(&a.project, &o.name));
+            Some((l.hash.clone()?, ids.collect::<Vec<_>>()))
+        });
+        let (Some((hash, ids)), Some(mut row)) = (read, self.store.project(&a.project)?) else {
+            let why = format!(
+                "no orders of {} to approve: the service has read no .claude/ghorc.json of it",
+                a.project
+            );
+            return Err(ErrorBody::new(ErrorCode::NotFound, why));
+        };
+        row.approved = Some(hash);
+        row.changed = false;
+        self.store.atomic(|s| s.put_project(&row))?;
+        // An `at` whose time passed while the orders waited is missed, not run now.
+        for id in ids {
+            self.orders.since.remove(&id);
+        }
+        let project = Some(a.project);
+        self.orders_cmd(now, OrdersArgs { project })
     }
 
     /// The orders as `status` and `orders` show them, those of `project` only when named.
@@ -572,6 +768,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             if project.is_some_and(|p| p != name) {
                 continue;
             }
+            let approved = self.approved(name, loaded)?;
             for order in &loaded.orders {
                 let row = self.order_row_of(name, &order.name)?;
                 let next = match order.trigger {
@@ -580,8 +777,12 @@ impl<S: Store, E: Executor> Core<S, E> {
                     })),
                     Trigger::At(minute) => {
                         let (day, at) = at_today(now, minute);
-                        let gone = row.day == Some(day) || at < now;
-                        Some(if gone { at + DAY_MS } else { at })
+                        let next = match row.day {
+                            Some(done) if done >= day => done + 1,
+                            _ if at < now => day + 1,
+                            _ => day,
+                        };
+                        Some(at + (next - day) * DAY_MS)
                     }
                     Trigger::On(_) => None,
                 };
@@ -592,6 +793,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                     next_due: next.map(rfc3339),
                     last_result: row.last_result,
                     failures: row.failures,
+                    approved,
                 });
             }
         }

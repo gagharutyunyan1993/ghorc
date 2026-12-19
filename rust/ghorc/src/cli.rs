@@ -47,7 +47,8 @@ const USAGE: &str = "usage: ghorc <cmd> [--json] [--args FILE|-] [--project P] [
 cmd: hello submit get list cancel logs events heartbeat drain status session hold unhold limits set_limits \
 set_screen expect report reports wake_done fact clear orders\n\
 let go of what holds the service: clear [--limit [--screen]] [--probe] [--storm TITLE-OR-KEY] (the lead or the owner)\n\
-orders of projects: orders [--project P] | order run PROJECT NAME\n\
+orders of projects: orders [--project P] | order run PROJECT NAME | orders approve PROJECT (the \
+lead or the owner's console)\n\
 facts of a project: fact --project P --branch B --head-sha S --kind ci|review --state X \
 [--check C --url U --log-file F --owner-title T --draft] | fact show ID\n\
 reports of workers: report --state checkpoint|needs_input|stuck|blocked|done|waiting --text T | \
@@ -100,6 +101,10 @@ pub fn run(
             return exit::USAGE;
         }
     };
+    if let Some(why) = refused_here(&inv.cmd, &|name| std::env::var(name).ok()) {
+        let _ = writeln!(stderr, "ghorc: {why}");
+        return exit::FAILED;
+    }
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let id = format!(
@@ -155,6 +160,18 @@ pub fn run(
             print(&inv, &envelope.to_string(), &envelope, stdout, stderr)
         }
     }
+}
+
+/// `orders approve` is for the lead and the owner's console: a session with another
+/// `GHORC_ROLE` (a worker, say) is refused before the service is asked (protocol 4.14).
+fn refused_here(cmd: &str, var: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let role = var("GHORC_ROLE")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    (cmd == "orders_approve" && !matches!(role.as_str(), "" | "lead")).then(|| {
+        format!("orders approve is for the lead and the owner's console, not GHORC_ROLE={role}")
+    })
 }
 
 /// Prints the response and returns the exit code derived from it. `raw` is the frame to print
@@ -333,7 +350,8 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
     }
     // `wake done` is the command `wake_done`, `fact show ID` is `fact_show`.
     let (joined, shows) = (String::from("wake_done"), String::from("fact_show"));
-    let (orders, mut shown) = (String::from("order_run"), Vec::new());
+    let (orders, approve) = (String::from("order_run"), String::from("orders_approve"));
+    let mut shown = Vec::new();
     let cmd = match (cmd.as_str(), rest.split_first()) {
         ("wake", Some((done, after))) if done == "done" => {
             rest = after;
@@ -353,6 +371,13 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
                 after,
             );
             &orders
+        }
+        ("orders", Some((word, after))) if word == "approve" => {
+            let (project, after) = after
+                .split_first()
+                .ok_or("orders approve needs a project")?;
+            (shown, rest) = (vec![("project", json!(project))], after);
+            &approve
         }
         _ => cmd,
     };
@@ -450,6 +475,26 @@ mod tests {
     fn parse_err(argv: &[&str]) -> String {
         let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
         parse(&argv, &mut std::io::empty()).err().expect("fails")
+    }
+
+    #[test]
+    fn orders_approve_names_a_project_and_is_not_for_a_worker() {
+        let inv = parse_ok(&["orders", "approve", "vids"]);
+        assert_eq!(inv.cmd, "orders_approve");
+        assert_eq!(Value::Object(inv.args), json!({"project": "vids"}));
+        parse_err(&["orders", "approve"]);
+        let role = |role: &'static str| move |_: &str| Some(role.to_string());
+        for barred in ["worker", "Worker ", "interlocutor"] {
+            assert!(
+                refused_here("orders_approve", &role(barred)).is_some(),
+                "{barred}"
+            );
+        }
+        for free in ["", "lead"] {
+            assert_eq!(refused_here("orders_approve", &role(free)), None, "{free}");
+        }
+        assert_eq!(refused_here("orders_approve", &|_: &str| None), None);
+        assert_eq!(refused_here("orders", &role("worker")), None);
     }
 
     #[test]
