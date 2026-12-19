@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.3.3
+## 2.3.3 - 2026-12-19
 
 ### Added
 - Priority classes for one queue of runs and leases: K0 30 (red main, merge), K1 20 (merge request CI, steward), K2 10
@@ -22,7 +22,9 @@
   `load` has `max_cpu_urgent_percent`.
 - `limits` lists `flow`, and `set_limits` checks its range.
 
-## 2.3.2
+## 2.3.2 - 2026-12-19
+
+Not released alone: shipped in 2.3.3.
 
 ### Added
 - Owner gates answered from the phone (protocol 4.19). `ghorc gate ask --project P --gate G --subject S [--reason R]`
