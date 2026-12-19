@@ -47,7 +47,7 @@ herdr agent start <name> --kind claude --pane <pane_id> -- -n <name> --model son
 After `agent start` returns without `agent_not_ready`, read the screen once with `herdr pane read <pane_id> --source
 recent --lines 40`: a dialog goes to the owner, a ready, empty input prompt gets the task.
 
-The tabs guard (`docs/hooks.md`) denies a start that misses the name rule, `-n <name>`, the model alias, the effort or
+The tabs guard (`docs/hooks.md`) denies a start that misses the name rule, the model, the effort or
 the permission arguments, and a `herdr tab create` without `--cwd` inside the project, and shows the corrected form.
 The task goes in as one line that points to a file: `MSYS_NO_PATHCONV=1 herdr pane run <pane_id> "Read <brief file> and do
 the task in it."` (from PowerShell without the prefix). The guard denies a `herdr pane run|send-text` whose text has a

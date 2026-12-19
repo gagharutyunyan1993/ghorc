@@ -128,8 +128,9 @@ test('R14: the config validity cache key includes the template, so a template ch
   seed(config.templateKey());
   assert.match(reason(), /config invalid: stale verdict/, 'same template: the cached verdict is used');
   seed('0:0');
-  assert.doesNotMatch(reason(), /stale verdict/, 'another template: the verdict is recomputed');
-  assert.match(reason(), /only the lead runs heavy checks/);
+  const fresh = reason(); // asked once: a third identical refusal in a session would pass by the escape
+  assert.doesNotMatch(fresh, /stale verdict/, 'another template: the verdict is recomputed');
+  assert.match(fresh, /only the lead runs heavy checks/);
   assert.notEqual(config.templateKey(), '');
 });
 
@@ -204,8 +205,8 @@ test('#17: applying statusLine saves the previous one; --restore puts it back; c
 
 test('manifests carry the same version', () => {
   const v = (f) => JSON.parse(fs.readFileSync(path.join(ROOT, f), 'utf8'));
-  assert.equal(v('package.json').version, '1.1.7');
-  assert.equal(v('.claude-plugin/plugin.json').version, '1.1.7');
+  assert.equal(v('package.json').version, '1.1.8');
+  assert.equal(v('.claude-plugin/plugin.json').version, '1.1.8');
   const mp = v('.claude-plugin/marketplace.json');
-  assert.ok(JSON.stringify(mp).includes('1.1.7'));
+  assert.ok(JSON.stringify(mp).includes('1.1.8'));
 });

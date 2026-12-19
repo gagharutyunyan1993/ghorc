@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.1.8 - 2026-12-19
+
+### Added
+- Guard modes: `guards.<name>.mode` = `off` | `observe` | `enforce` in `.claude/ghorc.json`. The ten existing guards
+  default to `enforce`; a guard added later starts in `observe`. A mode never turns a hard rule off.
+- Escape: after two denials of the same attempt by the same guard in one session, the third identical attempt passes and the
+  denial log gets an `escape` line. Hard rules never escape.
+- `/ghorc:setup` item `denyRules`: shows the hard rules as `permissions.deny` entries and writes them only with
+  `--apply denyRules --scope <project|local|user>`, after a backup. It is not part of `--apply all`.
+- `/ghorc:status` shows the `would-deny` and `escape` totals and the guards that are not in `enforce`.
+
+### Changed
+- A refusal is now soft unless it is about money and paid calls, secrets, force-push, pushing to main, skipping the git
+  hooks, a worker changing hooks or settings, or a subagent or worker running a heavy command. This includes the handoff
+  Stop block (also the sticky one) and the capacity Stop block: after two blocks the next stop passes. A CI restart that
+  passes by the escape is recorded in the retry ledger like any other.
+- Git guard: `--no-verify` and `git commit -n` are hard (no escape, every mode): they also skip the pre-push leak guard.
+  Every git guard rule is now hard, so `guards.git.mode` changes nothing. `denyRules` proposes deny entries for both.
+- Heavy-check guard: a subagent or worker that runs a heavy command is denied in every mode, with no escape. Still soft:
+  all slots taken, a lead without `GHORC_ROLE=lead`, and, for the lead only, the default heavy list under an invalid config.
+- Heavy-check guard under an invalid config: a subagent or worker is denied with no escape; `guards.heavyCheck.mode` of the
+  invalid file is ignored (the lead gets the refusal and the escape).
+- `denyRules` also proposes `//` absolute forms of the main checkout for the `.env*`, `data/`, hooks and settings entries
+  (a bare path is anchored to the session's directory, so a worktree session missed the main checkout), and
+  `Edit`/`Write(~/.claude/plugins/**)`.
+- Context guard: a write into the escape counter directory `<tmp>/ghorc-<user>/<session>/escape/` is denied to every
+  session and agent.
+
+### Removed
+- Agent guard: the refusal of the built-in `Explore`, `Plan` and `general-purpose` agents and of a call without
+  `subagent_type`.
+- Tabs guard: the refusal of a full or versioned `--model` id and of a missing or different `-n <name>`.
+
 ## 1.1.7 - 2026-12-19
 
 ### Changed

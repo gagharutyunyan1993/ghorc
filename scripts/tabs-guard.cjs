@@ -1,6 +1,9 @@
 'use strict';
 // Tabs guard for the lead (config tabs): PreToolUse(Bash|PowerShell) denies badly named or badly started worker tabs;
 // UserPromptSubmit, SessionStart and Stop report the worker tabs that are open (blocked, finished but not closed, stalled, overtime).
+// Modes (lib/guard.cjs): the naming, placement, argument and dev-command rules and the Stop block are soft (guards.tabs.mode
+// and the escape; tabs.isSoft). The role, worker-profile, clone, blocked-dialog, raw-spawn and unreadable-command rules are
+// hard: no mode and no escape lets them through.
 const path = require('node:path');
 const { deny, run } = require('./lib/hook-io.cjs');
 const { load, found } = require('./lib/config.cjs');
@@ -10,15 +13,16 @@ const { handoffSentBy } = require('./lib/ctxguard.cjs');
 const tabs = require('./lib/tabs.cjs');
 const backend = require('./lib/backend.cjs');
 const { matches, AGENT_START } = require('./lib/cmd.cjs');
+const { refuse, refuseStop } = require('./lib/guard.cjs');
 
 if (process.argv.includes('--help')) {
   console.log(
     'tabs-guard.cjs: hook for PreToolUse(Bash|PowerShell), UserPromptSubmit, SessionStart (startup, resume) and Stop; the lead only ' +
       '(no agent_id, not GHORC_ROLE=worker) and only with tabs.enabled (default true). ' +
       'PreToolUse denies `herdr tab create`, `herdr agent start` and `hc run` that break the tab policy: name <pkg>-<kind> (worker) or ' +
-      'capacity.leadNamePrefix + name (lead), capacity.interlocutorNamePrefix (default talk-) + name with GHORC_ROLE=interlocutor on herdr tab create (an interlocutor: not counted, never flagged), a letter first then [a-z0-9-], 32 characters at most; herdr tab create needs --workspace (the own one), --no-focus and --cwd inside the project; the lead may not create, close or start in another workspace (the own workspace is read from this session\'s row in herdr agent list, else HERDR_PANE_ID / HERDR_WORKSPACE_ID);  GHORC_ROLE on the tab; --model alias, --effort, ' +
+      'capacity.leadNamePrefix + name (lead), capacity.interlocutorNamePrefix (default talk-) + name with GHORC_ROLE=interlocutor on herdr tab create (an interlocutor: not counted, never flagged), a letter first then [a-z0-9-], 32 characters at most; herdr tab create needs --workspace (the own one), --no-focus and --cwd inside the project; the lead may not create, close or start in another workspace (the own workspace is read from this session\'s row in herdr agent list, else HERDR_PANE_ID / HERDR_WORKSPACE_ID);  GHORC_ROLE on the tab; --model, --effort, ' +
       '`herdr pane run|send-text` text with a newline, a double quote or a backtick (judged on the decoded argument); a text send (pane run|send-text, send-keys of more than single keys) to a pane whose row in a fresh herdr agent list is blocked (single keys and unknown are allowed); ' +
-      '-n equal to the tab name, worker.permissionArgs / handoff.candidatePermissionArgs; no live name twice; at most tabs.maxWorkers agent workers; ' +
+      'worker.permissionArgs / handoff.candidatePermissionArgs; no live name twice; at most tabs.maxWorkers agent workers; ' +
       '--outlive-parent for full/runner/train. `worker.cjs spawn` is checked the same way (--model, --effort, --name), and a raw start of a worker by tmux, wezterm cli, wtcli, wt or a warp:// URI is denied with the worker.cjs form. The workers started through worker.cjs are judged from their registration and status files on every host (BLOCKED, FINISHED, NORESULT, STALLED, OVERTIME, GONE) and count in tabs.maxWorkers. The reason shows the corrected form. Internal errors and unreadable lists allow the command. ' +
       'tabs.devCommands (regexes; every session, backend hc or herdr): dev servers and watchers are denied outside a <pkg>-runner tab. '+
       'With isolation.workerProfile true a worker start (hc run, herdr agent start, herdr tab create of a worker tab) must also carry the profile words and environment words of scripts/worker-profile.cjs --args and a passed pre-start check, and reports are read from the outbox too; the program of an hc worker start is the word claude or the path the check ran, the environment words are the profile\'s own only, and a config that goes missing after the profile was seen on refuses worker starts. '+
@@ -28,7 +32,9 @@ if (process.argv.includes('--help')) {
       'GONE (a worker seen before left the whole list without a fresh result line; not for long-lived tabs; kept until a report reaches the lead) and CLOSE? (a name still in hc ls after the lead ran hc kill / hc rm). ' +
       'Stop blocks once per (tab, flag) occurrence (never on stop_hook_active) when a tab turns BLOCKED, FINISHED or NORESULT and tabs.stopBlock is true; it stays silent once HANDOFF.md says SENT for this session and for a candidate lead before ACTIVATE. On herdr a worker turning blocked ' +
       'raises one `herdr notification show` (tabs.notify). Test seams: GHORC_CAPACITY_HC_JSON, GHORC_CAPACITY_HERDR_JSON, GHORC_TABS_NOTIFY_LOG, ' +
-      'GHORC_HC_BIN, GHORC_HERDR_BIN; HERDR_PANE_ID (prefix) / HERDR_WORKSPACE_ID is the own workspace; only a project with .claude/ghorc.json is judged.',
+      'GHORC_HC_BIN, GHORC_HERDR_BIN; HERDR_PANE_ID (prefix) / HERDR_WORKSPACE_ID is the own workspace; only a project with .claude/ghorc.json is judged. ' +
+      'guards.tabs.mode (off, observe, enforce; default enforce) and the escape (the third identical try passes after two denials in a session) apply to the naming, ' +
+      'placement, argument and dev-command denies and to the Stop block; the role, worker-profile, clone, blocked-dialog, raw-spawn and unreadable-command denies ignore both.',
   );
   process.exit(0);
 }
@@ -90,14 +96,15 @@ run((input) => {
     const command = input.tool_input && input.tool_input.command;
     if (typeof command !== 'string') return;
     const ps = input.tool_name === 'PowerShell';
+    // true = refused (the decision is printed). A soft refusal that passes (off, observe, escape) goes on to the next check
+    const stop = (rule, reason, hard) => refuse(input, { guard: 'tabs', rule, cfg, reason, hard });
     // a long-running process (dev server, watcher) runs only in a runner tab: every session, backend hc or herdr
     if (s.devCommands.length) {
       const seg = tabs.devMatch(command, s.devCommands, ps);
       if (seg) {
         const kind = tabs.backendKind(process.env, cwd, String(input.session_id || ''));
         if (kind === 'hc' || kind === 'herdr') {
-          deny(tabs.devReason(seg, command, { kind, lead: !sub, background: Boolean(input.tool_input && input.tool_input.run_in_background === true), powershell: ps }));
-          return;
+          if (stop('dev-command', tabs.devReason(seg, command, { kind, lead: !sub, background: Boolean(input.tool_input && input.tool_input.run_in_background === true), powershell: ps }))) return;
         }
       }
     }
@@ -113,10 +120,7 @@ run((input) => {
     if (sub) return;
     // worker.cjs spawn arguments, and the raw spawn forms of the other hosts (tmux, wezterm, wt, warp): the lead starts a worker through worker.cjs
     const wreason = tabs.checkWorkerCommand(command, { powershell: ps, s });
-    if (wreason) {
-      deny(wreason);
-      return;
-    }
+    if (wreason && stop('worker-spawn', wreason, !tabs.isSoft(wreason))) return;
     if (!TAB_WORD.test(command)) return;
     backend.dropProbes(String(input.session_id || ''));
     // one list call per run: the backend of the first tab command (backend.detect decides when both are present); the rules of
@@ -143,10 +147,7 @@ run((input) => {
       // the registered workers hold names and slots like tabs do (B-13)
       registered: tabs.readRegistered({ root, session, env: process.env, leadPrefix: s.leadPrefix, talkPrefix: s.talkPrefix }),
     });
-    if (reason) {
-      deny(reason);
-      return;
-    }
+    if (reason && stop('tab-command', reason, !tabs.isSoft(reason))) return;
     // with the profile on, a worker tab that this command created (its environment words passed) is recorded for the D-9 check of agent start
     if (s.profile) tabs.recordProfileTabs(session || 'unknown', tabs.profileTabNames(command, ps, s));
     // an hc close is checked at the next report: these hc forms are unverified, so a name still listed is reported
@@ -215,7 +216,8 @@ run((input) => {
     tabs.markStopped(r.state, r.stopNew);
     tabs.markShown(r.state);
     tabs.writeTabState(session, r.state);
-    out({ decision: 'block', reason: `tabs-guard: ${text}` });
+    // the same stop: the same tabs with the same new flags
+    refuseStop(input, { guard: 'tabs', rule: 'stop-flags', key: JSON.stringify([r.stopNew, Boolean(noWait)]), cfg, reason: `tabs-guard: ${text}` });
     return;
   }
   tabs.markShown(r.state);

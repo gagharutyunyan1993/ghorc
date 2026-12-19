@@ -1,6 +1,8 @@
 'use strict';
 // PreToolUse(Bash|PowerShell): git commands that skip the hooks, rewrite published history or land on a protected branch
 // are denied in EVERY session (lead, worker, subagent alike). Opt-in: git.guard (default false).
+// Every rule is hard (lib/guard.cjs): no mode and no escape lets it through, so guards.git.mode changes nothing. --no-verify
+// is one of them because it also skips the pre-push leak guard.
 // Threat model: a well-meaning session writing an explicit command. Scripts, `| sh` of a file, values from variables and
 // git aliases defined elsewhere are not covered (docs/hooks.md, git-guard.cjs); the server's branch protection is the real
 // wall for the default branch.
@@ -19,7 +21,8 @@ if (process.argv.includes('--help')) {
       'on any git command. Everything else passes (git push -u origin feat/x, reading config, --help). Commands are cut ' +
       'into segments like the heavy-check guard (shell wrappers such as bash -c are looked into). Not covered: scripts, ' +
       'commands read from files, values in variables, aliases defined elsewhere. Every deny is appended to ' +
-      '<tmp>/ghorc-<user>/denials.log. Any internal error allows the call.',
+      '<tmp>/ghorc-<user>/denials.log. Every rule is hard: guards.git.mode changes nothing and no repeat passes. ' +
+      'Any internal error allows the call.',
   );
   process.exit(0);
 }
@@ -74,10 +77,11 @@ function words(text) {
   return out;
 }
 
-// Options of commit/push/merge/...: { rule } on a deny, else { pos, tags }.
+// Options of commit/push/merge/...: { rules (broken ones, in order), pos, tags }.
 function options(sub, args) {
   const push = sub === 'push';
   const commit = sub === 'commit';
+  const rules = [];
   const pos = [];
   let tags = false;
   let end = false;
@@ -94,11 +98,14 @@ function options(sub, args) {
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
       const n = (eq < 0 ? a.slice(2) : a.slice(2, eq)).toLowerCase();
-      if (NOVERIFY_SUBS.has(sub) && n.length >= 4 && 'no-verify'.startsWith(n)) return { rule: 'noVerify' };
+      if (NOVERIFY_SUBS.has(sub) && n.length >= 4 && 'no-verify'.startsWith(n)) {
+        rules.push('noVerify');
+        continue;
+      }
       if (push) {
-        if (n && PUSH_FORCE.some((b) => b.startsWith(n))) return { rule: 'force' };
-        if (n && PUSH_ALL.some((b) => b.startsWith(n))) return { rule: 'protected' };
-        if (n === 'tags') tags = true;
+        if (n && PUSH_FORCE.some((b) => b.startsWith(n))) rules.push('force');
+        else if (n && PUSH_ALL.some((b) => b.startsWith(n))) rules.push('protected');
+        else if (n === 'tags') tags = true;
         else if (eq < 0 && PUSH_VAL.has(n)) i++;
       } else if (commit && eq < 0 && COMMIT_VAL.has(n)) i++;
       continue;
@@ -106,8 +113,8 @@ function options(sub, args) {
     // a bundle of short flags: -an, -fu, -m<msg>
     for (let k = 1; k < a.length; k++) {
       const c = a[k];
-      if (commit && c === 'n') return { rule: 'noVerify' };
-      if (push && c === 'f') return { rule: 'force' };
+      if (commit && c === 'n') rules.push('noVerify');
+      if (push && c === 'f') rules.push('force');
       if (push && c === 'o') {
         if (k === a.length - 1) i++;
         break;
@@ -119,7 +126,7 @@ function options(sub, args) {
       if (commit && 'Su'.includes(c)) break; // optional value, attached only
     }
   }
-  return { pos, tags };
+  return { rules, pos, tags };
 }
 
 // One push refspec: a rule name or null.
@@ -163,47 +170,43 @@ function configRule(args) {
   return write ? 'config' : null;
 }
 
-// The words after `git`: a rule name or null.
-function gitRule(t, protectedList) {
+// The words after `git`: the names of the rules they break, in order.
+function gitRules(t, protectedList) {
+  const one = (rule) => (rule ? [rule] : []);
   let i = 0;
   while (i < t.length && t[i].startsWith('-')) {
     const o = t[i];
-    if (o === '--help' || o === '-h') return null;
+    if (o === '--help' || o === '-h') return [];
     if (o === '-c' || o === '--config-env') {
-      if (guardedKey(String(t[i + 1] || '').split('=')[0])) return 'config';
+      if (guardedKey(String(t[i + 1] || '').split('=')[0])) return ['config'];
       i += 2;
     } else if (/^-c\S/.test(o) || o.startsWith('--config-env=')) {
-      if (guardedKey(o.replace(/^-c|^--config-env=/, '').split('=')[0])) return 'config';
+      if (guardedKey(o.replace(/^-c|^--config-env=/, '').split('=')[0])) return ['config'];
       i++;
     } else i += GLOBAL_VAL.has(o) ? 2 : 1;
   }
   const sub = String(t[i] || '').toLowerCase();
   const args = t.slice(i + 1);
   // help only as the first word after the subcommand: further on, --help can be the value of an option (-m --help)
-  if (args[0] === '--help' || (args[0] === '-h' && sub !== 'config')) return null;
-  if (sub === 'config') return configRule(args);
-  if (!NOVERIFY_SUBS.has(sub)) return null;
+  if (args[0] === '--help' || (args[0] === '-h' && sub !== 'config')) return [];
+  if (sub === 'config') return one(configRule(args));
+  if (!NOVERIFY_SUBS.has(sub)) return [];
   const o = options(sub, args);
-  if (o.rule) return o.rule;
-  if (sub !== 'push') return null;
-  if (!o.pos.length) return 'noBranch'; // no remote
+  if (sub !== 'push') return o.rules;
+  if (!o.pos.length) return [...o.rules, 'noBranch']; // no remote
   const refs = o.pos.slice(1);
-  if (!refs.length) return o.tags ? null : 'noBranch';
-  for (const r of refs) {
-    const rule = refspec(r, protectedList);
-    if (rule) return rule;
-  }
-  return null;
+  if (!refs.length) return o.tags ? o.rules : [...o.rules, 'noBranch'];
+  return [...o.rules, ...refs.flatMap((r) => one(refspec(r, protectedList)))];
 }
 
-// The first rule a command breaks, or null.
+// The first rule a command breaks, else null.
 function decide(command, opts = {}) {
   const protectedList = Array.isArray(opts.protectedBranches) ? opts.protectedBranches.filter((b) => typeof b === 'string' && b) : ['main', 'master'];
   for (const seg of segments(command, { powershell: Boolean(opts.powershell) })) {
     for (const v of variants(seg)) {
       const t = words(v);
       if (!t.length || !/^git(?:\.exe)?$/i.test(t[0])) continue;
-      const rule = gitRule(t.slice(1), protectedList);
+      const [rule] = gitRules(t.slice(1), protectedList);
       if (rule) return { rule, reason: R[rule](protectedList) };
     }
   }

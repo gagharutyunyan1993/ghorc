@@ -225,6 +225,23 @@ test('the 7th infra restart is counted; infraMax lowers the limit and cannot rai
   assert.match(validate.check(tmpProject({ ciRetry: { infraMax: 7 } })).fatal.join('\n'), /ciRetry\.infraMax/);
 });
 
+test('the infra exemption works in every guards.ciRetry.mode, and the hard cap stays hard in every mode', () => {
+  for (const mode of ['enforce', 'observe', 'off']) {
+    const cwd = tmpProject({ ...ON, guards: { ciRetry: { mode } } });
+    writeLedger(cwd, [3, 2, 1]);
+    assert.equal(restart(cwd, bash(cwd, 'glab ci retry 11'), note(11)), true, mode);
+    assert.deepEqual(infra(cwd).map((l) => l.id), ['11'], mode);
+    assert.equal(counted(cwd), 3, mode);
+    const over = bash(cwd, 'glab ci retry 12'); // one session, no note for this id
+    for (let i = 1; i <= 4; i++) {
+      const r = guard(over);
+      assert.ok(isDeny(r), `${mode}, try ${i}`);
+      assert.match(reason(r), /hard cap/);
+    }
+    assert.equal(lines(cwd).length, 4, mode);
+  }
+});
+
 test('a stale or already used note does not make a restart uncounted', () => {
   const cwd = tmpProject(ON);
   writeLedger(cwd, [3, 2, 1]);

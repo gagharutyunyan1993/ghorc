@@ -121,4 +121,10 @@ function sid() {
   return id;
 }
 
-module.exports = { killTree, stopWatchdogs, runScript, isDeny, tmpProject, bareProject, ctxPath, sid, TEST_TMP, TEST_ROOT };
+// Forgets how often the guards refused something in session s: a test that repeats one call to ask whether a rule still holds
+// would otherwise see the third try pass (lib/guard.cjs, the escape). The escape itself is tested in guard-modes.test.cjs.
+function resetEscape(s) {
+  fs.rmSync(path.join(TEST_TMP, s, 'escape'), { recursive: true, force: true });
+}
+
+module.exports = { killTree, stopWatchdogs, runScript, isDeny, tmpProject, bareProject, ctxPath, sid, resetEscape, TEST_TMP, TEST_ROOT };

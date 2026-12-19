@@ -1,5 +1,7 @@
 'use strict';
 // Capacity guard for the lead (off by default, config capacity.enabled): Stop, UserPromptSubmit, SubagentStart, SubagentStop.
+// The Stop block is soft (lib/guard.cjs): guards.capacity.mode applies, and a third stop with the same number of agents
+// passes after two blocks in a session.
 const fs = require('node:fs');
 const path = require('node:path');
 const { run } = require('./lib/hook-io.cjs');
@@ -9,6 +11,7 @@ const cg = require('./lib/ctxguard.cjs');
 const { isWorker, provenLead } = require('./lib/role.cjs');
 const cap = require('./lib/capacity.cjs');
 const { cachedExec } = require('./lib/backend.cjs');
+const { refuseStop } = require('./lib/guard.cjs');
 
 if (process.argv.includes('--help')) {
   console.log(
@@ -22,7 +25,8 @@ if (process.argv.includes('--help')) {
       'UserPromptSubmit adds "agents N/M, CPU X%, free Y GB". capacity.weeklyCapPct / agentsOverPace read ' +
       'rate_limits.seven_day from the status line ctx files; weeklyAgentsStepPct (agent limit drops to agentsOverPace) and ' +
       'weeklyNoNewPct (no new packages, no Stop block) are optional steps below the cap, never taken on stale data. Errors go to .claude/ghorc-out/capacity-guard.log; the hook ' +
-      'fails open. Test seams: GHORC_CAPACITY_CPU_PCT, _FREE_GB, _HERDR_JSON, _HC_JSON, _LEDGER, _SAMPLE_MS.',
+      'fails open. guards.capacity.mode (off, observe, enforce; default enforce) applies to the Stop block, and a third stop with ' +
+      'the same number of agents passes after two blocks in a session. Test seams: GHORC_CAPACITY_CPU_PCT, _FREE_GB, _HERDR_JSON, _HC_JSON, _LEDGER, _SAMPLE_MS.',
   );
   process.exit(0);
 }
@@ -94,14 +98,16 @@ run((input) => {
       if (fromTasks === null) own = mine;
       else if (cap.otherAgentTaskInFlight(input.background_tasks)) own = Math.max(fromTasks, mine);
       const workers = cap.liveWorkers(session, s.leadNamePrefix, log, { exec: cachedExec(session), talkPrefix: s.interlocutorNamePrefix });
+      const agents = workers === null ? null : own + workers;
       const reason = cap.stopDecision(input, s, {
-        agents: workers === null ? null : own + workers,
+        agents,
         workers: workers || 0,
         week: week || null,
         cpu: () => cap.measureCpu({ samples: 3 }),
         freeGb: cap.measureFreeGb,
       });
-      if (reason) out({ decision: 'block', reason });
+      // the reason carries live CPU and RAM numbers, so what repeats is the number of agents
+      if (reason) refuseStop(input, { guard: 'capacity', rule: 'spare', key: `spare:${agents}`, cfg, reason });
       return;
     }
 

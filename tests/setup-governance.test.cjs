@@ -44,8 +44,8 @@ test('the three items exist, are warn items, never owner decisions, and only den
   const proj = tmpProject();
   try {
     const all = lastJson(setup(home, proj, ['--check']).out).items;
-    assert.equal(all.length, 32);
-    assert.equal(all.filter((i) => i.warn).length, 23, 'warn items: 18 before plus the three, plus ownGuard and host');
+    assert.equal(all.length, 33);
+    assert.equal(all.filter((i) => i.warn).length, 24, 'warn items: 18 before plus the three, plus ownGuard, host and denyRules');
     for (const id of ['localFiles', 'userPrefs', 'denylist']) {
       const i = all.find((x) => x.id === id);
       assert.ok(i, id);

@@ -102,8 +102,8 @@ first-round ACCEPT rate, because its first round was planned to fail sometimes.
   does not edit code and does not produce the facts a brief is written from.
 - **Do not use the built-in `Explore`, `Plan` or `general-purpose` agents from the lead.** The guide: "the built-in Explore
   subagent runs on your session's model" (capped at Opus on the Claude API); `Plan` and `general-purpose` inherit the
-  session's model too, so their reading costs the lead's rates. The agent guard hook denies them from the lead. Use `ghorc:scout` and
-  `ghorc:log-reader`. `/ghorc:setup` item `explore` (opt-in) writes a project `Explore` agent on `haiku` for the
+  session's model too, so their reading costs the lead's rates. The agent guard hook does not deny them (since 1.1.8), only a call without `model`. Use `ghorc:scout`
+  and `ghorc:log-reader`. `/ghorc:setup` item `explore` (opt-in) writes a project `Explore` agent on `haiku` for the
   cases where the built-in one is still started.
 - **Pass `model` and `effort` on every Agent call.** The call's `model` outranks the role's frontmatter; the call's
   `effort` outranks the frontmatter `effort`; `CLAUDE_CODE_EFFORT_LEVEL` outranks both, so keep it unset.
