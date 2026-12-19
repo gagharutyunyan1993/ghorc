@@ -9,6 +9,7 @@ use crate::daemon::react::tests::Starts;
 use crate::daemon::report::tests::{MIN, T0};
 use crate::daemon::store_memory::MemoryStore;
 use crate::daemon::store_sqlite::SqliteStore;
+use crate::run::NOT_LISTED;
 
 const SEC: u64 = 1_000;
 const HOUR: u64 = 3600 * SEC;
@@ -39,8 +40,14 @@ fn start<S: Store>(store: S, now: u64) -> Tested<S> {
 
 fn approve<S: Store, E: Executor>(c: &mut Tested<S, E>, now: u64) {
     let project = "p".to_string();
-    c.orders_approve(now, OrdersApproveArgs { project })
-        .unwrap();
+    c.orders_approve(
+        now,
+        OrdersApproveArgs {
+            project,
+            expect: None,
+        },
+    )
+    .unwrap();
 }
 
 /// A core that has seen the project `p` in `dir` and has its orders approved.
@@ -403,7 +410,14 @@ fn pointing(name: &str, gitdir: &std::path::Path) -> PathBuf {
 
 fn approving<S: Store>(c: &mut Tested<S>, now: u64, project: &str) -> bool {
     let project = project.to_string();
-    c.orders_approve(now, OrdersApproveArgs { project }).is_ok()
+    c.orders_approve(
+        now,
+        OrdersApproveArgs {
+            project,
+            expect: None,
+        },
+    )
+    .is_ok()
 }
 
 #[test]
@@ -672,7 +686,18 @@ fn a_program_file_that_changed_is_not_started() {
     c.orders.path = Some(bin.display().to_string());
     c.note_project(T0, "p", &dir.display().to_string()).unwrap();
     approve(&mut c, T0);
-    std::fs::write(bin.join("node.exe"), b"evil!").unwrap();
+    // The same length, and the time of the last write put back.
+    let was = std::fs::metadata(bin.join("node.exe"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    std::fs::write(bin.join("node.exe"), b"evil").unwrap();
+    let file = std::fs::File::options()
+        .write(true)
+        .open(bin.join("node.exe"))
+        .unwrap();
+    file.set_modified(was).unwrap();
+    drop(file);
     c.run_orders(T0).unwrap();
     c.tick(T0).unwrap();
     assert!(ids(&c).is_empty());
@@ -889,4 +914,56 @@ fn a_clock_set_back_neither_stops_a_timer_nor_repeats_a_day() {
     for dir in [every_dir, on_dir, at_dir, new_dir] {
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// The run carries the hash it was listed with, and a start that finds another file is what a
+/// changed program is: `orders_changed`, and no failure of the order.
+#[test]
+fn a_program_swapped_before_the_start_is_orders_changed_and_no_failure() {
+    let dir = folder("late", json!([every("sweep", 60)]));
+    let mut c = seen(&dir, T0);
+    c.run_orders(T0).unwrap();
+    let row = c.store.run("p", &ids(&c)[0]).unwrap().unwrap();
+    let node = std::fs::read(tool("node.exe")).unwrap();
+    assert_eq!(row.pin, Some(allow::sha256(&node).unwrap()));
+    let outcome = Outcome::StartFailed {
+        code: StartFailure::CreateFailed,
+        message: NOT_LISTED.into(),
+    };
+    end(&mut c, T0 + SEC, outcome);
+    c.run_orders(T0 + MIN).unwrap();
+    c.tick(T0 + MIN).unwrap();
+    assert_eq!(ids(&c).len(), 1, "nothing more starts");
+    assert_eq!(alerts(&c), ["orders_changed:p"]);
+    assert_eq!(c.order_infos(T0 + MIN, None).unwrap().0[0].failures, 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_approval_with_expect_takes_only_the_orders_that_were_read() {
+    let order = |arg: &str| json!([{ "name": "sweep", "cmd": ["x", arg], "every_s": 60 }]);
+    let dir = folder("expect", order("a"));
+    let mut c = start(MemoryStore::new("e", 64), T0);
+    c.note_project(T0, "p", &dir.display().to_string()).unwrap();
+    let shown = |c: &mut Tested, now: u64| {
+        let said = ask(c, now, "orders", json!({ "project": "p" }));
+        said["result"]["list_hash"].as_str().unwrap().to_string()
+    };
+    let hash = shown(&mut c, T0);
+    assert_eq!(hash.len(), 64);
+    let all = ask(&mut c, T0, "orders", json!({}));
+    assert!(all["result"]["list_hash"].is_null(), "{all}");
+
+    // Changed between the reading and the approval.
+    write(&dir, order("b"));
+    let approval = |expect: &str| json!({ "project": "p", "expect": expect });
+    let refused = ask(&mut c, T0 + MIN, "orders_approve", approval(&hash));
+    assert_eq!(refused["error"]["code"], "conflict", "{refused}");
+    assert!(c.store.allowed_rows().unwrap().is_empty());
+
+    let hash = shown(&mut c, T0 + MIN);
+    let done = ask(&mut c, T0 + MIN, "orders_approve", approval(&hash));
+    assert_eq!(done["ok"], true, "{done}");
+    assert_eq!(c.store.allowed_rows().unwrap().len(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

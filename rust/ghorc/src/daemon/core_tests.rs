@@ -807,6 +807,7 @@ fn writes_need_atomic<S: Store>(make: Make<S>) {
         decided: None,
         env: None,
         stdin: None,
+        pin: None,
     };
     let ev = Event {
         seq: 1,

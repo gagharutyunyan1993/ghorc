@@ -264,6 +264,8 @@ pub struct Core<S: Store, E: Executor> {
     pub(super) ladder_typed: BTreeMap<String, String>,
     /// Messages of the leads to the owner that the alarm command has not been started on.
     pub(super) outbox: Vec<Value>,
+    /// The program and arguments of the alarm command, set by the server; empty: none.
+    pub(super) alarm_cmd: Vec<String>,
     /// What `set_screen` has set (`limit`, `dialog`).
     pub(super) screen: ScreenSettings,
     /// Panes with a starting session, by pane (`dialog`); a restart forgets them.
@@ -349,6 +351,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             notices: BTreeMap::new(),
             ladder_typed: BTreeMap::new(),
             outbox: Vec::new(),
+            alarm_cmd: Vec::new(),
             screen: screen.unwrap_or_default(),
             expects: BTreeMap::new(),
             crowded: Cell::new(false),

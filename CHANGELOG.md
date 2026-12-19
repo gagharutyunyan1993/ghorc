@@ -6,17 +6,25 @@
 - `ghorc alarm test --project P [--notify]` (command `alarm_test`): one test line into the panes of the `lead-*` and
   `talk-*` sessions of the project, by the rules of an alert line; no alert is recorded.
 - `orders approve` answers with `allowed`: each command, the full path and SHA-256 of its program, and a warning when
-  the program or a file it is given can be changed without administrator rights.
+  the program or a file it is given can be changed without administrator rights, or when the program runs settings and
+  scripts from the project folder (`claude`, `git`, `node`, `npm`, ...).
+- `orders --project P` answers with `list_hash`; `orders approve P --expect <hash>` refuses when the file gives another.
+- `alarm test` says why it reached no session (`reason`), and `notify` is `sent`, `not_configured`, `failed` or `off`.
 
 ### Changed
 - An approval is per command, not of the whole `orders` array: a command that differs waits alone. Old approvals are
   dropped at the first start, with `orders_changed`: run `ghorc orders approve P` again.
 - `reactions.review_cmd` needs `ghorc orders approve P` too; without it no review runs and `orders_changed` says so.
+- A run starts only an `.exe` (`batch_file` for anything else, not only `.cmd` and `.bat`), judged by the name the file
+  system gives the file.
 
 ### Security
 - The service runs only listed commands out of a project's files: `argv` word for word, the program by its full path
-  taken at approval (not looked up in `PATH`), its file checked before each start. A branch that starts with `-` or a
-  `sha` that is not hex starts no review.
+  taken at approval (not looked up in `PATH`). Its file is hashed where the process is created, held against writes
+  until then, and matched with the image of the new process. A branch that starts with `-` or a `sha` that is not hex
+  starts no review. The list does not cover what a program reads and runs by itself (project config, script files, DLLs
+  in the project root, `PATH` of the child).
+- A worker session and a subagent may not run `alarm test`.
 
 ## 2.1.0 - 2026-12-19
 

@@ -14,7 +14,8 @@ use crate::proto::{
 use crate::transport;
 
 /// Flags that fill one field of `args`: (flag, field, is a number).
-const FIELD_FLAGS: [(&str, &str, bool); 24] = [
+const FIELD_FLAGS: [(&str, &str, bool); 25] = [
+    ("--expect", "expect", false),
     ("--project", "project", false),
     ("--run-id", "run_id", false),
     ("--after", "after", true),
@@ -47,7 +48,7 @@ const USAGE: &str = "usage: ghorc <cmd> [--json] [--args FILE|-] [--project P] [
 cmd: hello submit get list cancel logs events heartbeat drain status session hold unhold limits set_limits \
 set_screen expect report reports wake_done fact clear orders alarm\n\
 let go of what holds the service: clear [--limit [--screen]] [--probe] [--storm TITLE-OR-KEY] (the lead or the owner)\n\
-orders of projects: orders [--project P] | order run PROJECT NAME | orders approve PROJECT (the \
+orders of projects: orders [--project P] | order run PROJECT NAME | orders approve PROJECT [--expect HASH] (the \
 lead or the owner's console)\n\
 a test line into the panes of the lead: alarm test --project P [--notify] (the lead or the \
 owner's console)\n\

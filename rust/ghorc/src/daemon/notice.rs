@@ -18,6 +18,7 @@ use super::nudge::{
 };
 use super::store::*;
 use crate::proto::*;
+use crate::run;
 
 /// Passes a line may fail to go before it is given up.
 const TRIES: u32 = 10;
@@ -278,7 +279,22 @@ impl<S: Store, E: Executor> Core<S, E> {
                 pane: pane.to_string(),
             });
         }
-        if a.notify {
+        let reason = (blocked.is_none() && told.is_empty()).then(|| {
+            "no lead-* or talk-* session of the project has a pane the service knows".to_string()
+        });
+        let notify = match self.alarm_cmd.first() {
+            _ if !a.notify => "off",
+            None => "not_configured",
+            Some(program) => {
+                let daemon: Vec<(String, String)> = std::env::vars().collect();
+                let env = run::build_env(None, "ghorc", "alarm", &daemon);
+                match run::resolve_program(program, &env) {
+                    Ok(_) => "sent",
+                    Err(_) => "failed",
+                }
+            }
+        };
+        if notify == "sent" {
             self.outbox.push(
                 json!({"kind": TEST, "project": a.project, "message": TEST_LINE,
                                     "since": rfc3339(now), "count": 1}),
@@ -288,7 +304,8 @@ impl<S: Store, E: Executor> Core<S, E> {
             line: TEST_LINE.to_string(),
             sessions: told,
             blocked: blocked.map(str::to_string),
-            notify: a.notify,
+            reason,
+            notify: notify.to_string(),
         })
     }
 }
@@ -962,7 +979,16 @@ mod tests {
         let waiting = c.queue_notices(now_ms(), HOUR, &mut Vec::new()).unwrap();
         assert_eq!(waiting.len(), 2);
         drop(c);
-        ask(&core, test_of("vids", true));
+        let said = ask(&core, test_of("vids", true));
+        assert_eq!(said["notify"], "not_configured");
+        assert!(core.lock().unwrap().outbox.is_empty());
+        let program = std::env::current_exe().unwrap().display().to_string();
+        core.lock().unwrap().alarm_cmd = vec![program + ".gone"];
+        assert_eq!(ask(&core, test_of("vids", true))["notify"], "failed");
+        core.lock().unwrap().alarm_cmd =
+            vec![std::env::current_exe().unwrap().display().to_string()];
+        assert_eq!(ask(&core, test_of("vids", false))["notify"], "off");
+        assert_eq!(ask(&core, test_of("vids", true))["notify"], "sent");
         assert_eq!(core.lock().unwrap().outbox[0]["message"], TEST_LINE);
     }
 
@@ -985,6 +1011,14 @@ mod tests {
                 assert_eq!(fake.typed()[0], want);
             }
         }
+    }
+
+    #[test]
+    fn with_no_session_of_a_lead_the_answer_says_why() {
+        let core = core(&[session("s4", "a1-implementer", "vids", Some("p4"))]);
+        let said = ask(&core, test_of("vids", false));
+        assert_eq!(said["sessions"], json!([]));
+        assert!(said["reason"].as_str().is_some(), "{said}");
     }
 
     #[test]

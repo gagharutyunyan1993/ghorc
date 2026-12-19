@@ -20,6 +20,7 @@ use super::limit::utc_offset_ms;
 use super::store::*;
 use crate::hook::{config, paths};
 use crate::proto::*;
+use crate::run::NOT_LISTED;
 
 /// The first part of the key of a run of an order; their events wake no order.
 pub(super) const KEY: &str = "order:";
@@ -89,6 +90,16 @@ struct Loaded {
     review: Option<Vec<String>>,
     /// A file was there and was read.
     read: bool,
+}
+
+/// What `orders_approve` would record of a file read from `root`, as one hash: `orders` shows
+/// it and `orders approve --expect` holds the approval to it.
+fn list_hash(root: &str, orders: &[Order], review: Option<&[String]>) -> Result<String> {
+    let orders: Vec<Value> = (orders.iter())
+        .map(|o| serde_json::json!([o.name, o.cmd, o.trigger_text(), o.cooldown_s, o.timeout_s]))
+        .collect();
+    let all = serde_json::json!({ "root": root, "orders": orders, "review_cmd": review });
+    allow::sha256(all.to_string().as_bytes())
 }
 
 /// What the core remembers between rounds; a restart forgets it.
@@ -262,6 +273,11 @@ fn judge(outcome: &Outcome) -> (&'static str, Option<bool>) {
         Outcome::Cancelled { .. } => ("cancelled", None),
         Outcome::Interrupted { .. } => ("interrupted", None),
     }
+}
+
+/// A listed program that was another file at its start (`run::NOT_LISTED`).
+pub(super) fn not_listed(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::StartFailed { message, .. } if message == NOT_LISTED)
 }
 
 /// The project an event is of, when the event wakes an order `on` it: an event of a run of an
@@ -454,6 +470,11 @@ impl<S: Store, E: Executor> Core<S, E> {
             };
             match self.store.run(&row.project, &id)? {
                 Some(run) if run.rec.state != RunState::Finished => continue,
+                // The program was swapped before the start: not a failure of the order.
+                Some(run) if run.rec.outcome.as_ref().is_some_and(not_listed) => {
+                    self.mark_differs(&row.project, &format!("order {}", row.name))?;
+                    row.last_result = Some("start_failed".into());
+                }
                 run => {
                     if let Some(outcome) = run.and_then(|r| r.rec.outcome) {
                         let (word, good) = judge(&outcome);
@@ -808,7 +829,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             uses: Vec::new(),
         };
         let raw = serde_json::to_value(&req)?;
-        let refused = match self.submit(now, req, &raw) {
+        let refused = match self.submit_pinned(now, req, &raw, Some(allowed.sha256)) {
             Ok(_) => return Ok(Ok(id)),
             Err(e) => e,
         };
@@ -869,6 +890,17 @@ impl<S: Store, E: Executor> Core<S, E> {
             .filter(|l| l.read)
             .ok_or_else(none)?;
         let root = loaded.root.display().to_string();
+        if let Some(expect) = &a.expect {
+            let now_is = list_hash(&root, &loaded.orders, loaded.review.as_deref())?;
+            if !expect.eq_ignore_ascii_case(&now_is) {
+                let why = format!(
+                    "the orders of {0} are not those of --expect (their list_hash is {now_is}): \
+                     read the file, then ghorc orders --project {0}",
+                    a.project
+                );
+                return Err(ErrorBody::new(ErrorCode::Conflict, why));
+            }
+        }
         let entry = |kind: String, argv: &[String]| AllowedRow {
             project: a.project.clone(),
             kind,
@@ -927,6 +959,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             orders,
             truncated: cut.then_some(true),
             allowed: Some(allowed),
+            list_hash: None,
         })
     }
 
@@ -978,10 +1011,21 @@ impl<S: Store, E: Executor> Core<S, E> {
     pub(super) fn orders_cmd(&mut self, now: u64, a: OrdersArgs) -> Reply<Value> {
         self.load_orders(now)?;
         let (orders, cut) = self.order_infos(now, a.project.as_deref())?;
+        // Of the file as it is now, not as the last round saw it.
+        let loaded = a.project.as_ref().and_then(|p| self.orders.loaded.get(p));
+        let file = loaded.map(|l| (&l.root, l.root.join(".claude").join("ghorc.json")));
+        let hash = match file.and_then(|(root, f)| Some((root, parse_file(&f).ok()?))) {
+            Some((root, (orders, _, review))) => {
+                let root = root.display().to_string();
+                Some(list_hash(&root, &orders, review.as_deref())?)
+            }
+            None => None,
+        };
         to_value(&OrdersResult {
             orders,
             truncated: cut.then_some(true),
             allowed: None,
+            list_hash: hash,
         })
     }
 }

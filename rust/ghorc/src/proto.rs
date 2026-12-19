@@ -732,7 +732,7 @@ pub enum Outcome {
 pub enum StartFailure {
     /// `cmd[0]` is neither an existing absolute path nor found on the run's `PATH`.
     ProgramNotFound,
-    /// `cmd[0]` is a `.cmd` or `.bat` file; call `cmd.exe /c` explicitly.
+    /// `cmd[0]` is not an `.exe` file; for a `.cmd` or `.bat` call `cmd.exe /c` explicitly.
     BatchFile,
     /// `cwd` does not exist or is not a directory.
     CwdNotFound,
@@ -1620,6 +1620,9 @@ pub struct AllowedInfo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OrdersApproveArgs {
     pub project: String,
+    /// The `list_hash` of `orders`: refused (`conflict`) when the file gives another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1636,6 +1639,9 @@ pub struct OrdersResult {
     /// The answer of `orders_approve` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed: Option<Vec<AllowedInfo>>,
+    /// Of `orders` with a `project`: SHA-256 of what an approval of its file would record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1676,8 +1682,12 @@ pub struct AlarmTestResult {
     /// Why no line is typed at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked: Option<String>,
-    /// The alarm command was asked for.
-    pub notify: bool,
+    /// Why `sessions` is empty when the line is not blocked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The alarm command: `sent` (handed to it), `not_configured`, `failed` (its program is
+    /// not found), `off` (no `notify`).
+    pub notify: String,
 }
 
 // ---------------------------------------------------------------- fact, fact_show

@@ -4,20 +4,19 @@
 //! list, never what the file or the `PATH` says at the moment of the start.
 
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
 };
-use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, GetAce, OWNER_SECURITY_INFORMATION,
     PSECURITY_DESCRIPTOR, PSID,
 };
 
 use super::store::{AllowedRow, Result, StoreError};
-use crate::run::{build_env, resolve_program};
+use crate::proto::StartFailure;
+use crate::run::{self, build_env, resolve_program};
 
 /// The kind of the entry of `review_cmd`; an order has `order:<name>`.
 pub(super) const REVIEW: &str = "review";
@@ -28,30 +27,12 @@ pub(super) fn order_kind(name: &str) -> String {
 
 /// SHA-256 in hex.
 pub(super) fn sha256(data: &[u8]) -> Result<String> {
-    let mut out = [0u8; 32];
-    // SAFETY: both buffers live for the call and are given with their own lengths.
-    let status = unsafe {
-        BCryptHash(
-            BCRYPT_SHA256_ALG_HANDLE,
-            std::ptr::null(),
-            0,
-            data.as_ptr(),
-            u32::try_from(data.len()).map_err(|_| StoreError("too large to hash".into()))?,
-            out.as_mut_ptr(),
-            out.len() as u32,
-        )
-    };
-    if status != 0 {
-        return Err(StoreError(format!("BCryptHash failed: {status:#x}")));
-    }
-    Ok(out.iter().map(|b| format!("{b:02x}")).collect())
+    run::sha256(data).map_err(|e| StoreError(e.to_string()))
 }
 
-/// Length and time of the last write (ns since 1970); `None`: no such file.
-fn mark(path: &Path) -> Option<(u64, u64)> {
-    let m = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
-    let at = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-    Some((m.len(), u64::try_from(at.as_nanos()).unwrap_or(u64::MAX)))
+/// SHA-256 of the file at `path`, read in pieces.
+fn sha256_of(path: &Path) -> std::io::Result<String> {
+    run::sha256(std::fs::File::open(path)?)
 }
 
 /// The file of `program` as it is now: the full path resolved as a run resolves `cmd[0]`, but
@@ -63,30 +44,24 @@ pub(super) fn resolve(program: &str, path: Option<&str>) -> std::result::Result<
         daemon.push(("PATH".into(), path.to_string()));
     }
     let env = build_env(None, "ghorc", "approve", &daemon);
-    resolve_program(program, &env).map_err(|e| format!("{program}: {e:?}"))
+    resolve_program(program, &env).map_err(|e| match e {
+        StartFailure::BatchFile => format!("{program}: not an .exe file"),
+        e => format!("{program}: {e:?}"),
+    })
 }
 
-/// Writes the path, the hash, the length and the time of the program into `row`.
+/// Writes the path and the hash of the program into `row`.
 pub(super) fn pin(row: &mut AllowedRow, program: &Path) -> std::result::Result<(), String> {
     let text = program.display().to_string();
-    let (len, mtime_ns) = mark(program).ok_or_else(|| format!("{text}: not a file"))?;
-    let data = std::fs::read(program).map_err(|e| format!("{text}: {e}"))?;
-    row.sha256 = sha256(&data).map_err(|e| e.0)?;
-    (row.program, row.len, row.mtime_ns) = (text, len, mtime_ns);
+    row.sha256 = sha256_of(program).map_err(|e| format!("{text}: {e}"))?;
+    row.program = text;
     Ok(())
 }
 
-/// Whether the program of `row` is the file that was listed. The same length and time of the last
-/// write are taken as the same file; else it is hashed.
+/// Whether the program of `row` is still the file that was listed: hashed every time. This is
+/// the early look; the start itself checks again with the file held (`run::start_pinned`).
 pub(super) fn unchanged(row: &AllowedRow) -> bool {
-    let program = Path::new(&row.program);
-    let Some(now) = mark(program) else {
-        return false;
-    };
-    now == (row.len, row.mtime_ns)
-        || (std::fs::read(program).ok())
-            .and_then(|data| sha256(&data).ok())
-            .is_some_and(|hash| hash == row.sha256)
+    sha256_of(Path::new(&row.program)).is_ok_and(|hash| hash == row.sha256)
 }
 
 /// Rights that let the holder change a file, or add to and take from a folder.
@@ -195,7 +170,35 @@ pub(super) fn warnings(row: &AllowedRow) -> Vec<String> {
             ));
         }
     }
+    if runs_project_config(Path::new(&row.program)) {
+        out.push(format!(
+            "the program {} runs settings and scripts from the project folder, which a process \
+             without rights can write; the allowed list does not cover them",
+            row.program
+        ));
+    }
     out
+}
+
+/// Whether `program` is one that takes commands from the files of the folder it runs in.
+fn runs_project_config(program: &Path) -> bool {
+    const NAMES: [&str; 13] = [
+        "claude",
+        "git",
+        "node",
+        "npm",
+        "npx",
+        "cargo",
+        "python",
+        "python3",
+        "py",
+        "pwsh",
+        "powershell",
+        "bash",
+        "sh",
+    ];
+    let stem = program.file_stem().map(|s| s.to_string_lossy());
+    stem.is_some_and(|s| NAMES.iter().any(|n| s.eq_ignore_ascii_case(n)))
 }
 
 /// A folder with the programs the tests name, for the `PATH` of an approval.
@@ -232,6 +235,21 @@ mod tests {
     }
 
     #[test]
+    fn a_program_that_runs_the_config_of_a_project_is_named_in_the_warnings() {
+        let said = |program: &str| {
+            let row = AllowedRow {
+                program: program.into(),
+                ..AllowedRow::default()
+            };
+            warnings(&row)
+                .iter()
+                .any(|w| w.contains("allowed list does not cover"))
+        };
+        assert!(said(r"C:\p\git.exe") && said(r"C:\p\Claude.EXE") && said(r"C:\p\python3.exe"));
+        assert!(!said(r"C:\p\gitk.exe") && !said(r"C:\p\sweep.exe"));
+    }
+
+    #[test]
     fn another_content_is_another_program_and_the_same_content_is_the_same() {
         let dir = std::env::temp_dir().join(format!("ghorc-pin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -240,10 +258,12 @@ mod tests {
         let mut row = AllowedRow::default();
         pin(&mut row, &file).unwrap();
         assert!(unchanged(&row));
-        // Written again with the same bytes: another time, the same hash.
-        row.mtime_ns += 1;
-        assert!(unchanged(&row));
-        std::fs::write(&file, b"two!").unwrap();
+        // The same length and the same time of the last write: still another program.
+        let was = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::write(&file, b"two").unwrap();
+        let written = std::fs::File::options().write(true).open(&file).unwrap();
+        written.set_modified(was).unwrap();
+        drop(written);
         assert!(!unchanged(&row));
         std::fs::remove_file(&file).unwrap();
         assert!(!unchanged(&row));

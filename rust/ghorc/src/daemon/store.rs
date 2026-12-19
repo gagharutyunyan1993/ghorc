@@ -185,6 +185,9 @@ pub struct RunRow {
     /// Kept until the run finishes: a queued run may start after a daemon restart.
     pub env: Option<EnvSpec>,
     pub stdin: Option<StdinRef>,
+    /// A run of a listed command: the SHA-256 its program file must still have at the start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
 }
 
 /// What is remembered about a key forever (section 5.3): its fingerprint, and whether it was
@@ -385,8 +388,6 @@ pub struct AllowedRow {
     /// The full path of `argv[0]` at the moment of the approval; it is what is started.
     pub program: String,
     pub sha256: String,
-    pub len: u64,
-    pub mtime_ns: u64,
     /// Orders only: the trigger as `orders` shows it, and the times of the order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<String>,
@@ -827,6 +828,17 @@ pub trait Store: Sized {
         })
     }
 
+    /// Writes on the run the hash its program file must still have at the start.
+    fn set_pin(&mut self, project: &str, run_id: &str, pin: Option<String>) -> Result<()> {
+        self.atomic(|s| match s.run(project, run_id)? {
+            Some(mut row) => {
+                row.pin = pin;
+                s.put_run(&row)
+            }
+            None => Ok(()),
+        })
+    }
+
     /// Takes the key and stores a `queued` run; the answer comes from the same transaction
     /// (`Submit`). The moment a queued run expires is worked out here, from `submitted_at` and
     /// `start_within_s` (at most `START_WITHIN_CAP_S`), and from nowhere else.
@@ -866,6 +878,7 @@ pub trait Store: Sized {
                 decided: None,
                 env,
                 stdin,
+                pin: None,
             };
             s.put_run(&row)?;
             Ok(Submit::Created)

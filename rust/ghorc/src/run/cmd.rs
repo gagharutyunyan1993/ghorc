@@ -1,5 +1,5 @@
 //! What a run executes: the program file and the environment (`docs/v2/protocol.md` 5.1, 5.2).
-//! Pure functions; the checks of `submit` (names, sizes) come before and are not repeated here.
+//! The checks of `submit` (names, sizes) come before and are not repeated here.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -81,8 +81,9 @@ pub fn build_env(
 /// Finds the file `program` (`cmd[0]`) names (section 5.1): an absolute path as is, a bare
 /// name in the `PATH` of the run environment `env` (not the daemon's), `<name>.exe` when the
 /// name has no extension. The result uses backslashes: `CreateProcess` does not take forward
-/// ones in the program path. A `.cmd` or `.bat` file is refused, `CreateProcess` would run it
-/// through `cmd.exe` by its own parsing rules.
+/// ones in the program path. Only an `.exe` is taken (`BatchFile` for anything else), by its
+/// name as written and as the file system names it: `CreateProcess` would run a `.cmd` or
+/// `.bat` through `cmd.exe` by its own parsing rules, `x.cmd.` and `x.cmd::$DATA` too.
 pub fn resolve_program(program: &str, env: &[(String, String)]) -> Result<PathBuf, StartFailure> {
     let program = program.replace('/', "\\");
     let found = if program.contains(['\\', ':']) {
@@ -107,10 +108,7 @@ pub fn resolve_program(program: &str, env: &[(String, String)]) -> Result<PathBu
             .find(|p| p.is_file())
     };
     let path = found.ok_or(StartFailure::ProgramNotFound)?;
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase());
-    if matches!(ext.as_deref(), Some("cmd" | "bat")) {
+    if !super::pin::is_program(&path) {
         return Err(StartFailure::BatchFile);
     }
     Ok(path)
@@ -200,7 +198,9 @@ mod tests {
     fn program_lookup() {
         let dir = std::env::temp_dir().join(format!("ghorc-resolve-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for f in ["tool.exe", "tool.cmd", "data.txt"] {
+        for f in [
+            "tool.exe", "tool.cmd", "x.bat", "x.cmd", "x.exe", "data.txt",
+        ] {
             std::fs::write(dir.join(f), b"").unwrap();
         }
         let d = dir.to_string_lossy().to_string();
@@ -210,7 +210,25 @@ mod tests {
             resolve_program("tool.cmd", &env),
             Err(StartFailure::BatchFile)
         );
-        assert_eq!(resolve_program("data.txt", &env), Ok(dir.join("data.txt")));
+        assert_eq!(resolve_program("x.exe", &env), Ok(dir.join("x.exe")));
+        // Only an `.exe`, and by the name of the file that would be opened.
+        let full = |name: &str| format!("{d}\\{name}");
+        for name in [
+            "data.txt",
+            "x.bat",
+            "x.cmd.",
+            "x.cmd ",
+            "x.exe.",
+            "x.exe::$DATA",
+        ] {
+            assert_eq!(
+                resolve_program(&full(name), &[]),
+                Err(StartFailure::BatchFile),
+                "{name}"
+            );
+        }
+        let upper = full("TOOL.EXE");
+        assert_eq!(resolve_program(&upper, &[]), Ok(PathBuf::from(&upper)));
         assert_eq!(
             resolve_program("nope", &env),
             Err(StartFailure::ProgramNotFound)

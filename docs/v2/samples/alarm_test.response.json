@@ -11,6 +11,6 @@
         "pane": "w1:p2"
       }
     ],
-    "notify": true
+    "notify": "sent"
   }
 }

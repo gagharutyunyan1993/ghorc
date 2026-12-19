@@ -111,6 +111,8 @@ fn p3_new_and_kept_forms() {
         "ghorc config set screen_act 0",
         "ghorc order run vids sweep",
         "ghorc orders approve vids",
+        "ghorc alarm test --project vids",
+        "ghorc.exe --json alarm_test --project vids",
         "ghorc.exe --json orders_approve --project vids",
         "ghorc reports --take",
         "ghorc.exe --json reports --project demo --take",

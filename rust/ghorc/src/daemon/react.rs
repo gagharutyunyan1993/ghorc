@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::check::rfc3339;
 use super::core::{Core, Executor};
 use super::notice::{self, LINE_CHARS, Notice};
-use super::orders;
+use super::orders::{self, not_listed};
 use super::report;
 use super::store::*;
 use crate::hook::{config, paths};
@@ -227,19 +227,38 @@ impl<S: Store, E: Executor> Core<S, E> {
             let mut head = was.clone();
             if let Some(run_id) = head.run_id.clone() {
                 let run = self.store.run(&head.project, &run_id)?;
+                // The program was swapped before the start: no attempt, no storm. The run goes,
+                // so that the same id may start once the command is approved again.
                 if let Some(run) = run.as_ref()
+                    && run.rec.state == RunState::Finished
+                    && run.rec.outcome.as_ref().is_some_and(not_listed)
+                {
+                    let project = head.project.clone();
+                    self.mark_differs(&project, "review_cmd")?;
+                    self.store.atomic(|s| {
+                        s.delete_run(&project, &run_id)?;
+                        s.delete_key(&project, &run_id)
+                    })?;
+                    self.exec.drop_logs(&project, &run_id);
+                    (head.run_id, head.review) = (None, ReviewState::NeedsReview);
+                    head.retry_ms = now + RETRY_MS;
+                } else if let Some(run) = run.as_ref()
                     && matches!(run.rec.outcome, Some(Outcome::StartFailed { .. }))
                 {
                     let (name, at) = (storm_name(&head), run.finished_ms.unwrap_or(now));
                     self.edit_holds(|h| h.storm.hit(&name, &run_id, at))?;
                 }
-                match run.map(|r| (r.rec.state, r.rec.outcome)) {
-                    Some((RunState::Finished, Some(Outcome::Succeeded))) => {
-                        head.run_id = None;
-                        head.result_by_ms = Some(now + REVIEW_RESULT_TIMEOUT_S * 1000);
+                if head.run_id.is_some() {
+                    match run.map(|r| (r.rec.state, r.rec.outcome)) {
+                        Some((RunState::Finished, Some(Outcome::Succeeded))) => {
+                            head.run_id = None;
+                            head.result_by_ms = Some(now + REVIEW_RESULT_TIMEOUT_S * 1000);
+                        }
+                        Some((RunState::Finished, _)) | None => {
+                            self.review_failed(now, &mut head)?
+                        }
+                        Some(_) => {}
                     }
-                    Some((RunState::Finished, _)) | None => self.review_failed(now, &mut head)?,
-                    Some(_) => {}
                 }
             } else if head.review == ReviewState::Running
                 && head.result_by_ms.is_some_and(|by| now >= by)
@@ -346,7 +365,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             uses: vec![USES_CLAUDE.to_string()],
         };
         let raw = serde_json::to_value(&req)?;
-        match self.submit(now, req, &raw) {
+        match self.submit_pinned(now, req, &raw, Some(allowed.sha256)) {
             Ok(_) => (head.run_id, head.review) = (Some(run_id), ReviewState::Running),
             Err(e) => {
                 self.lines.push(format!("{run_id}: {}", e.message));
@@ -660,8 +679,14 @@ pub(super) mod tests {
 
     fn approve<S: Store, E: Executor>(c: &mut Core<S, E>, now: u64) {
         let project = "vids".to_string();
-        c.orders_approve(now, OrdersApproveArgs { project })
-            .unwrap();
+        c.orders_approve(
+            now,
+            OrdersApproveArgs {
+                project,
+                expect: None,
+            },
+        )
+        .unwrap();
     }
 
     fn echo() -> String {
@@ -816,6 +841,40 @@ pub(super) mod tests {
             assert_eq!(runs(&core).len(), 1, "{cfg}");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// The program was swapped before the start: no attempt, no storm, and the same head is
+    /// reviewed once the command is approved again.
+    #[test]
+    fn a_review_whose_program_was_swapped_at_the_start_takes_no_attempt() {
+        let (dir, core) = project("swapped");
+        let fake = pane("working");
+        fact(&core, T0, ci(A, "passed", "unit"));
+        done(&core, T0, "r.md");
+        round(&core, &fake, T0 + 2 * MIN);
+        let first = runs(&core)[0].run_id.clone();
+        let outcome = Outcome::StartFailed {
+            code: StartFailure::CreateFailed,
+            message: crate::run::NOT_LISTED.into(),
+        };
+        (core.lock().unwrap())
+            .finish("vids", &first, T0 + 2 * MIN, outcome)
+            .unwrap();
+        round(&core, &fake, T0 + 3 * MIN);
+        assert!(runs(&core).is_empty(), "the run goes");
+        assert_eq!(head(&core).attempts, 0);
+        assert!(told(&core).is_empty());
+        let said = changed_alerts(&core);
+        assert!(said[0].contains("review_cmd of vids"), "{said:?}");
+        approve(&mut core.lock().unwrap(), T0 + 30 * MIN);
+        round(&core, &fake, T0 + 31 * MIN);
+        let again = runs(&core);
+        assert_eq!(again.len(), 1);
+        assert_eq!(
+            (again[0].run_id.clone(), again[0].state),
+            (first, RunState::Running)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
