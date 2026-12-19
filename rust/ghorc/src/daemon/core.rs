@@ -51,6 +51,9 @@ pub struct CoreOptions {
     /// Machine slots: runs and leases that may hold a slot at the same time.
     pub slots: u32,
     pub heavy_slots: u32,
+    /// Free heavy slots kept for priority 10 and above; never more than `heavy_slots - 1`
+    /// of them count. 0: none.
+    pub heavy_reserve: u32,
     /// Runs of one project in `starting` or `running` at the same time.
     pub project_limit: u32,
     /// Machine ceiling of `limits.memory_mib`; above it `submit` is `invalid_request`.
@@ -89,6 +92,7 @@ impl CoreOptions {
         match name {
             "slots" => self.slots = small,
             "heavy_slots" => self.heavy_slots = small,
+            "heavy_reserve" => self.heavy_reserve = small,
             "project_limit" => self.project_limit = small,
             "min_free_memory_mib" => self.min_free_memory_mib = value,
             "max_processes" => self.max_processes = value,
@@ -111,6 +115,7 @@ impl Default for CoreOptions {
             proto: PROTO,
             slots: 16,
             heavy_slots: HEAVY_SLOTS,
+            heavy_reserve: defaults::HEAVY_RESERVE,
             project_limit: PROJECT_LIMIT,
             memory_ceiling_mib: u64::MAX,
             min_free_memory_mib: MIN_FREE_MEMORY_MIB,
@@ -134,6 +139,7 @@ impl Default for CoreOptions {
 pub(super) fn limit_range(name: &str, slots: u64, memory: u64) -> (u64, u64) {
     match name {
         "slots" => (1, SLOTS_MAX.into()),
+        "heavy_reserve" => (0, u64::from(SLOTS_MAX) - 1),
         "min_free_memory_mib" => (0, memory),
         "max_processes" => (0, 1_000_000),
         "max_spawn_ms" => (0, super::host::PROBE_TIMEOUT.as_millis() as u64),
@@ -287,6 +293,8 @@ pub struct Core<S: Store, E: Executor> {
     pub(super) crowded: Cell<bool>,
     /// The same for the processor and for the pools of the kernel.
     pub(super) busy: Cell<bool>,
+    /// The same processor against `MAX_CPU_URGENT_PERCENT`.
+    pub(super) busy_urgent: Cell<bool>,
     pub(super) swollen: Cell<bool>,
 }
 
@@ -371,6 +379,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             expects: BTreeMap::new(),
             crowded: Cell::new(false),
             busy: Cell::new(false),
+            busy_urgent: Cell::new(false),
             swollen: Cell::new(false),
         };
         // Before the first watch pass (section 4.12).

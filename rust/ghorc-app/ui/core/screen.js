@@ -77,10 +77,10 @@ function memory(run, t) {
 const below = (value, max) => !max || (value ?? 0) < max - Math.floor(max / 20);
 
 /** The wait is only for the quick starts that end it: the last one is quick and the rest is low. */
-function recovering(load) {
+function recovering(load, maxCpu) {
   if (!load?.pressure || !(load.spawn_ms < load.max_spawn_ms)) return false;
   return below(load.processes, load.max_processes)
-    && below(load.cpu_percent, load.max_cpu_percent)
+    && below(load.cpu_percent, maxCpu)
     && below(load.pool_mib, load.max_pool_mib);
 }
 
@@ -88,13 +88,15 @@ function recovering(load) {
 export function waitReason(run, runs, snapshot, t) {
   const { slots, load } = snapshot;
   const holder = slots.heavy.holders[0];
+  // Priority 10 (K2) and above waits for the processor only from the higher limit.
+  const maxCpu = (run.priority >= 10 && load?.max_cpu_urgent_percent) || load?.max_cpu_percent;
   const values = {
     project: run.project,
     count: runs.filter((r) => r.project === run.project && (r.state === 'running' || r.state === 'starting')).length,
     used: slots.used,
     total: slots.total,
     cpu: load?.cpu_percent ?? '?',
-    max_cpu: load?.max_cpu_percent ?? '?',
+    max_cpu: maxCpu ?? '?',
     pool: load?.pool_mib === undefined ? '?' : gb(load.pool_mib, t),
     max_pool: load?.max_pool_mib === undefined ? '?' : gb(load.max_pool_mib, t),
     processes: load?.processes ?? '?',
@@ -105,7 +107,7 @@ export function waitReason(run, runs, snapshot, t) {
   };
   if (run.wait_reason === 'heavy_slot' && !holder) return t['wait.heavy_free'];
   if (run.wait_reason === 'machine_slots') return plural(t, 'wait.machine_slots', slots.used, values);
-  if (run.wait_reason === 'machine_pressure' && recovering(load)) return fill(t['wait.machine_recovering'], values);
+  if (run.wait_reason === 'machine_pressure' && recovering(load, maxCpu)) return fill(t['wait.machine_recovering'], values);
   const template = t[`wait.${run.wait_reason}`];
   return template ? fill(template, values) : null;
 }
@@ -272,13 +274,34 @@ export function select(all, filter, search, t) {
     .filter((g) => filter !== 'all' || !needle || g.rows.length);
 }
 
-function machine(snapshot, since, t) {
+/** The class of a priority (engine-guide §3), in words; a value between two belongs to the lower one. */
+export function classOf(priority, t) {
+  const name = priority >= 30 ? 'K0' : priority >= 20 ? 'K1' : priority >= 10 ? 'K2' : priority >= 0 ? 'K3' : 'K4';
+  return t[`class.${name}`];
+}
+
+/** A waiting lease: its class, how long it waits and, when the wait raised it, what it ranks as. */
+function leaseText(lease, now, t) {
+  const values = {
+    label: lease.label,
+    class: classOf(lease.priority, t),
+    time: span(now - time(lease.requested_at), t),
+    rank: classOf(lease.rank, t),
+  };
+  return fill(t[lease.rank > lease.priority ? 'lease.aged' : 'lease.waiting'], values);
+}
+
+function machine(snapshot, since, now, t) {
   const { slots, daemon, machine: m } = snapshot;
   const heavy = slots.heavy.holders.map((h) => (h.run_id ? `${h.project} · ${h.run_id}` : h.label));
   const items = [
     { id: 'slots', label: t['machine.slots'], short: t['machine.slotsShort'], value: fill(t['machine.running'], { used: slots.used, total: slots.total }) },
     { id: 'heavy', label: t['machine.heavy'], value: heavy.join(', ') || t['machine.noHeavy'] },
   ];
+  const waiting = slots.heavy.waiting ?? [];
+  if (waiting.length) {
+    items.push({ id: 'waiting', label: t['machine.waiting'], value: waiting.map((l) => leaseText(l, now, t)).join('; ') });
+  }
   if (m) {
     items.push(
       { id: 'cpu', label: t['machine.cpu'], value: fill(t['machine.percent'], { value: m.cpu_percent }) },
@@ -516,7 +539,7 @@ export function screen(poll, now, t) {
     at,
   };
   if (!snapshot) return model;
-  model.machine = lost ? lostMachine(answer, t) : machine(snapshot, poll.drainingSince, t);
+  model.machine = lost ? lostMachine(answer, t) : machine(snapshot, poll.drainingSince, at, t);
   model.projects = watched(projects(snapshot, runs, seen, at, t), snapshot, t);
   if (lost) {
     model.projects = (snapshot.engines ?? []).map((e) => ({

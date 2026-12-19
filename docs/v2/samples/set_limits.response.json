@@ -4,6 +4,14 @@
   "ok": true,
   "result": {
     "limits": {
+      "flow": {
+        "value": 1,
+        "source": "default"
+      },
+      "heavy_reserve": {
+        "value": 1,
+        "source": "default"
+      },
       "heavy_slots": {
         "value": 1,
         "source": "default"

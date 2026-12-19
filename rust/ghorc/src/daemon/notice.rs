@@ -663,6 +663,7 @@ mod tests {
             run_id: "r".into(),
             order: 1,
             priority: 0,
+            submitted_ms: 0,
             slot: SlotClass::Normal,
             wait_reason,
             memory_mib: 1,

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::alarm::Alarm;
 use super::check::rfc3339;
 use super::core::*;
-use super::core_sched::{MAX_CPU_PERCENT, MAX_POOL_MIB};
+use super::core_sched::{AGING_MS, MAX_CPU_PERCENT, MAX_CPU_URGENT_PERCENT, MAX_POOL_MIB, aged};
 use super::core_watch::{PRESSURE_ALARM_S, RECOVER_ALARM_S};
 use super::store::*;
 use super::store_memory::MemoryStore;
@@ -885,6 +885,7 @@ fn restart_sweeps_leases<S: Store>(make: Make<S>) {
                     label: "w".into(),
                     pid,
                     pid_created_at: created,
+                    priority: 0,
                     state: LeaseState::Held,
                     wait_reason: None,
                     requested_at: rfc3339(0),
@@ -1555,6 +1556,9 @@ fn a_refused_write_changes_nothing<S: Store>(make: Make<S>) {
         (0, "flag".to_string())
     );
     assert_eq!(before["result"]["memory_total_mib"], 1000);
+    assert_eq!(limit(&before, "flow"), (1, "default".to_string()));
+    let listed = before["result"]["limits"].as_object().unwrap().len();
+    assert_eq!(listed, LIMITS.len(), "{before}");
     assert_eq!(before["result"].get("warning"), None);
     for (args, field) in [
         (json!({"slots": 0}), "slots"),
@@ -1569,6 +1573,7 @@ fn a_refused_write_changes_nothing<S: Store>(make: Make<S>) {
         (json!({"min_free_memory_mib": 1}), "min_free_memory_mib"),
         (json!({"slots": 8, "slotz": 1}), "args"),
         (json!({"slots": -1}), "args"),
+        (json!({"flow": 2}), "flow"),
     ] {
         let r = call(&mut c, 1, "set_limits", args.clone());
         assert_eq!(r["error"]["code"], "invalid_request", "{args}: {r}");
@@ -1979,6 +1984,343 @@ fn a_count_at_the_limit_holds_until_five_percent_below<S: Store>(make: Make<S>) 
     assert!(!pressed(&mut c, 73_000));
 }
 
+// ---------------------------------------------------------------- priority classes
+
+/// `hold_args` with a priority, for a wrapper that lives.
+fn ranked(machine: &Machine, key: &str, pid: u32, priority: i32) -> Value {
+    machine.alive.lock().unwrap().insert(pid, 5000);
+    let mut args = hold_args(key, pid, 5000);
+    args["priority"] = json!(priority);
+    args
+}
+
+fn lease_of<S: Store>(c: &Core<S, Quiet>, key: &str) -> Lease {
+    c.store.lease(key).unwrap().expect("lease exists").lease
+}
+
+fn heavy_run(id: &str, priority: i32) -> Value {
+    let mut args = run_args("p", id);
+    args["slot"] = json!("heavy");
+    args["priority"] = json!(priority);
+    args
+}
+
+fn two_heavy() -> CoreOptions {
+    CoreOptions {
+        heavy_slots: 2,
+        ..opts(8)
+    }
+}
+
+#[test]
+fn a_wait_raises_the_rank_by_classes_up_to_k1() {
+    let min = 60_000;
+    assert_eq!(aged(priority::K3, AGING_MS - 1), priority::K3);
+    assert_eq!(aged(priority::K3, 50 * min), priority::K2);
+    assert_eq!(aged(priority::K4, AGING_MS), priority::K3);
+    assert_eq!(aged(priority::K4, 180 * min), priority::K1);
+    assert_eq!(aged(priority::K2, AGING_MS), priority::K1);
+    // Never above K1 by waiting, never below what was asked.
+    assert_eq!(aged(priority::K1, 600 * min), priority::K1);
+    assert_eq!(aged(priority::K0, 600 * min), priority::K0);
+    assert_eq!(aged(25, 600 * min), 25);
+    assert_eq!(aged(i32::MIN, 0), i32::MIN);
+    assert_eq!(aged(i32::MIN, u64::MAX), priority::K1);
+    assert_eq!(aged(i32::MAX, u64::MAX), i32::MAX);
+}
+
+/// Pre-mortem: K4 asked first, K2 later, one heavy slot free of two with a reserve of one.
+fn the_reserved_heavy_slot_goes_to_k2_past_an_earlier_k4<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    let mut c = boot(make(), &machine, two_heavy(), T0);
+    call(&mut c, 0, "submit", heavy_run("going", 0));
+    assert_eq!(c.exec.started, ["going"]);
+    let k4 = call(&mut c, 1, "hold", ranked(&machine, "k4", 11, priority::K4));
+    assert_eq!(k4["result"]["lease"]["state"], "waiting", "{k4}");
+    assert_eq!(
+        k4["result"]["lease"]["wait_reason"], "heavy_reserved",
+        "{k4}"
+    );
+    // A run of work (K3) does not take it either.
+    call(&mut c, 2, "submit", heavy_run("work", 0));
+    let waits = state_of(&c, "p", "work").wait_reason;
+    assert_eq!(waits, Some(WaitReason::HeavyReserved));
+    let k2 = call(&mut c, 3, "hold", ranked(&machine, "k2", 12, priority::K2));
+    assert_eq!(k2["result"]["lease"]["state"], "held", "{k2}");
+    assert_eq!(lease_of(&c, "k4").wait_reason, Some(WaitReason::HeavySlot));
+    let status = call(&mut c, 4, "status", json!({}));
+    let waiting = &status["result"]["slots"]["heavy"]["waiting"];
+    assert_eq!(waiting.as_array().map(Vec::len), Some(1), "{status}");
+    assert_eq!(waiting[0]["key"], "k4");
+    assert_eq!(
+        (&waiting[0]["priority"], &waiting[0]["priority_class"]),
+        (&json!(-10), &json!("K4"))
+    );
+    call(&mut c, 5, "unhold", json!({"key": "k2"}));
+    assert_eq!(
+        lease_of(&c, "k4").wait_reason,
+        Some(WaitReason::HeavyReserved)
+    );
+    // Both slots free: background takes one, the other stays kept.
+    c.finish("p", "going", T0 + 6000, Outcome::Succeeded)
+        .unwrap();
+    assert_eq!(c.exec.started, ["going", "work"]);
+    assert_eq!(lease_of(&c, "k4").state, LeaseState::Waiting);
+    c.finish("p", "work", T0 + 7000, Outcome::Succeeded)
+        .unwrap();
+    assert_eq!(lease_of(&c, "k4").state, LeaseState::Held);
+}
+
+/// Pre-mortem: at 80 % with one run going K2 starts and K3 waits; at 90 % both wait.
+fn a_busy_processor_holds_work_from_70_and_k2_from_85<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    let cpu = |percent: u64| {
+        *machine.load.lock().unwrap() = Some(Load {
+            cpu_percent: Some(percent),
+            ..Load::default()
+        });
+    };
+    let run = |id: &str, priority: i32| {
+        let mut args = run_args("p", id);
+        args["priority"] = json!(priority);
+        args
+    };
+    cpu(10);
+    let mut c = boot(make(), &machine, opts(8), T0);
+    call(&mut c, 0, "submit", run("going", 0));
+    cpu(80);
+    call(&mut c, 1, "submit", run("work", 0));
+    call(&mut c, 2, "submit", run("check", priority::K2));
+    assert_eq!(c.exec.started, ["going", "check"]);
+    let waits = state_of(&c, "p", "work").wait_reason;
+    assert_eq!(waits, Some(WaitReason::MachinePressure));
+    cpu(90);
+    call(&mut c, 3, "submit", run("check2", priority::K2));
+    let waits = state_of(&c, "p", "check2").wait_reason;
+    assert_eq!(waits, Some(WaitReason::MachinePressure));
+    // The same band as at 70 %: held down to 5 % below the limit.
+    cpu(MAX_CPU_URGENT_PERCENT - MAX_CPU_URGENT_PERCENT / 20);
+    c.tick(T0 + 4000).unwrap();
+    assert_eq!(c.exec.started, ["going", "check"]);
+    cpu(80);
+    c.tick(T0 + 5000).unwrap();
+    assert_eq!(c.exec.started, ["going", "check", "check2"]);
+    assert_eq!(state_of(&c, "p", "work").state, RunState::Queued);
+}
+
+/// A `submit` priority outside the classes is clamped, not refused: 500 is stored and gated as
+/// 30, -500 as -10.
+fn a_submit_priority_is_clamped_to_the_classes<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    let cpu = |percent: u64| {
+        *machine.load.lock().unwrap() = Some(Load {
+            cpu_percent: Some(percent),
+            ..Load::default()
+        });
+    };
+    let run = |id: &str, priority: i32| {
+        let mut args = run_args("p", id);
+        args["priority"] = json!(priority);
+        args
+    };
+    cpu(10);
+    let mut c = boot(make(), &machine, opts(8), T0);
+    call(&mut c, 0, "submit", run("going", 0));
+    cpu(80);
+    for (id, asked) in [("over", 500), ("top", priority::K0), ("under", -500)] {
+        let r = call(&mut c, 1, "submit", run(id, asked));
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    assert_eq!(state_of(&c, "p", "over").priority, priority::K0);
+    assert_eq!(state_of(&c, "p", "under").priority, priority::K4);
+    assert_eq!(c.exec.started, ["going", "over", "top"]);
+    let status = call(&mut c, 2, "status", json!({}));
+    let load = &status["result"]["load"];
+    assert_eq!(
+        (&load["max_cpu_percent"], &load["max_cpu_urgent_percent"]),
+        (&json!(MAX_CPU_PERCENT), &json!(MAX_CPU_URGENT_PERCENT)),
+        "{status}"
+    );
+    cpu(90);
+    for (id, asked) in [("over2", 500), ("top2", priority::K0)] {
+        call(&mut c, 3, "submit", run(id, asked));
+        let waits = state_of(&c, "p", id).wait_reason;
+        assert_eq!(waits, Some(WaitReason::MachinePressure), "{id}");
+    }
+}
+
+/// Background never starts on a busy processor, also when nothing of the service runs.
+fn background_waits_for_a_quiet_processor<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    let cpu = |percent: u64| {
+        *machine.load.lock().unwrap() = Some(Load {
+            cpu_percent: Some(percent),
+            ..Load::default()
+        });
+    };
+    cpu(MAX_CPU_PERCENT);
+    let mut c = boot(make(), &machine, opts(8), T0);
+    let k4 = call(&mut c, 0, "hold", ranked(&machine, "k4", 11, priority::K4));
+    assert_eq!(
+        k4["result"]["lease"]["wait_reason"], "machine_pressure",
+        "{k4}"
+    );
+    let work = call(
+        &mut c,
+        1,
+        "hold",
+        ranked(&machine, "work", 12, priority::K3),
+    );
+    assert_eq!(work["result"]["lease"]["state"], "held", "{work}");
+    call(&mut c, 2, "unhold", json!({"key": "work"}));
+    assert_eq!(lease_of(&c, "k4").state, LeaseState::Waiting);
+    cpu(MAX_CPU_PERCENT - MAX_CPU_PERCENT / 20 - 1);
+    c.tick(T0 + 3000).unwrap();
+    assert_eq!(lease_of(&c, "k4").state, LeaseState::Held);
+}
+
+/// Pre-mortem: K3 after 50 min ranks as K2, so it and a fresh K2 go by arrival; K4 after 3 h
+/// ranks K1, above a fresh K2 and below a fresh K0.
+fn a_long_wait_changes_the_order_only<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    let mut c = boot(make(), &machine, opts(8), T0);
+    call(
+        &mut c,
+        0,
+        "hold",
+        ranked(&machine, "first", 10, priority::K3),
+    );
+    call(
+        &mut c,
+        0,
+        "hold",
+        ranked(&machine, "work", 11, priority::K3),
+    );
+    call(
+        &mut c,
+        3000,
+        "hold",
+        ranked(&machine, "k2", 12, priority::K2),
+    );
+    let status = call(&mut c, 3000, "status", json!({}));
+    let work = status["result"]["slots"]["heavy"]["waiting"][0].clone();
+    assert_eq!(work["key"], "work", "{status}");
+    assert_eq!(
+        (&work["priority"], &work["rank"], &work["rank_class"]),
+        (&json!(0), &json!(10), &json!("K2"))
+    );
+    call(&mut c, 3001, "unhold", json!({"key": "first"}));
+    assert_eq!(lease_of(&c, "work").state, LeaseState::Held);
+    assert_eq!(lease_of(&c, "work").priority, priority::K3);
+    assert_eq!(lease_of(&c, "k2").state, LeaseState::Waiting);
+
+    let machine = Machine::default();
+    let mut c = boot(make(), &machine, opts(8), T0);
+    call(
+        &mut c,
+        0,
+        "hold",
+        ranked(&machine, "first", 10, priority::K3),
+    );
+    call(&mut c, 0, "hold", ranked(&machine, "old", 11, priority::K4));
+    let later = 3 * 3600;
+    call(
+        &mut c,
+        later,
+        "hold",
+        ranked(&machine, "k2", 12, priority::K2),
+    );
+    call(
+        &mut c,
+        later,
+        "hold",
+        ranked(&machine, "k0", 13, priority::K0),
+    );
+    call(&mut c, later, "unhold", json!({"key": "first"}));
+    assert_eq!(lease_of(&c, "k0").state, LeaseState::Held);
+    assert_eq!(lease_of(&c, "old").state, LeaseState::Waiting);
+    call(&mut c, later + 1, "unhold", json!({"key": "k0"}));
+    assert_eq!(lease_of(&c, "old").state, LeaseState::Held);
+    assert_eq!(lease_of(&c, "old").priority, priority::K4);
+}
+
+/// Runs age like leases, and an aged item takes the reserved heavy slot.
+fn an_aged_run_goes_first_and_may_take_the_reserve<S: Store>(make: Make<S>) {
+    let mut c = boot(make(), &Machine::default(), opts(8), T0);
+    call(&mut c, 0, "submit", heavy_run("going", 0));
+    call(&mut c, 0, "submit", heavy_run("work", 0));
+    call(&mut c, 3000, "submit", heavy_run("check", priority::K2));
+    c.finish("p", "going", T0 + 3_001_000, Outcome::Succeeded)
+        .unwrap();
+    assert_eq!(c.exec.started, ["going", "work"]);
+    assert_eq!(state_of(&c, "p", "work").priority, priority::K3);
+
+    let mut c = boot(make(), &Machine::default(), two_heavy(), T0);
+    call(&mut c, 0, "submit", heavy_run("going", 0));
+    call(&mut c, 0, "submit", heavy_run("work", 0));
+    c.tick(T0 + AGING_MS - 1000).unwrap();
+    let waits = state_of(&c, "p", "work").wait_reason;
+    assert_eq!(waits, Some(WaitReason::HeavyReserved));
+    c.tick(T0 + AGING_MS).unwrap();
+    assert_eq!(c.exec.started, ["going", "work"]);
+}
+
+/// Pre-mortem: `hold` without `priority` is priority 0, and with `heavy_reserve` 0 (or one
+/// heavy slot) it takes the last heavy slot as before.
+fn a_hold_without_priority_behaves_as_before<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    machine.alive.lock().unwrap().insert(11, 5000);
+    let off = CoreOptions {
+        heavy_reserve: 0,
+        ..two_heavy()
+    };
+    for o in [off, opts(8)] {
+        let two = o.heavy_slots == 2;
+        let mut c = boot(make(), &machine, o, T0);
+        if two {
+            call(&mut c, 0, "submit", heavy_run("going", 0));
+        }
+        let old = call(&mut c, 1, "hold", hold_args("old", 11, 5000));
+        assert_eq!(old["result"]["lease"]["state"], "held", "{old}");
+        assert_eq!(old["result"]["lease"].get("priority"), None, "{old}");
+        // The same without a priority and with 0 is one holder.
+        let mut zero = hold_args("old", 11, 5000);
+        zero["priority"] = json!(0);
+        assert_eq!(call(&mut c, 2, "hold", zero)["ok"], true);
+        let mut other = hold_args("old", 11, 5000);
+        other["priority"] = json!(10);
+        let r = call(&mut c, 3, "hold", other);
+        assert_eq!(r["error"]["code"], "conflict", "{r}");
+    }
+}
+
+fn priority_and_reserve_are_bounded<S: Store>(make: Make<S>) {
+    let machine = Machine::default();
+    let mut c = boot(make(), &machine, opts(8), T0);
+    for bad in [priority::K0 + 1, priority::K4 - 1] {
+        let r = call(&mut c, 0, "hold", ranked(&machine, "w", 11, bad));
+        assert_eq!(r["error"]["details"]["field"], "priority", "{r}");
+    }
+    let r = call(&mut c, 1, "set_limits", json!({"heavy_reserve": 1}));
+    assert_eq!(r["error"]["details"]["field"], "heavy_reserve", "{r}");
+    let r = call(
+        &mut c,
+        2,
+        "set_limits",
+        json!({"heavy_slots": 4, "heavy_reserve": 3}),
+    );
+    assert_eq!(r["result"]["limits"]["heavy_reserve"]["value"], 3, "{r}");
+    // Fewer heavy slots with the reserve kept: it counts up to `heavy_slots - 1`.
+    let r = call(&mut c, 3, "set_limits", json!({"heavy_slots": 2}));
+    assert_eq!(r["ok"], true, "{r}");
+    call(&mut c, 4, "submit", heavy_run("a", 0));
+    call(&mut c, 5, "submit", heavy_run("b", 0));
+    assert_eq!(c.exec.started, ["a"]);
+    let off = call(&mut c, 6, "set_limits", json!({"heavy_reserve": 0}));
+    assert_eq!(off["ok"], true, "{off}");
+    assert_eq!(c.exec.started, ["a", "b"]);
+}
+
 macro_rules! both {
     ($($name:ident),* $(,)?) => {
         mod memory {
@@ -2038,6 +2380,14 @@ both!(
     a_slow_start_that_still_counts_holds,
     a_busy_processor_or_full_pools_hold,
     a_busy_machine_lets_one_of_its_own_start,
+    the_reserved_heavy_slot_goes_to_k2_past_an_earlier_k4,
+    a_busy_processor_holds_work_from_70_and_k2_from_85,
+    a_submit_priority_is_clamped_to_the_classes,
+    background_waits_for_a_quiet_processor,
+    a_long_wait_changes_the_order_only,
+    an_aged_run_goes_first_and_may_take_the_reserve,
+    a_hold_without_priority_behaves_as_before,
+    priority_and_reserve_are_bounded,
     only_a_machine_that_is_slow_now_rings,
     a_wait_that_does_not_end_rings,
     a_wait_that_ends_in_time_is_quiet,
