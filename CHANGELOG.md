@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.2.0 - 2026-12-19
 
 ### Added
 - `ghorc install --migrate-from OLD_HOME` copies the database (after a checkpoint), `runs\` and the logs of the state
