@@ -64,7 +64,7 @@
         ]
       },
       {
-        "matcher": "mcp__.*(retry_pipeline|retry_job|play_job|rerun|retry).*",
+        "matcher": "mcp__.*(retry_pipeline|retry_job|play_job|play_pipeline_job|rerun|retry).*",
         "hooks": [
           { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/ci-retry-guard.cjs\"", "timeout": 20 }
         ]

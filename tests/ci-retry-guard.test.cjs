@@ -161,7 +161,7 @@ test('hooks.json registers ci-retry-guard on Bash|PowerShell and the MCP retry m
   const matchers = pre.map((g) => g.matcher);
   assert.ok(matchers.includes('Bash|PowerShell'));
   const m = matchers.find((x) => x !== 'Bash|PowerShell');
-  for (const name of ['mcp__gitlab__retry_pipeline', 'mcp__gitlab__retry_job', 'mcp__gitlab__play_job', 'mcp__github__rerun_workflow_run']) {
+  for (const name of ['mcp__gitlab__retry_pipeline', 'mcp__gitlab__retry_job', 'mcp__gitlab__play_job', 'mcp__gitlab__play_pipeline_job', 'mcp__gitlab__play_pipeline_jobs', 'mcp__github__rerun_workflow_run']) {
     assert.ok(new RegExp(`^(?:${m})$`).test(name), name);
   }
   // above the 8 s of `gate take`: a hook killed by its timeout would let the restart through
@@ -448,4 +448,37 @@ test('gate: the installed program in Program Files wins over PATH (Windows)', { 
   const cwd = capped();
   assert.equal(isDeny(gated(cwd, 'glab ci retry 5', 'yes', { env: programFiles(files) })), false);
   assert.equal(gateCalls(cwd)[0].file, path.join(files, 'ghorc', 'ghorc.exe'));
+});
+
+test('MCP play_pipeline_job(s): the same ceiling, ledger and gate; the subject is the one job id', () => {
+  const free = tmpProject(ON);
+  const play = (cwd, name, args) => tool(cwd, `mcp__gitlab__${name}`, { project_id: '1', ...args });
+  assert.equal(isDeny(guard(play(free, 'play_pipeline_job', { job_id: '5' }))), false);
+  assert.equal(lines(free)[0].command, 'mcp__gitlab__play_pipeline_job');
+  assert.equal(isDeny(guard(play(free, 'play_pipeline_jobs', { job_ids: ['6', '7'] }))), true, 'the second restart needs a reason');
+  writeReason(free);
+  assert.equal(isDeny(guard(play(free, 'play_pipeline_jobs', { job_ids: ['6', '7'] }))), false);
+  assert.equal(lines(free).length, 2, 'a batch is one ledger line');
+
+  for (const [name, args] of [['play_pipeline_job', { job_id: '5' }], ['play_pipeline_jobs', { job_ids: ['5'] }], ['play_pipeline_jobs', { job_ids: [5], job_id: '9' }]]) {
+    const cwd = capped();
+    const env = { GHORC_FAKE_GATE: 'once', GHORC_FAKE_GATE_LOG: gateLog(cwd) };
+    assert.equal(isDeny(guard(play(cwd, name, args), env)), false, name);
+    assert.deepEqual([lines(cwd)[3].gate, lines(cwd)[3].subject], ['ci-retry', 'job 5'], name);
+    const again = guard(play(cwd, name, args), env);
+    assert.ok(reason(again).includes("--subject 'job 5' --reason"), reason(again));
+    assert.deepEqual(argvs(cwd), [takeArgs(path.basename(cwd), 'job 5'), takeArgs(path.basename(cwd), 'job 5')], name);
+  }
+  for (const args of [{ job_ids: ['5', '6'] }, { job_ids: ['5', '6'], job_id: '5' }, { job_ids: [] }, { job_id: '5' }, {}]) {
+    const cwd = capped();
+    const r = guard(play(cwd, 'play_pipeline_jobs', args), { GHORC_FAKE_GATE: 'yes', GHORC_FAKE_GATE_LOG: gateLog(cwd) });
+    assert.ok(isDeny(r), JSON.stringify(args));
+    assert.match(reason(r), /or an MCP call for one job/);
+    assert.deepEqual(argvs(cwd), [], JSON.stringify(args));
+    assert.equal(lines(cwd).length, 3);
+  }
+  // the infra exemption reads the same id
+  const infraCase = capped();
+  assert.equal(restart(infraCase, play(infraCase, 'play_pipeline_jobs', { job_ids: ['41'] }), note(41)), true);
+  assert.equal(infra(infraCase).length, 1);
 });

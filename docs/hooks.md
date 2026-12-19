@@ -716,12 +716,13 @@ plain command; branch protection on the server is the real wall for the default 
 ## ci-retry-guard.cjs
 
 **When it fires.** PreToolUse on `Bash|PowerShell` and on MCP tools matching
-`mcp__.*(retry_pipeline|retry_job|play_job|rerun|retry).*`. Off by default: without `ciRetry.enabled: true`
+`mcp__.*(retry_pipeline|retry_job|play_job|play_pipeline_job|rerun|retry).*`. Off by default: without `ciRetry.enabled: true`
 ([configuration.md](configuration.md#ciretry)) it prints nothing and writes nothing. It counts every session alike.
 
 **What counts as a restart.** `glab ci|pipe|pipeline retry|run|trigger` (options such as `-R group/project` may stand
 before or after `ci`), `gh run rerun`, `gh workflow run`, `glab api` / `gh api` calls to a
-`.../pipelines|jobs|runs/<id>/retry|play|rerun|rerun-failed-jobs` endpoint, and every call of a matching MCP tool. A
+`.../pipelines|jobs|runs/<id>/retry|play|rerun|rerun-failed-jobs` endpoint, and every call of a matching MCP tool (a
+`play_pipeline_jobs` call counts once, however many `job_ids` it holds). A
 command with `--help` or `-h` right after the verb is not counted (further on it may be an option value). Segments are cut like for the heavy-check guard (`cd app && glab ci retry 1`
 counts); one command line with several restarts counts once.
 
@@ -736,8 +737,8 @@ the `signature`, the `target` and the `id`), outside `n`, even at the hard cap, 
   `docker_engine: The system cannot find the file specified`, or both `failed to remove` and `Invalid argument`.
   `script_failure` is never one;
 - the id is the one the call restarts: `glab ci retry <job id>`, `glab api` / `gh api` `.../jobs|pipelines|runs/<id>/...`,
-  `gh run rerun <run id>` (noted as `pipeline`) or `--job <id>`, the MCP `job_id` (tools with `job` in the name) or
-  `pipeline_id`. The restart must be the only command on the line (a leading `cd <dir> &&`, a trailing `2>&1` and a pipe
+  `gh run rerun <run id>` (noted as `pipeline`) or `--job <id>`, the MCP `job_id` (tools with `job` in the name), the
+  only id of `job_ids`, or `pipeline_id`. The restart must be the only command on the line (a leading `cd <dir> &&`, a trailing `2>&1` and a pipe
   into `head`, `tail` or `cat` are allowed);
 - no infra line for this id is in the window, and fewer than `ciRetry.infraMax` (6) infra lines are.
 Otherwise the restart is judged as any other. The signature is the session's word: the guard does not ask GitLab or
@@ -766,7 +767,8 @@ same restart again: one permission, one restart, 30 minutes. `guards.ciRetry.mod
 - `<S>` is `job <id>`, `pipeline <id>` or `run <id>` (a GitHub run) when the call names exactly one id, else `any`.
 - The permission is used only for a restart that is the only command on the line and starts with `glab` or `gh`
   (a leading `cd <dir> &&`, a trailing `2>&1` and a pipe into `head`, `tail` or `cat` are allowed), or for an MCP call.
-  A chain, loop, variable or wrapper is denied without a `gate take`.
+  A chain, loop, variable or wrapper, and a `play_pipeline_jobs` call without exactly one job id, is denied without a
+  `gate take`.
 - The program is `%ProgramFiles%\ghorc\ghorc.exe` on Windows when it exists, else the first `ghorc` in an absolute
   `PATH` entry. No project key changes it. It needs an elevated terminal.
 

@@ -47,7 +47,7 @@ const INFRA_LOG = [
 
 if (process.argv.includes('--help')) {
   console.log(
-    'ci-retry-guard.cjs: PreToolUse hook on Bash|PowerShell and on MCP tools named mcp__*retry_pipeline|retry_job|play_job|rerun|retry*, ' +
+    'ci-retry-guard.cjs: PreToolUse hook on Bash|PowerShell and on MCP tools named mcp__*retry_pipeline|retry_job|play_job|play_pipeline_job|rerun|retry*, ' +
       'opt-in (ciRetry.enabled, default false; silent in a project without .claude/ghorc.json). Commands that restart CI: ' +
       'glab ci|pipe|pipeline retry|run|trigger, gh run rerun, gh workflow run, and glab api / gh api calls to a ' +
       '.../pipelines|jobs|runs/<id>/retry|play|rerun|rerun-failed-jobs endpoint (--help or -h right after the verb passes). Every allowed restart is appended to ' +
@@ -82,7 +82,7 @@ const RESTART = [
   // the REST endpoints behind them: GitLab pipelines/:id/retry, jobs/:id/retry|play; GitHub actions runs/:id/rerun(-failed-jobs)
   new RegExp(String.raw`^(?:glab|gh)${OPTS}\s+api\s.*?\/(?:pipelines|jobs|runs)\/\S+?\/(?:retry|play|rerun|rerun-failed-jobs)(?=[\s?]|$)`, 'i'),
 ];
-const MCP_RESTART = /^mcp__.*(?:retry_pipeline|retry_job|play_job|rerun|retry)/i;
+const MCP_RESTART = /^mcp__.*(?:retry_pipeline|retry_job|play_job|play_pipeline_job|rerun|retry)/i;
 
 function isRestart(input) {
   const name = String(input.tool_name || '');
@@ -165,13 +165,21 @@ function verbArgs(words) {
   return { ids, job };
 }
 
+// The job ids of an MCP batch call (play_pipeline_jobs takes job_ids), or null for a call that is not one. In a batch call
+// job_ids alone says what runs: a job_id put next to it names nothing.
+const batch = (name, args) => (/play_pipeline_jobs/i.test(name) || args.job_ids !== undefined ? [].concat(args.job_ids ?? []) : null);
+
 // {target: 'job'|'pipeline', id} of the one thing a call restarts, or null (no id, or more than one restart): a null call
 // is never an infrastructure restart. A GitHub run counts as a pipeline.
 function infraTarget(input) {
   const of = (target, v) => (digits(v) === null ? null : { target, id: digits(v) });
   const name = String(input.tool_name || '');
   const args = input.tool_input || {};
-  if (name !== 'Bash' && name !== 'PowerShell') return /job/i.test(name) ? of('job', args.job_id) : of('pipeline', args.pipeline_id);
+  if (name !== 'Bash' && name !== 'PowerShell') {
+    const ids = batch(name, args);
+    if (ids) return ids.length === 1 ? of('job', ids[0]) : null;
+    return /job/i.test(name) ? of('job', args.job_id) : of('pipeline', args.pipeline_id);
+  }
   const words = soleWords(args.command);
   if (!words) return null;
   const program = /^(?:\S*[\\/])?(glab|gh)(?:\.exe)?$/i.exec(words[0]);
@@ -224,9 +232,13 @@ function infraExempt(input, entries, reasonFile, now, infraMax) {
 }
 
 // The words of a shell call that is one glab or gh command alone, or null. One permission of the owner covers one restart,
-// so a chain, a loop or a wrapper never takes it. An MCP call is always one.
+// so a chain, a loop or a wrapper never takes it, nor an MCP batch call unless it holds one job id.
 function soleRestart(input) {
-  if (!/^(?:Bash|PowerShell)$/.test(String(input.tool_name))) return [];
+  const name = String(input.tool_name);
+  if (!/^(?:Bash|PowerShell)$/.test(name)) {
+    const ids = batch(name, input.tool_input || {});
+    return ids && ids.length !== 1 ? null : [];
+  }
   const words = soleWords((input.tool_input || {}).command);
   return words && /^(?:\S*[\\/])?(?:glab|gh)(?:\.exe)?$/i.test(words[0]) ? words : null;
 }
@@ -327,7 +339,8 @@ if (require.main === module) {
       if (!words) {
         return deny(
           `${capped} A permission of the owner covers one restart and is used only when the restart is the only command on ` +
-            'the line, starting with glab or gh (no chain, loop, variable or wrapper): run it that way to see how to ask.',
+            'the line, starting with glab or gh (no chain, loop, variable or wrapper), or an MCP call for one job: run it that ' +
+            'way to see how to ask.',
         );
       }
       const project = path.basename(gitCommonRoot(root) || root); // the service's name of a project, also from a worktree
