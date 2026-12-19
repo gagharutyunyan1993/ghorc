@@ -11,7 +11,7 @@ Project config: `.claude/ghorc.json` (checks, critical areas, thresholds). Plugi
 ## Rules on one page
 1. The lead is Opus/medium by default, set explicitly at launch (`--model opus --effort medium`). For a major refactor, a migration, an architecture plan, many packages in parallel or a long unattended run the lead is Fable/medium (`lead.model: fable`). Change the lead's model only at a handoff (skill `ghorc:handoff`), not with `/model` in a running lead, because the prompt cache belongs to the model, and reasoning is dropped on a move down a tier. The lead's effort and fast mode change only at a handoff too (a change can invalidate the cache). Source of every model choice: `docs/models.md` (from Anthropic's model guide).
 2. The implementer is Sonnet/medium for well-scoped work; money and recovery - Sonnet/high (the critical reviewer is Opus, the models must differ), and past high Opus/medium with the critical reviewer on Fable/medium; migrations and performance optimization - Opus/medium, a clear spec alone does not justify Sonnet there; a major migration - Fable/medium.
-3. Ordinary review and re-check of fixes of an ordinary package - Sonnet/medium; critical review - `ghorc:reviewer-critical` on a model other than the implementer's: Opus/high for Sonnet or Fable work, Fable/medium (`model: fable`) for Opus work. On a critical package the final verdict and the check of money findings stay with the critical reviewer; Sonnet checks only non-critical findings.
+3. Ordinary review and re-check of fixes of an ordinary package - Sonnet/medium; critical review - `ghorc:reviewer-critical` on a model other than the implementer's: Opus/medium for Sonnet or Fable work, Fable/medium (`model: fable`) for Opus work. On a critical package the final verdict and the check of money findings stay with the critical reviewer; Sonnet checks only non-critical findings.
 4. The critical reviewer again - if a fix changes a money invariant.
 5. Haiku only where a mistake is cheap to spot: `ghorc:log-reader` (logs, test output) and mechanical work with a machine-checkable result (brief Template 3), at medium. Haiku does not edit code, and the facts a brief is written from come from `ghorc:scout` on Sonnet.
 6. Fable - the lead for the cases in rule 1, the arbiter of a disputed question or a disputed P0, the architecture plan of a major change, and the critical reviewer of Opus work; not the default reviewer.
@@ -139,13 +139,13 @@ Triage line, written before any package starts: `Route: trivial | standard | tic
 | Migration, performance optimization | `ghorc:implementer` | opus / medium | high, then fable / medium |
 | Major migration | `ghorc:implementer` | fable / medium | high |
 | Investigation, a cause unclear across subsystems (ordinary packages) | `ghorc:implementer` | opus / medium | high |
-| Ordinary review, re-check of fixes | `ghorc:reviewer` | sonnet / medium | high |
-| Critical review of Sonnet or Fable work (contract, policy, hook, money, recovery) | `ghorc:reviewer-critical` | opus / high | disputed P0: the arbiter |
+| Ordinary review, re-check of fixes | `ghorc:reviewer` | sonnet / medium | none |
+| Critical review of Sonnet or Fable work (contract, policy, hook, money, recovery) | `ghorc:reviewer-critical` | opus / medium | disputed P0: the arbiter |
 | Critical review of Opus work (migration, performance) | `ghorc:reviewer-critical` | fable / medium | disputed P0: the arbiter |
 | Scouting (facts about code, git) | `ghorc:scout` | sonnet / medium | high |
 | Logs, test output, the output of a background `full` | `ghorc:log-reader` | haiku / medium | `ghorc:scout` |
-| One review finding checked against code (`/ghorc:mr-review`) | `ghorc:finding-verifier` | opus / max (`review.verify: each`); opus / high (`p0p1`) | none |
-| A bundled review skill in a review (`code-review`, `security-review`; `simplify` on sonnet / medium) | `ghorc:skill-reviewer` | opus / high | none |
+| One review finding checked against code (`/ghorc:mr-review`) | `ghorc:finding-verifier` | opus / medium (both `review.verify` modes) | none |
+| A bundled review skill in a review (`code-review`, `security-review`; `simplify` on sonnet / medium) | `ghorc:skill-reviewer` | opus / medium | none |
 | Mechanical work with a machine check | ad hoc, brief Template 3 | haiku / medium | sonnet / low |
 | Attachments (PDFs, screenshots) | `ghorc:media` | sonnet / medium | high; opus / medium for a long vision-heavy loop |
 | Consultation with external models | `ghorc:consult` | sonnet / low | medium |
@@ -164,15 +164,14 @@ Roles keep the start effort of the table; the lead moves one step for one named 
 | Role | Moves one step up when |
 |---|---|
 | `implementer` | concurrency/IPC state, a critical area, or a `REASONING_FAILURE` on a complete brief |
-| `reviewer` | diff over 5 files or 300 lines, or shared state/concurrency |
-| `reviewer-critical` | never past its start effort; a disputed P0 goes to the Fable arbiter at medium |
+| `reviewer` | never; every review role runs at medium |
+| `reviewer-critical` | never past medium; a disputed P0 goes to the Fable arbiter at medium |
 | `scout` | sources conflict or a cross-file inference is needed |
 | `log-reader` | never; an unreadable or ambiguous log goes to `ghorc:scout` |
 | `integrator` | the resolution changes behavior, or a check stays red after resolution |
 | `consult`, `media` | conflicting answers to adjudicate / charts or contracts to interpret |
 | `release` | none |
 
-The thresholds (5 files, 300 lines) are provisional until the ledger (`docs/evidence.md`) replaces them.
 
 - Escalation order, from the guide: (1) verification first: if the agent could not check its work, add the check (`SKIPPED_CHECK`, `BRIEF_OMISSION`), same model and effort; (2) one effort level up, only after a `REASONING_FAILURE`; (3) past high, the next model up at medium, not to `xhigh` or `max` (one level past high can cost as much as a bigger model; effort does not add knowledge the model lacks, and a wrong approach needs a new brief, not more effort). `xhigh` and `max` need a measured gain in the ledger for that role.
 - The implementer on money or recovery starts on Sonnet high, because the critical reviewer is Opus and the models must differ. Past high (a `REASONING_FAILURE` on a complete brief) it moves to Opus medium and the critical reviewer to Fable medium, as the guide's escalation asks; a second `CHANGES_REQUIRED` still changes the task statement first. On migrations and performance work the implementer is Opus and the critical reviewer Fable. A switch from Sonnet to Opus otherwise only on non-critical packages.

@@ -23,6 +23,7 @@
 
 ### Changed
 - The default review depth is medium (was high).
+- Every review role runs at effort medium (reviewer-critical, finding-verifier, skill-reviewer); the models stay.
 - The installer is for all users: it asks for administrator rights and installs into `C:\Program Files\ghorc`; it
   writes no `Run` entry and removes the old one.
 - The window runs elevated, keeps its log and WebView2 data in the state directory, and its update button copies the
@@ -47,6 +48,10 @@
   directory of ghorc), never the account's: a program of the profile (`claude`, ...) is written with its full path.
 - A run starts only an `.exe` (`batch_file` for anything else, not only `.cmd` and `.bat`), judged by the name the file
   system gives the file.
+- `ghorc update` prints the path and SHA-256 of the installer and does nothing more until `--yes`; `--force` no longer
+  takes a 2.2 service back to 2.1. The button of the window copies `ghorc update --relaunch-window`.
+- An existing state directory named by `--home` is taken only with the protected access or when empty.
+- `doctor --alarm` that cannot make Administrators the owner of its files writes none and ends with 1.
 
 ### Security
 - Pipe DACL `O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;HI)`; the client accepts only a pipe owned by Administrators;
