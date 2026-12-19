@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- `ghorc install --migrate-from OLD_HOME` copies the database (after a checkpoint), `runs\` and the logs of the state
+  directory of 2.1; the old one is left as it is. It prints the settings it takes on trust, carries over no unfinished
+  attempt, no listed command and no `differs` mark, refuses a reparse point, and prints the line to replace in the hooks
+  of `~\.claude\settings.json` (it does not change that file).
 - `ghorc install` registers a third task `<prefix>-window` (at logon, highest rights, `ghorc-app.exe --tray`); `ghorc
   update --relaunch-window` runs that task instead of starting the window itself.
 - `ghorc install --herdr PATH` (default: `herdr.exe` of the PATH of the administrator terminal) copies the herdr client
@@ -19,6 +23,13 @@
 
 ### Changed
 - The default review depth is medium (was high).
+- The installer is for all users: it asks for administrator rights and installs into `C:\Program Files\ghorc`; it
+  writes no `Run` entry and removes the old one.
+- The window runs elevated, keeps its log and WebView2 data in the state directory, and its update button copies the
+  command for an administrator terminal instead of running it. The tray item "start with Windows" is gone: the task
+  `ghorc-window` starts the window.
+- A command of `orders` or `review_cmd` that differed stays stopped until `ghorc orders approve P`, though the file says
+  the approved line again or the service restarts.
 - The service runs with the highest rights: tasks `ghorc-daemon` and `ghorc-check` have `RunLevel HighestAvailable`, their
   program must lie under Program Files (`install` refuses otherwise; `--test-exe-anywhere` only for a test prefix).
 - State directory `C:\ProgramData\ghorc\<account>\` (by API), owned by Administrators, `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`;

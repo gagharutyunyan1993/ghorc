@@ -149,7 +149,9 @@ project with `test` and `test:full` gets `test:full` proposed even when `npm tes
   `fact_received`, `run_finished`); `cooldown_s` (60, at least 60) holds back `on`, `timeout_s` (60, at most 600)
   ends a run. Read only from the main checkout's `.claude/ghorc.json`. `ghorc config set orders 0` stops all orders.
   Nothing runs before the lead or the owner says `ghorc orders approve <project>`; an edit of the array or another
-  folder for the project stops the orders again (alarm `orders_changed`). The approval fixes the command line, not
+  folder for the project stops the orders again (alarm `orders_changed`); a mismatch keeps the command stopped until
+  the next approval, even when the file says the approved line again or the service restarts. The service finds
+  programs on the machine `PATH` (not the account's), so give a program installed in your profile by its full path. The approval fixes the command line, not
   the script it starts: whoever can edit that script changes what runs.
 
 ### ladder, ladder_max
@@ -566,6 +568,10 @@ as `off`; a value in another case, or with spaces around it, is unknown and stat
 `.claude/ghorc.json`. The environment variable `GHORC_COMMENT_GUARD=off` beats both.
 
 ## Environment variables
+The ghorc Windows service reads no environment variable for its state directory or pipe (only `--home` and `--pipe` of
+its task); `GHORC_PIPE` is read by clients of the service only. The variables below are for the plugin's hooks and
+scripts.
+
 - `GHORC_ROLE`: optional. Empty on a main session means `lead` for most hooks; the sticky handoff block treats a roleless session as a lead only when its terminal proves it (see `stickyOnCompact`). `worker` marks a terminal worker (no lead reminder, heavy
   commands denied, reminder-only context guard). For a herdr tab set it with `herdr tab create --env GHORC_ROLE=worker`,
   not before `herdr agent start` (it would not reach the session); with `hc run` (no `--env`) put `env GHORC_ROLE=worker`

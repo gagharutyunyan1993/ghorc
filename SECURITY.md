@@ -238,6 +238,36 @@ the same rule (a private directory, a regular file, `O_NOFOLLOW` where the platf
 `GHORC_HOOK_DUMP=<file>`, if you set it, appends raw hook input to that file; it is off by default, so remove the dump
 when you share it, because it contains tool arguments (for a comment call, the whole comment).
 
+## The Windows service (2.2)
+
+The ghorc service runs with the highest rights of the account that installed it. The rule: what it executes or takes on
+trust lies only where administrators write.
+
+- Programs are in `C:\Program Files\ghorc`, state (database, run logs, Telegram token) in
+  `C:\ProgramData\ghorc\<account>`, owned by Administrators and open to SYSTEM and Administrators only. The service
+  refuses to start on a reparse point, a foreign owner or a looser ACL there, and does not repair it.
+- The pipe admits only elevated clients; a client talks only to a pipe owned by Administrators.
+- Install, uninstall and update need an administrator terminal. The window runs elevated, keeps its log and WebView2
+  data in the state directory and only copies the update command.
+- The threat this covers: a process of the same or another account **without** elevation trying to make the service (or
+  the window) run something or believe something.
+
+Residual risks. Everything the service starts runs elevated, and much of it comes from places written without elevation:
+
+- project scripts and project config: an approved `orders` or `review_cmd` line pins the command and the program file,
+  not the scripts and settings the program reads; submitted attempts are not pinned at all;
+- runtimes installed in the profile (nvm, node, `claude`) and the Claude Code settings, hooks and plugins under
+  `~/.claude`: an elevated session loads them;
+- herdr and the elevated sessions it starts read their configuration and programs from unprotected directories (only the
+  `herdr.exe` the service calls is a protected copy);
+- the machine `PATH`: a directory on it that users can write lets them plant a program the service finds by name;
+- `ghorc-setup.exe` is not signed and comes from the plugin cache: compare its SHA-256 with the release page before
+  `ghorc update`.
+
+So the service is not a boundary against code that runs inside the account's own projects. The full boundary is a later
+step: herdr and the service without elevated rights. UAC elevation of the same account is not a security boundary in
+Windows' own definition; an account that is not an administrator is.
+
 ## Supported versions
 
 | Version | Supported |
