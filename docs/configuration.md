@@ -14,6 +14,7 @@ Since 1.0.0 every key below is part of the stable surface ([stability.md](stabil
   "checks": { "fast": "", "full": "" },
   "heavyCommands": [],
   "reactions": { "review_cmd": [] },
+  "orders": [],
   "readGuard": {
     "maxRepeat": 3,
     "maxImageBytes": 2097152,
@@ -139,6 +140,17 @@ project with `test` and `test:full` gets `test:full` proposed even when `npm tes
   main checkout's root, so a branch cannot change the command. An empty list means no review. The verdict comes as a
   `ghorc fact --kind review` from the project's engine or the lead within 2 hours of exit code 0; the review run itself
   may not send it.
+
+### orders
+- `orders` ([]): commands the ghorc service runs for the project on a timer or after events, with no lead (protocol
+  4.14), for example `[{"name":"tabs-sweep","cmd":["node","scripts/sweep.mjs"],"every_s":600}]`. Each entry has `name`
+  (`[a-z0-9-]{1,40}`, unique), `cmd` (argument list, no shell) and exactly one of `every_s` (at least 60), `at`
+  (`"HH:MM"`, local time, once a day) or `on` (a list of `alert_raised`, `session_status`, `report_received`,
+  `fact_received`, `run_finished`); `cooldown_s` (60, at least 60) holds back `on`, `timeout_s` (60, at most 600)
+  ends a run. Read only from the main checkout's `.claude/ghorc.json`. `ghorc config set orders 0` stops all orders.
+  Nothing runs before the lead or the owner says `ghorc orders approve <project>`; an edit of the array or another
+  folder for the project stops the orders again (alarm `orders_changed`). The approval fixes the command line, not
+  the script it starts: whoever can edit that script changes what runs.
 
 ### readGuard
 - `maxRepeat` (3): reads of one file allowed between edits of it, per agent. A file changed by someone else starts a

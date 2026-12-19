@@ -371,7 +371,7 @@ fn a_lost_session_is_an_event_and_is_shown_lost() {
     c.tick(T0).unwrap();
     let events = c.store.events_after(0, usize::MAX).unwrap();
     let seen = events.iter().any(|e| {
-        matches!(&e.body, EventBody::SessionStatus { session_id, status }
+        matches!(&e.body, EventBody::SessionStatus { session_id, status, .. }
             if session_id == "s0" && *status == SessionStatus::Lost)
     });
     assert!(seen, "{events:?}");

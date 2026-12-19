@@ -7,6 +7,7 @@
   "reactions": {
     "review_cmd": []
   },
+  "orders": [],
   "readGuard": {
     "maxRepeat": 3,
     "maxImageBytes": 2097152,

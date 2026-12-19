@@ -1,5 +1,32 @@
 # Changelog
 
+## 2.0.16 - 2026-12-19
+
+### Added
+- Project orders: the key `orders` of the main checkout's `.claude/ghorc.json`
+  (`[{name, cmd, every_s | at | on, cooldown_s?, timeout_s?}]`); a linked worktree's or a branch's file is not read.
+  The service runs them by itself, even with no lead: every N seconds (at least 60), once a day at `HH:MM` local
+  time, or after events of that project (`alert_raised`, `session_status`, `report_received`, `fact_received`,
+  `run_finished`; at most once per `cooldown_s`, at least 60). A run is an ordinary `submit`: no shell, `cwd` is the
+  main root, `task: order`.
+  - Approval: nothing runs before `ghorc orders approve <project>` (the lead or the owner's console). An edit of the
+    approved list or a new folder raises `orders_changed` and stops the project's orders until a new approval. The
+    approval covers the list and the folder, not the scripts the commands start.
+  - One folder is one project: a second project name on the folder of a project seen in the last 7 days gets no
+    orders. A project not seen for 7 days has its orders stopped.
+  - `ghorc orders [--project P]`, `ghorc order run PROJECT NAME`, `status.orders`. 3 failures in a row raise
+    `order_failing`. Finished runs kept: the newest 50 per order, none older than 7 days. `ghorc config set orders 0`
+    turns them all off.
+  - `session_status` events now carry the project of the session.
+
+### Changed
+- The hooks deny `ghorc orders approve` to workers, subagents and daemon attempts, and `ghorc order run` to subagents
+  and daemon attempts.
+- The lead skill has a line on orders.
+- Rollback to 2.0.15 is safe: it does not read the `projects` and `orders` tables or the saved `orders` limit, skips
+  `project` in `session_status`, and reads the alarms `order_failing` and `orders_changed` as `unknown`. Runs already
+  submitted by orders are ordinary attempts and are finished.
+
 ## 2.0.15 - 2026-12-19
 
 ### Added

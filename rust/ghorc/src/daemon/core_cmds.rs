@@ -313,6 +313,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             stopping: a.state == Some(EngineReport::Stopping),
         };
         self.store.atomic(|s| s.put_engine(&row))?;
+        self.seen_project(now, &row.project)?;
         to_value(&HeartbeatResult {
             received_at: rfc3339(now),
         })
@@ -367,6 +368,11 @@ impl<S: Store, E: Executor> Core<S, E> {
         {
             self.expect_reported(pane, &a.session_id);
         }
+        let project =
+            (a.project.clone()).or_else(|| known.as_ref().and_then(|k| k.info.project.clone()));
+        if let Some(name) = &a.project {
+            self.note_project(now, name, &a.cwd)?;
+        }
         self.store.atomic(|s| {
             if a.status == SessionStatus::Ended {
                 s.remove_session(&a.session_id)?;
@@ -410,6 +416,7 @@ impl<S: Store, E: Executor> Core<S, E> {
                 let body = EventBody::SessionStatus {
                     session_id: a.session_id.clone(),
                     status: a.status,
+                    project,
                 };
                 s.emit(now, body)?;
             }
@@ -529,7 +536,8 @@ impl<S: Store, E: Executor> Core<S, E> {
         let (sessions, cut_sessions) = capped(sessions, defaults::STATUS_SESSIONS_MAX);
         let (nudge_lines, cut_lines) = self.nudge_lines();
         let (reactions, cut_reactions) = self.reactions()?;
-        let cut = cut_holders || cut_sessions || cut_lines || cut_reactions;
+        let (orders, cut_orders) = self.order_infos(now, None)?;
+        let cut = cut_holders || cut_sessions || cut_lines || cut_reactions || cut_orders;
         let truncated = cut.then_some(true);
         let mut status = StatusResult {
             daemon: DaemonInfo {
@@ -599,11 +607,13 @@ impl<S: Store, E: Executor> Core<S, E> {
             reactions,
             limit,
             herdr: self.herdr_info(&holds.herdr),
+            orders,
             truncated,
         };
         // The other parts at their caps leave a few KiB of the frame: the reactions give way.
-        while !status.reactions.is_empty() && to_value(&status)?.to_string().len() > RESULT_BUDGET {
-            status.reactions.pop();
+        while to_value(&status)?.to_string().len() > RESULT_BUDGET
+            && (status.reactions.pop().is_some() || status.orders.pop().is_some())
+        {
             status.truncated = Some(true);
         }
         to_value(&status)
@@ -620,6 +630,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             self.min_free_mib,
             o.max_processes,
             o.max_spawn_ms,
+            o.orders,
         ];
         let limits = LIMITS.iter().zip(values).map(|(&name, value)| {
             let source = if o.pinned.contains(&name) {
@@ -697,7 +708,15 @@ impl<S: Store, E: Executor> Core<S, E> {
             .unwrap_or(u64::from(self.opts.slots));
         let memory = self.host.total_memory_mib().unwrap_or(u64::MAX);
         let current = [self.opts.heavy_slots, self.opts.project_limit].map(u64::from);
-        let kept_of = [None, Some(current[0]), Some(current[1]), None, None, None];
+        let kept_of = [
+            None,
+            Some(current[0]),
+            Some(current[1]),
+            None,
+            None,
+            None,
+            None,
+        ];
         for (name, current) in LIMITS.into_iter().zip(kept_of) {
             // New `slots` bound the two other counts, also the ones left as they are.
             let kept = current.filter(|_| asked.contains_key("slots"));

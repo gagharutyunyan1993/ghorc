@@ -69,6 +69,8 @@ pub struct CoreOptions {
     pub idle_after_s: u64,
     /// When this logon session began (Unix ms): a start before it did not end in a crash.
     pub session_ms: u64,
+    /// 0: no order runs (protocol 4.14).
+    pub orders: u64,
     /// Names of `LIMITS` given by a start flag: the saved value does not replace them.
     pub pinned: Vec<&'static str>,
 }
@@ -83,6 +85,7 @@ impl CoreOptions {
             "min_free_memory_mib" => self.min_free_memory_mib = value,
             "max_processes" => self.max_processes = value,
             "max_spawn_ms" => self.max_spawn_ms = value,
+            "orders" => self.orders = value,
             _ => {}
         }
     }
@@ -105,6 +108,7 @@ impl Default for CoreOptions {
             stuck_after_s: 60,
             idle_after_s: 600,
             session_ms: 0,
+            orders: 1,
             pinned: Vec::new(),
         }
     }
@@ -117,6 +121,7 @@ pub(super) fn limit_range(name: &str, slots: u64, memory: u64) -> (u64, u64) {
         "min_free_memory_mib" => (0, memory),
         "max_processes" => (0, 1_000_000),
         "max_spawn_ms" => (0, super::host::PROBE_TIMEOUT.as_millis() as u64),
+        "orders" => (0, 1),
         _ => (1, slots),
     }
 }
@@ -158,6 +163,8 @@ pub trait Executor {
     }
     /// The run is finished: drop what is kept for it.
     fn forget(&mut self, _project: &str, _run_id: &str) {}
+    /// The record of the run is removed: its logs go too.
+    fn drop_logs(&mut self, _project: &str, _run_id: &str) {}
     /// The executor runs real processes: it reports ends when they happen, so a moment
     /// already gone (`schedule_at(.., past: true)`) starts nothing, whatever memory says.
     fn real_time(&self) -> bool {
@@ -231,6 +238,8 @@ pub struct Core<S: Store, E: Executor> {
     /// When this core started each attempt in `starting` or `running`: a start is not seen in
     /// the free memory for a while, so its limit is reserved (`core_sched.rs`).
     pub(super) started: BTreeMap<(String, String), u64>,
+    /// The files of the orders as read, and what else a round keeps (`orders`).
+    pub(super) orders: super::orders::OrdersState,
     /// What the watchers (`core_watch.rs`) remember between ticks.
     pub(super) watch: WatchState,
     /// When the version of herdr was asked for last (`holds`).
@@ -320,6 +329,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             drain_until: 0,
             min_free_mib,
             started: BTreeMap::new(),
+            orders: Default::default(),
             watch: WatchState::default(),
             version_asked: None,
             version_misses: 0,
@@ -374,7 +384,7 @@ impl<S: Store, E: Executor> Core<S, E> {
             Ok(()) => match (!reads).then(may_control) {
                 Some(Err(who)) => Err(invalid(
                     format!(
-                        "{who} may only read (hello, get, list, status, logs, events, limits, reports, fact_show): \
+                        "{who} may only read (hello, get, list, status, logs, events, limits, reports, fact_show, orders): \
                          {name} is refused"
                     ),
                     "cmd",
@@ -467,7 +477,15 @@ impl<S: Store, E: Executor> Core<S, E> {
                 pipe: self.opts.pipe.clone(),
                 epoch: self.store.epoch().to_string(),
             }),
-            Command::Submit(req) => self.submit(now, req, args),
+            Command::Submit(req) => {
+                let (project, cwd) = (req.project.clone(), req.cwd.clone());
+                let done = self.submit(now, req, args)?;
+                self.note_project(now, &project, &cwd)?;
+                Ok(done)
+            }
+            Command::Orders(a) => self.orders_cmd(now, a),
+            Command::OrderRun(a) => self.order_run(now, a),
+            Command::OrdersApprove(a) => self.orders_approve(now, a),
             Command::Get(r) => {
                 check_key(&r.project, &r.run_id)?;
                 let row = self.find(&r.project, &r.run_id)?;

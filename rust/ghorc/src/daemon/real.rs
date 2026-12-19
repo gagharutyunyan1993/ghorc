@@ -228,6 +228,10 @@ impl Executor for RealExec {
         self.shared.pending().decided.remove(&key);
     }
 
+    fn drop_logs(&mut self, project: &str, run_id: &str) {
+        self.exec.remove_logs(&Key::new(project, run_id));
+    }
+
     fn real_time(&self) -> bool {
         true
     }
@@ -420,6 +424,20 @@ mod tests {
 
     fn record(c: &Service, id: &str) -> RunRow {
         c.store.run("p", id).unwrap().expect("run exists")
+    }
+
+    #[test]
+    fn a_removed_record_takes_its_logs() {
+        let dir = dir("drop-logs");
+        let mut real = RealExec::new(exec::Config::new(dir.join("runs")));
+        let logs = dir
+            .join("runs")
+            .join(crate::daemon::logs::key_dir_name("p", "r"));
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("stdout.log"), "x").unwrap();
+        real.drop_logs("p", "r");
+        assert!(!logs.exists() && dir.join("runs").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A run whose process stays alive while its outcome is decided by hand: the stand-in for

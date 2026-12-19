@@ -45,14 +45,17 @@ const USAGE: &str = "usage: ghorc <cmd> [--json] [--args FILE|-] [--project P] [
 [--after N] [--limit N] [--stream S] [--offset N] [--tail N] [--pane P --cwd D --title T \
 [--session-id ID] [--ttl S]]\n\
 cmd: hello submit get list cancel logs events heartbeat drain status session hold unhold limits set_limits \
-set_screen expect report reports wake_done fact clear\n\
+set_screen expect report reports wake_done fact clear orders\n\
 let go of what holds the service: clear [--limit [--screen]] [--probe] [--storm TITLE-OR-KEY] (the lead or the owner)\n\
+orders of projects: orders [--project P] | order run PROJECT NAME | orders approve PROJECT (the \
+lead or the owner's console)\n\
 facts of a project: fact --project P --branch B --head-sha S --kind ci|review --state X \
 [--check C --url U --log-file F --owner-title T --draft] | fact show ID\n\
 reports of workers: report --state checkpoint|needs_input|stuck|blocked|done|waiting --text T | \
 reports [--take] | wake done --outcome silent|digest|tell|act --reason R (the pane is that of the \
 caller; else --pane, --session ID or --project P)\n\
 also: config [set NAME VALUE ...] | screen classify FILE | install uninstall doctor update\n\
+config set orders 0: no order runs\n\
 config set screen_act 0: the service types nothing into any pane (limit and dialog screens, /clear, alert lines)";
 
 struct Invocation {
@@ -98,6 +101,10 @@ pub fn run(
             return exit::USAGE;
         }
     };
+    if let Some(why) = refused_here(&inv.cmd, &|name| std::env::var(name).ok()) {
+        let _ = writeln!(stderr, "ghorc: {why}");
+        return exit::FAILED;
+    }
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let id = format!(
@@ -153,6 +160,18 @@ pub fn run(
             print(&inv, &envelope.to_string(), &envelope, stdout, stderr)
         }
     }
+}
+
+/// `orders approve` is for the lead and the owner's console: a session with another
+/// `GHORC_ROLE` (a worker, say) is refused before the service is asked (protocol 4.14).
+fn refused_here(cmd: &str, var: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let role = var("GHORC_ROLE")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    (cmd == "orders_approve" && !matches!(role.as_str(), "" | "lead")).then(|| {
+        format!("orders approve is for the lead and the owner's console, not GHORC_ROLE={role}")
+    })
 }
 
 /// Prints the response and returns the exit code derived from it. `raw` is the frame to print
@@ -331,7 +350,8 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
     }
     // `wake done` is the command `wake_done`, `fact show ID` is `fact_show`.
     let (joined, shows) = (String::from("wake_done"), String::from("fact_show"));
-    let mut shown = None;
+    let (orders, approve) = (String::from("order_run"), String::from("orders_approve"));
+    let mut shown = Vec::new();
     let cmd = match (cmd.as_str(), rest.split_first()) {
         ("wake", Some((done, after))) if done == "done" => {
             rest = after;
@@ -339,8 +359,25 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
         }
         ("fact", Some((show, after))) if show == "show" => {
             let (id, after) = after.split_first().ok_or("fact show needs an id")?;
-            (shown, rest) = (Some(("id", json!(id))), after);
+            (shown, rest) = (vec![("id", json!(id))], after);
             &shows
+        }
+        ("order", Some((run, after))) if run == "run" => {
+            let [project, name, after @ ..] = after else {
+                return Err("order run needs a project and a name".into());
+            };
+            (shown, rest) = (
+                vec![("project", json!(project)), ("name", json!(name))],
+                after,
+            );
+            &orders
+        }
+        ("orders", Some((word, after))) if word == "approve" => {
+            let (project, after) = after
+                .split_first()
+                .ok_or("orders approve needs a project")?;
+            (shown, rest) = (vec![("project", json!(project))], after);
+            &approve
         }
         _ => cmd,
     };
@@ -349,7 +386,7 @@ fn parse(argv: &[String], stdin: &mut dyn Read) -> Result<Invocation, String> {
     }
     let mut json = false;
     let mut source: Option<String> = None;
-    let mut flags: Vec<(&'static str, Value)> = shown.into_iter().collect();
+    let mut flags: Vec<(&'static str, Value)> = shown;
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
         if flag == "--json" {
@@ -438,6 +475,26 @@ mod tests {
     fn parse_err(argv: &[&str]) -> String {
         let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
         parse(&argv, &mut std::io::empty()).err().expect("fails")
+    }
+
+    #[test]
+    fn orders_approve_names_a_project_and_is_not_for_a_worker() {
+        let inv = parse_ok(&["orders", "approve", "vids"]);
+        assert_eq!(inv.cmd, "orders_approve");
+        assert_eq!(Value::Object(inv.args), json!({"project": "vids"}));
+        parse_err(&["orders", "approve"]);
+        let role = |role: &'static str| move |_: &str| Some(role.to_string());
+        for barred in ["worker", "Worker ", "interlocutor"] {
+            assert!(
+                refused_here("orders_approve", &role(barred)).is_some(),
+                "{barred}"
+            );
+        }
+        for free in ["", "lead"] {
+            assert_eq!(refused_here("orders_approve", &role(free)), None, "{free}");
+        }
+        assert_eq!(refused_here("orders_approve", &|_: &str| None), None);
+        assert_eq!(refused_here("orders", &role("worker")), None);
     }
 
     #[test]

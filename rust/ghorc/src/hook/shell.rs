@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-use super::cmd::{self, AGENT_START, CLEAR, DEFAULT_HEAVY, heavy_slot_wrapped};
+use super::cmd::{self, AGENT_START, CLEAR, DEFAULT_HEAVY, ORDERS_APPROVE, heavy_slot_wrapped};
 use super::config::Config;
 
 /// A command as the rules see it: its distinct segments, each with its readings.
@@ -38,7 +38,7 @@ pub enum Verdict {
     Undecided(String),
 }
 
-const AGENTS: &str = "subagents and daemon attempts may not start other agents (claude -p, herdr agent start/prompt/send-keys, herdr pane run/send-keys/send-text, herdr tab create, hc run/exec/keys/interrupt/send, tmux, wezterm, wt, Warp, ghorc submit/cancel/drain/daemon/expect/set_screen/config set/wake/fact/reports --take): ask the lead.";
+const AGENTS: &str = "subagents and daemon attempts may not start other agents (claude -p, herdr agent start/prompt/send-keys, herdr pane run/send-keys/send-text, herdr tab create, hc run/exec/keys/interrupt/send, tmux, wezterm, wt, Warp, ghorc submit/cancel/drain/daemon/expect/set_screen/config set/wake/order run/orders approve/fact/reports --take): ask the lead.";
 
 /// P3: for a subagent or a daemon attempt (`sub`), the built-in agent-start list.
 pub fn agent_start(c: &Command) -> Option<String> {
@@ -52,6 +52,13 @@ pub fn worker_clear(c: &Command) -> Option<String> {
     c.readings().any(|v| CLEAR.at_start(v)).then(|| {
         "a worker may not run ghorc clear: it lets go of what holds the service; ask the lead"
             .to_string()
+    })
+}
+
+/// The orders of a project are approved by the lead or the owner, not by a worker session.
+pub fn orders_approve(c: &Command) -> Option<String> {
+    c.readings().any(|v| ORDERS_APPROVE.at_start(v)).then(|| {
+        "ghorc orders approve is for the lead and the owner's console: ask the lead.".into()
     })
 }
 

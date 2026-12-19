@@ -110,6 +110,11 @@ impl SqliteStore {
         db(conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS holds(id TEXT PRIMARY KEY, data TEXT NOT NULL);",
         ))?;
+        // Added in 2.0.16.
+        db(conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY, data TEXT NOT NULL);",
+        ))?;
         crash_point();
         Ok(SqliteStore {
             conn,
@@ -386,6 +391,12 @@ impl Store for SqliteStore {
         let closed = key.closed_at_ms.map(int);
         let p = params![project, run_id, key.fingerprint, closed, key.pruned];
         self.write(sql, p).map(|_| ())
+    }
+
+    fn delete_key(&mut self, project: &str, run_id: &str) -> Result<()> {
+        self.guard("delete_key")?;
+        let sql = "DELETE FROM keys WHERE project = ?1 AND run_id = ?2";
+        self.write(sql, [project, run_id]).map(|_| ())
     }
 
     fn keys_closed_before(&self, ms: u64) -> Result<Vec<(String, String)>> {

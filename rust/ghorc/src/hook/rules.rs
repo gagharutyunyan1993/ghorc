@@ -64,12 +64,16 @@ fn command_rules(
     let text = input
         .pointer("/tool_input/command")
         .and_then(Value::as_str)?;
-    // O16: a subagent (agent_id) or a daemon attempt (GHORC_RUN_ID); GHORC_ROLE is read for
-    // `ghorc clear` only
+    // O16: a subagent (agent_id) or a daemon attempt (GHORC_RUN_ID); GHORC_ROLE is read below
     let sub = truthy(input.get("agent_id")) || var("GHORC_RUN_ID").is_some_and(|v| !v.is_empty());
+    // `ghorc clear` is refused to `GHORC_ROLE=worker`; approving orders to any role but the lead.
     let worker = var("GHORC_ROLE").is_some_and(|v| v == "worker");
+    let approving = var("GHORC_ROLE")
+        .is_some_and(|r| !matches!(r.trim().to_ascii_lowercase().as_str(), "" | "lead"))
+        && text.contains("approve");
     let git = shell::git_guard(cfg);
-    if !sub && !worker && cfg.invalid.is_none() && !(git.is_some() && shell::may_be_git(text)) {
+    let git_text = git.is_some() && shell::may_be_git(text);
+    if !sub && !worker && !approving && cfg.invalid.is_none() && !git_text {
         return None;
     }
     let c = Command::read(text, tool == "PowerShell");
@@ -77,6 +81,9 @@ fn command_rules(
         return Some(Decision::Deny(3, "heavy-check-guard", why));
     }
     if worker && let Some(why) = shell::worker_clear(&c) {
+        return Some(Decision::Deny(3, "heavy-check-guard", why));
+    }
+    if approving && let Some(why) = shell::orders_approve(&c) {
         return Some(Decision::Deny(3, "heavy-check-guard", why));
     }
     match shell::heavy(&c, cfg, sub) {
@@ -193,6 +200,28 @@ mod tests {
         assert!(refused_as_attempt(&answer(IN_ATTEMPT)));
         let unchecked = answer("a client that could not be checked");
         assert!(!refused_as_attempt(&unchecked));
+    }
+
+    #[test]
+    fn only_the_lead_approves_orders() {
+        let c = cfg(std::path::Path::new("."), true);
+        let call = |role: &str, agent: &str, text: &str| {
+            let input = json!({"tool_name": "Bash", "agent_id": agent,
+                "tool_input": {"command": text}});
+            let var = |name: &str| (name == "GHORC_ROLE").then(|| role.to_string());
+            command_rules(&input, &c, &var).is_some()
+        };
+        for text in [
+            "ghorc orders approve vids",
+            "cd x && ghorc.exe orders_approve --project vids",
+        ] {
+            assert!(call("worker", "", text), "{text}");
+            assert!(call("lead", "a1", text), "a subagent: {text}");
+            assert!(!call("lead", "", text), "{text}");
+            assert!(!call("", "", text), "{text}");
+        }
+        assert!(!call("worker", "", "ghorc orders"), "a read");
+        assert!(!call("worker", "", "git log --grep approve"));
     }
 
     #[test]

@@ -199,6 +199,14 @@ impl Store for MemoryStore {
         Ok(())
     }
 
+    fn delete_key(&mut self, project: &str, run_id: &str) -> Result<()> {
+        self.writing("delete_key")?;
+        let at = id(project, run_id);
+        let old = self.state.keys.remove(&at);
+        self.undo.push(Undo::Key(at, old));
+        Ok(())
+    }
+
     fn keys_closed_before(&self, ms: u64) -> Result<Vec<(String, String)>> {
         Ok((self.state.keys.iter())
             .filter(|(_, k)| k.closed_at_ms.is_some_and(|t| t < ms))

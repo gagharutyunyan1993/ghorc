@@ -387,6 +387,11 @@ impl Executor {
         logs::read(&self.dir(&key), args, state)
     }
 
+    /// Removes the logs of one finished attempt; a directory still open stays for `prune_logs`.
+    pub fn remove_logs(&self, key: &Key) {
+        let _ = std::fs::remove_dir_all(self.dir(key));
+    }
+
     /// Removes old logs (plan 1.2); logs of live attempts stay.
     pub fn prune_logs(&self, now: SystemTime) -> logs::Pruned {
         let live = self

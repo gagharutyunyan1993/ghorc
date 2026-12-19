@@ -1,0 +1,17 @@
+{
+  "proto": 1,
+  "id": "c-0024",
+  "ok": true,
+  "result": {
+    "orders": [
+      {
+        "project": "demo",
+        "name": "tabs-sweep",
+        "trigger": "every 600s",
+        "next_due": "2026-12-11T09:50:00.000Z",
+        "failures": 0,
+        "approved": true
+      }
+    ]
+  }
+}
