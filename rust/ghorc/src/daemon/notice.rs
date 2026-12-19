@@ -14,7 +14,7 @@ use super::core::{Core, Executor};
 use super::core_watch::{kind_name, ready};
 use super::herdr::{self, Trouble};
 use super::nudge::{
-    Herdr, OFF, PANE_GONE, Step, handoff_written, input_line, look, short, type_line,
+    Herdr, OFF, PANE_GONE, Step, handoff_written, look, read_input, short, type_line,
 };
 use super::store::*;
 use crate::proto::*;
@@ -245,17 +245,17 @@ fn deliver(
         None => return Err("the pane shows no session".to_string()),
     }
     seen.idle()?;
-    let screen = herdr.call(&["pane", "read", pane, "--source", "recent", "--lines", "15"])?;
+    let input = read_input(herdr, pane)?;
     if n.typed {
         // Enter would submit whatever is in the input by now.
-        if input_line(&screen) != Some(n.text.as_str()) {
+        if input.as_deref() != Some(n.text.as_str()) {
             return Ok(Step::Dropped(
                 "the input of the pane does not hold the line",
             ));
         }
         herdr.call(&["pane", "send-keys", pane, "enter"])?;
     } else {
-        if input_line(&screen) != Some("") {
+        if input.as_deref() != Some("") {
             return Err("the input of the pane is not empty".to_string());
         }
         if !before() {

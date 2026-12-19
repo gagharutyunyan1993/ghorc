@@ -273,13 +273,99 @@ pub enum Step {
 /// When the service got the last `UserPromptSubmit` of a session; `None`: it knows of none.
 pub type Prompted<'a> = dyn Fn(&str) -> std::result::Result<Option<u64>, String> + 'a;
 
-/// The input line of Claude Code: the last `❯` line of the screen.
-pub(super) fn input_line(screen: &str) -> Option<&str> {
-    let lines = screen.lines().rev();
-    lines
-        .filter_map(|l| l.trim().strip_prefix('❯'))
-        .map(str::trim)
-        .next()
+/// The input line of Claude Code, the last `❯` line of the screen: its characters up to the
+/// last visible one of normal intensity. What is dim after it is not in the input: the grey
+/// prompt suggestion, so an input that shows only one is empty. A screen with no ANSI has
+/// nothing dim. `None`: the screen has no input line.
+fn input_line(screen: &str) -> Option<String> {
+    screen.lines().rev().find_map(|line| {
+        let cells = cells(line);
+        let at = cells.iter().position(|(c, _)| !c.is_whitespace())?;
+        let rest = (cells[at].0 == '❯').then(|| &cells[at + 1..])?;
+        let end = rest
+            .iter()
+            .rposition(|&(c, dim)| !dim && !c.is_whitespace());
+        let text: String = rest[..end.map_or(0, |i| i + 1)]
+            .iter()
+            .map(|&(c, _)| c)
+            .collect();
+        Some(text.trim().to_string())
+    })
+}
+
+/// The characters of a line of the screen without its escape sequences, each with whether it is
+/// dim (SGR 2).
+fn cells(line: &str) -> Vec<(char, bool)> {
+    let mut cells = Vec::new();
+    let mut dim = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            cells.push((c, dim));
+            continue;
+        }
+        match chars.next() {
+            // CSI: parameters up to a final byte of `@`..`~`; only `m` (SGR) matters.
+            Some('[') => {
+                let mut params = String::new();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        if c == 'm' {
+                            dim = dim_after(&params, dim);
+                        }
+                        break;
+                    }
+                    params.push(c);
+                }
+            }
+            // OSC (a link): up to BEL or `ESC \`.
+            Some(']') => {
+                while let Some(c) = chars.next() {
+                    if c == '\u{7}' || (c == '\u{1b}' && chars.next().is_some()) {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    cells
+}
+
+/// Whether text is dim after the SGR `params`, from `dim` before them.
+fn dim_after(params: &str, mut dim: bool) -> bool {
+    let mut params = params.split(';');
+    while let Some(param) = params.next() {
+        match param {
+            "" | "0" | "22" => dim = false,
+            "2" => dim = true,
+            // A colour, `5;n` or `2;r;g;b`: its numbers are not attributes.
+            "38" | "48" | "58" => {
+                let numbers = match params.next() {
+                    Some("5") => 1,
+                    Some("2") => 3,
+                    _ => 0,
+                };
+                params.by_ref().take(numbers).for_each(drop);
+            }
+            _ => {}
+        }
+    }
+    dim
+}
+
+/// The input line of `pane` (`input_line`). A herdr that does not read with ANSI is asked for
+/// the plain text, where any text is a draft.
+pub(super) fn read_input(
+    herdr: &dyn Herdr,
+    pane: &str,
+) -> std::result::Result<Option<String>, String> {
+    let plain = ["pane", "read", pane, "--source", "recent", "--lines", "15"];
+    let screen = match herdr.call(&[plain.as_slice(), &["--format", "ansi"]].concat()) {
+        Err(e) if herdr::classify(&e) != Trouble::Link => herdr.call(&plain)?,
+        read => read?,
+    };
+    Ok(input_line(&screen))
 }
 
 /// One try of the second line. The terminal of the pane is the one that got `/clear`; its
@@ -313,10 +399,7 @@ pub fn follow_up(
         return Ok(Step::Sent);
     }
     // Minutes may have passed: Enter would submit whatever is in the input by now.
-    let screen = herdr.call(&[
-        "pane", "read", &f.pane, "--source", "recent", "--lines", "15",
-    ])?;
-    if input_line(&screen) != Some(next_line()) {
+    if read_input(herdr, &f.pane)?.as_deref() != Some(next_line()) {
         return Ok(Step::Dropped(
             "the input of the pane does not hold the line",
         ));
@@ -1357,7 +1440,7 @@ pub mod tests {
             *p.fake.screen.borrow_mut() = screen.clone();
             p.round();
             let calls = p.fake.calls.borrow().clone();
-            let read = "pane read p --source recent --lines 15".to_string();
+            let read = "pane read p --source recent --lines 15 --format ansi".to_string();
             assert!(calls.contains(&read), "{calls:?}");
             let both = [CLEAR.map(String::from), second()].concat();
             if goes {
@@ -1369,6 +1452,59 @@ pub mod tests {
                 assert_eq!(p.fake.typed(), both[..3]);
             }
         }
+    }
+
+    /// The end of a screen of Claude Code 2.1.353 with a prompt suggestion in the input, as
+    /// `pane read --format ansi` gave it (the words of the suggestion are put into English).
+    pub(crate) const SUGGESTION: &str = include_str!("testdata/suggestion-cc2.1.353.ansi");
+    const DIM: &str = "\u{1b}[2m";
+
+    #[test]
+    fn a_suggestion_leaves_the_input_empty() {
+        assert!(SUGGESTION.contains(DIM));
+        assert_eq!(input_line(SUGGESTION).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn text_of_normal_intensity_is_a_draft() {
+        let draft = SUGGESTION.replace(DIM, "");
+        let words = "Should it go on with no task?";
+        assert_eq!(input_line(&draft).as_deref(), Some(words));
+        // The numbers of a colour are not `dim`; `22` ends it.
+        for sgr in ["38;2;177;185;249", "38;5;2", "2m\u{1b}[22"] {
+            let screen = format!("\u{276f}\u{a0}\u{1b}[{sgr}mdraft\u{1b}[0m\n");
+            assert_eq!(input_line(&screen).as_deref(), Some("draft"), "{sgr}");
+        }
+    }
+
+    #[test]
+    fn our_line_in_the_input_matches() {
+        let line = next_line();
+        let dim = format!("{DIM}Should it go on with no task?");
+        // Alone, and with something dim after it.
+        for typed in [line.to_string(), format!("{line}{DIM} a hint")] {
+            let screen = SUGGESTION.replace(&dim, &typed);
+            assert_eq!(input_line(&screen).as_deref(), Some(line), "{screen}");
+        }
+    }
+
+    #[test]
+    fn a_screen_without_ansi_shows_a_draft_as_before() {
+        assert_eq!(
+            input_line("\u{276f}\u{a0}a suggestion?\n").as_deref(),
+            Some("a suggestion?")
+        );
+        assert_eq!(input_line("no prompt\n"), None);
+    }
+
+    #[test]
+    fn a_herdr_without_ansi_is_read_as_plain_text() {
+        let fake = Fake::of(vec![shown("idle")]);
+        *fake.screen.borrow_mut() = "\u{276f} draft\n".into();
+        *fake.broken.borrow_mut() = Some("pane read p --source recent --lines 15 --format");
+        let input = read_input(&fake, "p");
+        assert_eq!(input, Ok(Some("draft".to_string())));
+        assert_eq!(fake.calls(), ["pane read p --source recent --lines 15"]);
     }
 
     #[test]

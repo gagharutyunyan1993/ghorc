@@ -11,7 +11,7 @@ use super::check::rfc3339;
 use super::core::{Core, Executor};
 use super::herdr::{self, Trouble};
 use super::notice::live_pane;
-use super::nudge::{Herdr, input_line, look, type_line};
+use super::nudge::{Herdr, look, read_input, type_line};
 use super::report::{self, worker_name};
 use super::store::{LadderRow, Result, SessionRow, Store};
 use crate::proto::*;
@@ -423,11 +423,10 @@ fn deliver(
         return Err("the pane does not show the session".to_string());
     }
     seen.idle()?;
-    let screen = herdr.call(&["pane", "read", pane, "--source", "recent", "--lines", "15"])?;
+    let input = read_input(herdr, pane)?;
     let text = line_of(d.step);
-    let input = input_line(&screen);
-    let left = input == Some(text.as_str());
-    if !left && input != Some("") {
+    let left = input.as_deref() == Some(text.as_str());
+    if !left && input.as_deref() != Some("") {
         return Err("the input of the pane is not empty".to_string());
     }
     if !going() {

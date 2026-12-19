@@ -424,8 +424,10 @@ pub(super) fn step<S: Store, E: Executor>(
         return would("type the continue line");
     }
     // A draft of the owner, or a menu nothing here knows.
-    if nudge::input_line(&text) != Some("") {
-        return waits("the input of the pane is not empty");
+    match nudge::read_input(io.herdr, pane) {
+        Ok(input) if input.as_deref() == Some("") => {}
+        Ok(_) => return waits("the input of the pane is not empty"),
+        Err(e) => return waits(e),
     }
     if let Err(e) = seen.idle() {
         return waits(e);
@@ -727,6 +729,16 @@ mod tests {
             assert!(lead.fake.typed().is_empty(), "{screen}");
             assert_eq!(lead.limit().state, LimitState::Waiting);
         }
+    }
+
+    /// The grey prompt suggestion of Claude Code is not a draft.
+    #[test]
+    fn the_line_is_typed_over_a_suggestion() {
+        let lead = Lead::new(EMPTY);
+        lead.round();
+        lead.reset(nudge::tests::SUGGESTION);
+        lead.round();
+        assert!(!lead.fake.typed().is_empty());
     }
 
     #[test]
