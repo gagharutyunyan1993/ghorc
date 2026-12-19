@@ -9,6 +9,13 @@
   to `C:\Program Files\ghorc\herdr\herdr.exe` and prints its source, place and SHA-256; the service calls only that copy.
 - `ghorc doctor` checks the owner and the access of the state directory and of the program directory, the run level of
   the tasks and the copy of herdr.
+- `ghorc alarm test --project P [--notify]` (command `alarm_test`): one test line into the panes of the `lead-*` and
+  `talk-*` sessions of the project, by the rules of an alert line; no alert is recorded.
+- `orders approve` answers with `allowed`: each command, the full path and SHA-256 of its program, and a warning when
+  the program or a file it is given can be changed without administrator rights, or when the program runs settings and
+  scripts from the project folder (`claude`, `git`, `node`, `npm`, ...).
+- `orders --project P` answers with `list_hash`; `orders approve P --expect <hash>` refuses when the file gives another.
+- `alarm test` says why it reached no session (`reason`), and `notify` is `sent`, `not_configured`, `failed` or `off`.
 
 ### Changed
 - The service runs with the highest rights: tasks `ghorc-daemon` and `ghorc-check` have `RunLevel HighestAvailable`, their
@@ -21,6 +28,11 @@
   and `SystemRoot` (HKLM, by API) plus the directory of ghorc, without the account's part.
 - The task XML is written into the state directory, not `%TEMP%`; the alarm of `doctor --alarm` no longer falls back to
   `%TEMP%`.
+- An approval is per command, not of the whole `orders` array: a command that differs waits alone. Old approvals are
+  dropped at the first start, with `orders_changed`: run `ghorc orders approve P` again.
+- `reactions.review_cmd` needs `ghorc orders approve P` too; without it no review runs and `orders_changed` says so.
+- A run starts only an `.exe` (`batch_file` for anything else, not only `.cmd` and `.bat`), judged by the name the file
+  system gives the file.
 
 ### Security
 - Pipe DACL `O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;HI)`; the client accepts only a pipe owned by Administrators;
@@ -29,6 +41,12 @@
 - A client without elevation is told apart from "no service": the CLI says it needs an administrator terminal, the
   `SessionStart` note says the service takes only administrator clients; hooks `--status-only` stay silent with code 0.
 - `install`, `uninstall` and `update` (but `--check`) without elevation refuse before any change (before `drain`), code 1.
+- The service runs only listed commands out of a project's files: `argv` word for word, the program by its full path
+  taken at approval (not looked up in `PATH`). Its file is hashed where the process is created, held against writes
+  until then, and matched with the image of the new process. A branch that starts with `-` or a `sha` that is not hex
+  starts no review. The list does not cover what a program reads and runs by itself (project config, script files, DLLs
+  in the project root, `PATH` of the child).
+- A worker session and a subagent may not run `alarm test`.
 
 ## 2.1.0 - 2026-12-19
 

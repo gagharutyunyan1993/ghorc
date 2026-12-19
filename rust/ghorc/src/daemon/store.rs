@@ -185,6 +185,9 @@ pub struct RunRow {
     /// Kept until the run finishes: a queued run may start after a daemon restart.
     pub env: Option<EnvSpec>,
     pub stdin: Option<StdinRef>,
+    /// A run of a listed command: the SHA-256 its program file must still have at the start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
 }
 
 /// What is remembered about a key forever (section 5.3): its fingerprint, and whether it was
@@ -360,12 +363,38 @@ pub struct ProjectRow {
     pub project: String,
     pub root: String,
     pub seen_ms: u64,
-    /// The hash of (project, root, `orders`) that `orders_approve` recorded.
+    /// The hash of (project, root, `orders`) of an approval before the list of commands
+    /// (`AllowedRow`): read only to be dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved: Option<String>,
-    /// The orders or the root are not what was approved.
+    /// An approval was lost: the old form of it, or the root has moved.
     #[serde(default)]
     pub changed: bool,
+    /// What of the file of the project is not on the list: `order NAME`, `review_cmd`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub differs: Vec<String>,
+}
+
+/// One command of a project that the service may run (protocol 4.14), as `orders_approve`
+/// recorded it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AllowedRow {
+    pub project: String,
+    /// `order:<name>` or `review`.
+    pub kind: String,
+    pub root: String,
+    /// `cmd` as the file wrote it.
+    pub argv: Vec<String>,
+    /// The full path of `argv[0]` at the moment of the approval; it is what is started.
+    pub program: String,
+    pub sha256: String,
+    /// Orders only: the trigger as `orders` shows it, and the times of the order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    #[serde(default)]
+    pub cooldown_s: u64,
+    #[serde(default)]
+    pub timeout_s: u64,
 }
 
 /// What the service remembers of one order.
@@ -465,6 +494,7 @@ pub enum Doc {
     Holds,
     Projects,
     Orders,
+    Allowed,
 }
 
 impl Doc {
@@ -482,6 +512,7 @@ impl Doc {
             Doc::Holds => "holds",
             Doc::Projects => "projects",
             Doc::Orders => "orders",
+            Doc::Allowed => "allowed",
         }
     }
 }
@@ -730,6 +761,15 @@ pub trait Store: Sized {
         remove_order_row
     );
     typed_docs!(
+        Doc::Allowed,
+        AllowedRow,
+        |r: &AllowedRow| format!("{}\n{}", r.project, r.kind),
+        allowed_row,
+        allowed_rows,
+        put_allowed_row,
+        remove_allowed_row
+    );
+    typed_docs!(
         Doc::Leases,
         LeaseRow,
         |l: &LeaseRow| l.lease.key.clone(),
@@ -788,6 +828,17 @@ pub trait Store: Sized {
         })
     }
 
+    /// Writes on the run the hash its program file must still have at the start.
+    fn set_pin(&mut self, project: &str, run_id: &str, pin: Option<String>) -> Result<()> {
+        self.atomic(|s| match s.run(project, run_id)? {
+            Some(mut row) => {
+                row.pin = pin;
+                s.put_run(&row)
+            }
+            None => Ok(()),
+        })
+    }
+
     /// Takes the key and stores a `queued` run; the answer comes from the same transaction
     /// (`Submit`). The moment a queued run expires is worked out here, from `submitted_at` and
     /// `start_within_s` (at most `START_WITHIN_CAP_S`), and from nowhere else.
@@ -827,6 +878,7 @@ pub trait Store: Sized {
                 decided: None,
                 env,
                 stdin,
+                pin: None,
             };
             s.put_run(&row)?;
             Ok(Submit::Created)

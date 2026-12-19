@@ -91,6 +91,7 @@ fn launch(rig: &Rig, id: &str, args: &[&str]) -> Launch {
     let mut cmd = vec![STUB.to_string()];
     cmd.extend(args.iter().map(|s| s.to_string()));
     Launch {
+        pin: None,
         key: key(id),
         cmd,
         cwd: rig.root.clone(),

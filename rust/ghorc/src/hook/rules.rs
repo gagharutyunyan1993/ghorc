@@ -70,7 +70,7 @@ fn command_rules(
     let worker = var("GHORC_ROLE").is_some_and(|v| v == "worker");
     let approving = var("GHORC_ROLE")
         .is_some_and(|r| !matches!(r.trim().to_ascii_lowercase().as_str(), "" | "lead"))
-        && text.contains("approve");
+        && (text.contains("approve") || text.contains("alarm"));
     let git = shell::git_guard(cfg);
     let git_text = git.is_some() && shell::may_be_git(text);
     if !sub && !worker && !approving && cfg.invalid.is_none() && !git_text {
@@ -214,6 +214,8 @@ mod tests {
         for text in [
             "ghorc orders approve vids",
             "cd x && ghorc.exe orders_approve --project vids",
+            "ghorc alarm test --project vids --notify",
+            "ghorc.exe alarm_test --project vids",
         ] {
             assert!(call("worker", "", text), "{text}");
             assert!(call("lead", "a1", text), "a subagent: {text}");

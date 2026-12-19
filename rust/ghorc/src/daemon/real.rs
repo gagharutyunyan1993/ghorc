@@ -190,6 +190,7 @@ impl Executor for RealExec {
             limits: rec.limits.clone(),
             timeout_s: rec.timeout_s,
             silence_s: rec.silence_s,
+            pin: row.pin.clone(),
         });
         let mut st = self.shared.pending();
         let started = st.started.remove(&key);

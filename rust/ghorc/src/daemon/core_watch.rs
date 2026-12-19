@@ -361,13 +361,19 @@ impl<S: Store, E: Executor> Core<S, E> {
             out.push(alert);
         }
         for row in self.store.projects()? {
-            if !row.changed || !fresh(now, row.seen_ms) {
+            if !row.changed && row.differs.is_empty() || !fresh(now, row.seen_ms) {
                 continue;
             }
             let p = row.project.as_str();
-            let message = format!(
-                "the orders of {p} or their folder changed: they wait for ghorc orders approve {p}"
-            );
+            let message = match row.differs.is_empty() {
+                true => format!(
+                    "the orders of {p} or their folder changed: they wait for ghorc orders approve {p}"
+                ),
+                false => format!(
+                    "{} of {p} differs from the approved list: ghorc orders approve {p}",
+                    row.differs.join(", ")
+                ),
+            };
             out.push(want(OrdersChanged, [Some(p), None], message, now));
         }
         self.watch.seen = seen;

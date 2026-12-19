@@ -64,6 +64,18 @@ impl<S: Store, E: Executor> Core<S, E> {
     /// Order (section 5.3): the key first, then the checks of the request and of the daemon
     /// settings, then `drain`, then the new record.
     pub(super) fn submit(&mut self, now: u64, req: RunRequest, raw: &Value) -> Reply<Value> {
+        self.submit_pinned(now, req, raw, None)
+    }
+
+    /// `submit` of a listed command: `pin` is kept with the run and checked where its process
+    /// is created, however long it waits in the queue.
+    pub(super) fn submit_pinned(
+        &mut self,
+        now: u64,
+        req: RunRequest,
+        raw: &Value,
+        pin: Option<String>,
+    ) -> Reply<Value> {
         let fingerprint = fingerprint(raw);
         if let Some(key) = self.store.key(&req.project, &req.run_id)? {
             return self.answer_taken(&req.project, &req.run_id, &fingerprint, &key);
@@ -142,7 +154,15 @@ impl<S: Store, E: Executor> Core<S, E> {
                 truncated: false,
             },
         };
-        match self.store.submit_run(rec, req.env, req.stdin)? {
+        let (env, stdin) = (req.env, req.stdin);
+        let done = self.store.atomic(|s| {
+            let done = s.submit_run(rec, env, stdin)?;
+            if matches!(done, Submit::Created) && pin.is_some() {
+                s.set_pin(&project, &run_id, pin)?;
+            }
+            Ok(done)
+        })?;
+        match done {
             Submit::Exists(key) => {
                 return self.answer_taken(&project, &run_id, &fingerprint, &key);
             }
